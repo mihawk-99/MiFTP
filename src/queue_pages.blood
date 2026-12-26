@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Large queues use immutable, content-addressed pages. The atomic rename
+// of the manifest is the commit point. Only then can old pages be removed.
+priv const PAGE_ROWS: u64 = 512
+priv const PAGE_LIMIT: u64 = 67108864
+
+@derive(Copy, Eq)
+priv struct RowTag {
+    index: u64
+    section: u8
+    size: u64
+    outcome: u8
+    priority: u8
+    paused: bool
+    started: bool
+    omitted: bool
+}
+
+priv struct RowCheckpoint {
+    tag: Option<RowTag> = .None
+    page: str = ""
+    count: u64 = 0
+    children: Vec<str> = []
+}
+
+priv struct QueueWriter {
+    path: str
+    paged: bool
+    previous: std.Set<str>
+    parts: std.Set<str> = std.Set.new<str>()
+    manifest: SavedQueue
+}
+
+priv fn dirty_children(mut row: TransferRow, index: u64) {
+    row.checkpoint.tag = .None
+    let n = index/PAGE_ROWS
+    if n < row.checkpoint.children.len() { row.checkpoint.children[n] = "" }
+}
+
+priv fn page_hash(data: str) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(data)
+    hex_of_digest(hash.finish())
+}
+
+priv fn write_part(mut out: QueueWriter, data: str) -> str needs { std.sys.Fs } fails { FtpError } {
+    if data.len() > PAGE_LIMIT { fail FtpError { msg: "Queue page too large" } }
+    let key = page_hash(data)
+    if out.parts.insert(key.clone()) && !out.previous.contains_str(key) {
+        let folder = "${out.path}.parts"
+        if (try std.sys.Fs.make_dir_all(folder)).is_err() ||
+           !((try std.sys.Fs.lstat(folder)).ok() is .Some(st) && st.kind is .Dir) ||
+           (try std.sys.Fs.write_atomic("$folder/$key", data)).is_err() {
+            fail FtpError { msg: "Cannot write a queue page" }
+        }
+    }
+    key
+}
+
+priv fn save_large_row(mut out: QueueWriter, mut row: TransferRow, outcome: u8) -> SavedTransfer
+    needs { std.sys.Fs } fails { FtpError }
+{
+    if row.children.len() <= PAGE_ROWS { return saved_row(row, outcome) }
+    let header = saved_header(row, outcome)
+    let first = 0u64
+    while first < row.children.len() {
+        let n = first/PAGE_ROWS
+        if n >= row.checkpoint.children.len() { row.checkpoint.children.push("") }
+        let key = row.checkpoint.children[n].clone()
+        if key.is_empty() || !out.previous.contains_str(key) {
+            let files: Vec<ChildFile> = []
+            for i in first..std.num.min(first + PAGE_ROWS, row.children.len()) {
+                files.push(save_child(row.children[i]))
+            }
+            key = write_part(mut out, std.json.encode(files))?
+            row.checkpoint.children[n] = key.clone()
+        } else { let _ = out.parts.insert(key.clone()) }
+        header.parts.push(move key)
+        first += PAGE_ROWS
+    }
+    header
+}
+
+priv fn row_tag(row: TransferRow, i: u64, section: u8) -> RowTag {
+    let outcome = if section == 1 { row.outcome } else if section == 2 { 0u8 }
+                  else if section == 3 { FILE_FAILED } else if row.outcome == FILE_SKIPPED { FILE_SKIPPED } else { FILE_OK }
+    RowTag { index: i, section, size: row.size, outcome, priority: row.priority, paused: row.paused,
+             started: row.started || row.recovering, omitted: section == 1 && (row.archived || row.cancelled) }
+}
+
+// Running rows keep their original indices until the batch leaves. An
+// archived slot is a tombstone, so finishing one file won't shift pages.
+priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let first = 0u64
+    while first < rows.len() {
+        let end = std.num.min(first + PAGE_ROWS, rows.len())
+        let key = rows[first].checkpoint.page.clone()
+        let same = out.paged && out.previous.contains_str(key) && rows[first].checkpoint.count == end - first
+        if same {
+            for i in first..end {
+                if rows[i].checkpoint.tag != .Some(row_tag(rows[i], i, section)) || rows[i].scanned ||
+                   !rows[i].children.is_empty() { same = false; break }
+            }
+        }
+        if same {
+            let _ = out.parts.insert(key.clone())
+            out.manifest.pages.push(move key)
+        } else {
+            rows[first].checkpoint.page = ""
+            let page: Vec<SavedTransfer> = []
+            for i in first..end {
+                let tag = row_tag(rows[i], i, section)
+                if !tag.omitted {
+                    let item = save_large_row(mut out, mut rows[i], tag.outcome)?
+                    if out.paged { page.push(move item) } else { out.manifest.rows.push(move item) }
+                }
+                rows[i].checkpoint.tag = .Some(tag)
+            }
+            if out.paged && !page.is_empty() {
+                let id = write_part(mut out, std.json.encode(page))?
+                rows[first].checkpoint.page = id.clone()
+                rows[first].checkpoint.count = end - first
+                out.manifest.pages.push(move id)
+            } else { rows[first].checkpoint.page = "" }
+        }
+        first = end
+    }
+}
+
+priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } {
+    let count = s.running.len() + s.offline.len() + s.failed.len() + s.succeeded.len()
+    for i in 0..s.queue.len() {
+        if s.queue.get(i) is .Some(job) { count += job.paths.len() }
+    }
+    let writer = QueueWriter {
+        path: s.queue_path.clone(), paged: count > PAGE_ROWS, previous: s.queue_parts.clone(),
+        manifest: SavedQueue { paused: s.paused },
+    }
+    store_rows(mut writer, mut s.running, 1)?
+    let pending: Vec<TransferRow> = []
+    for i in 0..s.queue.len() {
+        let .Some(job) = s.queue.get(i) else { continue }
+        for j in 0..job.paths.len() {
+            pending.push(transfer_row(job, j))
+            if pending.len() == PAGE_ROWS { store_rows(mut writer, mut pending, 2)?; pending.clear() }
+        }
+    }
+    store_rows(mut writer, mut pending, 2)?
+    store_rows(mut writer, mut s.offline, 2)?
+    store_rows(mut writer, mut s.failed, 3)?
+    store_rows(mut writer, mut s.succeeded, 4)?
+    if !writer.parts.is_empty() { writer.manifest.version = 2 }
+    let data = std.json.encode(writer.manifest)
+    if data.len() > 268435456 || (try std.sys.Fs.write_atomic(writer.path, data)).is_err() {
+        fail FtpError { msg: "Could not publish queue checkpoint" }
+    }
+    for key in writer.previous.items_view() {
+        if !writer.parts.contains_str(key) { let _ = try std.sys.Fs.remove("${writer.path}.parts/$key") }
+    }
+    s.queue_parts = move writer.parts
+}
+
+priv fn read_part(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    if key.len() != 64 { return .None }
+    for i in 0..64 {
+        let b = key.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return .None }
+    }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow("$path.parts/$key", PAGE_LIMIT) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    if page_hash(text) != key { return .None }
+    .Some(move text)
+}
+
+priv fn restore_disk_queue(mut s: SolState, path: str, text: str) -> bool needs { std.sys.Fs } {
+    let .Ok(saved) = move (try std.json.decode<SavedQueue>(text)) else { return false }
+    if saved.version == 1 { return restore_snapshot(mut s, move saved) }
+    if saved.version != 2 || (!saved.pages.is_empty() && !saved.rows.is_empty()) { return false }
+    let .Ok(st) = try std.sys.Fs.lstat("$path.parts") else { return false }
+    if !(st.kind is .Dir) { return false }
+    let parts = std.Set.new<str>()
+    for key in saved.pages {
+        let .Some(data) = read_part(path, key) else { return false }
+        let .Ok(page) = move (try std.json.decode<Vec<SavedTransfer>>(data)) else { return false }
+        if page.is_empty() || page.len() > PAGE_ROWS { return false }
+        for row in move page { saved.rows.push(move row) }
+        let _ = parts.insert(key.clone())
+    }
+    saved.pages.clear()
+    for i in 0..saved.rows.len() {
+        let keys = std.mem.replace(mut saved.rows[i].parts, [])
+        if !keys.is_empty() && !saved.rows[i].children.is_empty() { return false }
+        for key in keys {
+            let .Some(data) = read_part(path, key) else { return false }
+            let .Ok(page) = move (try std.json.decode<Vec<ChildFile>>(data)) else { return false }
+            if page.is_empty() || page.len() > PAGE_ROWS { return false }
+            for file in move page { saved.rows[i].children.push(move file) }
+            let _ = parts.insert(key.clone())
+        }
+    }
+    saved.version = 1
+    if !restore_snapshot(mut s, move saved) { return false }
+    s.queue_parts = move parts
+    true
+}

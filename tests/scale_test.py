@@ -8,6 +8,7 @@ settings, files, transfer history and server paths use the temporary tree.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,23 @@ def check_tree(tree, count, flat):
     assert sum(1 for p in tree.rglob("*") if p.is_file()) == count
     for i in range(count):
         assert (tree / name(i, flat)).read_bytes() == content(i)
+
+
+def read_queue(path, children=False):
+    def part(key):
+        data = (path.with_suffix(".json.parts") / key).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == key
+        return json.loads(data)
+
+    manifest = json.loads(path.read_text())
+    rows = manifest["rows"]
+    for key in manifest.get("pages", []):
+        rows.extend(part(key))
+    if children:
+        for row in rows:
+            for key in row.get("parts", []):
+                row["children"].extend(part(key))
+    return rows
 
 
 def run(root, port, count, workers, flat):
@@ -99,7 +117,12 @@ def run(root, port, count, workers, flat):
                 stamp = journal.stat().st_mtime_ns
                 if stamp != modified:
                     modified = stamp
-                    rows = json.loads(journal.read_text())["rows"]
+                    try:
+                        rows = read_queue(journal)
+                    except FileNotFoundError:
+                        # A newer manifest superseded this one during the read.
+                        modified = None
+                        continue
                     if len(rows) == expected and all(r['outcome'] for r in rows):
                         elapsed = time.monotonic() - start
                         break
@@ -111,7 +134,7 @@ def run(root, port, count, workers, flat):
                 raise AssertionError(f"Timeout in desktop {direction}")
         finally:
             stop(child)
-        rows = json.loads(journal.read_text())["rows"]
+        rows = read_queue(journal, children=True)
         assert len(rows) == expected, len(rows)
         children = rows if flat else rows[0]["children"]
         key = "remote" if flat else "name"

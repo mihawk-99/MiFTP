@@ -40,6 +40,7 @@ priv fn valid_plan(r: SavedTransfer) -> bool {
 // reply and the live ServerConfig must never reach the queue file.
 @derive(std.Json)
 priv struct SavedTransfer {
+    parts: Vec<str> = []
     reason: str = ""
     incomplete_scan: bool = false
     protocol: str
@@ -65,6 +66,7 @@ priv struct SavedTransfer {
 
 @derive(std.Json)
 priv struct SavedQueue {
+    pages: Vec<str> = []
     version: u64 = 1
     paused: bool = false
     rows: Vec<SavedTransfer> = []
@@ -99,19 +101,26 @@ priv fn failure_hint(message: str) -> str {
     "Failed"
 }
 
+priv fn save_child(child: ChildFile) -> ChildFile {
+    ChildFile { name: child.name.clone(), size: child.size, modified: child.modified,
+                transferred: child.transferred, outcome: child.outcome,
+                error: if child.outcome == FILE_FAILED { failure_hint(child.error) } else { "" } }
+}
+
 priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
-    let children: Vec<ChildFile> = []
+    let result = saved_header(row, outcome)
     if outcome != 0 || row.scanned {
-        for child in row.children {
-            children.push(ChildFile { name: child.name.clone(), size: child.size, modified: child.modified, transferred: child.transferred, outcome: child.outcome,
-                                      error: if child.outcome == FILE_FAILED { failure_hint(child.error) } else { "" } })
-        }
+        for child in row.children { result.children.push(save_child(child)) }
     }
+    result
+}
+
+priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
     SavedTransfer {
         reason: if row.incomplete_scan { "Folder scan incomplete" }
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
         incomplete_scan: row.incomplete_scan, verify: row.verify, plan: row.plan.clone(), stage_id: if outcome == 0 { row.stage_id.clone() } else { "" },
-        children, scanned: row.scanned && outcome == 0, remaining_dirs: if outcome == 0 { row.remaining_dirs.clone() } else { [] },
+        scanned: row.scanned && outcome == 0, remaining_dirs: if outcome == 0 { row.remaining_dirs.clone() } else { [] },
         policy: policy_text(row.policy), protocol: row.protocol.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
         priority: row.priority, paused: row.paused, outcome, started: row.started || row.recovering || row.scanned,
@@ -145,8 +154,13 @@ priv fn valid_outcome(outcome: u8) -> bool {
 
 priv fn restore_queue(mut s: SolState, text: str) -> bool {
     let .Ok(saved) = move (try std.json.decode<SavedQueue>(text)) else { return false }
-    if saved.version != 1 { return false }
+    restore_snapshot(mut s, move saved)
+}
+
+priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
+    if saved.version != 1 || !saved.pages.is_empty() { return false }
     for r in saved.rows {
+        if !r.parts.is_empty() { return false }
         if r.scanned && (!r.started || r.outcome != 0 || r.plan is .Some(_)) { return false }
         if !r.scanned && !r.remaining_dirs.is_empty() { return false }
         let names = std.Set.new<str>()
@@ -188,7 +202,7 @@ priv fn load_queue(mut s: SolState, path: str) needs { std.sys.Fs } {
     s.queue_path = path.clone()
     if path.is_empty() || (try std.sys.Fs.exists(path)).ok() == .Some(false) { return }
     if (try std.sys.Fs.read_regular_bounded_nofollow(path, 268435456)).ok() is .Some(bytes) {
-        if restore_queue(mut s, (try bytes.to_str()).ok() ?? "") {
+        if restore_disk_queue(mut s, path, (try bytes.to_str()).ok() ?? "") {
             if !s.offline.is_empty() {
                 log_line(mut s, false, "Restored ${s.offline.len()} transfers. Connect to the original site to continue.")
             }
@@ -206,7 +220,7 @@ priv fn checkpoint_queue(mut s: SolState, force: bool) needs { std.sys.Fs } {
     if !force && s.queue_saved > 0 && now - s.queue_saved < 1500000000 { return }
     s.queue_saved = now
     if (try std.sys.Fs.make_dir_all(parent_remote_dir(s.queue_path))).is_ok() &&
-       (try std.sys.Fs.write_atomic(s.queue_path, queue_text(s))).is_ok() {
+       (try write_snapshot(mut s)).is_ok() {
         s.queue_dirty = false
     } else { log_line(mut s, true, "Could not save the transfer queue.") }
 }
