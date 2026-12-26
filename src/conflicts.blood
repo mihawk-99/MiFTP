@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn numbered_copy(name: str, n: u64) -> str {
+    let split = name.len()
+    while split > 1 {
+        split -= 1
+        if name.byte(split) == '.' {
+            return "${name[0..split]} ($n)${name[split..]}"
+        }
+    }
+    "$name ($n)"
+}
+
+priv fn utc_stamp(value: str) -> Option<u64> {
+    if value.len() < 14 { return .None }
+    for i in 0..14 {
+        if value.byte(i) < '0' || value.byte(i) > '9' { return .None }
+    }
+    (try std.num.parse_u64(value[0..14])).ok()
+}
+
+priv fn source_is_newer(mut cli: FtpClient, job: FileJob, upload: bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { FtpError }
+{
+    if !upload && (try std.sys.Fs.exists(job.local_path)).ok() == .Some(false) { return true }
+    let st = try { std.sys.Fs.lstat(job.local_path)? }
+             catch { e => fail FtpError { msg: "Cannot check local modification time: $e" } }
+    if !(st.kind is .File) { fail FtpError { msg: "Not a regular file: ${job.local_path}" } }
+    let local = utc_stamp(epoch_to_mfmt_utc(st.modified.ns/1000000000))
+    let remote: Option<u64> = .None
+    if cli.feat.mdtm {
+        let r = cli.send_command("MDTM ${job.remote_path}")?
+        if r.code == 213 && r.text.len() > 4 { remote = utc_stamp(r.text[4..]) }
+    }
+    if remote is .None {
+        let found = false
+        for e in cli.list_dir(parent_remote_dir(job.remote_path))? {
+            if e.name == basename_of(job.remote_path) {
+                if e.is_symlink || e.is_dir { fail FtpError { msg: "Not a regular file: ${e.name}" } }
+                remote = utc_stamp(e.modify)
+                found = true
+                break
+            }
+        }
+        if !found && upload { return true }
+    }
+    if local is .Some(a) && remote is .Some(b) {
+        return if upload { a > b } else { b > a }
+    }
+    fail FtpError { msg: "Reliable modification times are unavailable. Destination left unchanged." }
+}
+
+priv fn resolve_conflict(mut s: SolState, action: Action) {
+    s.queue_dirty = true
+    s.confirm = .Idle
+    s.hover = .None
+    let clashes = std.mem.replace(mut s.conflicts, [])
+    let names = std.mem.replace(mut s.alternatives, std.Map.new<str, str>())
+    let .Some(job) = std.mem.replace(mut s.held, .None) else { return }
+    s.running.clear()
+    s.pending_rows.clear()
+    if action is .Cancel || clashes.is_empty() { s.status = "Transfer cancelled"; return }
+    if !s.apply_all && clashes.len() > 1 {
+        // Recheck the rest against a fresh listing after this item. Keep
+        // the original selection order and the same destination.
+        let other = new_job(s, job.op)
+        other.destination = job.destination.clone()
+        other.priority = job.priority
+        let chosen = 0u64
+        for i in 0..job.paths.len() {
+            if transfer_name(job, job.paths[i]) == clashes[0] { chosen = i; continue }
+            other.paths.push(job.paths[i].clone())
+            if i < job.sizes.len() { other.sizes.push(job.sizes[i]) }
+        }
+        s.queue.push_front(move other)
+        job.paths = [job.paths[chosen].clone()]
+        if chosen < job.sizes.len() { job.sizes = [job.sizes[chosen]] }
+        else { job.sizes.clear() }
+    }
+    if action is .Skip {
+        let skip = std.Set.new<str>()
+        for item in clashes { let _ = skip.insert(item.clone()) }
+        let kept: Vec<str> = []
+        let sizes: Vec<u64> = []
+        for i in 0..job.paths.len() {
+            if !skip.contains_str(transfer_name(job, job.paths[i])) {
+                kept.push(job.paths[i].clone())
+                if i < job.sizes.len() { sizes.push(job.sizes[i]) }
+            }
+        }
+        job.paths = move kept
+        job.sizes = move sizes
+        if job.paths.is_empty() { s.status = "Skipped existing items"; return }
+    } else if action is .KeepBoth {
+        if job.paths.len() == 1 {
+            job.target_name = names.get_cloned_str(clashes[0]) ?? numbered_copy(clashes[0], 1)
+        } else { job.aliases = move names }
+    } else if action is .ResumeFile { job.opts.conflict = .Resume }
+    else if action is .IfNewer { job.opts.conflict = .Newer }
+    // A renamed destination is checked again so a concurrent new file
+    // produces a fresh prompt instead of being silently replaced.
+    job.approved = !(action is .KeepBoth)
+    begin_job(mut s, move job)
+}
+
+priv fn copy_name(mut existing: std.Set<str>, name: str) -> str {
+    let i = 1u64
+    loop {
+        let candidate = numbered_copy(name, i)
+        if existing.insert(candidate.clone()) { return candidate }
+        i += 1
+    }
+}

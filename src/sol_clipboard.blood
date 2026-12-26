@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Keep the user's paths on the system clipboard and the operation and
+// original site in memory. Text editing uses SDL's normal clipboard path.
+priv struct FileClipboard {
+    side: ActivePane
+    source: str
+    paths: Vec<str>
+    text: str
+    cut: bool = false
+    host: str = ""
+    user: str = ""
+    protocol: str = ""
+    port: u16 = 0
+    folders: std.Set<str> = std.Set.new<str>()
+}
+
+priv fn capture_clipboard(mut s: SolState, cut: bool) needs { Sol } {
+    if s.active is .Remote && !s.connected { return }
+    let paths = active_paths(s)
+    if paths.is_empty() { return }
+    let local = s.active is .Local
+    if (local && selected_link(s.local)) || (!local && selected_link(s.remote)) {
+        problem(mut s, "Remove symbolic links from the selection.")
+        return
+    }
+    let text = std.text.join(paths, "\n")
+    if !Sol.set_clipboard(terminated(text)) { problem(mut s, "Cannot access the clipboard."); return }
+    let info = new_job(s, .Move)
+    if local { capture_targets(mut info, s.local) } else { capture_targets(mut info, s.remote) }
+    let verb = if cut { "Cut" } else { "Copied" }
+    s.status = "$verb ${paths.len()} items. Choose a folder and paste."
+    s.clipboard = .Some(FileClipboard {
+        side: s.active, source: if local { s.local.path.clone() } else { s.remote.path.clone() },
+        paths, cut, text, user: s.cfg.user.clone(), host: s.cfg.host.clone(),
+        protocol: s.cfg.protocol.clone(), port: s.cfg.port, folders: move info.change.folders,
+    })
+}
+
+priv fn clipboard_hex(n: u8) -> Option<u8> {
+    if n >= '0' && n <= '9' { return .Some(n - '0') }
+    if n >= 'A' && n <= 'F' { return .Some(n - 'A' + 10) }
+    if n >= 'a' && n <= 'f' { return .Some(n - 'a' + 10) }
+    .None
+}
+
+priv fn uri_path(text: str) -> Option<str> {
+    if !text.starts_with("file:///") { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    let i = 7u64
+    while i < text.len() {
+        if text.byte(i) == '%' {
+            if i + 2 >= text.len() { return .None }
+            let .Some(high) = clipboard_hex(text.byte(i+1)) else { return .None }
+            let .Some(low) = clipboard_hex(text.byte(i+2)) else { return .None }
+            bytes.push_byte(high*16 + low)
+            i += 3
+        } else {
+            bytes.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    let path = bytes.to_str() ?? ""
+    if !valid_queue_path(path) { return .None }
+    .Some(path)
+}
+
+priv fn external_clipboard(text: str) -> Option<FileClipboard> {
+    let paths: Vec<str> = []
+    let folder = ""
+    for line in text.lines() {
+        if line.is_empty() || line == "copy" || line == "cut" { continue }
+        let .Some(path) = uri_path(line.trim()) else { return .None }
+        if paths.is_empty() { folder = parent_remote_dir(path) }
+        if parent_remote_dir(path) != folder { return .None }
+        paths.push(move path)
+    }
+    if paths.is_empty() { return .None }
+    .Some(FileClipboard { side: .Local, paths, text: text.clone(), source: folder })
+}
+
+priv fn paste_items(mut s: SolState) needs { Sol } {
+    let p = Sol.clipboard()
+    defer Sol.free(p)
+    let text = native_string(p)
+    let data = if s.clipboard is .Some(clip) && clip.text == text { s.clipboard.clone() }
+               else { external_clipboard(text) }
+    let .Some(clip) = move data else { problem(mut s, "Copy or cut files before pasting."); return }
+    if clip.side is .Remote && (!s.connected || s.cfg.host != clip.host || s.cfg.port != clip.port ||
+                                s.cfg.user != clip.user || s.cfg.protocol != clip.protocol) {
+        problem(mut s, "Reconnect to the original remote site to paste those files.")
+        return
+    }
+    let dest = if s.active is .Local { s.local.path.clone() } else { s.remote.path.clone() }
+    let cross = clip.side != s.active
+    if cross && !s.connected { problem(mut s, "Connect before transferring files."); return }
+    let op = if cross { if clip.side is .Local { Operation.Upload } else { Operation.Download } }
+             else if clip.cut { Operation.Move } else { Operation.CopyItems }
+    let job = new_job(s, op)
+    job.side = clip.side
+    job.source_parent = clip.source.clone()
+    job.destination = dest
+    job.paths = move clip.paths
+    job.change.folders = move clip.folders
+    job.cut = cross && clip.cut
+    if !cross && paths_in_use(s, job) { problem(mut s, "An active transfer is using this selection."); return }
+    if cross {
+        s.queue_dirty = true
+        if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }
+        else { begin_job(mut s, move job) }
+    } else if copying(s.busy) { s.pending = .Some(move job) }
+    else { begin_job(mut s, move job) }
+    if clip.cut { s.clipboard = .None }
+}
+
+// Cross-pane cuts never delete originals on a failure, a skip or an
+// interruption. After a verified batch the normal confirmation lists the
+// original source independently of any navigation during the transfer.
+priv fn confirm_cut(mut s: SolState, job: SolJob, reply: SolReply) {
+    if !job.cut || !reply.error.is_empty() || !reply.conflicts.is_empty() { return }
+    let .Some(sum) = reply.summary else { return }
+    if sum.failed_files > 0 || sum.skipped_files > 0 || s.after_cut is .Some(_) { return }
+    let removal = job.clone()
+    removal.op = .Delete
+    removal.approved = false
+    removal.change.permanent = job.side is .Remote
+    if job.side is .Local { removal.local = job.source_parent.clone() }
+    else { removal.remote = job.source_parent.clone() }
+    s.after_cut = .Some(move removal)
+}
+
+priv fn show_cut_prompt(mut s: SolState) {
+    let .Some(job) = std.mem.replace(mut s.after_cut, .None) else { return }
+    if !s.connected || s.cfg.host != job.cfg.host || s.cfg.user != job.cfg.user ||
+        s.cfg.protocol != job.cfg.protocol || s.cfg.port != job.cfg.port { return }
+    s.page = .Delete
+    s.held = .Some(move job)
+    blur(mut s)
+}
+
+priv fn copy_local_tree(source: str, target: str) needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
+    let stack: Vec<ScanDir> = [ScanDir { local: source.clone(), remote: target.clone() }]
+    try {
+        scope {
+            while (try stack.pop()).ok() is .Some(item) {
+                if std.tasks.scope_cancelled() { fail FtpError { msg: "Copy cancelled" } }
+                let st = std.sys.Fs.lstat(item.local)?
+                if st.kind is .Dir {
+                    std.sys.Fs.create_dir_mode(item.remote, 0o755)?
+                    for child in std.sys.Fs.list(item.local)? {
+                        stack.push(ScanDir {
+                            local: std.path.join(item.local, child.name), remote: std.path.join(item.remote, child.name),
+                        })
+                    }
+                } else if st.kind is .File {
+                    let _ = std.sys.Fs.copy_file_with(item.local, item.remote, std.sys.CopyOptions { overwrite: .FailIfExists })?
+                } else { fail FtpError { msg: "Unsupported entry: ${item.local}" } }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail FtpError { msg: "Cannot copy $path ($kind)" },
+        FtpError { msg } => fail FtpError { msg },
+    }
+}
+
+// A server without server-side copying can still paste a directory.
+// Relay a single file at a time so scratch storage stays bounded.
+priv fn relay_copy(mut cli: FtpClient, source: str, target: str, opts: EngineOptions)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let stack: Vec<ScanDir> = [ScanDir { local: source.clone(), remote: target.clone() }]
+    let slots = transfer_slots(1)
+    update_limits(slots, opts)
+    while (try stack.pop()).ok() is .Some(item) {
+        let old = cli.pwd()?
+        if (try cli.cwd(item.local)).is_ok() {
+            cli.cwd(old)?
+            let mk = cli.send_command("MKD ${item.remote}")?
+            if mk.code != 257 && mk.code != 250 { fail FtpError { msg: mk.text } }
+            for entry in cli.list_dir(item.local)? {
+                if entry.is_symlink { fail FtpError { msg: "Cannot copy a symbolic link: ${entry.name}" } }
+                stack.push(ScanDir {
+                    local: join_remote_path(item.local, entry.name), remote: join_remote_path(item.remote, entry.name),
+                })
+            }
+        } else {
+            let size = cli.file_size(item.local)?
+            let tmp = std.path.join("/tmp", scratch_leaf("relay"))
+            defer { let _ = try std.sys.Fs.remove(tmp) }
+            let slot = FileMeter {}
+            let counter = std.sync.Atomic.new<u64>(0)
+            let file = FileJob { local_path: tmp.clone(), remote_path: move item.local, size }
+            let options = EngineOptions { conflict: .Overwrite, ..opts }
+            let _ = standard_file(mut cli, file, slot, slots, counter, false, options)?
+            file.remote_path = move item.remote
+            let _ = standard_file(mut cli, file, slot, slots, counter, true, options)?
+        }
+    }
+}

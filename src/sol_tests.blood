@@ -189,7 +189,7 @@ test "Sol loads the blue butterfly and renders the desktop offscreen" {
         s.conflicts = ["archive.bin"]
         s.destination = "/data"
         let modal = sample_frame(art, 1280, 720, s, "overwrite")
-        assert modal.len() == 3
+        assert modal.len() == 6 && modal[0].action is .ResumeFile && modal[1].action is .IfNewer && modal[2].action is .KeepBoth
     }
 }
 
@@ -696,6 +696,7 @@ test "Sol desktop window and file actions" {
             assert !reopened.upload_test && present(mut d, reopened)
             click_action(mut d, mut reopened, .Cancel)
             desktop_folder_retry(mut d, mut reopened, root)
+            desktop_clipboard(mut d, mut reopened, root)
             desktop_moves(mut d, mut reopened, .Remote, "$root/move-remote")
             desktop_file_changes(mut d, mut reopened, .Remote, "$root/actions-remote")
         }
@@ -1488,7 +1489,8 @@ priv fn desktop_file_changes(mut d: Desktop, mut s: SolState, side: ActivePane, 
     click_action(mut d, mut s, .Confirm)
     assert s.pending is .Some(del) && del.op is .Delete && del.paths.len() == 2 && del.approved
     test_job(mut d, mut s)
-    assert selected_count(s, side) == 0 && s.status.starts_with("Deleted ")
+    assert selected_count(s, side) == 0
+    if side is .Local { assert s.status.contains("to Trash") } else { assert s.status.starts_with("Deleted ") }
     assert (try std.sys.Fs.exists("$root/Trash")).ok() == .Some(false)
     assert (try std.sys.Fs.exists("$root/a.tmp")).ok() == .Some(false)
 }
@@ -1691,4 +1693,74 @@ priv fn desktop_folder_retry(mut d: Desktop, mut s: SolState, root: str)
     assert (try std.sys.Fs.read_text("$dir/good.bin")).ok() == .Some("keep")
     assert (try std.sys.Fs.read_text("$dir/bad.bin")).ok() == .Some("retry")
     s.opts = old
+}
+
+test "Conflict decisions preserve order, rename collisions and keep queued work distinct" {
+    assert numbered_copy("backup.tar.gz", 2) == "backup.tar (2).gz"
+    assert numbered_copy(".config", 1) == ".config (1)"
+    assert uri_path("file:///home/a%20b/%E6%B0%B4") == .Some("/home/a b/水")
+    assert uri_path("file:///a%00b") is .None && uri_path("file://example/etc") is .None
+    assert external_clipboard("file:///home/a\nfile:///home/b") is .Some(files) && files.paths.len() == 2
+    for choice in [Action.KeepBoth, Action.ResumeFile, Action.IfNewer, Action.Skip] {
+        let s = fixture()
+        s.connected = true
+        let job = new_job(s, .Upload)
+        job.paths = ["/home/mihawk/a", "/home/mihawk/b", "/home/mihawk/c"]
+        job.destination = "/data"
+        s.held = .Some(move job)
+        s.conflicts = ["a", "c"]
+        s.apply_all = false
+        s.alternatives.insert_str_view("a", "a (3)")
+        resolve_conflict(mut s, choice)
+        assert s.queue.len() == 1 && s.queue.get(0) is .Some(rest) && rest.paths.len() == 2
+        if choice is .Skip { assert s.pending is .None }
+        else {
+            let .Some(first) = s.pending else { assert false; return }
+            assert first.paths.len() == 1 && first.paths[0] == "/home/mihawk/a"
+            if choice is .KeepBoth { assert s.running[0].remote == "/data/a (3)" && !first.approved }
+            if choice is .ResumeFile { assert first.opts.conflict is .Resume }
+            if choice is .IfNewer { assert first.opts.conflict is .Newer }
+        }
+    }
+}
+
+priv fn desktop_clipboard(mut d: Desktop, mut s: SolState, root: str)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    for side in [ActivePane.Local, ActivePane.Remote] {
+        let dir = if side is .Local { "$root/clip-local" } else { "$root/clip-remote" }
+        navigate(mut s, side, dir)
+        test_job(mut d, mut s)
+        click_action(mut d, mut s, .Row { pane: side, index: 1 })
+        handle_key(mut s, 'c', 0x40, false)
+        assert s.clipboard is .Some(clip) && !clip.cut
+        handle_key(mut s, 'v', 0x40, false)
+        assert s.pending is .Some(copy) && copy.op is .CopyItems
+        test_job(mut d, mut s)
+        assert (try std.sys.Fs.read_text("$dir/test (1).txt")).ok() == .Some("clipboard")
+        click_action(mut d, mut s, .Row { pane: side, index: 2 })
+        handle_key(mut s, 'x', 0x40, false)
+        assert s.clipboard is .Some(cut) && cut.cut
+        navigate(mut s, side, "$dir/Folder")
+        test_job(mut d, mut s)
+        handle_key(mut s, 'v', 0x40, false)
+        assert s.pending is .Some(paste) && paste.op is .Move && s.clipboard is .None
+        test_job(mut d, mut s)
+        assert (try std.sys.Fs.read_text("$dir/Folder/test.txt")).ok() == .Some("clipboard")
+    }
+    click_action(mut d, mut s, .Row { pane: .Local, index: 0 })
+    handle_key(mut s, 'x', 0x40, false)
+    s.active = .Remote
+    handle_key(mut s, 'v', 0x40, false)
+    test_job(mut d, mut s)
+    assert s.confirm is .Upload
+    click_action(mut d, mut s, .KeepBoth)
+    test_job(mut d, mut s)
+    assert s.after_cut is .Some(job) && job.side is .Local
+    show_cut_prompt(mut s)
+    d.dirty = true
+    assert s.page is .Delete && present(mut d, s)
+    click_action(mut d, mut s, .Cancel)
+    assert (try std.sys.Fs.read_text("$root/clip-remote/Folder/test (1).txt")).ok() == .Some("clipboard")
+    assert (try std.sys.Fs.read_text("$root/clip-local/Folder/test.txt")).ok() == .Some("clipboard")
 }

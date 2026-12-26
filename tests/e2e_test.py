@@ -76,6 +76,24 @@ def verify_bandwidth(port: int, root: Path) -> None:
         print(f"PASS shared {direction} cap across 4 workers in {elapsed:.2f}s")
 
 
+def verify_newer(port, root):
+    source = root / "mtime-source/file"
+    target = root / "mtime-target/file"
+    for path in (source, target):
+        path.parent.mkdir()
+    for direction in ("upload", "download"):
+        source.write_bytes(b"source")
+        target.write_bytes(b"target")
+        os.utime(source, (1600000000,) * 2)
+        os.utime(target, (1700000000,) * 2)
+        result = run_miftp(port, "--newer", direction, str(source), str(target.parent))
+        assert "skipped=1" in result.stdout and target.read_bytes() == b"target"
+        os.utime(source, (1800000000,) * 2)
+        run_miftp(port, "--newer", direction, str(source), str(target.parent))
+        assert target.read_bytes() == b"source"
+    print("PASS overwrite-if-newer compares timestamps in both directions")
+
+
 def verify_resume(port: int, root: Path) -> None:
     source = root / "resume-source" / "payload.bin"
     target = root / "resume-target" / source.name
@@ -113,11 +131,13 @@ def verify_resume(port: int, root: Path) -> None:
 def run_desktop_roundtrip(work: Path, port: int) -> None:
     """Use SDL's dummy driver with the same window, hit targets and worker as the desktop."""
     root = work / "desktop"
-    for directory in ("local", "remote", "download", "multi", "inbox/received"):
+    for directory in ("local", "remote", "download", "multi", "inbox/received", "xdg"):
         (root / directory).mkdir(parents=True)
     for side in ("local", "remote"):
         tree = root / f"actions-{side}"
         guard = root / f"guard-{side}"
+        (root / f"clip-{side}/Folder").mkdir(parents=True)
+        (root / f"clip-{side}/test.txt").write_text("clipboard")
         guard.mkdir(mode=0o700)
         (guard / "sentinel").write_bytes(b"untouched")
         (guard / "sentinel").chmod(0o600)
@@ -168,7 +188,7 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
     with socket.socket() as stall, ready.open("r+b", buffering=0) as signal:
         stall.bind(("127.0.0.1", 0))
         stall.listen()
-        stall.settimeout(60)
+        stall.settimeout(1)
         test = subprocess.Popen(
             ["blood", "test", "-k", "Sol desktop window"],
             cwd=MIFTP_BIN.parent,
@@ -176,13 +196,21 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
                 **os.environ,
                 "BLOOD_NO_VERDICT_CACHE": "1",
                 "MIFTP_TEST_ROOT": str(root),
+                "XDG_DATA_HOME": str(root / "xdg"),
                 "MIFTP_TEST_PORT": str(port),
                 "MIFTP_TEST_STALL": str(stall.getsockname()[1]),
             },
         )
         try:
             for operation in ("connection", "optimizer", "move"):
-                client, _ = stall.accept()
+                deadline = time.monotonic() + 60
+                while True:
+                    try:
+                        client, _ = stall.accept()
+                        break
+                    except TimeoutError:
+                        if test.poll() is not None or time.monotonic() >= deadline:
+                            raise AssertionError(f"Desktop test stopped before {operation}")
                 with client:
                     signal.write(b"1")
                     client.settimeout(3)
@@ -209,7 +237,9 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
         assert guard.stat().st_mode & 0o7777 == 0o700
         assert (guard / "sentinel").stat().st_mode & 0o7777 == 0o600
         assert (guard / "sentinel").read_bytes() == b"untouched"
-    print("PASS desktop: confirmed deletion, current folder and recursive file/folder modes, hidden files and link safety on both sides")
+    assert (root / "xdg/Trash/files/a.tmp").read_bytes() == b"delete this too"
+    assert (root / "xdg/Trash/files/Trash/.hidden").read_bytes() == b"contents"
+    print("PASS desktop: confirmed Trash, remote deletion, current folder and recursive file/folder modes, hidden files and link safety on both sides")
     for path, original in moved.items():
         assert (path.stat().st_ino, sha256_file(path)) == original, path
     for name in ("move-local", "move-remote"):
@@ -241,7 +271,11 @@ def main() -> int:
         print(f"Missing ftpsrv binary: {FTPSRV_BIN}", file=sys.stderr)
         return 1
 
-    work = Path(tempfile.mkdtemp(prefix="miftp_e2e_"))
+    # GIO intentionally refuses Trash on system mounts such as /tmp.
+    # Keep the desktop fixture and its private XDG Trash on a user volume.
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    base.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="miftp_e2e_", dir=base))
     srv_proc = None
     try:
         srv_root = work / "srv_root"
@@ -323,6 +357,7 @@ def main() -> int:
 
         verify_resume(port, work)
         verify_bandwidth(port, work)
+        verify_newer(port, work)
 
         # 4. 200-file nested tree with 32 persistent workers + MKDP
         tree_src = src_dir / "tree200"

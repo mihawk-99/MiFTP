@@ -6,6 +6,9 @@ namespace miftp
 // Linux's no-replace rename covers the gap between preflight and the
 // actual drop, including a destination created by another program.
 priv shareable extern service LocalFiles {
+    fn file(@ptr path: [u8]) -> u64 = "g_file_new_for_path"
+    fn trash(file: u64, cancel: u64, error: u64) -> i32 = "g_file_trash"
+    fn release(file: u64) = "g_object_unref"
     fn rename(old_dir: i32, @ptr old_path: [u8], new_dir: i32, @ptr new_path: [u8], flags: u32)
         -> i32 fails { std.os.Errno } = "renameat2"
     fn permissions(dir: i32, @ptr path: [u8], mode: u32, flags: i32)
@@ -61,7 +64,7 @@ priv fn paths_in_use(s: SolState, job: SolJob) -> bool {
     }
     for path in job.paths {
         if intersects(busy, path) { return true }
-        if job.op is .Move && intersects(busy, std.path.join(job.destination, basename_of(path))) { return true }
+        if job.op is .Move | .CopyItems && intersects(busy, std.path.join(job.destination, basename_of(path))) { return true }
     }
     false
 }
@@ -87,8 +90,11 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
     needs { LocalFiles, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
     fails { FtpError }
 {
-    let source = if job.side is .Local { job.local.clone() } else { job.remote.clone() }
-    if job.destination == source || !job.destination.starts_with("/") || !valid_setting(job.destination) {
+    let source = if !job.source_parent.is_empty() { job.source_parent.clone() }
+                 else if job.side is .Local { job.local.clone() } else { job.remote.clone() }
+    let duplicate = job.op is .CopyItems && job.destination == source
+    let names = std.Map.new<str, str>()
+    if (!duplicate && job.destination == source) || !job.destination.starts_with("/") || !valid_setting(job.destination) {
         fail FtpError { msg: "Choose a different destination folder." }
     }
     for path in job.paths {
@@ -104,8 +110,16 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
             if !(std.sys.Fs.lstat(job.destination)?.kind is .Dir) {
                 fail FtpError { msg: "The destination is no longer a folder." }
             }
+            let existing = std.Set.new<str>()
+            if duplicate {
+                for item in std.sys.Fs.list(source)? { let _ = existing.insert(item.name.clone()) }
+            }
             for path in job.paths {
                 let _ = std.sys.Fs.lstat(path)?
+                if duplicate {
+                    names.insert_str_view(path, copy_name(mut existing, basename_of(path)))
+                    continue
+                }
                 let name = basename_of(path)
                 if std.sys.Fs.exists(std.path.join(job.destination, name))? {
                     fail FtpError { msg: "Already exists: $name. Nothing was moved." }
@@ -118,7 +132,9 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         scope {
             for path in job.paths {
                 if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
-                move_local(path, std.path.join(job.destination, basename_of(path)))?
+                let target = std.path.join(job.destination, names.get_cloned_str(path) ?? basename_of(path))
+                if job.op is .CopyItems { copy_local_tree(path, target)? }
+                else { move_local(path, target)? }
                 reply.moved += 1
             }
         }
@@ -129,10 +145,15 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         for item in cli.list_dir(job.destination)? { let _ = existing.insert(item.name.clone()) }
         for path in job.paths {
             let name = basename_of(path)
+            if duplicate { names.insert_str_view(path, copy_name(mut existing, name)); continue }
             if existing.contains_str(name) { fail FtpError { msg: "Already exists: $name. Nothing was moved." } }
         }
         for path in job.paths {
-            move_remote(mut cli, path, join_remote_path(job.destination, basename_of(path)))?
+            let target = join_remote_path(job.destination, names.get_cloned_str(path) ?? basename_of(path))
+            if job.op is .CopyItems {
+                if cli.feat.site_copy { copy_remote(mut cli, path, target)? }
+                else { relay_copy(mut cli, path, target, job.opts)? }
+            } else { move_remote(mut cli, path, target)? }
             reply.moved += 1
         }
     }

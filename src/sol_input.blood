@@ -81,7 +81,8 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         return
     }
     if !(s.confirm is .Idle) {
-        if action is .Confirm | .Cancel | .Skip { resolve_conflict(mut s, action) }
+        if action is .ApplyAll { s.apply_all = !s.apply_all }
+        else if action is .Confirm | .Cancel | .Skip | .IfNewer | .ResumeFile | .KeepBoth { resolve_conflict(mut s, action) }
         return
     }
     if !(s.busy is .Idle) {
@@ -91,6 +92,13 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
     if !(action is .Edit(_)) { blur(mut s) }
     match action {
         .Page(.Delete) => prompt_files(mut s, .Delete, false),
+        .PermanentDelete => {
+            prompt_files(mut s, .Delete, false)
+            if s.page is .Delete && std.mem.replace(mut s.held, .None) is .Some(job) {
+                job.change.permanent = true
+                s.held = .Some(move job)
+            }
+        },
         .Page(.Permissions) => prompt_files(mut s, .Permissions, false),
         .CurrentPermissions => prompt_files(mut s, .Permissions, true),
         .Page(page) => {
@@ -112,7 +120,10 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         .SelectAll => {
             if s.active is .Local { select_all(mut s.local) } else { select_all(mut s.remote) }
         },
+        .CutItems | .CopyItems => capture_clipboard(mut s, action is .CutItems),
+        .PasteItems => paste_items(mut s),
         .CopyPath => {
+            s.clipboard = .None
             let paths = active_paths(s)
             let text = if paths.is_empty() {
                 if s.active is .Local { s.local.path.clone() } else { s.remote.path.clone() }
@@ -212,8 +223,9 @@ priv fn edit_key(mut s: SolState, key: u32, ctrl: bool) needs { Sol } {
         defer Sol.free(p)
         let text = native_string(p)
         if !text.is_empty() { insert_text(mut s, text) }
-    } else if ctrl && key == 'c' && s.all_selected && !(s.field is .Password) {
+    } else if ctrl && (key == 'c' || key == 'x') && s.all_selected && !(s.field is .Password) {
         let _ = Sol.set_clipboard(terminated(s.input))
+        if key == 'x' { insert_text(mut s, "") }
     } else if key == 8 || key == 127 {
         if s.all_selected { insert_text(mut s, ""); return }
         if key == 8 && i > 0 {
@@ -349,10 +361,14 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
     }
     let pane = s.active
     if ctrl && key == 'a' { activate(mut s, .SelectAll, false) }
-    else if ctrl && key == 'c' { activate(mut s, .CopyPath, false) }
+    else if ctrl && key == 'c' { activate(mut s, if shift { Action.CopyPath } else { Action.CopyItems }, false) }
+    else if ctrl && key == 'x' { activate(mut s, .CutItems, false) }
+    else if ctrl && key == 'v' { activate(mut s, .PasteItems, false) }
     else if ctrl && shift && key == 'n' { activate(mut s, .Create, false) }
     else if key == 0x4000003b { activate(mut s, .Rename, false) }
-    else if key == 127 && !repeated && !ctrl && s.drag is .None { activate(mut s, .Page(.Delete), false) }
+    else if key == 127 && !repeated && !ctrl && s.drag is .None {
+        activate(mut s, if shift { Action.PermanentDelete } else { Action.Page(.Delete) }, false)
+    }
     else if ctrl && key == 32 {
         let index = if pane is .Local { s.local.selected } else { s.remote.selected }
         if pane is .Local { choose(mut s.local, index, s.local_rows, true, false) }

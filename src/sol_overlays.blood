@@ -55,7 +55,7 @@ priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs {
     let p = palette(s)
     let h = if s.page is .Settings { 530.0 }
             else if s.page is .Permissions && s.held is .Some(job) && !job.change.folders.is_empty() { 438.0 }
-            else if s.page is .Permissions { 338.0 } else { 260.0 }
+            else if s.page is .Permissions { 338.0 } else if !(s.confirm is .Idle) { 324.0 } else { 260.0 }
     let r = box(v.w*0.5 - 285.0, (v.h - h)*0.5, 570.0, h)
     fill(c.cr, box(r.x + 4.0, r.y + 6.0, r.w, r.h), 6.0, INK, 0.4)
     fill(c.cr, r, 5.0, p.window, 1.0)
@@ -63,7 +63,8 @@ priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs {
     let x = r.x + 22.0
     let y = r.y + r.h - 56.0
     let name = match s.page {
-        .Delete => "Delete permanently?", .Permissions => "Change permissions",
+        .Delete => if s.held is .Some(job) && job.side is .Local && !job.change.permanent { "Move to Trash?" } else { "Delete permanently?" },
+        .Permissions => "Change permissions",
         .None => if s.naming is .Create { "Create directory" } else if s.naming is .Rename { "Rename" } else { "Target already exists" },
         .About => "About MiFTP", .Settings => "Transfer settings", .Search => "Find in this directory", .Shortcuts => "Keyboard shortcuts",
     }
@@ -86,10 +87,19 @@ priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs {
         let summary = if count > 1 { "$file and ${count - 1} more" } else { file }
         label(c, summary, box(x, r.y + 62.0, 526.0, 30.0), 18.0, true, p.text, .Left)
         ui_text(c, s.destination, box(x, r.y + 99.0, 526.0, 26.0), p.accent, .Path)
-        ui_text(c, "Replace matching files or skip the existing items?", box(x, r.y + 136.0, 526.0, 28.0), p.text, .Left)
-        button(c, s, mut hits, box(x + 97.0, y, 111.0, 34.0), "Cancel", .Cancel, false)
-        button(c, s, mut hits, box(x + 220.0, y, 158.0, 34.0), "Skip existing", .Skip, false)
-        button(c, s, mut hits, box(x + 390.0, y, 136.0, 34.0), "Replace", .Confirm, true)
+        let alternative = s.alternatives.get_cloned_str(file) ?? numbered_copy(file, 1)
+        ui_text(c, "Keep both saves as $alternative", box(x, r.y + 129.0, 526.0, 26.0), p.muted, .MiddleEllipsis)
+        if count > 1 {
+            button(c, s, mut hits, box(x, r.y + 164.0, 226.0, 30.0), if s.apply_all { "✓ Apply to all $count conflicts" } else { "Apply to all $count conflicts" }, .ApplyAll, s.apply_all)
+        } else {
+            ui_text(c, "For a folder, the choice applies to its contents.", box(x, r.y + 164.0, 526.0, 30.0), p.text, .Left)
+        }
+        button(c, s, mut hits, box(x, y - 49.0, 139.0, 34.0), "Resume", .ResumeFile, false)
+        button(c, s, mut hits, box(x + 151.0, y - 49.0, 213.0, 34.0), "Overwrite if newer", .IfNewer, false)
+        button(c, s, mut hits, box(x + 376.0, y - 49.0, 150.0, 34.0), "Rename / keep both", .KeepBoth, false)
+        button(c, s, mut hits, box(x, y, 139.0, 34.0), "Cancel", .Cancel, false)
+        button(c, s, mut hits, box(x + 151.0, y, 213.0, 34.0), "Skip existing", .Skip, false)
+        button(c, s, mut hits, box(x + 376.0, y, 150.0, 34.0), "Replace", .Confirm, true)
     } else {
         if s.page is .Settings {
             setting_count(c, s, mut hits, x, r.y + 64.0, "Maximum simultaneous transfers", s.opts.max_workers, .WorkersDec, .WorkersInc)
@@ -129,10 +139,10 @@ priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs {
             ui_text(c, "© 2026 Mihawk   ·   GPL-3.0-only", box(x, r.y + 157.0, 526.0, 28.0), p.muted, .Left)
         } else {
             let rows = ["Ctrl+click   Toggle items     ·     Shift+click   Select a range",
-                        "Ctrl+A   Select all    ·    Ctrl+C   Copy paths    ·    Ctrl+F   Find",
+                        "Ctrl+X/C/V   Cut, copy, paste    ·    Ctrl+F   Find    ·    Ctrl+A   All",
                         "Enter   Open or transfer     ·     Backspace   Parent directory",
                         "Type a name to select    ·    Repeat a letter to cycle",
-                        "Ctrl+L   Edit path   ·   Del   Delete   ·   Esc   Cancel   ·   F5   Refresh",
+                        "Del   Trash / delete     ·     Shift+Del   Permanent     ·     F5   Refresh",
                         "Ctrl+Shift+N   New directory    ·    F2   Rename    ·    Ctrl+Q   Exit"]
             for i in 0..rows.len() {
                 ui_text(c, rows[i], box(x, r.y + 57.0 + i.to_f64()*23.0, 526.0, 23.0), p.text, .Left)

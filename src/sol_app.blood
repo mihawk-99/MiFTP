@@ -29,9 +29,13 @@ priv enum Action {
     Open
     SelectAll
     CopyPath
+    CutItems
+    CopyItems
+    PasteItems
     Create
     Rename
     CurrentPermissions
+    PermanentDelete
     PermissionBit { bit: u32 }
     ApplyTo { target: PermissionScope }
     ClearQueue
@@ -58,6 +62,10 @@ priv enum Action {
     ClearHistory
     Unqueue { index: u64 }
     Skip
+    IfNewer
+    ResumeFile
+    KeepBoth
+    ApplyAll
     ApplyName
     Edit { field: Field }
     Parent { pane: ActivePane }
@@ -120,8 +128,12 @@ priv struct SolState {
     queue: std.VecDeque<SolJob> = std.VecDeque.new<SolJob>()
     held: Option<SolJob> = .None
     conflicts: Vec<str> = []
+    alternatives: std.Map<str, str> = std.Map.new<str, str>()
+    apply_all: bool = true
     menu: Option<Popup> = .None
     drag: Option<Drag> = .None
+    clipboard: Option<FileClipboard> = .None
+    after_cut: Option<SolJob> = .None
     naming: Operation = .Idle
     naming_error: str = ""
     last_result: str = ""
@@ -295,7 +307,7 @@ priv fn begin_job(mut s: SolState, move job: SolJob) {
         s.queue_top = 0
         s.destination = job.destination.clone()
     }
-    if job.op is .Move { s.destination = job.destination.clone() }
+    if job.op is .Move | .CopyItems { s.destination = job.destination.clone() }
     s.busy = job.op
     s.cancel = false
     s.hover = .None
@@ -308,6 +320,7 @@ priv fn begin_job(mut s: SolState, move job: SolJob) {
         .Download => "Downloading ${batch_label(job)}",
         .Create => "Creating folder…",
         .Rename => "Renaming item…",
+        .CopyItems => "Copying ${batch_label(job)} to ${job.destination}…",
         .Move => "Moving ${batch_label(job)} to ${job.destination}…",
         .Delete => "Deleting ${batch_label(job)}…",
         .Permissions => "Changing permissions on ${batch_label(job)}…",
@@ -457,35 +470,6 @@ priv fn transfer(mut s: SolState, op: Operation) {
     send_selection(mut s, op, destination)
 }
 
-priv fn resolve_conflict(mut s: SolState, action: Action) {
-    s.queue_dirty = true
-    s.confirm = .Idle
-    s.hover = .None
-    let pending = std.mem.replace(mut s.held, .None)
-    let clashes = std.mem.replace(mut s.conflicts, [])
-    let .Some(job) = move pending else { return }
-    s.running.clear()
-    s.pending_rows.clear()
-    if action is .Cancel { s.status = "Transfer cancelled"; return }
-    if action is .Skip {
-        let skip = std.Set.new<str>()
-        for item in move clashes { let _ = skip.insert(move item) }
-        let kept: Vec<str> = []
-        let sizes: Vec<u64> = []
-        for i in 0..job.paths.len() {
-            if !skip.contains_str(basename_of(job.paths[i])) {
-                kept.push(job.paths[i].clone())
-                if i < job.sizes.len() { sizes.push(job.sizes[i]) }
-            }
-        }
-        job.paths = move kept
-        job.sizes = move sizes
-        if job.paths.is_empty() { s.status = "Skipped existing items"; return }
-    }
-    job.approved = true
-    begin_job(mut s, move job)
-}
-
 priv fn prompt_name(mut s: SolState, op: Operation) {
     if !(s.busy is .Idle) || (s.active is .Remote && !s.connected) { return }
     let name = "New folder"
@@ -529,6 +513,8 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     if !reply.conflicts.is_empty() {
         s.page = .None
         s.conflicts = move reply.conflicts
+        s.alternatives = move reply.alternatives
+        s.apply_all = true
         s.confirm = op
         s.status = "Waiting for your choice"
         return
@@ -576,11 +562,12 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         } else { s.progress = 1.0 }
         s.last_result = s.status.clone()
     } else if op is .Delete | .Permissions {
-        s.status = change_summary(op, reply.changed, reply.skipped_links)
+        s.status = if reply.trashed { "Moved ${reply.changed} items to Trash" } else { change_summary(op, reply.changed, reply.skipped_links) }
         if reply.error.is_empty() { s.last_result = s.status.clone() }
-    } else if op is .Move {
+    } else if op is .Move | .CopyItems {
+        let verb = if op is .Move { "Moved" } else { "Copied" }
         let unit = if reply.moved == 1 { "item" } else { "items" }
-        s.status = "Moved ${reply.moved} $unit to ${s.destination}"
+        s.status = "$verb ${reply.moved} $unit to ${s.destination}"
         if reply.error.is_empty() { s.last_result = s.status.clone() }
     } else {
         s.status = if op is .Connect { "Connected to ${s.cfg.host}:${s.cfg.port}" }

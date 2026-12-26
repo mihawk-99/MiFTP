@@ -19,6 +19,7 @@ priv struct SavedTransfer {
     priority: u8
     paused: bool
     started: bool
+    policy: str = "overwrite"
     children: Vec<ChildFile> = []
 }
 
@@ -31,7 +32,8 @@ priv struct SavedQueue {
 
 priv fn transfer_name(job: SolJob, source: str) -> str {
     if job.paths.len() == 1 && !job.target_name.is_empty() { job.target_name.clone() }
-    else { basename_of(source) }
+    else if job.aliases.is_empty() { basename_of(source) }
+    else { job.aliases.get_cloned_str(basename_of(source)) ?? basename_of(source) }
 }
 
 priv fn same_server(row: TransferRow, cfg: ServerConfig) -> bool {
@@ -48,7 +50,7 @@ priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
         }
     }
     SavedTransfer {
-        children, protocol: row.protocol.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
+        children, policy: policy_text(row.policy), protocol: row.protocol.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
         priority: row.priority, paused: row.paused, outcome, started: row.started || row.recovering,
     }
@@ -97,7 +99,7 @@ priv fn restore_queue(mut s: SolState, text: str) -> bool {
             op: if r.upload { .Upload } else { .Download },
             protocol: move r.protocol, host: move r.host, port: r.port, user: move r.user,
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
-            children: move r.children, priority: r.priority, recovering: r.started, outcome: r.outcome,
+            policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering: r.started, outcome: r.outcome,
         }
         if r.outcome == 0 { s.offline.push(move row) }
         else { archive_row(mut s, move row, r.outcome == FILE_FAILED, "Failed") }
@@ -139,6 +141,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     let dest = if upload { row.remote.clone() } else { row.local.clone() }
     job.destination = parent_remote_dir(dest)
     job.priority = row.priority
+    job.opts.conflict = row.policy
     job.paused = row.paused
     job.recovering = row.recovering
     if basename_of(source) != basename_of(dest) { job.target_name = basename_of(dest) }
@@ -157,7 +160,7 @@ priv fn restore_connected_queue(mut s: SolState) {
         if !same_server(row, s.cfg) { s.offline.push(move row); continue }
         let next = row_job(s, row)
         if std.mem.replace(mut current, .None) is .Some(job) {
-            if job.op == next.op && job.destination == next.destination && job.paused == next.paused &&
+            if job.op == next.op && job.opts.conflict == next.opts.conflict && job.destination == next.destination && job.paused == next.paused &&
                 job.priority == next.priority && job.recovering == next.recovering &&
                 job.target_name.is_empty() && next.target_name.is_empty() &&
                 parent_remote_dir(job.paths[0]) == parent_remote_dir(next.paths[0]) {
@@ -172,4 +175,15 @@ priv fn restore_connected_queue(mut s: SolState) {
     }
     if move current is .Some(job) { s.queue.push_back(move job) }
     s.queue_dirty = true
+}
+
+priv fn policy_text(policy: ConflictPolicy) -> str {
+    match policy {
+        .Overwrite => "overwrite", .Newer => "newer", .SkipSameSize => "skip", .Resume => "resume",
+    }
+}
+
+priv fn saved_policy(text: str) -> ConflictPolicy {
+    if text == "newer" { .Newer } else if text == "skip" { .SkipSameSize }
+    else if text == "resume" { .Resume } else { .Overwrite }
 }

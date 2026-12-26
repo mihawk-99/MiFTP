@@ -10,6 +10,7 @@ priv enum PermissionScope { Selected, All, Files, Folders }
 // selection or turn a file confirmation into a recursive directory delete.
 priv struct FileChange {
     current: bool = false
+    permanent: bool = false
     folders: std.Set<str> = std.Set.new<str>()
     apply_to: PermissionScope = .Selected
     mode: str = ""
@@ -124,6 +125,18 @@ priv fn change_local(job: SolJob, mut reply: SolReply)
                     fail FtpError { msg: "The type of ${node.path} has changed." }
                 }
                 if st.kind is .Symlink && job.op is .Permissions { reply.skipped_links += 1; continue }
+                if job.op is .Delete && !job.change.permanent {
+                    let file = LocalFiles.file(terminated(node.path))
+                    if file == 0 { fail FtpError { msg: "Cannot access ${node.path}" } }
+                    let trashed = LocalFiles.trash(file, 0, 0)
+                    LocalFiles.release(file)
+                    if trashed == 0 {
+                        fail FtpError { msg: "Trash unavailable for ${node.path}. Shift+Delete permanently deletes a selection." }
+                    }
+                    reply.trashed = true
+                    reply.changed += 1
+                    continue
+                }
                 if descend(job, node) {
                     // Postorder keeps a directory accessible until all children
                     // have been handled, including hidden files.
