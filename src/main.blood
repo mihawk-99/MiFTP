@@ -1,0 +1,325 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let msg = """
+    MiFTP v1.0.0 (Pure Blood) — High-Speed Multi-Stream Open-Source FTP Client
+
+    Usage:
+      miftp [options] <command> [args...]
+
+    Options:
+      -H, --host <ip>       FTP host (default: 127.0.0.1)
+      -P, --port <port>     FTP port (default: 2121)
+      -u, --user <user>     Username (default: anonymous)
+      -p, --pass <pass>     Password
+      -j, --workers <N>     Parallel persistent workers 1..128 (default: 16)
+      -s, --streams <N>     Parallel PSTOR/PRETR streams per big file 1..32 (default: 8)
+      -c, --chunk-mb <MB>   Min file size in MiB for multi-stream split (default: 8)
+      --no-turbo            Force standard RFC 959 mode (disable PSTOR/PRETR)
+      --verify              Verify SHA-256 checksum after transfer (XSHA256)
+      --skip                Skip existing files with matching size
+      --resume              Resume partial files via REST
+      -q, --quiet           Disable live progress line
+      -v, --verbose         Log FTP control commands
+
+    Commands:
+      tui [remote_dir]                      Launch interactive dual-pane TUI commander
+      upload <local_path> <remote_dir>      Upload file or recursive folder
+      download <remote_path> <local_dir>    Download file or recursive folder
+      ls [remote_path]                      List remote directory + PS5 storage headroom
+      mkdir <remote_path>                   Create remote directory recursively (MKDP)
+      rm <remote_path>                      Delete remote file or directory
+      sha256 <remote_path>                  Compute server-side SHA-256 (XSHA256)
+      bench <remote_dir> [size_mb]          Run upload + download + SHA-256 benchmark
+    """
+    let _ = try std.sys.Stdio.write_out(msg)
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+priv fn print_summary(label: str, s: TransferSummary) needs { std.sys.Stdio } {
+    let spd = fmt_speed(s.transferred_bytes, s.elapsed_ns)
+    let ms = s.elapsed_ns / 1_000_000
+    let sec_w = ms / 1000
+    let sec_f = (ms % 1000) / 10
+    let sec_str = if sec_f < 10 { "$sec_w.0$sec_f" } else { "$sec_w.$sec_f" }
+    println_out("$label done in ${sec_str}s: ${fmt_bytes(s.transferred_bytes)} | avg $spd | ok=${s.completed_files}/${s.total_files} skipped=${s.skipped_files} failed=${s.failed_files}")
+    for err in s.errors {
+        std.sys.Stdio.eprintln("FAILED: $err")
+    }
+}
+
+priv fn run_bench(
+    cfg: ServerConfig,
+    feat: ServerFeatures,
+    opts: EngineOptions,
+    remote_dir: str,
+    size_mb: u64,
+) -> u8
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { FtpError }
+{
+    let total_bytes: u64 = size_mb * 1024 * 1024
+    let tmp_up = "/tmp/miftp_blood_bench_up.bin"
+    let tmp_dn = "/tmp/miftp_blood_bench_dn.bin"
+
+    println_out("Generating $size_mb MiB benchmark payload...")
+    {
+        let fd = try {
+            std.sys.Fs.open(tmp_up, .ReadWriteCreateTrunc)?
+        } catch {
+            e => fail FtpError { msg: "Create temp bench file failed: $e" }
+        }
+        defer { let _ = try std.sys.Fs.close(move fd) }
+
+        let block = std.bytes.Bytes.with_capacity(1024 * 1024)
+        for i in 0..(1024u64 * 1024u64) {
+            block.push_byte(((i * 131 + 17) & 255).to_u8())
+        }
+        let off: u64 = 0
+        for m in 0..size_mb {
+            let mut_s = block.slice_mut(0, 1)
+            mut_s[0] = (m & 255).to_u8()
+            try {
+                let _ = std.sys.Fs.write_at(fd, off, block)?
+            } catch {
+                e => fail FtpError { msg: "Write bench payload failed: $e" }
+            }
+            off += 1024 * 1024
+        }
+    }
+
+    let rfile = join_remote_path(remote_dir, "miftp_bench.bin")
+    let up_jobs: Vec<FileJob> = [FileJob {
+        local_path: tmp_up.clone(),
+        remote_path: rfile.clone(),
+        size: total_bytes,
+    }]
+    let up_dirs: Vec<str> = [remote_dir.clone()]
+
+    println_out("\n--- Upload Benchmark ($size_mb MiB) ---")
+    let up_sum = run_upload_batch(cfg, feat, opts, move up_jobs, move up_dirs)?
+    print_summary("Upload", up_sum)
+
+    let dn_jobs: Vec<FileJob> = [FileJob {
+        local_path: tmp_dn.clone(),
+        remote_path: rfile.clone(),
+        size: total_bytes,
+    }]
+    println_out("\n--- Download Benchmark ($size_mb MiB) ---")
+    let dn_sum = run_download_batch(cfg, feat, opts, move dn_jobs)
+    print_summary("Download", dn_sum)
+
+    let h1 = compute_local_sha256(tmp_up)?
+    let h2 = compute_local_sha256(tmp_dn)?
+    let match_ok = h1 == h2 && h1.len() == 64
+    let verdict = if match_ok { "PASS" } else { "FAIL" }
+    println_out("\nBit-exact SHA-256 check: $verdict (${h1[0..16]}...)")
+
+    // Clean up remote and local temp bench files
+    {
+        let c = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move c)
+        let _ = try c.remove_file(rfile)
+    }
+    let _ = try std.sys.Fs.remove(tmp_up)
+    let _ = try std.sys.Fs.remove(tmp_dn)
+
+    if up_sum.failed_files == 0 && dn_sum.failed_files == 0 && match_ok { 0 } else { 1 }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let cfg = ServerConfig {}
+    let opts = EngineOptions {}
+    let pos: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            print_usage()
+            return 0
+        } else if (a == "-H" || a == "--host") && i + 1 < args.len() {
+            i += 1
+            cfg.host = args[i].clone()
+        } else if (a == "-P" || a == "--port") && i + 1 < args.len() {
+            i += 1
+            let p = (try std.num.parse_u64(args[i])).ok() ?? 2121
+            cfg.port = p.to_u16()
+        } else if (a == "-u" || a == "--user") && i + 1 < args.len() {
+            i += 1
+            cfg.user = args[i].clone()
+        } else if (a == "-p" || a == "--pass") && i + 1 < args.len() {
+            i += 1
+            cfg.pass = args[i].clone()
+        } else if (a == "-j" || a == "--workers") && i + 1 < args.len() {
+            i += 1
+            let w = (try std.num.parse_u64(args[i])).ok() ?? 16
+            opts.max_workers = std.num.clamp(w, 1, 128)
+        } else if (a == "-s" || a == "--streams") && i + 1 < args.len() {
+            i += 1
+            let s = (try std.num.parse_u64(args[i])).ok() ?? 8
+            opts.streams_per_file = std.num.clamp(s, 1, 32)
+        } else if (a == "-c" || a == "--chunk-mb") && i + 1 < args.len() {
+            i += 1
+            let mb = (try std.num.parse_u64(args[i])).ok() ?? 8
+            opts.chunk_threshold = std.num.max(mb, 2) * 1024 * 1024
+        } else if a == "--no-turbo" {
+            opts.prefer_turbo = false
+        } else if a == "--verify" {
+            opts.verify_sha256 = true
+        } else if a == "--skip" {
+            opts.conflict = .SkipSameSize
+        } else if a == "--resume" {
+            opts.conflict = .Resume
+        } else if a == "-q" || a == "--quiet" {
+            opts.show_progress = false
+        } else if a == "-v" || a == "--verbose" {
+            cfg.verbose = true
+        } else {
+            pos.push(a.clone())
+        }
+        i += 1
+    }
+
+    if pos.is_empty() {
+        print_usage()
+        return 0
+    }
+
+    let cmd = pos[0]
+    let res = try {
+        let feat = {
+            let probe = FtpClient.connect(cfg, ServerFeatures {})?
+            defer FtpClient.close(move probe)
+            probe.feat
+        }
+        let mode_lbl = if feat.turbo && opts.prefer_turbo { "TURBO PSTOR/PRETR" } else { "STANDARD FTP" }
+        println_out("Connected to ${cfg.host}:${cfg.port} [$mode_lbl, workers=${opts.max_workers}, streams=${opts.streams_per_file}]")
+
+        if cmd == "ls" {
+            let ctrl = FtpClient.connect(cfg, feat)?
+            defer FtpClient.close(move ctrl)
+            let rpath = if pos.len() >= 2 { pos[1].clone() } else { "/" }
+            let entries = ctrl.list_dir(rpath)?
+            for e in entries {
+                let tag = if e.is_dir { "DIR " } else if e.is_symlink { "LNK " } else { "FILE" }
+                println_out("$tag  ${fmt_bytes(e.size)}  ${e.modify}  ${e.name}")
+            }
+            let (avail, total) = ctrl.available_space(rpath)
+            if avail > 0 {
+                if total > 0 {
+                    println_out("Storage free: ${fmt_bytes(avail)} / ${fmt_bytes(total)}")
+                } else {
+                    println_out("Storage free: ${fmt_bytes(avail)}")
+                }
+            }
+            return 0u8
+        }
+
+        if cmd == "mkdir" {
+            if pos.len() < 2 {
+                fail FtpError { msg: "Usage: miftp mkdir <remote_path>" }
+            }
+            let ctrl = FtpClient.connect(cfg, feat)?
+            defer FtpClient.close(move ctrl)
+            ctrl.mkdir_recursive(pos[1])?
+            println_out("Created ${pos[1]}")
+            return 0u8
+        }
+
+        if cmd == "rm" {
+            if pos.len() < 2 {
+                fail FtpError { msg: "Usage: miftp rm <remote_path>" }
+            }
+            let ctrl = FtpClient.connect(cfg, feat)?
+            defer FtpClient.close(move ctrl)
+            if (try ctrl.remove_file(pos[1])).is_err() {
+                ctrl.remove_recursive(pos[1])?
+            }
+            println_out("Deleted ${pos[1]}")
+            return 0u8
+        }
+
+        if cmd == "sha256" {
+            if pos.len() < 2 {
+                fail FtpError { msg: "Usage: miftp sha256 <remote_path>" }
+            }
+            let ctrl = FtpClient.connect(cfg, feat)?
+            defer FtpClient.close(move ctrl)
+            let hex = ctrl.remote_sha256(pos[1])?
+            println_out("$hex  ${pos[1]}")
+            return 0u8
+        }
+
+        if cmd == "upload" {
+            if pos.len() < 3 {
+                fail FtpError { msg: "Usage: miftp upload <local_path> <remote_dir>" }
+            }
+            let jobs: Vec<FileJob> = []
+            let dirs: Vec<str> = []
+            scan_local_upload(pos[1], pos[2], mut jobs, mut dirs)?
+            println_out("Queued ${jobs.len()} file(s) for upload...")
+            let sum = run_upload_batch(cfg, feat, opts, move jobs, move dirs)?
+            print_summary("Upload", sum)
+            return if sum.failed_files == 0 { 0u8 } else { 1u8 }
+        }
+
+        if cmd == "download" {
+            if pos.len() < 3 {
+                fail FtpError { msg: "Usage: miftp download <remote_path> <local_dir>" }
+            }
+            let jobs: Vec<FileJob> = []
+            {
+                let ctrl = FtpClient.connect(cfg, feat)?
+                defer FtpClient.close(move ctrl)
+                scan_remote_download(mut ctrl, pos[1], pos[2], mut jobs)?
+            }
+            println_out("Queued ${jobs.len()} file(s) for download...")
+            let sum = run_download_batch(cfg, feat, opts, move jobs)
+            print_summary("Download", sum)
+            return if sum.failed_files == 0 { 0u8 } else { 1u8 }
+        }
+
+        if cmd == "bench" {
+            if pos.len() < 2 {
+                fail FtpError { msg: "Usage: miftp bench <remote_dir> [size_mb]" }
+            }
+            let mb: u64 = if pos.len() >= 3 { (try std.num.parse_u64(pos[2])).ok() ?? 64 } else { 64 }
+            return run_bench(cfg, feat, opts, pos[1], mb)?
+        }
+
+        fail FtpError { msg: "Unknown command: $cmd (try --help)" }
+    } catch {
+        FtpError { msg } => {
+            std.sys.Stdio.eprintln("Error: $msg")
+            1u8
+        }
+    }
+    res
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks,
+    } {
+        let args = std.os.args()
+        if args.len() == 0 && std.sys.Stdio.is_tty(0) {
+            return run_tui_default()
+        }
+        for a in args {
+            if a == "tui" {
+                return run_tui_from_args(args)
+            }
+        }
+        run_cli(args)
+    }
+}

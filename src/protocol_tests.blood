@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "parse EPSV and PASV ports" {
+    assert parse_epsv_port("229 Entering Extended Passive Mode (|||54321|)") == .Some(54321u16)
+    assert parse_epsv_port("229 Entering Extended Passive Mode (|||0|)") == .None
+    assert parse_pasv_port("227 Entering Passive Mode (192,168,1,100,195,80).") == .Some(50000u16)
+    assert parse_pasv_port("227 Bad") == .None
+}
+
+test "parse FEAT detects Turbo extensions" {
+    let raw = "211-Features:\n MLSD\n EPSV\n ALLO\n TURBO\n ALLOC\n PSTOR\n PRETR\n MKDP\n XSHA256\n MFMT\n211 End"
+    let f = parse_feat(raw)
+    assert f.probed
+    assert f.mlsd && f.epsv && f.allo
+    assert f.turbo && f.alloc && f.pstor && f.pretr && f.mkdp && f.xsha256 && f.mfmt
+}
+
+test "parse MLSD and LIST lines" {
+    let m = parse_mlsd_line("type=file;size=1048576;modify=20261226113000;unix.mode=0644; game.pkg")
+    assert m is .Some(e) && !e.is_dir && e.size == 1048576 && e.name == "game.pkg"
+    let d = parse_mlsd_line("type=dir;size=4096;modify=20261226113000; data")
+    assert d is .Some(e) && e.is_dir && e.name == "data"
+    assert parse_mlsd_line("type=cdir; .") == .None
+
+    let l = parse_list_line("-rw-r--r-- 1 0 0 2048 Dec 26 11:30 my file.bin")
+    assert l is .Some(e) && !e.is_dir && e.size == 2048 && e.name == "my file.bin"
+}
+
+test "path helpers and slice planner" {
+    assert join_remote_path("/data/", "foo.bin") == "/data/foo.bin"
+    assert join_remote_path("/", "data") == "/data"
+    assert parent_remote_dir("/data/a/b.bin") == "/data/a"
+    assert basename_of("/data/a/b.bin") == "b.bin"
+
+    let s1 = plan_slices(4 * 1024 * 1024, 8, 8 * 1024 * 1024)
+    assert s1.len() == 1 && s1[0].offset == 0 && s1[0].length == 4 * 1024 * 1024
+
+    let total: u64 = 64 * 1024 * 1024 + 4099
+    let s8 = plan_slices(total, 8, 8 * 1024 * 1024)
+    assert s8.len() == 8
+    let sum: u64 = 0
+    for sl in s8 {
+        assert sl.offset == sum
+        sum += sl.length
+    }
+    assert sum == total
+}
+
+test "epoch_to_mfmt_utc and byte formatting" {
+    assert epoch_to_mfmt_utc(0) == "19700101000000"
+    assert epoch_to_mfmt_utc(1750000000) == "20250615150640"
+    assert fmt_bytes(512) == "512 B"
+    assert fmt_bytes(1024 * 1024) == "1.00 MiB"
+}

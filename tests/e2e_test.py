@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""End-to-end integration test suite for MiFTP (Blood) against tuned ftpsrv-posix."""
+
+import hashlib
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+MIFTP_BIN = Path(__file__).resolve().parent.parent / "miftp"
+FTPSRV_BIN = Path(
+    os.environ.get(
+        "FTPSRV_BIN",
+        shutil.which("ftpsrv-posix.elf") or str(Path.cwd() / "ftpsrv-posix.elf"),
+    )
+)
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_port(port: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"Server did not open port {port} in {timeout}s")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_miftp(port: int, *args: str) -> subprocess.CompletedProcess:
+    cmd = [str(MIFTP_BIN), "-H", "127.0.0.1", "-P", str(port), "-q", *args]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise AssertionError(
+            f"miftp failed ({res.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    return res
+
+
+def main() -> int:
+    if not MIFTP_BIN.exists():
+        print(f"Missing MiFTP binary: {MIFTP_BIN}", file=sys.stderr)
+        return 1
+    if not FTPSRV_BIN.exists():
+        print(f"Missing ftpsrv binary: {FTPSRV_BIN}", file=sys.stderr)
+        return 1
+
+    work = Path(tempfile.mkdtemp(prefix="miftp_e2e_"))
+    srv_proc = None
+    try:
+        srv_root = work / "srv_root"
+        src_dir = work / "src"
+        dst_dir = work / "dst"
+        srv_root.mkdir()
+        src_dir.mkdir()
+        dst_dir.mkdir()
+
+        port = free_port()
+        srv_proc = subprocess.Popen(
+            [str(FTPSRV_BIN), "-p", str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_port(port)
+        except RuntimeError:
+            err = ""
+            if srv_proc.poll() is not None and srv_proc.stderr:
+                err = srv_proc.stderr.read()
+            raise RuntimeError(f"Server did not open port {port} (rc={srv_proc.poll()}): {err}")
+
+        # 1. mkdir + ls
+        remote_base = str(srv_root / "e2e")
+        run_miftp(port, "mkdir", f"{remote_base}/a/b/c")
+        assert (srv_root / "e2e" / "a" / "b" / "c").is_dir()
+
+        # 2. 32 MiB Turbo 8-stream upload + XSHA256 verify + download
+        big_src = src_dir / "big_32m.bin"
+        chunk = bytes(((i * 131 + 17) & 0xFF) for i in range(1024 * 1024))
+        with big_src.open("wb") as f:
+            for idx in range(32):
+                f.write(bytes([idx & 0xFF]) + chunk[1:])
+        expected_sha = sha256_file(big_src)
+
+        run_miftp(port, "-j", "16", "-s", "8", "--verify", "upload", str(big_src), remote_base)
+        remote_big = srv_root / "e2e" / "big_32m.bin"
+        assert remote_big.exists() and remote_big.stat().st_size == 32 * 1024 * 1024
+        assert sha256_file(remote_big) == expected_sha
+
+        out_sha = run_miftp(port, "sha256", str(remote_big)).stdout
+        assert expected_sha in out_sha, f"Expected {expected_sha} in:\n{out_sha}"
+
+        dl_turbo = dst_dir / "turbo"
+        dl_turbo.mkdir()
+        run_miftp(port, "-j", "16", "-s", "8", "--verify", "download", str(remote_big), str(dl_turbo))
+        assert sha256_file(dl_turbo / "big_32m.bin") == expected_sha
+        print("PASS 1/5: 32 MiB Turbo 8-stream PSTOR/PRETR + XSHA256")
+
+        # 3. Standard RFC 959 (--no-turbo) + --skip + --resume
+        std_src = src_dir / "std_12m.bin"
+        with std_src.open("wb") as f:
+            for idx in range(12):
+                f.write(bytes([(idx + 77) & 0xFF]) + chunk[1:])
+        std_sha = sha256_file(std_src)
+
+        run_miftp(port, "--no-turbo", "-j", "1", "upload", str(std_src), remote_base)
+        remote_std = srv_root / "e2e" / "std_12m.bin"
+        assert sha256_file(remote_std) == std_sha
+
+        # --skip should skip matching file
+        skip_out = run_miftp(port, "--no-turbo", "--skip", "upload", str(std_src), remote_base).stdout
+        assert "skipped=1" in skip_out, f"Expected skipped=1 in:\n{skip_out}"
+
+        # --resume from half-file
+        dl_resume = dst_dir / "resume"
+        dl_resume.mkdir()
+        partial = dl_resume / "std_12m.bin"
+        partial.write_bytes(std_src.read_bytes()[: 5 * 1024 * 1024])
+        run_miftp(port, "--no-turbo", "--resume", "download", str(remote_std), str(dl_resume))
+        assert sha256_file(partial) == std_sha
+        print("PASS 2/5: Standard --no-turbo + --skip + --resume")
+
+        # 4. 200-file nested tree with 32 persistent workers + MKDP
+        tree_src = src_dir / "tree200"
+        expected_tree = {}
+        for d in range(10):
+            sub = tree_src / f"dir_{d:02d}" / f"sub_{d % 3}"
+            sub.mkdir(parents=True, exist_ok=True)
+            for fidx in range(20):
+                p = sub / f"file_{fidx:02d}.bin"
+                data = bytes((((d * 31 + fidx * 17 + k) & 0xFF) for k in range(16384)))
+                p.write_bytes(data)
+                rel = p.relative_to(tree_src)
+                expected_tree[rel] = hashlib.sha256(data).hexdigest()
+
+        run_miftp(port, "-j", "32", "-s", "8", "upload", str(tree_src), remote_base)
+        for rel, h in expected_tree.items():
+            rp = srv_root / "e2e" / "tree200" / rel
+            assert rp.exists(), f"Missing uploaded file {rp}"
+            assert sha256_file(rp) == h
+
+        dl_tree = dst_dir / "tree_dl"
+        dl_tree.mkdir()
+        run_miftp(port, "-j", "32", "-s", "8", "download", f"{remote_base}/tree200", str(dl_tree))
+        for rel, h in expected_tree.items():
+            lp = dl_tree / "tree200" / rel
+            assert lp.exists(), f"Missing downloaded file {lp}"
+            assert sha256_file(lp) == h
+        print("PASS 3/5: 200-file nested tree upload & download at 32 workers")
+
+        # 5. ls + rm recursive
+        ls_out = run_miftp(port, "ls", remote_base).stdout
+        assert "big_32m.bin" in ls_out and "tree200" in ls_out
+        run_miftp(port, "rm", f"{remote_base}/tree200")
+        assert not (srv_root / "e2e" / "tree200").exists()
+        print("PASS 4/5: ls + recursive rm")
+
+        # 6. Built-in bench subcommand
+        bench_out = run_miftp(port, "-j", "16", "-s", "8", "bench", remote_base, "16").stdout
+        assert "Bit-exact SHA-256 check: PASS" in bench_out, bench_out
+        print("PASS 5/5: Built-in miftp bench (16 MiB) + bit-exact SHA-256")
+
+        print("\nALL 5/5 MiFTP E2E TESTS PASSED!")
+        return 0
+    finally:
+        if srv_proc is not None:
+            srv_proc.terminate()
+            try:
+                srv_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                srv_proc.kill()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

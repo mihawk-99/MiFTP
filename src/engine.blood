@@ -1,0 +1,840 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+pub enum ConflictPolicy {
+    Overwrite
+    SkipSameSize
+    Resume
+}
+
+@derive(Copy, Eq)
+pub struct EngineOptions {
+    pub max_workers: u64 = 16       // 1..128 persistent FTP worker connections
+    pub streams_per_file: u64 = 8   // 1..32 parallel PSTOR/PRETR streams per big file
+    pub chunk_threshold: u64 = 8_388_608
+    pub conflict: ConflictPolicy = .Overwrite
+    pub verify_sha256: bool = false
+    pub preserve_mtime: bool = true
+    pub prefer_turbo: bool = true
+    pub max_retries: u64 = 2
+    pub show_progress: bool = true
+}
+
+pub struct FileJob {
+    pub local_path: str
+    pub remote_path: str
+    pub size: u64
+    pub mtime_sec: i64 = 0
+}
+
+pub struct TransferSummary {
+    pub total_files: u64 = 0
+    pub completed_files: u64 = 0
+    pub skipped_files: u64 = 0
+    pub failed_files: u64 = 0
+    pub total_bytes: u64 = 0
+    pub transferred_bytes: u64 = 0
+    pub elapsed_ns: u64 = 0
+    pub errors: Vec<str> = []
+}
+
+/// Recursively collect all regular local files and required remote subdirectories.
+pub fn scan_local_upload(
+    local_path: str,
+    remote_dir: str,
+    mut jobs: Vec<FileJob>,
+    mut dirs: Vec<str>,
+) needs { std.sys.Fs } fails { FtpError } {
+    let st = try {
+        std.sys.Fs.stat(local_path)?
+    } catch {
+        e => fail FtpError { msg: "Cannot stat $local_path: $e" }
+    }
+    if st.kind is .File {
+        let leaf = basename_of(local_path)
+        let rpath = join_remote_path(remote_dir, leaf)
+        let rparent = parent_remote_dir(rpath)
+        if !dirs.contains(rparent) { dirs.push(rparent) }
+        jobs.push(FileJob {
+            local_path: local_path.clone(),
+            remote_path: rpath,
+            size: st.len,
+            mtime_sec: st.modified.ns / 1_000_000_000,
+        })
+        return
+    }
+    if !(st.kind is .Dir) {
+        fail FtpError { msg: "Unsupported local entry: $local_path" }
+    }
+
+    let root_leaf = basename_of(local_path)
+    let base_remote = join_remote_path(remote_dir, root_leaf)
+    if !dirs.contains(base_remote) { dirs.push(base_remote.clone()) }
+
+    let stack_local: Vec<str> = [local_path.clone()]
+    let stack_remote: Vec<str> = [base_remote]
+
+    while !stack_local.is_empty() {
+        let ldir = (try stack_local.pop()).ok() ?? ""
+        let rdir = (try stack_remote.pop()).ok() ?? ""
+        let entries = try {
+            std.sys.Fs.list(ldir)?
+        } catch {
+            e => fail FtpError { msg: "Cannot list $ldir: $e" }
+        }
+        for ent in entries {
+            let lchild = std.path.join(ldir, ent.name)
+            let rchild = join_remote_path(rdir, ent.name)
+            if ent.kind is .Dir {
+                if !dirs.contains(rchild) { dirs.push(rchild.clone()) }
+                stack_local.push(lchild)
+                stack_remote.push(rchild)
+            } else if ent.kind is .File {
+                let cst = try {
+                    std.sys.Fs.stat(lchild)?
+                } catch {
+                    e => fail FtpError { msg: "Cannot stat $lchild: $e" }
+                }
+                jobs.push(FileJob {
+                    local_path: lchild,
+                    remote_path: rchild,
+                    size: cst.len,
+                    mtime_sec: cst.modified.ns / 1_000_000_000,
+                })
+            }
+        }
+    }
+}
+
+/// Recursively collect remote files via MLSD/LIST.
+pub fn scan_remote_download(
+    mut ctrl: FtpClient,
+    remote_path: str,
+    local_dir: str,
+    mut jobs: Vec<FileJob>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
+    // Check if remote_path is a directory via CWD (many FTP servers return 213 on SIZE for dirs)
+    let prev_cwd = (try ctrl.pwd()).ok() ?? "/"
+    let is_dir = (try ctrl.cwd(remote_path)).is_ok()
+    if is_dir {
+        if (try ctrl.cwd(prev_cwd)).is_err() {}
+    } else {
+        let sz = (try ctrl.file_size(remote_path)).ok() ?? 0
+        let leaf = basename_of(remote_path)
+        let lpath = std.path.join(local_dir, leaf)
+        jobs.push(FileJob {
+            local_path: lpath,
+            remote_path: remote_path.clone(),
+            size: sz,
+        })
+        return
+    }
+
+    let root_leaf = basename_of(remote_path)
+    let base_local = std.path.join(local_dir, if root_leaf.is_empty() { "download" } else { root_leaf })
+    let _ = try std.sys.Fs.make_dir_all(base_local)
+
+    let stack_remote: Vec<str> = [remote_path.clone()]
+    let stack_local: Vec<str> = [base_local]
+
+    while !stack_remote.is_empty() {
+        let rdir = (try stack_remote.pop()).ok() ?? ""
+        let ldir = (try stack_local.pop()).ok() ?? ""
+        let entries = ctrl.list_dir(rdir)?
+        for ent in entries {
+            if ent.is_symlink { continue }
+            let rchild = join_remote_path(rdir, ent.name)
+            let lchild = std.path.join(ldir, ent.name)
+            if ent.is_dir {
+                let _ = try std.sys.Fs.make_dir_all(lchild)
+                stack_remote.push(rchild)
+                stack_local.push(lchild)
+            } else {
+                jobs.push(FileJob {
+                    local_path: lchild,
+                    remote_path: rchild,
+                    size: ent.size,
+                })
+            }
+        }
+    }
+}
+
+/// Emit one live progress line to stderr.
+priv fn print_progress(done: u64, total: u64, started_ns: u64, active: u64, done_files: u64, total_files: u64)
+    needs { std.sys.Stdio }
+{
+    let now = std.perf.now_ns()
+    let elapsed = if now > started_ns { now - started_ns } else { 1_000_000 }
+    let pct_x10: u64 = if total > 0 {
+        let p = (done * 1000) / total
+        if p > 1000 { 1000 } else { p }
+    } else {
+        1000
+    }
+    let pw = pct_x10 / 10
+    let pf = pct_x10 % 10
+    let spd = fmt_speed(done, elapsed)
+    let line = "\r[$pw.$pf%] ${fmt_bytes(done)} / ${fmt_bytes(total)} | $spd | active=$active | files=$done_files/$total_files   "
+    let _ = try std.sys.Stdio.write_err_bytes(line)
+}
+
+/// Run local SHA-256 and remote XSHA256 concurrently via Blood structured `all {}`.
+priv fn verify_sha256_parallel(
+    cfg: ServerConfig,
+    feat: ServerFeatures,
+    local_path: str,
+    remote_path: str,
+    preserve_mtime: bool,
+    mtime_sec: i64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+  fails { FtpError }
+{
+    let (local_sha, remote_sha) = all {
+        compute_local_sha256(local_path)?,
+        {
+            let vcli = FtpClient.connect(cfg, feat)?
+            defer FtpClient.close(move vcli)
+            let rsha = vcli.remote_sha256(remote_path)?
+            if preserve_mtime && feat.mfmt && mtime_sec > 0 {
+                vcli.set_mtime(remote_path, mtime_sec)
+            }
+            rsha
+        },
+    }
+    if local_sha != remote_sha {
+        fail FtpError { msg: "SHA-256 mismatch for $remote_path: local=$local_sha remote=$remote_sha" }
+    }
+}
+
+/// Parallel multi-stream upload of a single large file using ALLOC + N concurrent PSTOR streams.
+priv fn upload_single_turbo(
+    cfg: ServerConfig,
+    feat: ServerFeatures,
+    opts: EngineOptions,
+    job: FileJob,
+    done_bytes: std.sync.Atomic<u64>,
+    active_streams: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+  fails { FtpError }
+{
+    let streams: u64 = std.num.min(opts.streams_per_file, opts.max_workers)
+    let slices = plan_slices(job.size, streams, opts.chunk_threshold)
+
+    // Preallocate exact remote size once before parallel PSTOR opens
+    {
+        let prep = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move prep)
+        prep.preallocate(job.remote_path, job.size)?
+    }
+
+    // Open local file ONCE and borrow immutably across all parallel Blood `fork` tasks!
+    let local_fd = try {
+        std.sys.Fs.open(job.local_path, .Read)?
+    } catch {
+        e => fail FtpError { msg: "Open ${job.local_path} failed: $e" }
+    }
+    defer { let _ = try std.sys.Fs.close(move local_fd) }
+    let _ = try std.sys.advise_file(local_fd.borrow(), 0, 0, .Sequential)
+
+    let failed = std.sync.Atomic.new<bool>(false)
+    let first_err = std.sync.Mutex.new<str>("")
+    let next_idx = std.sync.Atomic.new<u64>(0)
+
+    let cfg_ref = cfg
+    let remote_ref = job.remote_path
+    let max_retries = opts.max_retries
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..slices.len() {
+            let t = fork {
+                let idx = next_idx.fetch_add(1, std.sync.Ordering.Relaxed)
+                let sl = slices[idx]
+                let _ = active_streams.fetch_add(1, std.sync.Ordering.Relaxed)
+                defer { let _ = active_streams.fetch_sub(1, std.sync.Ordering.Relaxed) }
+
+                let ok: bool = false
+                let last_err: str = ""
+                let attempt: u64 = 0
+                while attempt <= max_retries {
+                    if failed.load(std.sync.Ordering.Relaxed) { break }
+                    let step = try {
+                        let wcli = FtpClient.connect(cfg_ref, feat)?
+                        defer FtpClient.close(move wcli)
+                        wcli.upload_slice_pstor(local_fd, remote_ref, sl.offset, sl.length, done_bytes)?
+                        true
+                    } catch {
+                        FtpError { msg } => {
+                            last_err = msg
+                            false
+                        }
+                    }
+                    if step {
+                        ok = true
+                        break
+                    }
+                    attempt += 1
+                }
+                if !ok && !failed.load(std.sync.Ordering.Relaxed) {
+                    failed.store(true, std.sync.Ordering.Relaxed)
+                    first_err.with { mut em =>
+                        if em.is_empty() { em = last_err.clone() }
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    if failed.load(std.sync.Ordering.Relaxed) {
+        let em = std.sync.Mutex.into_inner(move first_err)
+        fail FtpError { msg: em }
+    }
+    let _ = std.sync.Mutex.into_inner(move first_err)
+
+    // Post-transfer parallel local + remote SHA-256 verification + mtime preservation
+    if opts.verify_sha256 && feat.xsha256 {
+        verify_sha256_parallel(
+            cfg, feat, job.local_path, job.remote_path, opts.preserve_mtime, job.mtime_sec
+        )?
+    } else if opts.preserve_mtime && feat.mfmt && job.mtime_sec > 0 {
+        let mcli = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move mcli)
+        mcli.set_mtime(job.remote_path, job.mtime_sec)
+    }
+}
+
+/// Parallel multi-stream download of a single large file using N concurrent PRETR streams.
+priv fn download_single_turbo(
+    cfg: ServerConfig,
+    feat: ServerFeatures,
+    opts: EngineOptions,
+    job: FileJob,
+    done_bytes: std.sync.Atomic<u64>,
+    active_streams: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+  fails { FtpError }
+{
+    let streams: u64 = std.num.min(opts.streams_per_file, opts.max_workers)
+    let slices = plan_slices(job.size, streams, opts.chunk_threshold)
+
+    let local_fd = try {
+        let f = std.sys.Fs.open(job.local_path, .ReadWriteCreateTrunc)?
+        let tr = try std.sys.Fs.truncate(f, job.size)
+        if tr is .Err(te) {
+            let _ = try std.sys.Fs.close(move f)
+            fail te
+        }
+        move f
+    } catch {
+        e => fail FtpError { msg: "Prepare local ${job.local_path} failed: $e" }
+    }
+
+    let failed = std.sync.Atomic.new<bool>(false)
+    let first_err = std.sync.Mutex.new<str>("")
+    let next_idx = std.sync.Atomic.new<u64>(0)
+    let cfg_ref = cfg
+    let remote_ref = job.remote_path
+    let max_retries = opts.max_retries
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..slices.len() {
+            let t = fork {
+                let idx = next_idx.fetch_add(1, std.sync.Ordering.Relaxed)
+                let sl = slices[idx]
+                let _ = active_streams.fetch_add(1, std.sync.Ordering.Relaxed)
+                defer { let _ = active_streams.fetch_sub(1, std.sync.Ordering.Relaxed) }
+
+                let ok: bool = false
+                let last_err: str = ""
+                let attempt: u64 = 0
+                while attempt <= max_retries {
+                    if failed.load(std.sync.Ordering.Relaxed) { break }
+                    let step = try {
+                        let wcli = FtpClient.connect(cfg_ref, feat)?
+                        defer FtpClient.close(move wcli)
+                        wcli.download_slice_pretr(remote_ref, local_fd, sl.offset, sl.length, done_bytes)?
+                        true
+                    } catch {
+                        FtpError { msg } => {
+                            last_err = msg
+                            false
+                        }
+                    }
+                    if step {
+                        ok = true
+                        break
+                    }
+                    attempt += 1
+                }
+                if !ok && !failed.load(std.sync.Ordering.Relaxed) {
+                    failed.store(true, std.sync.Ordering.Relaxed)
+                    first_err.with { mut em =>
+                        if em.is_empty() { em = last_err.clone() }
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    let _ = try std.sys.Fs.close(move local_fd)
+
+    if failed.load(std.sync.Ordering.Relaxed) {
+        let em = std.sync.Mutex.into_inner(move first_err)
+        fail FtpError { msg: em }
+    }
+    let _ = std.sync.Mutex.into_inner(move first_err)
+
+    if opts.verify_sha256 && feat.xsha256 {
+        verify_sha256_parallel(cfg, feat, job.local_path, job.remote_path, false, 0)?
+    }
+}
+
+/// Run a full upload batch (combining N-stream Turbo PSTOR for large files + up to 128 persistent workers for trees).
+pub fn run_upload_batch(
+    cfg: ServerConfig,
+    feat: ServerFeatures,
+    opts: EngineOptions,
+    move jobs: Vec<FileJob>,
+    move dirs: Vec<str>,
+) -> TransferSummary
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { FtpError }
+{
+    let started_ns = std.perf.now_ns()
+    let total_files = jobs.len()
+    let total_bytes: u64 = 0
+    for j in jobs { total_bytes += j.size }
+
+    // Pre-create all required remote directories in one persistent control session (MKDP = 1 RTT each!)
+    if !dirs.is_empty() {
+        let dcli = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move dcli)
+        for d in dirs {
+            dcli.mkdir_recursive(d)?
+        }
+    }
+
+    let can_turbo: bool = opts.prefer_turbo && feat.pstor && feat.alloc &&
+                          opts.streams_per_file > 1 && opts.max_workers > 1 &&
+                          (opts.conflict is .Overwrite)
+
+    let big_jobs: Vec<FileJob> = []
+    let small_jobs: Vec<FileJob> = []
+    for j in move jobs {
+        if can_turbo && j.size >= opts.chunk_threshold {
+            big_jobs.push(move j)
+        } else {
+            small_jobs.push(move j)
+        }
+    }
+
+    let done_bytes = std.sync.Atomic.new<u64>(0)
+    let active_workers = std.sync.Atomic.new<u64>(0)
+    let done_files = std.sync.Atomic.new<u64>(0)
+    let skipped_files = std.sync.Atomic.new<u64>(0)
+    let failed_files = std.sync.Atomic.new<u64>(0)
+    let finished = std.sync.Atomic.new<bool>(false)
+    let err_log = std.sync.Mutex.new<Vec<str>>([])
+
+    let show_prog = opts.show_progress
+
+    scope {
+        let prog_task = fork {
+            if show_prog {
+                while !finished.load(std.sync.Ordering.Relaxed) {
+                    print_progress(
+                        done_bytes.load(std.sync.Ordering.Relaxed),
+                        total_bytes,
+                        started_ns,
+                        active_workers.load(std.sync.Ordering.Relaxed),
+                        done_files.load(std.sync.Ordering.Relaxed),
+                        total_files,
+                    )
+                    let _ = try std.tasks.sleep(std.time.millis(150))
+                }
+            }
+        }
+
+        // Phase 1: Parallel persistent worker pool (1..128 sessions) for small/normal files
+        if !small_jobs.is_empty() {
+            let worker_count: u64 = std.num.clamp(std.num.min(opts.max_workers, small_jobs.len()), 1, 128)
+            let ch = std.sync.Channel.unbounded<FileJob>()
+            for j in move small_jobs {
+                let _ = ch.try_send(move j)
+            }
+            std.sync.Channel.close(ch)
+
+            let cfg_ref = cfg
+            let opts_ref = opts
+
+            scope {
+                let wtasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for _ in 0..worker_count {
+                    let wt = fork {
+                        let _ = active_workers.fetch_add(1, std.sync.Ordering.Relaxed)
+                        defer { let _ = active_workers.fetch_sub(1, std.sync.Ordering.Relaxed) }
+
+                        let cli_opt: Option<FtpClient> = .None
+                        loop {
+                            let item_res = try ch.recv()
+                            let .Ok(job) = item_res else { break }
+
+                            let ok: bool = false
+                            let skipped: bool = false
+                            let last_err: str = ""
+                            let attempt: u64 = 0
+                            while attempt <= opts_ref.max_retries {
+                                // Lazily connect or reconnect persistent worker session
+                                let cli = match move cli_opt {
+                                    .Some(c) => move c,
+                                    .None => {
+                                        match (try FtpClient.connect(cfg_ref, feat)) {
+                                            .Ok(c) => move c,
+                                            .Err(FtpError { msg }) => {
+                                                cli_opt = .None
+                                                last_err = msg
+                                                attempt += 1
+                                                continue
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let start_off: u64 = 0
+                                if !(opts_ref.conflict is .Overwrite) {
+                                    if (try cli.file_size(job.remote_path)).ok() is .Some(rsz) {
+                                        if rsz == job.size {
+                                            let _ = done_bytes.fetch_add(job.size, std.sync.Ordering.Relaxed)
+                                            cli_opt = .Some(move cli)
+                                            skipped = true
+                                            ok = true
+                                            break
+                                        }
+                                        if opts_ref.conflict is .Resume && rsz < job.size {
+                                            start_off = rsz
+                                            let _ = done_bytes.fetch_add(rsz, std.sync.Ordering.Relaxed)
+                                        }
+                                    }
+                                }
+
+                                let xres = try {
+                                    cli.upload_file_standard(
+                                        job.local_path, job.remote_path, start_off, job.size, done_bytes
+                                    )?
+                                    if opts_ref.verify_sha256 && feat.xsha256 {
+                                        let lsha = compute_local_sha256(job.local_path)?
+                                        let rsha = cli.remote_sha256(job.remote_path)?
+                                        if lsha != rsha {
+                                            fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
+                                        }
+                                    }
+                                    if opts_ref.preserve_mtime && feat.mfmt && job.mtime_sec > 0 {
+                                        cli.set_mtime(job.remote_path, job.mtime_sec)
+                                    }
+                                    true
+                                } catch {
+                                    FtpError { msg } => {
+                                        last_err = msg
+                                        false
+                                    }
+                                }
+
+                                if xres {
+                                    // Keep connection alive for the next file!
+                                    cli_opt = .Some(move cli)
+                                    ok = true
+                                    break
+                                } else {
+                                    // Close broken socket and reconnect on retry
+                                    FtpClient.close(move cli)
+                                    cli_opt = .None
+                                    attempt += 1
+                                }
+                            }
+
+                            if ok {
+                                let _ = done_files.fetch_add(1, std.sync.Ordering.Relaxed)
+                                if skipped {
+                                    let _ = skipped_files.fetch_add(1, std.sync.Ordering.Relaxed)
+                                }
+                            } else {
+                                let _ = failed_files.fetch_add(1, std.sync.Ordering.Relaxed)
+                                err_log.with { mut v => v.push("${job.remote_path}: $last_err") }
+                            }
+                        }
+                        if move cli_opt is .Some(c) {
+                            FtpClient.close(move c)
+                        }
+                    }
+                    wtasks.push_linear(move wt)
+                }
+                for wt in move wtasks {
+                    std.tasks.Task.join_ok(move wt)
+                }
+            }
+            std.sync.Channel.release(move ch)
+        }
+
+        // Phase 2: Multi-stream Turbo PSTOR for large files (full N-stream LAN saturation!)
+        for bj in move big_jobs {
+            let bres = try {
+                upload_single_turbo(cfg, feat, opts, bj, done_bytes, active_workers)?
+                true
+            } catch {
+                FtpError { msg } => {
+                    err_log.with { mut v => v.push("${bj.remote_path}: $msg") }
+                    false
+                }
+            }
+            if bres {
+                let _ = done_files.fetch_add(1, std.sync.Ordering.Relaxed)
+            } else {
+                let _ = failed_files.fetch_add(1, std.sync.Ordering.Relaxed)
+            }
+        }
+
+        finished.store(true, std.sync.Ordering.Relaxed)
+        std.tasks.Task.join_ok(move prog_task)
+    }
+
+    let elapsed_ns = std.perf.now_ns() - started_ns
+    let tx_bytes = done_bytes.load(std.sync.Ordering.Relaxed)
+    if show_prog {
+        print_progress(tx_bytes, total_bytes, started_ns, 0,
+                       done_files.load(std.sync.Ordering.Relaxed), total_files)
+        let _ = try std.sys.Stdio.write_err_bytes("\n")
+    }
+
+    TransferSummary {
+        total_files,
+        completed_files: done_files.load(std.sync.Ordering.Relaxed),
+        skipped_files: skipped_files.load(std.sync.Ordering.Relaxed),
+        failed_files: failed_files.load(std.sync.Ordering.Relaxed),
+        total_bytes,
+        transferred_bytes: tx_bytes,
+        elapsed_ns,
+        errors: std.sync.Mutex.into_inner(move err_log),
+    }
+}
+
+/// Run a full download batch (combining N-stream Turbo PRETR for large files + up to 128 persistent workers for trees).
+pub fn run_download_batch(
+    cfg: ServerConfig,
+    feat: ServerFeatures,
+    opts: EngineOptions,
+    move jobs: Vec<FileJob>,
+) -> TransferSummary
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let started_ns = std.perf.now_ns()
+    let total_files = jobs.len()
+    let total_bytes: u64 = 0
+    for j in jobs { total_bytes += j.size }
+
+    let can_turbo: bool = opts.prefer_turbo && feat.pretr &&
+                          opts.streams_per_file > 1 && opts.max_workers > 1 &&
+                          (opts.conflict is .Overwrite)
+
+    let big_jobs: Vec<FileJob> = []
+    let small_jobs: Vec<FileJob> = []
+    for j in move jobs {
+        if can_turbo && j.size >= opts.chunk_threshold {
+            big_jobs.push(move j)
+        } else {
+            small_jobs.push(move j)
+        }
+    }
+
+    let done_bytes = std.sync.Atomic.new<u64>(0)
+    let active_workers = std.sync.Atomic.new<u64>(0)
+    let done_files = std.sync.Atomic.new<u64>(0)
+    let skipped_files = std.sync.Atomic.new<u64>(0)
+    let failed_files = std.sync.Atomic.new<u64>(0)
+    let finished = std.sync.Atomic.new<bool>(false)
+    let err_log = std.sync.Mutex.new<Vec<str>>([])
+
+    let show_prog = opts.show_progress
+
+    scope {
+        let prog_task = fork {
+            if show_prog {
+                while !finished.load(std.sync.Ordering.Relaxed) {
+                    print_progress(
+                        done_bytes.load(std.sync.Ordering.Relaxed),
+                        total_bytes,
+                        started_ns,
+                        active_workers.load(std.sync.Ordering.Relaxed),
+                        done_files.load(std.sync.Ordering.Relaxed),
+                        total_files,
+                    )
+                    let _ = try std.tasks.sleep(std.time.millis(150))
+                }
+            }
+        }
+
+        if !small_jobs.is_empty() {
+            let worker_count: u64 = std.num.clamp(std.num.min(opts.max_workers, small_jobs.len()), 1, 128)
+            let ch = std.sync.Channel.unbounded<FileJob>()
+            for j in move small_jobs {
+                let _ = ch.try_send(move j)
+            }
+            std.sync.Channel.close(ch)
+
+            let cfg_ref = cfg
+            let opts_ref = opts
+
+            scope {
+                let wtasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for _ in 0..worker_count {
+                    let wt = fork {
+                        let _ = active_workers.fetch_add(1, std.sync.Ordering.Relaxed)
+                        defer { let _ = active_workers.fetch_sub(1, std.sync.Ordering.Relaxed) }
+
+                        let cli_opt: Option<FtpClient> = .None
+                        loop {
+                            let item_res = try ch.recv()
+                            let .Ok(job) = item_res else { break }
+
+                            let ok: bool = false
+                            let skipped: bool = false
+                            let last_err: str = ""
+                            let attempt: u64 = 0
+                            while attempt <= opts_ref.max_retries {
+                                let cli = match move cli_opt {
+                                    .Some(c) => move c,
+                                    .None => {
+                                        match (try FtpClient.connect(cfg_ref, feat)) {
+                                            .Ok(c) => move c,
+                                            .Err(FtpError { msg }) => {
+                                                cli_opt = .None
+                                                last_err = msg
+                                                attempt += 1
+                                                continue
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let start_off: u64 = 0
+                                if !(opts_ref.conflict is .Overwrite) {
+                                    if (try std.sys.Fs.stat(job.local_path)).ok() is .Some(lst) {
+                                        if job.size > 0 && lst.len == job.size {
+                                            let _ = done_bytes.fetch_add(job.size, std.sync.Ordering.Relaxed)
+                                            cli_opt = .Some(move cli)
+                                            skipped = true
+                                            ok = true
+                                            break
+                                        }
+                                        if opts_ref.conflict is .Resume && lst.len < job.size {
+                                            start_off = lst.len
+                                            let _ = done_bytes.fetch_add(lst.len, std.sync.Ordering.Relaxed)
+                                        }
+                                    }
+                                }
+
+                                let xres = try {
+                                    cli.download_file_standard(
+                                        job.remote_path, job.local_path, start_off, done_bytes
+                                    )?
+                                    if opts_ref.verify_sha256 && feat.xsha256 {
+                                        let lsha = compute_local_sha256(job.local_path)?
+                                        let rsha = cli.remote_sha256(job.remote_path)?
+                                        if lsha != rsha {
+                                            fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
+                                        }
+                                    }
+                                    true
+                                } catch {
+                                    FtpError { msg } => {
+                                        last_err = msg
+                                        false
+                                    }
+                                }
+
+                                if xres {
+                                    cli_opt = .Some(move cli)
+                                    ok = true
+                                    break
+                                } else {
+                                    FtpClient.close(move cli)
+                                    cli_opt = .None
+                                    attempt += 1
+                                }
+                            }
+
+                            if ok {
+                                let _ = done_files.fetch_add(1, std.sync.Ordering.Relaxed)
+                                if skipped {
+                                    let _ = skipped_files.fetch_add(1, std.sync.Ordering.Relaxed)
+                                }
+                            } else {
+                                let _ = failed_files.fetch_add(1, std.sync.Ordering.Relaxed)
+                                err_log.with { mut v => v.push("${job.remote_path}: $last_err") }
+                            }
+                        }
+                        if move cli_opt is .Some(c) {
+                            FtpClient.close(move c)
+                        }
+                    }
+                    wtasks.push_linear(move wt)
+                }
+                for wt in move wtasks {
+                    std.tasks.Task.join_ok(move wt)
+                }
+            }
+            std.sync.Channel.release(move ch)
+        }
+
+        for bj in move big_jobs {
+            let bres = try {
+                download_single_turbo(cfg, feat, opts, bj, done_bytes, active_workers)?
+                true
+            } catch {
+                FtpError { msg } => {
+                    err_log.with { mut v => v.push("${bj.remote_path}: $msg") }
+                    false
+                }
+            }
+            if bres {
+                let _ = done_files.fetch_add(1, std.sync.Ordering.Relaxed)
+            } else {
+                let _ = failed_files.fetch_add(1, std.sync.Ordering.Relaxed)
+            }
+        }
+
+        finished.store(true, std.sync.Ordering.Relaxed)
+        std.tasks.Task.join_ok(move prog_task)
+    }
+
+    let elapsed_ns = std.perf.now_ns() - started_ns
+    let rx_bytes = done_bytes.load(std.sync.Ordering.Relaxed)
+    if show_prog {
+        print_progress(rx_bytes, total_bytes, started_ns, 0,
+                       done_files.load(std.sync.Ordering.Relaxed), total_files)
+        let _ = try std.sys.Stdio.write_err_bytes("\n")
+    }
+
+    TransferSummary {
+        total_files,
+        completed_files: done_files.load(std.sync.Ordering.Relaxed),
+        skipped_files: skipped_files.load(std.sync.Ordering.Relaxed),
+        failed_files: failed_files.load(std.sync.Ordering.Relaxed),
+        total_bytes,
+        transferred_bytes: rx_bytes,
+        elapsed_ns,
+        errors: std.sync.Mutex.into_inner(move err_log),
+    }
+}

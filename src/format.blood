@@ -1,0 +1,449 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+/// FTP server connection settings.
+pub struct ServerConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 2121
+    pub user: str = "anonymous"
+    pub pass: str = "anonymous@miftp"
+    pub verbose: bool = false
+}
+
+/// Server capabilities probed via FEAT.
+@derive(Copy, Eq)
+pub struct ServerFeatures {
+    pub probed: bool = false
+    pub utf8: bool = false
+    pub mlsd: bool = false
+    pub epsv: bool = false
+    pub size: bool = false
+    pub mdtm: bool = false
+    pub mfmt: bool = false
+    pub allo: bool = false
+    pub avbl: bool = false
+    pub rest_stream: bool = false
+    pub rmda: bool = false
+    // MiFTP / ftpsrv-turbo multi-stream extensions
+    pub turbo: bool = false
+    pub alloc: bool = false
+    pub pstor: bool = false
+    pub pretr: bool = false
+    pub mkdp: bool = false
+    pub xsha256: bool = false
+}
+
+/// One entry returned by MLSD or LIST.
+@derive(Eq)
+pub struct RemoteEntry {
+    pub name: str
+    pub is_dir: bool = false
+    pub is_symlink: bool = false
+    pub size: u64 = 0
+    pub modify: str = ""
+    pub mode: str = ""
+}
+
+/// Parsed FTP control-channel reply.
+pub struct FtpReply {
+    pub code: u64
+    pub text: str
+}
+
+/// Error raised by FTP protocol or transfer operations.
+pub struct FtpError {
+    pub msg: str
+}
+
+impl std.Show for FtpError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.msg)
+    }
+}
+
+/// One aligned byte range for parallel PSTOR/PRETR transfers.
+@derive(Copy, Eq)
+pub struct SlicePlan {
+    pub offset: u64
+    pub length: u64
+}
+
+pub fn FtpReply.ok(r: FtpReply) -> bool {
+    r.code >= 200 && r.code < 400
+}
+
+pub fn to_upper_ascii(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let c: u8 = bs[i]
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn parse_u64_prefix(s: str) -> Option<u64> {
+    let t = s.trim()
+    let bs: [u8] = t
+    if bs.len() == 0 { return .None }
+    let i: u64 = 0
+    while i < bs.len() && bs[i] >= '0' && bs[i] <= '9' {
+        i += 1
+    }
+    if i == 0 { return .None }
+    let sub: view str = t[0..i]
+    (try std.num.parse_u64(sub)).ok()
+}
+
+/// Parse RFC 2428 EPSV reply: `229 Entering Extended Passive Mode (|||54321|)`
+pub fn parse_epsv_port(text: str) -> Option<u16> {
+    let bs: [u8] = text
+    let open_idx: u64 = 0
+    let found_open: bool = false
+    for i in 0..bs.len() {
+        if bs[i] == '(' {
+            open_idx = i
+            found_open = true
+            break
+        }
+    }
+    if !found_open || open_idx + 5 >= bs.len() { return .None }
+    let delim: u8 = bs[open_idx + 1]
+    let bar_count: u64 = 0
+    let port_start: u64 = 0
+    let port_end: u64 = 0
+    for i in (open_idx + 1)..bs.len() {
+        if bs[i] == ')' { break }
+        if bs[i] == delim {
+            bar_count += 1
+            if bar_count == 3 {
+                port_start = i + 1
+            } else if bar_count == 4 {
+                port_end = i
+                break
+            }
+        }
+    }
+    if bar_count < 4 || port_end <= port_start { return .None }
+    let pstr: view str = text[port_start..port_end]
+    let p = (try std.num.parse_u64(pstr)).ok() ?? 0
+    if p == 0 || p > 65535 { return .None }
+    .Some(p.to_u16())
+}
+
+/// Parse RFC 959 PASV reply: `227 Entering Passive Mode (192,168,1,100,195,80).`
+pub fn parse_pasv_port(text: str) -> Option<u16> {
+    let bs: [u8] = text
+    let open_idx: u64 = 0
+    let close_idx: u64 = 0
+    let found_open: bool = false
+    let found_close: bool = false
+    for i in 0..bs.len() {
+        if !found_open && bs[i] == '(' {
+            open_idx = i
+            found_open = true
+        } else if found_open && bs[i] == ')' {
+            close_idx = i
+            found_close = true
+            break
+        }
+    }
+    if !found_open || !found_close || close_idx <= open_idx + 1 { return .None }
+    let inner: str = text[(open_idx + 1)..close_idx].clone()
+    let parts = inner.split(",")
+    if parts.len() != 6 { return .None }
+    let p1 = (try std.num.parse_u64(parts[4].trim())).ok() ?? 256
+    let p2 = (try std.num.parse_u64(parts[5].trim())).ok() ?? 256
+    if p1 > 255 || p2 > 255 { return .None }
+    let port: u64 = (p1 << 8) | p2
+    if port == 0 || port > 65535 { return .None }
+    .Some(port.to_u16())
+}
+
+/// Parse a server's FEAT multiline response into ServerFeatures.
+pub fn parse_feat(raw: str) -> ServerFeatures {
+    let f = ServerFeatures { probed: true }
+    let lines = raw.lines()
+    for line in lines {
+        let t = to_upper_ascii(line.trim())
+        if t == "UTF8" { f.utf8 = true }
+        else if t == "MLSD" || t.starts_with("MLST") { f.mlsd = true }
+        else if t == "EPSV" { f.epsv = true }
+        else if t == "SIZE" { f.size = true }
+        else if t == "MDTM" { f.mdtm = true }
+        else if t == "MFMT" { f.mfmt = true }
+        else if t == "ALLO" { f.allo = true }
+        else if t == "AVBL" { f.avbl = true }
+        else if t == "REST STREAM" { f.rest_stream = true }
+        else if t == "RMDA" { f.rmda = true }
+        else if t == "TURBO" { f.turbo = true }
+        else if t == "ALLOC" { f.alloc = true }
+        else if t == "PSTOR" { f.pstor = true }
+        else if t == "PRETR" { f.pretr = true }
+        else if t == "MKDP" { f.mkdp = true }
+        else if t == "XSHA256" { f.xsha256 = true }
+    }
+    f
+}
+
+/// Parse one RFC 3659 MLSD line.
+pub fn parse_mlsd_line(raw: str) -> Option<RemoteEntry> {
+    let line = raw.trim()
+    if line.is_empty() { return .None }
+    let sp = (try line.find(" ")).ok() ?? 0
+    if sp == 0 || sp + 1 >= line.len() { return .None }
+    let facts = line[0..sp].clone()
+    let name = line[(sp + 1)..].clone()
+    if name == "." || name == ".." { return .None }
+
+    let is_dir: bool = false
+    let is_symlink: bool = false
+    let size: u64 = 0
+    let modify: str = ""
+    let mode: str = ""
+
+    let tokens = facts.split(";")
+    for tok in tokens {
+        if tok.is_empty() { continue }
+        let eq = (try tok.find("=")).ok() ?? 0
+        if eq == 0 || eq + 1 > tok.len() { continue }
+        let k = to_upper_ascii(tok[0..eq].clone())
+        let v = tok[(eq + 1)..].clone()
+        if k == "TYPE" {
+            let uv = to_upper_ascii(v)
+            if uv == "CDIR" || uv == "PDIR" { return .None }
+            if uv == "DIR" { is_dir = true }
+            else if uv.starts_with("OS.UNIX=SYMLINK") || uv == "SYMLINK" { is_symlink = true }
+        } else if k == "SIZE" {
+            size = (try std.num.parse_u64(v)).ok() ?? 0
+        } else if k == "MODIFY" {
+            modify = move v
+        } else if k == "UNIX.MODE" {
+            mode = move v
+        }
+    }
+
+    .Some(RemoteEntry {
+        name,
+        is_dir,
+        is_symlink,
+        size,
+        modify,
+        mode,
+    })
+}
+
+/// Parse one UNIX-style `LIST` line (`drwxr-xr-x 2 0 0 4096 Jan 01 12:00 name`).
+pub fn parse_list_line(raw: str) -> Option<RemoteEntry> {
+    let line = raw.trim()
+    if line.len() < 12 || line.starts_with("total ") { return .None }
+    let bs: [u8] = line
+    let kind: u8 = bs[0]
+    if kind != '-' && kind != 'd' && kind != 'l' && kind != 'b' && kind != 'c' {
+        return .None
+    }
+
+    // Walk first 8 whitespace-separated fields; remainder is filename (may contain spaces)
+    let fields: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = bs.len()
+    let name_start: u64 = n
+    while i < n && fields.len() < 8 {
+        while i < n && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && bs[i] != ' ' && bs[i] != '\t' { i += 1 }
+        fields.push(line[start..i].clone())
+        if fields.len() == 8 {
+            while i < n && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+            name_start = i
+        }
+    }
+    if fields.len() < 8 || name_start >= n { return .None }
+    let name: str = line[name_start..].clone()
+    if kind == 'l' {
+        if (try name.find(" -> ")).ok() is .Some(arrow) {
+            name = name[0..arrow].clone()
+        }
+    }
+    if name == "." || name == ".." { return .None }
+
+    let size: u64 = (try std.num.parse_u64(fields[4])).ok() ?? 0
+    let modify: str = "${fields[5]} ${fields[6]} ${fields[7]}"
+    .Some(RemoteEntry {
+        name,
+        is_dir: kind == 'd',
+        is_symlink: kind == 'l',
+        size,
+        modify,
+        mode: fields[0].clone(),
+    })
+}
+
+/// Join a POSIX remote directory path and child name cleanly.
+pub fn join_remote_path(dir: str, name: str) -> str {
+    if name.starts_with("/") { return name.clone() }
+    if dir.is_empty() || dir == "/" { return "/$name" }
+    let end: u64 = dir.len()
+    let bs: [u8] = dir
+    while end > 1 && bs[end - 1] == '/' {
+        end -= 1
+    }
+    let clean: view str = dir[0..end]
+    "$clean/$name"
+}
+
+/// Return parent directory of a POSIX remote path.
+pub fn parent_remote_dir(path: str) -> str {
+    let bs: [u8] = path
+    let end: u64 = bs.len()
+    while end > 1 && bs[end - 1] == '/' { end -= 1 }
+    if end <= 1 { return "/" }
+    let i: u64 = end
+    while i > 0 {
+        i -= 1
+        if bs[i] == '/' {
+            if i == 0 { return "/" }
+            return path[0..i].clone()
+        }
+    }
+    "/"
+}
+
+/// Extract leaf filename from a path.
+pub fn basename_of(path: str) -> str {
+    let bs: [u8] = path
+    let end: u64 = bs.len()
+    while end > 1 && bs[end - 1] == '/' { end -= 1 }
+    if end == 0 { return "" }
+    let i: u64 = end
+    while i > 0 {
+        i -= 1
+        if bs[i] == '/' {
+            return path[(i + 1)..end].clone()
+        }
+    }
+    path[0..end].clone()
+}
+
+/// Plan 1 MiB-aligned disjoint slices for parallel multi-stream PSTOR/PRETR.
+pub fn plan_slices(total_bytes: u64, streams: u64, threshold: u64) -> Vec<SlicePlan> {
+    let out: Vec<SlicePlan> = []
+    if total_bytes == 0 { return out }
+    if streams <= 1 || total_bytes < threshold {
+        out.push(SlicePlan { offset: 0, length: total_bytes })
+        return out
+    }
+    let min_chunk: u64 = 2 * 1024 * 1024
+    let raw: u64 = (total_bytes + streams - 1) / streams
+    let base: u64 = if raw > min_chunk { raw } else { min_chunk }
+    let align: u64 = 1024 * 1024
+    let chunk: u64 = ((base + align - 1) / align) * align
+
+    let off: u64 = 0
+    while off < total_bytes {
+        let rem = total_bytes - off
+        let len = if rem > chunk { chunk } else { rem }
+        out.push(SlicePlan { offset: off, length: len })
+        off += len
+    }
+    out
+}
+
+/// Format fixed-point decimal with 2 digits (`val / scale`).
+priv fn fmt_fixed2(val: u64, scale: u64) -> str {
+    let whole: u64 = val / scale
+    let frac: u64 = ((val % scale) * 100) / scale
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+/// Human-readable binary byte size (B, KiB, MiB, GiB).
+pub fn fmt_bytes(b: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    if b >= gib {
+        "${fmt_fixed2(b, gib)} GiB"
+    } else if b >= mib {
+        "${fmt_fixed2(b, mib)} MiB"
+    } else if b >= kib {
+        "${fmt_fixed2(b, kib)} KiB"
+    } else {
+        "$b B"
+    }
+}
+
+/// Format throughput as `XX.XX MiB/s (XXX.X Mbps)` given bytes and elapsed nanoseconds.
+pub fn fmt_speed(bytes: u64, elapsed_ns: u64) -> str {
+    let ns: u64 = if elapsed_ns < 1_000_000 { 1_000_000 } else { elapsed_ns }
+    // bytes per second = bytes * 1e9 / ns (avoid u64 overflow on multi-GB)
+    let ms: u64 = ns / 1_000_000
+    let bps: u64 = (bytes / ms) * 1000 + ((bytes % ms) * 1000) / ms
+    let mibs_str = fmt_fixed2(bps, 1024 * 1024)
+    let mbps_x10: u64 = (bps * 8) / 100_000
+    let mbps_w: u64 = mbps_x10 / 10
+    let mbps_f: u64 = mbps_x10 % 10
+    "$mibs_str MiB/s ($mbps_w.$mbps_f Mbps)"
+}
+
+/// Format lowercase hex for a 32-byte SHA-256 digest.
+pub fn hex_of_digest(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        out.push_hex(digest[i].to_u64(), 2, std.enc.Case.Lower)
+    }
+    out.to_str() ?? ""
+}
+
+/// Convert Unix epoch seconds to UTC `YYYYMMDDHHMMSS` for MFMT.
+pub fn epoch_to_mfmt_utc(epoch_sec: i64) -> str {
+    let sec: i64 = if epoch_sec < 0 { 0 } else { epoch_sec }
+    let days: i64 = sec / 86400
+    let rem: i64 = sec % 86400
+    let hh: i64 = rem / 3600
+    let mm: i64 = (rem % 3600) / 60
+    let ss: i64 = rem % 60
+
+    // Civil-from-days (Howard Hinnant algorithm)
+    let z: i64 = days + 719468
+    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = mp + (if mp < 10 { 3 } else { -9 })
+    let y: i64 = y0 + (if m <= 2 { 1 } else { 0 })
+
+    let b = std.bytes.Bytes.with_capacity(14)
+    push_pad4(mut b, y.to_u64())
+    push_pad2(mut b, m.to_u64())
+    push_pad2(mut b, d.to_u64())
+    push_pad2(mut b, hh.to_u64())
+    push_pad2(mut b, mm.to_u64())
+    push_pad2(mut b, ss.to_u64())
+    b.to_str() ?? "19700101000000"
+}
+
+priv fn push_pad2(mut b: std.bytes.Bytes, v: u64) {
+    if v < 10 { b.push_byte('0') }
+    b.push_u64(v)
+}
+
+priv fn push_pad4(mut b: std.bytes.Bytes, v: u64) {
+    if v < 1000 { b.push_byte('0') }
+    if v < 100 { b.push_byte('0') }
+    if v < 10 { b.push_byte('0') }
+    b.push_u64(v)
+}
