@@ -13,7 +13,12 @@ priv fn print_usage() needs { std.sys.Stdio } {
 
     Options:
       -H, --host <ip>       FTP host (default: 127.0.0.1)
-      -P, --port <port>     FTP port (default: 2121)
+      -P, --port <port>     Port (FTP 2121, explicit FTPS 21, SFTP 22)
+      --ftps                Require TLS on control and data sockets
+      --ca-file <path>      FTPS CA certificate bundle (default: system)
+      --sftp                Use SSH file transfer
+      --known-hosts <path>  OpenSSH host keys (default: ~/.ssh/known_hosts)
+      --identity <path>     SSH private key (use -p for its passphrase)
       -u, --user <user>     Username (default: anonymous)
       -p, --pass <pass>     Password
       -j, --workers <N>     Parallel persistent workers 1..128 (default: 16)
@@ -66,7 +71,7 @@ priv fn run_bench(
     remote_dir: str,
     size_mb: u64,
 ) -> u8
-    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { FtpError }
 {
     let total_bytes: u64 = size_mb * 1024 * 1024
@@ -145,9 +150,17 @@ priv struct Launch {
     workers_given: bool
     login_given: bool
     help: bool
+    error: str = ""
+}
+
+priv fn protocol_port(protocol: str) -> u16 {
+    if protocol == "sftp" { 22 } else if protocol == "ftps" { 21 } else { 2121 }
 }
 
 priv fn parse_options(args: Vec<str>) -> Launch {
+    let requested_ssh = false
+    let requested_tls = false
+    let port_given = false
     let host_given = false
     let streams_given = false
     let workers_given = false
@@ -167,9 +180,20 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             i += 1
             cfg.host = args[i].clone()
             host_given = true
+        } else if a == "--ftps" || a == "--sftp" {
+            if a == "--sftp" { requested_ssh = true } else { requested_tls = true }
+            login_given = true
+        } else if (a == "--ca-file" || a == "--known-hosts" || a == "--identity") && i + 1 < args.len() {
+            i += 1
+            if a == "--ca-file" { requested_tls = true } else { requested_ssh = true }
+            if a == "--ca-file" { cfg.ca_file = args[i].clone() }
+            else if a == "--known-hosts" { cfg.known_hosts = args[i].clone() }
+            else { cfg.identity = args[i].clone() }
+            login_given = true
         } else if (a == "-P" || a == "--port") && i + 1 < args.len() {
             i += 1
             login_given = true
+            port_given = true
             let p = (try std.num.parse_u64(args[i])).ok() ?? 2121
             cfg.port = if p > 0 && p <= 65535 { p.to_u16() } else { 2121 }
         } else if (a == "-u" || a == "--user") && i + 1 < args.len() {
@@ -218,11 +242,15 @@ priv fn parse_options(args: Vec<str>) -> Launch {
         i += 1
     }
 
-    Launch { cfg, opts, pos, host_given, workers_given, streams_given, login_given, help }
+    if requested_ssh { cfg.protocol = "sftp" }
+    if requested_tls { cfg.protocol = "ftps" }
+    let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { "" }
+    if !port_given { cfg.port = protocol_port(cfg.protocol) }
+    Launch { cfg, opts, pos, error, host_given, workers_given, streams_given, login_given, help }
 }
 
 priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>) -> u8
-    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     let cmd = pos[0]
     let res = try {
@@ -231,7 +259,8 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>) -> u8
             defer FtpClient.close(move probe)
             probe.feat
         }
-        let mode_lbl = if feat.turbo && opts.prefer_turbo { "TURBO PSTOR/PRETR" } else { "STANDARD FTP" }
+        let mode_lbl = if cfg.protocol == "sftp" { "SFTP" } else if cfg.protocol == "ftps" { "FTPS" }
+                       else if feat.turbo && opts.prefer_turbo { "TURBO PSTOR/PRETR" } else { "STANDARD FTP" }
         println_out("Connected to ${cfg.host}:${cfg.port} [$mode_lbl, workers=${opts.max_workers}, streams=${opts.streams_per_file}]")
 
         if cmd == "ls" {
@@ -332,11 +361,25 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>) -> u8
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.os.Libc, std.os.ExitCleanup,
-        terminal.HostSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks, Sol, LocalFiles,
+        terminal.HostSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks, Sol, LocalFiles, SecureIO,
     } {
         let args = std.os.args()
         let launch = parse_options(args)
         if launch.help { print_usage(); return 0 }
+        if !launch.error.is_empty() { std.sys.Stdio.eprintln(launch.error); return 1 }
+        // OpenSSL writes directly to sockets. A reset must fail the job,
+        // never terminate MiFTP through SIGPIPE.
+        let _ = SecureIO.signal(13, 1)
+        if SecureIO.ssh_init(0) != 0 {
+            std.sys.Stdio.eprintln("Cannot initialize libssh2")
+            return 1
+        }
+        defer SecureIO.ssh_exit()
+        if launch.cfg.known_hosts.is_empty() {
+            if std.sys.Env.var("HOME") is .Some(home) {
+                launch.cfg.known_hosts = std.path.join(home, ".ssh/known_hosts")
+            }
+        }
         if args.is_empty() {
             if has_display() {
                 return run_sol(launch, "/data")
@@ -346,7 +389,7 @@ pub fn main() -> u8 {
         if launch.pos.is_empty() { print_usage(); return 0 }
         let cmd = launch.pos[0]
         if cmd == "gui" || cmd == "tui" {
-            let dir = if launch.pos.len() > 1 { launch.pos[1].clone() } else { "/data" }
+            let dir = if launch.pos.len() > 1 { launch.pos[1].clone() } else if launch.cfg.protocol == "ftp" { "/data" } else { "/" }
             if cmd == "tui" { return run_tui_with(launch.cfg, launch.opts, dir) }
             return run_sol(launch, dir)
         }

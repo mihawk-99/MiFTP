@@ -38,18 +38,19 @@ priv fn publish_download(stage: FileJob, job: FileJob)
 }
 
 priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob)
-    needs { std.sys.Net, std.sys.Stdio } fails { FtpError }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if cli.feat.size && cli.file_size(stage.remote_path)? != job.size {
         fail FtpError { msg: "Incomplete upload of ${job.remote_path}" }
     }
-    move_remote(mut cli, stage.remote_path, job.remote_path)?
+    if cli.sftp != 0 { sftp_move(cli.sftp, stage.remote_path, job.remote_path, true)? }
+    else { move_remote(mut cli, stage.remote_path, job.remote_path)? }
 }
 
 // Some servers (including the PS5 server) run CPTO in the background.
 // On the same control connection CPFR returns 450 until that copy ends.
 priv fn copy_remote(mut cli: FtpClient, source: str, target: str)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if !cli.feat.site_copy { fail FtpError { msg: "Server does not support SITE CPFR/CPTO" } }
     let from = cli.send_command("SITE CPFR $source")?
@@ -66,7 +67,7 @@ priv fn copy_remote(mut cli: FtpClient, source: str, target: str)
 }
 
 priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, size: u64)
-    -> u64 needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+    -> u64 needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     if size == 0 || size >= job.size || !cli.feat.rest_stream { return 0 }
     if upload {
@@ -85,7 +86,7 @@ priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bo
 }
 
 priv fn remove_staged_upload(cfg: ServerConfig, feat: ServerFeatures, path: str)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
 {
     if (try FtpClient.connect(cfg, feat)) is .Ok(cleanup) {
         let _ = try cleanup.remove_file(path)
@@ -97,7 +98,7 @@ priv fn remove_staged_upload(cfg: ServerConfig, feat: ServerFeatures, path: str)
 // fails verification and the worker's next attempt restarts at offset zero.
 priv fn standard_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool, opts: EngineOptions,
-) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let stage = stage_job(job, upload)
     let offset = 0u64
     let writing = false
@@ -161,7 +162,7 @@ priv fn standard_file(
 
 priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
                    upload: bool, opts: EngineOptions)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let stage = stage_job(job, upload)
     if upload {

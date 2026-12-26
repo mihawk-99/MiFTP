@@ -12,6 +12,10 @@ pub linear struct FtpClient {
     pub feat: ServerFeatures
     pub resolved_ip: std.sys.Ipv4Addr
     priv ctrl_fd: std.os.Fd
+    priv ssh: u64 = 0
+    priv sftp: u64 = 0
+    priv tls_ctx: u64 = 0
+    priv control_tls: u64 = 0
     priv rx_buf: std.bytes.Bytes
     priv rx_pos: u64
     priv io_buf: std.bytes.Bytes
@@ -39,7 +43,7 @@ pub fn resolve_ipv4(host: str) -> std.sys.Ipv4Addr
 }
 
 priv fn dial_tcp(ip: std.sys.Ipv4Addr, port: u16) -> std.os.Fd
-    needs { std.sys.Net }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO }
     fails { FtpError }
 {
     let addr = std.sys.SocketAddr.v4(ip, port)
@@ -52,9 +56,16 @@ priv fn dial_tcp(ip: std.sys.Ipv4Addr, port: u16) -> std.os.Fd
 
 /// Connect, authenticate, switch to binary mode, and optionally probe FEAT.
 pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpClient
-    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
     fails { FtpError }
 {
+    if cfg.protocol != "ftp" && cfg.protocol != "ftps" && cfg.protocol != "sftp" {
+        fail FtpError { msg: "Unknown protocol ${cfg.protocol}" }
+    }
+    if cfg.host.is_empty() || cfg.host.contains("\0") || cfg.ca_file.contains("\0") ||
+       cfg.user.contains("\0") || cfg.pass.contains("\0") {
+        fail FtpError { msg: "Invalid connection settings" }
+    }
     let ip = resolve_ipv4(cfg.host)?
     let fd = dial_tcp(ip, cfg.port)?
     let cli = FtpClient {
@@ -67,10 +78,27 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
         io_buf: std.bytes.Bytes.with_capacity(DATA_CHUNK_BYTES),
     }
 
+    if cfg.protocol == "sftp" {
+        if (try start_sftp(mut cli)) is .Err(FtpError { msg }) {
+            FtpClient.close(move cli)
+            fail FtpError { msg }
+        }
+        return move cli
+    }
     let init_res = try {
         let banner = cli.read_reply()?
         if banner.code != 220 {
             fail FtpError { msg: "Unexpected FTP greeting: ${banner.text}" }
+        }
+        if cfg.protocol == "ftps" {
+            let auth = cli.send_command("AUTH TLS")?
+            if auth.code != 234 {
+                fail FtpError { msg: "Server refused AUTH TLS. No credentials were sent." }
+            }
+            cli.rx_buf.clear()
+            cli.rx_pos = 0
+            cli.tls_ctx = tls_context(cfg)?
+            cli.control_tls = negotiate_tls(cli.ctrl_fd, cli.tls_ctx, cfg.host, 0)?
         }
         let u = cli.send_command("USER ${cli.cfg.user}")?
         if u.code == 331 {
@@ -82,6 +110,13 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
             fail FtpError { msg: "FTP USER rejected: ${u.text}" }
         }
 
+        if cfg.protocol == "ftps" {
+            let pbsz = cli.send_command("PBSZ 0")?
+            let prot = cli.send_command("PROT P")?
+            if !pbsz.ok() || !prot.ok() {
+                fail FtpError { msg: "Server refused encrypted data connections" }
+            }
+        }
         let tr = cli.send_command("TYPE I")?
         if !tr.ok() {
             fail FtpError { msg: "TYPE I failed: ${tr.text}" }
@@ -110,13 +145,16 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
 }
 
 /// Close the FTP control socket and release buffers.
-pub fn FtpClient.close(move cli: FtpClient) needs { std.sys.Net } {
+pub fn FtpClient.close(move cli: FtpClient) needs { std.sys.Net, std.tasks.Tasks, SecureIO } {
+    stop_sftp(cli.ssh, cli.sftp)
+    close_tls(cli.control_tls)
+    if cli.tls_ctx != 0 { SecureIO.release_context(cli.tls_ctx) }
     let FtpClient { ctrl_fd, .. } = move cli
     std.sys.Net.close_quiet(move ctrl_fd)
 }
 
 priv fn FtpClient.read_line(mut cli: FtpClient) -> str
-    needs { std.sys.Net }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO }
     fails { FtpError }
 {
     let line = std.bytes.Bytes.with_capacity(256)
@@ -141,11 +179,7 @@ priv fn FtpClient.read_line(mut cli: FtpClient) -> str
         }
         cli.rx_buf.clear()
         cli.rx_pos = 0
-        let got = try {
-            std.sys.Net.recv_upto(cli.ctrl_fd, mut cli.rx_buf, 8192)?
-        } catch {
-            e => fail FtpError { msg: "Control recv error: $e" }
-        }
+        let got = wire_recv(cli.ctrl_fd, cli.control_tls, mut cli.rx_buf, 8192)?
         if got == 0 {
             fail FtpError { msg: "Server closed control connection" }
         }
@@ -153,7 +187,7 @@ priv fn FtpClient.read_line(mut cli: FtpClient) -> str
 }
 
 pub fn FtpClient.read_reply(mut cli: FtpClient) -> FtpReply
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
     let first = cli.read_line()?
@@ -187,9 +221,10 @@ pub fn FtpClient.read_reply(mut cli: FtpClient) -> FtpReply
 }
 
 pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
+    if cli.sftp != 0 { fail FtpError { msg: "FTP command unavailable over SFTP" } }
     if cmd.contains("\r") || cmd.contains("\n") || cmd.contains("\0") {
         fail FtpError { msg: "Unsupported control character in FTP command" }
     }
@@ -204,16 +239,12 @@ pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
     wire.push_str(cmd)
     wire.push_byte('\r')
     wire.push_byte('\n')
-    try {
-        std.sys.Net.send(cli.ctrl_fd, wire)?
-    } catch {
-        e => fail FtpError { msg: "Control send error: $e" }
-    }
+    wire_send(cli.ctrl_fd, cli.control_tls, wire)?
     cli.read_reply()?
 }
 
 pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
     if cli.feat.epsv {
@@ -235,9 +266,13 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
 }
 
 pub fn FtpClient.pwd(mut cli: FtpClient) -> str
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
+    if cli.sftp != 0 {
+        let _ = sftp_info(cli.sftp, "/")?
+        return "/"
+    }
     let r = cli.send_command("PWD")?
     if r.code != 257 {
         fail FtpError { msg: "PWD failed: ${r.text}" }
@@ -263,17 +298,30 @@ pub fn FtpClient.pwd(mut cli: FtpClient) -> str
 }
 
 pub fn FtpClient.cwd(mut cli: FtpClient, path: str)
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
+    if cli.sftp != 0 {
+        if !sftp_dir(sftp_info(cli.sftp, path)?) { fail FtpError { msg: "Not a directory: $path" } }
+        return
+    }
     let r = cli.send_command("CWD $path")?
     if !r.ok() {
         fail FtpError { msg: "CWD $path failed: ${r.text}" }
     }
 }
 
+pub fn FtpClient.make_dir(mut cli: FtpClient, path: str)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks, std.sys.Stdio }
+    fails { FtpError }
+{
+    if cli.sftp != 0 { sftp_change(cli.sftp, path, .CreateDir)?; return }
+    let r = cli.send_command("MKD $path")?
+    if r.code != 257 && r.code != 250 { fail FtpError { msg: r.text } }
+}
+
 pub fn FtpClient.mkdir_recursive(mut cli: FtpClient, path: str)
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
     if path.is_empty() || path == "/" { return }
@@ -299,16 +347,23 @@ pub fn FtpClient.mkdir_recursive(mut cli: FtpClient, path: str)
             }
             cur.push_bytes(bs[start..i])
             let step = cur.to_str() ?? ""
-            let _ = cli.send_command("MKD $step")?
+            if (try cli.make_dir(step)).is_err() {
+                // An existing directory is fine. A failed MKD for any
+                // other reason must not claim that creation succeeded.
+                let prev = cli.pwd()?
+                cli.cwd(step)?
+                cli.cwd(prev)?
+            }
         }
         i += 1
     }
 }
 
 pub fn FtpClient.remove_file(mut cli: FtpClient, path: str)
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
+    if cli.sftp != 0 { sftp_change(cli.sftp, path, .DeleteFile)?; return }
     let r = cli.send_command("DELE $path")?
     if !r.ok() {
         fail FtpError { msg: "DELE failed: ${r.text}" }
@@ -316,9 +371,10 @@ pub fn FtpClient.remove_file(mut cli: FtpClient, path: str)
 }
 
 pub fn FtpClient.remove_dir(mut cli: FtpClient, path: str)
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
+    if cli.sftp != 0 { sftp_change(cli.sftp, path, .DeleteDir)?; return }
     let r = cli.send_command("RMD $path")?
     if !r.ok() {
         fail FtpError { msg: "RMD failed: ${r.text}" }
@@ -326,7 +382,7 @@ pub fn FtpClient.remove_dir(mut cli: FtpClient, path: str)
 }
 
 pub fn FtpClient.remove_recursive(mut cli: FtpClient, path: str)
-    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks }
     fails { FtpError }
 {
     if cli.feat.rmda {
@@ -360,9 +416,16 @@ pub fn FtpClient.remove_recursive(mut cli: FtpClient, path: str)
 }
 
 pub fn FtpClient.file_size(mut cli: FtpClient, path: str) -> u64
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
+    if cli.sftp != 0 {
+        let attrs = sftp_info(cli.sftp, path)?
+        if (attrs.flags & 1) == 0 || (attrs.permissions & 0o170000) != 0o100000 {
+            fail FtpError { msg: "No regular file size for $path" }
+        }
+        return attrs.filesize
+    }
     let r = cli.send_command("SIZE $path")?
     if r.code != 213 {
         fail FtpError { msg: "SIZE failed: ${r.text}" }
@@ -378,8 +441,9 @@ pub fn FtpClient.file_size(mut cli: FtpClient, path: str) -> u64
 }
 
 pub fn FtpClient.available_space(mut cli: FtpClient, path: str) -> (u64, u64)
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
 {
+    if cli.sftp != 0 { return (0, 0) }
     let avail: u64 = 0
     let total: u64 = 0
     if cli.feat.avbl {
@@ -412,7 +476,7 @@ pub fn FtpClient.available_space(mut cli: FtpClient, path: str) -> (u64, u64)
 }
 
 pub fn FtpClient.preallocate(mut cli: FtpClient, path: str, size: u64)
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
     let r = cli.send_command("ALLOC $size $path")?
@@ -422,9 +486,10 @@ pub fn FtpClient.preallocate(mut cli: FtpClient, path: str, size: u64)
 }
 
 pub fn FtpClient.remote_sha256(mut cli: FtpClient, path: str) -> str
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
+    if cli.sftp != 0 { return sftp_digest(mut cli, path)? }
     if !cli.feat.xsha256 {
         // A server without XSHA256 can still verify by reading back the
         // object. Stream into the hash instead of storing a second copy.
@@ -436,10 +501,11 @@ pub fn FtpClient.remote_sha256(mut cli: FtpClient, path: str) -> str
             if start.code != 150 && start.code != 125 {
                 fail FtpError { msg: "Verification read rejected: ${start.text}" }
             }
+            let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
+            defer close_tls(tls)
             loop {
                 cli.io_buf.clear()
-                let got = try { std.sys.Net.recv_upto(data, mut cli.io_buf, DATA_CHUNK_BYTES)? }
-                          catch { e => fail FtpError { msg: "Verification read failed: $e" } }
+                let got = wire_recv(data, tls, mut cli.io_buf, DATA_CHUNK_BYTES)?
                 if got == 0 { break }
                 hash.update(cli.io_buf.view_of())
             }
@@ -462,9 +528,16 @@ pub fn FtpClient.remote_sha256(mut cli: FtpClient, path: str) -> str
 }
 
 pub fn FtpClient.set_mtime(mut cli: FtpClient, path: str, epoch_sec: i64)
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
 {
     if !cli.feat.mfmt { return }
+    if cli.sftp != 0 {
+        if epoch_sec >= 0 && epoch_sec <= 4294967295 {
+            let attrs = SftpAttrs { flags: 8, atime: epoch_sec.to_u64(), mtime: epoch_sec.to_u64() }
+            let _ = try sftp_stat(cli.sftp, path, 2, mut attrs)
+        }
+        return
+    }
     let ts = epoch_to_mfmt_utc(epoch_sec)
     let _ = try cli.send_command("MFMT $ts $path")
 }
@@ -472,8 +545,19 @@ pub fn FtpClient.set_mtime(mut cli: FtpClient, path: str, epoch_sec: i64)
 // Request a bounded range with PRETR, the tail of a large file with REST,
 // or a small whole file. Stop at the cap even if the listing was stale.
 priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
-    needs { std.sys.Net, std.sys.Stdio } fails { FtpError }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
+    if cli.sftp != 0 {
+        let h = sftp_open(cli, path, false, false)?
+        defer { let _ = try sftp_close(h) }
+        SecureIO.seek(h, offset)
+        cli.io_buf.clear()
+        while cli.io_buf.len() < length {
+            let left = length - cli.io_buf.len()
+            if sftp_read(h, mut cli.io_buf, left)? == 0 { fail FtpError { msg: "Short SFTP probe" } }
+        }
+        return
+    }
     let command = if cli.feat.pretr { "PRETR $offset $length $path" } else { "RETR $path" }
     {
         let fd = cli.open_data_socket()?
@@ -484,10 +568,12 @@ priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
         }
         let reply = cli.send_command(command)?
         if reply.code != 150 && reply.code != 125 { fail FtpError { msg: "Read probe rejected" } }
+        let tls = negotiate_tls(fd, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
+        defer close_tls(tls)
         cli.io_buf.clear()
         while cli.io_buf.len() < length {
             let n = length - cli.io_buf.len()
-            let got = try { std.sys.Net.recv_upto(fd, mut cli.io_buf, n)? }
+            let got = try { wire_recv(fd, tls, mut cli.io_buf, n)? }
                       catch { _ => fail FtpError { msg: "Read probe interrupted" } }
             if got == 0 { fail FtpError { msg: "Short read during probe" } }
         }
@@ -496,7 +582,7 @@ priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
 }
 
 pub fn FtpClient.list_dir(mut cli: FtpClient, path: str) -> Vec<RemoteEntry>
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
     let folder_mode = ""
@@ -504,9 +590,10 @@ pub fn FtpClient.list_dir(mut cli: FtpClient, path: str) -> Vec<RemoteEntry>
 }
 
 priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> Vec<RemoteEntry>
-    needs { std.sys.Net, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
+    if cli.sftp != 0 { return sftp_list(cli, path, mut folder_mode)? }
     let data_fd = cli.open_data_socket()?
     let use_mlsd: bool = cli.feat.mlsd
     let cmd: str = if use_mlsd {
@@ -533,14 +620,22 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
         fail FtpError { msg: "$cmd failed: ${r.text}" }
     }
 
+    let data_tls = try {
+        negotiate_tls(data_fd, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
+    } catch {
+        FtpError { msg } => {
+            std.sys.Net.close_quiet(move data_fd)
+            fail FtpError { msg }
+        }
+    }
     let raw = std.bytes.Bytes.with_capacity(65536)
     let recv_ok: bool = true
     let recv_err: str = ""
     loop {
         let got = try {
-            std.sys.Net.recv_upto(data_fd, mut raw, 65536)?
+            wire_recv(data_fd, data_tls, mut raw, 65536)?
         } catch {
-            e => {
+            FtpError { msg: e } => {
                 recv_ok = false
                 recv_err = "List recv error: $e"
                 0u64
@@ -548,6 +643,7 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
         }
         if !recv_ok || got == 0 { break }
     }
+    close_tls(data_tls)
     std.sys.Net.close_quiet(move data_fd)
     if !recv_ok {
         fail FtpError { msg: recv_err }
@@ -571,339 +667,142 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
     out
 }
 
-/// Standard single-stream upload using 2 MiB reused chunks (and ALLO preallocation).
-pub fn FtpClient.upload_file_standard(
-    mut cli: FtpClient,
-    local_path: str,
-    remote_path: str,
-    start_off: u64,
-    total_size: u64,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    let fd = try {
-        std.sys.Fs.open(local_path, .Read)?
-    } catch {
-        e => fail FtpError { msg: "Open local $local_path failed: $e" }
-    }
-    defer { let _ = try std.sys.Fs.close(move fd) }
-    let _ = try std.sys.advise_file(fd.borrow(), start_off, 0, .Sequential)
-
-    if start_off > 0 {
-        let rr = cli.send_command("REST $start_off")?
-        if rr.code != 350 {
-            fail FtpError { msg: "REST $start_off failed: ${rr.text}" }
-        }
-    } else if cli.feat.allo && total_size > 0 {
-        let _ = try cli.send_command("ALLO $total_size")
-    }
-
-    let data_fd = cli.open_data_socket()?
-    let sr = try {
-        cli.send_command("STOR $remote_path")?
-    } catch {
-        FtpError { msg } => {
-            std.sys.Net.close_quiet(move data_fd)
-            fail FtpError { msg }
-        }
-    }
-    if sr.code != 150 && sr.code != 125 {
-        std.sys.Net.close_quiet(move data_fd)
-        fail FtpError { msg: "STOR rejected: ${sr.text}" }
-    }
-
-    let off: u64 = start_off
-    errdefer { undo_bytes(slot, current, off - start_off) }
-    let send_err: str = ""
-    while off < total_size {
-        let rem = total_size - off
-        let want = io_chunk(slots.send, std.num.min(DATA_CHUNK_BYTES, rem))
-        cli.io_buf.clear()
-        let got = try {
-            std.sys.Fs.read_at(fd, off, want, mut cli.io_buf)?
-        } catch {
-            e => {
-                send_err = "Local read error: $e"
-                0u64
-            }
-        }
-        if !send_err.is_empty() { break }
-        if got == 0 {
-            send_err = "Unexpected EOF reading $local_path"
-            break
-        }
-        if !throttle(slots, slot, slots.send, got) { send_err = "Cancelled"; break }
-        let sres = try {
-            std.sys.Net.send(data_fd, cli.io_buf)?
-            true
-        } catch {
-            e => {
-                send_err = "Data send error: $e"
-                false
-            }
-        }
-        if !sres { break }
-        off += got
-        record_bytes(slot, current, got)
-    }
-
-    std.sys.Net.close_quiet(move data_fd)
-    if !send_err.is_empty() {
-        let _ = try cli.read_reply()
-        fail FtpError { msg: send_err }
-    }
-    let fin = cli.read_reply()?
-    if fin.code != 226 && fin.code != 250 {
-        fail FtpError { msg: "STOR final reply: ${fin.text}" }
-    }
+// FTP, protected FTP, SFTP and Turbo all use the same accounting and
+// rate limiter. Only the wire operations and the requested range differ.
+@derive(Copy)
+priv struct Payload {
+    upload: bool
+    offset: u64
+    length: u64
+    ranged: bool = false
 }
 
-/// Standard single-stream download coalescing into 2 MiB aligned disk writes.
-pub fn FtpClient.download_file_standard(
-    mut cli: FtpClient,
-    remote_path: str,
-    local_path: str,
-    start_off: u64,
-    expected: u64,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    if start_off > 0 {
-        let rr = cli.send_command("REST $start_off")?
-        if rr.code != 350 {
-            fail FtpError { msg: "REST $start_off failed: ${rr.text}" }
-        }
-    }
-
-    let data_fd = cli.open_data_socket()?
-    let rr = try {
-        cli.send_command("RETR $remote_path")?
-    } catch {
-        FtpError { msg } => {
-            std.sys.Net.close_quiet(move data_fd)
-            fail FtpError { msg }
-        }
-    }
-    if rr.code != 150 && rr.code != 125 {
-        std.sys.Net.close_quiet(move data_fd)
-        fail FtpError { msg: "RETR rejected: ${rr.text}" }
-    }
-
-    // Do not truncate an existing local file while the passive port or
-    // RETR request can still be rejected.
-    let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
-    let fd = try {
-        std.sys.Fs.open(local_path, how)?
-    } catch {
-        e => {
-            std.sys.Net.close_quiet(move data_fd)
-            fail FtpError { msg: "Open local $local_path failed: $e" }
-        }
-    }
-    defer { let _ = try std.sys.Fs.close(move fd) }
-
-    let write_off: u64 = start_off
-    let received = 0u64
-    errdefer { undo_bytes(slot, current, received) }
-    let rx_err: str = ""
-    cli.io_buf.clear()
-    loop {
-        let space = DATA_CHUNK_BYTES - cli.io_buf.len()
-        let got = try {
-            std.sys.Net.recv_upto(data_fd, mut cli.io_buf, io_chunk(slots.receive, space))?
-        } catch {
-            e => {
-                rx_err = "Data recv error: $e"
-                0u64
-            }
-        }
-        if !rx_err.is_empty() { break }
-        if !throttle(slots, slot, slots.receive, got) { rx_err = "Cancelled"; break }
-        if got > 0 {
-            if got > expected - start_off - received {
-                rx_err = "Download exceeded the expected file size"
-                break
-            }
-            received += got
+priv fn pump_payload(
+    mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, h: u64, p: Payload,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64,
+) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
+    buf.clear()
+    if p.upload {
+        while progress < p.length {
+            let want = io_chunk(slots.send, std.num.min(DATA_CHUNK_BYTES, p.length - progress))
+            buf.clear()
+            let got = try { std.sys.Fs.read_at(local, p.offset + progress, want, mut buf)? }
+                      catch { e => fail FtpError { msg: "Local read error: $e" } }
+            if got == 0 { fail FtpError { msg: "Unexpected EOF reading local file" } }
+            if !throttle(slots, slot, slots.send, got) { fail FtpError { msg: "Cancelled" } }
+            if h != 0 { sftp_write(h, buf)? } else { wire_send(data, tls, buf)? }
+            progress += got
             record_bytes(slot, current, got)
         }
-        if got == 0 || cli.io_buf.len() >= DATA_CHUNK_BYTES {
-            if cli.io_buf.len() > 0 {
-                let wlen = cli.io_buf.len()
-                let wok = try {
-                    let _ = std.sys.Fs.write_at(fd, write_off, cli.io_buf)?
-                    true
-                } catch {
-                    e => {
-                        rx_err = "Local write error: $e"
-                        false
-                    }
-                }
-                if !wok { break }
-                write_off += wlen
-                cli.io_buf.clear()
-            }
-            if got == 0 { break }
+        finish_tls_upload(tls)?
+        return
+    }
+    let at = p.offset
+    loop {
+        let space = DATA_CHUNK_BYTES - buf.len()
+        let cap = if p.ranged { std.num.min(space, p.length - progress) } else { space }
+        let want = io_chunk(slots.receive, cap)
+        let got = if h != 0 { sftp_read(h, mut buf, want)? }
+                  else { wire_recv(data, tls, mut buf, want)? }
+        if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
+        if got > p.length - progress { fail FtpError { msg: "Download exceeded the expected file size" } }
+        if got > 0 {
+            progress += got
+            record_bytes(slot, current, got)
+        }
+        let done = got == 0 || (p.ranged && progress == p.length)
+        if (done || buf.len() == DATA_CHUNK_BYTES) && buf.len() != 0 {
+            let written = try { std.sys.Fs.write_at(local, at, buf)? }
+                          catch { e => fail FtpError { msg: "Local write error: $e" } }
+            at += written
+            buf.clear()
+        }
+        if done { break }
+    }
+    if progress != p.length { fail FtpError { msg: "Incomplete download ($progress new bytes)" } }
+}
+
+priv fn transfer_payload(
+    mut cli: FtpClient, local: std.os.Fd, path: str, p: Payload,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let progress = 0u64
+    errdefer { undo_bytes(slot, current, progress) }
+    if cli.sftp != 0 {
+        let h = sftp_open(cli, path, false, p.upload)?
+        {
+            errdefer { let _ = try sftp_close(h) }
+            if p.offset != 0 { SecureIO.seek(h, p.offset) }
+            pump_payload(mut cli.io_buf, local, cli.ctrl_fd, 0, h, p, slot, slots, current, mut progress)?
+        }
+        sftp_close(h)?
+        return
+    }
+    if !p.ranged {
+        if p.offset != 0 {
+            let restart = cli.send_command("REST ${p.offset}")?
+            if restart.code != 350 { fail FtpError { msg: "REST failed: ${restart.text}" } }
+        } else if p.upload && cli.feat.allo && p.length > 0 {
+            let _ = try cli.send_command("ALLO ${p.length}")
         }
     }
-
-    std.sys.Net.close_quiet(move data_fd)
-    if !rx_err.is_empty() {
-        let _ = try cli.read_reply()
-        fail FtpError { msg: rx_err }
+    let cmd = if p.upload { "STOR" } else { "RETR" }
+    let request = if p.ranged { "P$cmd ${p.offset} ${p.length} $path" } else { "$cmd $path" }
+    {
+        let data = cli.open_data_socket()?
+        defer std.sys.Net.close_quiet(move data)
+        let reply = cli.send_command(request)?
+        if reply.code != 150 && reply.code != 125 {
+            fail FtpError { msg: "$cmd rejected: ${reply.text}" }
+        }
+        let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
+        defer close_tls(tls)
+        pump_payload(mut cli.io_buf, local, data, tls, 0, p, slot, slots, current, mut progress)?
     }
     let fin = cli.read_reply()?
     if fin.code != 226 && fin.code != 250 {
-        fail FtpError { msg: "RETR final reply: ${fin.text}" }
-    }
-    if start_off + received != expected {
-        fail FtpError { msg: "Incomplete download of $remote_path ($received new bytes)" }
+        fail FtpError { msg: "$cmd final reply: ${fin.text}" }
     }
 }
 
-/// Turbo multi-stream ranged upload (`PSTOR <offset> <length> <path>`) borrowing shared `local_fd`.
+pub fn FtpClient.upload_file_standard(
+    mut cli: FtpClient, local_path: str, remote_path: str, start_off: u64, total_size: u64,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let fd = try { std.sys.Fs.open(local_path, .Read)? }
+             catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let _ = try std.sys.advise_file(fd.borrow(), start_off, 0, .Sequential)
+    let p = Payload { offset: start_off, length: total_size - start_off, upload: true }
+    transfer_payload(mut cli, fd, remote_path, p, slot, slots, current)?
+}
+
+pub fn FtpClient.download_file_standard(
+    mut cli: FtpClient, remote_path: str, local_path: str, start_off: u64, expected: u64,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
+    let fd = try { std.sys.Fs.open(local_path, how)? }
+             catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let p = Payload { offset: start_off, length: expected - start_off, upload: false }
+    transfer_payload(mut cli, fd, remote_path, p, slot, slots, current)?
+}
+
 pub fn FtpClient.upload_slice_pstor(
-    mut cli: FtpClient,
-    local_fd: std.os.Fd,
-    remote_path: str,
-    offset: u64,
-    length: u64,
+    mut cli: FtpClient, local_fd: std.os.Fd, remote_path: str, offset: u64, length: u64,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    let data_fd = cli.open_data_socket()?
-    let sr = try {
-        cli.send_command("PSTOR $offset $length $remote_path")?
-    } catch {
-        FtpError { msg } => {
-            std.sys.Net.close_quiet(move data_fd)
-            fail FtpError { msg }
-        }
-    }
-    if sr.code != 150 && sr.code != 125 {
-        std.sys.Net.close_quiet(move data_fd)
-        fail FtpError { msg: "PSTOR rejected: ${sr.text}" }
-    }
-
-    let cur_off: u64 = offset
-    let remaining: u64 = length
-    errdefer { undo_bytes(slot, current, length - remaining) }
-    let send_err: str = ""
-    while remaining > 0 {
-        let want = io_chunk(slots.send, std.num.min(DATA_CHUNK_BYTES, remaining))
-        cli.io_buf.clear()
-        let got = try {
-            std.sys.Fs.read_at(local_fd, cur_off, want, mut cli.io_buf)?
-        } catch {
-            e => {
-                send_err = "Slice pread error: $e"
-                0u64
-            }
-        }
-        if !send_err.is_empty() { break }
-        if got == 0 {
-            send_err = "Unexpected EOF in PSTOR slice"
-            break
-        }
-        if !throttle(slots, slot, slots.send, got) { send_err = "Cancelled"; break }
-        let sok = try {
-            std.sys.Net.send(data_fd, cli.io_buf)?
-            true
-        } catch {
-            e => {
-                send_err = "Slice send error: $e"
-                false
-            }
-        }
-        if !sok { break }
-        cur_off += got
-        remaining -= got
-        record_bytes(slot, current, got)
-    }
-
-    std.sys.Net.close_quiet(move data_fd)
-    if !send_err.is_empty() {
-        let _ = try cli.read_reply()
-        fail FtpError { msg: send_err }
-    }
-    let fin = cli.read_reply()?
-    if fin.code != 226 && fin.code != 250 {
-        fail FtpError { msg: "PSTOR completion failed: ${fin.text}" }
-    }
+) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let p = Payload { upload: true, offset, length, ranged: true }
+    transfer_payload(mut cli, local_fd, remote_path, p, slot, slots, current)?
 }
 
-/// Turbo multi-stream ranged download (`PRETR <offset> <length> <path>`) borrowing shared `local_fd`.
 pub fn FtpClient.download_slice_pretr(
-    mut cli: FtpClient,
-    remote_path: str,
-    local_fd: std.os.Fd,
-    offset: u64,
-    length: u64,
+    mut cli: FtpClient, remote_path: str, local_fd: std.os.Fd, offset: u64, length: u64,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    let data_fd = cli.open_data_socket()?
-    let rr = try {
-        cli.send_command("PRETR $offset $length $remote_path")?
-    } catch {
-        FtpError { msg } => {
-            std.sys.Net.close_quiet(move data_fd)
-            fail FtpError { msg }
-        }
-    }
-    if rr.code != 150 && rr.code != 125 {
-        std.sys.Net.close_quiet(move data_fd)
-        fail FtpError { msg: "PRETR rejected: ${rr.text}" }
-    }
-
-    let write_off: u64 = offset
-    let remaining: u64 = length
-    errdefer { undo_bytes(slot, current, length - remaining) }
-    let rx_err: str = ""
-    cli.io_buf.clear()
-
-    while remaining > 0 {
-        let space = DATA_CHUNK_BYTES - cli.io_buf.len()
-        let cap = if remaining < space { remaining } else { space }
-        let got = try {
-            std.sys.Net.recv_upto(data_fd, mut cli.io_buf, io_chunk(slots.receive, cap))?
-        } catch {
-            e => {
-                rx_err = "Slice recv error: $e"
-                0u64
-            }
-        }
-        if !rx_err.is_empty() { break }
-        if !throttle(slots, slot, slots.receive, got) { rx_err = "Cancelled"; break }
-        if got == 0 {
-            rx_err = "Unexpected EOF in PRETR slice"
-            break
-        }
-        remaining -= got
-        record_bytes(slot, current, got)
-
-        if cli.io_buf.len() >= DATA_CHUNK_BYTES || remaining == 0 {
-            let wlen = cli.io_buf.len()
-            let wok = try {
-                let _ = std.sys.Fs.write_at(local_fd, write_off, cli.io_buf)?
-                true
-            } catch {
-                e => {
-                    rx_err = "Slice pwrite error: $e"
-                    false
-                }
-            }
-            if !wok { break }
-            write_off += wlen
-            cli.io_buf.clear()
-        }
-    }
-
-    std.sys.Net.close_quiet(move data_fd)
-    if !rx_err.is_empty() {
-        let _ = try cli.read_reply()
-        fail FtpError { msg: rx_err }
-    }
-    let fin = cli.read_reply()?
-    if fin.code != 226 && fin.code != 250 {
-        fail FtpError { msg: "PRETR completion failed: ${fin.text}" }
-    }
+) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let p = Payload { upload: false, offset, length, ranged: true }
+    transfer_payload(mut cli, local_fd, remote_path, p, slot, slots, current)?
 }
 
 /// Stream local file in 2 MiB chunks through native Blood `std.crypto.Sha256`.

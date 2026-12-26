@@ -1,0 +1,288 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// libssh2's LIBSSH2_SFTP_ATTRIBUTES on 64-bit Linux.
+@repr(C) @derive(Default)
+priv struct SftpAttrs {
+    flags: u64 = 0
+    filesize: u64 = 0
+    uid: u64 = 0
+    gid: u64 = 0
+    permissions: u64 = 0
+    atime: u64 = 0
+    mtime: u64 = 0
+}
+
+priv const SSH_AGAIN: i32 = -37
+
+// Match the literal OpenSSH host:port identity. Never accept a bare key
+// for a different port, and never send credentials on a first-use mismatch.
+priv fn verify_ssh_host(ssh: u64, cfg: ServerConfig)
+    needs { SecureIO } fails { FtpError }
+{
+    let size = 0u64
+    let kind = 0i32
+    let key = SecureIO.host_key(ssh, mut size, mut kind)
+    if key == 0 || size == 0 || kind < 1 || kind > 6 {
+        fail FtpError { msg: "Unsupported SSH host key" }
+    }
+    let hosts = SecureIO.known_hosts(ssh)
+    if hosts == 0 { fail FtpError { msg: "Cannot initialize known_hosts" } }
+    defer SecureIO.release_hosts(hosts)
+    if cfg.known_hosts.is_empty() || SecureIO.load_hosts(hosts, terminated(cfg.known_hosts), 1) < 1 {
+        fail FtpError { msg: "Cannot load SSH known_hosts. Add the verified host key first." }
+    }
+    let name = if cfg.port == 22 { cfg.host.clone() } else { "[${cfg.host}]:${cfg.port}" }
+    // PLAIN name, RAW key, and libssh2's corresponding known-host algorithm.
+    let mask = 1 | (1 << 16) | ((kind + 1) << 18)
+    let check = SecureIO.match_host(hosts, terminated(name), key, size, mask, 0)
+    if check == 1 { fail FtpError { msg: "SSH host key mismatch for $name. Connection refused." } }
+    if check != 0 { fail FtpError { msg: "Unknown SSH host $name. Verify its key in known_hosts." } }
+}
+
+priv fn start_sftp(mut cli: FtpClient)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO } fails { FtpError }
+{
+    let cfg = cli.cfg.clone()
+    if cfg.identity.contains("\0") || cfg.known_hosts.contains("\0") {
+        fail FtpError { msg: "Invalid SSH key path" }
+    }
+    try { std.sys.Net.set_nonblocking(cli.ctrl_fd, true)? }
+    catch { e => fail FtpError { msg: "Cannot configure SSH socket: $e" } }
+    let ssh = SecureIO.ssh_session(0, 0, 0, 0)
+    if ssh == 0 { fail FtpError { msg: "Cannot create SSH session" } }
+    cli.ssh = ssh
+    SecureIO.blocking(ssh, 0)
+    let start = std.perf.now_ns()
+    loop {
+        let rc = SecureIO.ssh_handshake(ssh, cli.ctrl_fd.borrow().raw_fd())
+        if rc == 0 { break }
+        if rc != SSH_AGAIN { fail FtpError { msg: "SSH handshake failed ($rc)" } }
+        await_socket(start)?
+    }
+    verify_ssh_host(ssh, cfg)?
+    let user = terminated(cfg.user)
+    let secret = terminated(cfg.pass)
+    let key = terminated(cfg.identity)
+    start = std.perf.now_ns()
+    loop {
+        let rc = if cfg.identity.is_empty() {
+            SecureIO.ssh_password(ssh, user, cfg.user.len().to_u32(), secret, cfg.pass.len().to_u32(), 0)
+        } else {
+            SecureIO.ssh_key(ssh, user, cfg.user.len().to_u32(), 0, key, secret)
+        }
+        if rc == 0 { break }
+        if rc != SSH_AGAIN { fail FtpError { msg: "SSH authentication failed for ${cfg.user} ($rc)" } }
+        await_socket(start)?
+    }
+    start = std.perf.now_ns()
+    loop {
+        cli.sftp = SecureIO.sftp_init(ssh)
+        if cli.sftp != 0 { break }
+        if SecureIO.ssh_error(ssh) != SSH_AGAIN { fail FtpError { msg: "Cannot start SFTP subsystem" } }
+        await_socket(start)?
+    }
+    cli.feat = ServerFeatures { probed: true, utf8: true, size: true, mdtm: true, mfmt: true, rest_stream: true }
+}
+
+priv fn stop_sftp(ssh: u64, sftp: u64) needs { SecureIO } {
+    if ssh == 0 { return }
+    SecureIO.timeout(ssh, 300)
+    SecureIO.blocking(ssh, 1)
+    if sftp != 0 { let _ = SecureIO.sftp_shutdown(sftp) }
+    let _ = SecureIO.ssh_disconnect(ssh, 11, terminated("Done"), terminated(""))
+    let _ = SecureIO.release_ssh(ssh)
+}
+
+priv fn sftp_message(sftp: u64, action: str, path: str) -> str needs { SecureIO } {
+    let code = SecureIO.sftp_error(sftp)
+    let reason = if code == 2 { "no such file" } else if code == 3 { "permission denied" }
+                 else if code == 8 { "unsupported operation" } else { "status $code" }
+    "SFTP $action failed for $path ($reason)"
+}
+
+// Only lstat is used to decide whether to traverse a remote directory.
+priv fn sftp_stat(sftp: u64, path: str, op: i32, mut attrs: SftpAttrs)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let start = std.perf.now_ns()
+    let name = terminated(path)
+    loop {
+        let rc = SecureIO.stat(sftp, name, path.len().to_u32(), op, mut attrs)
+        if rc == 0 { return }
+        if rc != SSH_AGAIN { fail FtpError { msg: sftp_message(sftp, "file attributes", path) } }
+        await_socket(start)?
+    }
+}
+
+priv fn sftp_info(sftp: u64, path: str) -> SftpAttrs
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let attrs = SftpAttrs {}
+    sftp_stat(sftp, path, 1, mut attrs)?
+    attrs
+}
+
+priv fn sftp_dir(attrs: SftpAttrs) -> bool {
+    (attrs.flags & 4) != 0 && (attrs.permissions & 0o170000) == 0o040000
+}
+
+priv fn sftp_time(attrs: SftpAttrs) -> str {
+    if (attrs.flags & 8) == 0 { "" } else { epoch_to_mfmt_utc(attrs.mtime.to_i64()) }
+}
+
+priv fn sftp_mode(attrs: SftpAttrs) -> str {
+    if (attrs.flags & 4) == 0 { "" } else { mode_text((attrs.permissions & 0o7777).to_u32()) }
+}
+
+priv enum SftpAction { CreateDir, DeleteDir, DeleteFile }
+
+priv fn sftp_change(sftp: u64, path: str, action: SftpAction)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let start = std.perf.now_ns()
+    let name = terminated(path)
+    let size = path.len().to_u32()
+    loop {
+        let rc = match action {
+            .CreateDir => SecureIO.mkdir(sftp, name, size, 0o755),
+            .DeleteDir => SecureIO.rmdir(sftp, name, size),
+            .DeleteFile => SecureIO.unlink(sftp, name, size),
+        }
+        if rc == 0 { return }
+        if rc != SSH_AGAIN { fail FtpError { msg: sftp_message(sftp, "change", path) } }
+        await_socket(start)?
+    }
+}
+
+priv fn sftp_move(sftp: u64, src: str, dst: str, replace: bool)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let start = std.perf.now_ns()
+    let a = terminated(src)
+    let b = terminated(dst)
+    let posix = replace
+    loop {
+        let rc = if posix {
+            SecureIO.posix_rename(sftp, a, src.len(), b, dst.len())
+        } else {
+            SecureIO.rename(sftp, a, src.len().to_u32(), b, dst.len().to_u32(), 0)
+        }
+        if rc == 0 { return }
+        if rc == SSH_AGAIN { await_socket(start)?; continue }
+        // Without posix-rename, fall back to a non-replacing rename.
+        // Never delete an existing destination to work around a refusal.
+        if posix && (rc == -33 || (rc == -31 && SecureIO.sftp_error(sftp) == 8)) {
+            posix = false
+            continue
+        }
+        fail FtpError { msg: sftp_message(sftp, "rename", dst) }
+    }
+}
+
+priv fn sftp_open(cli: FtpClient, path: str, dir: bool, write: bool) -> u64
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let start = std.perf.now_ns()
+    let name = terminated(path)
+    // FXF_WRITE | FXF_CREAT | FXF_EXCL for a new staging file.
+    let flags: u64 = if dir { 0 } else if write { 42 } else { 1 }
+    let kind: i32 = if dir { 1 } else { 0 }
+    loop {
+        let h = SecureIO.open(cli.sftp, name, path.len().to_u32(), flags, 0o644, kind)
+        if h != 0 { return h }
+        if SecureIO.ssh_error(cli.ssh) != SSH_AGAIN {
+            fail FtpError { msg: sftp_message(cli.sftp, "open", path) }
+        }
+        await_socket(start)?
+    }
+}
+
+priv fn sftp_close(h: u64) needs { SecureIO, std.tasks.Tasks } fails { FtpError } {
+    let start = std.perf.now_ns()
+    loop {
+        let rc = SecureIO.close(h)
+        if rc == 0 { return }
+        if rc != SSH_AGAIN { fail FtpError { msg: "SFTP close failed ($rc)" } }
+        await_socket(start)?
+    }
+}
+
+priv fn sftp_list(cli: FtpClient, path: str, mut folder_mode: str) -> Vec<RemoteEntry>
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let folder = if path.is_empty() { "/" } else { path.clone() }
+    let h = sftp_open(cli, folder, true, false)?
+    defer { let _ = try sftp_close(h) }
+    let entries: Vec<RemoteEntry> = []
+    let name = std.bytes.Bytes.zeroed(8192)
+    let start = std.perf.now_ns()
+    loop {
+        let attrs = SftpAttrs {}
+        let rc = SecureIO.readdir(h, mut name.slice_mut(0, 8192), 8192, 0, 0, mut attrs)
+        if rc == 0 { break }
+        if rc == SSH_AGAIN { await_socket(start)?; continue }
+        if rc < 0 || rc >= 8192 { fail FtpError { msg: sftp_message(cli.sftp, "directory listing", folder) } }
+        start = std.perf.now_ns()
+        let leaf = std.text.from_utf8_lossy(name.view_range(0, rc.to_u64()))
+        if leaf == "." { folder_mode = sftp_mode(attrs) }
+        if !listing_name(leaf) { continue }
+        entries.push(RemoteEntry {
+            name: leaf, size: attrs.filesize, is_dir: sftp_dir(attrs),
+            is_symlink: (attrs.permissions & 0o170000) == 0o120000,
+            modify: sftp_time(attrs), mode: sftp_mode(attrs),
+        })
+    }
+    entries
+}
+
+priv fn sftp_read(h: u64, mut buf: std.bytes.Bytes, maximum: u64) -> u64
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let start = std.perf.now_ns()
+    let at = buf.len()
+    let cap = std.num.min(maximum, 131072)
+    buf.resize(at + cap, 0)
+    errdefer buf.truncate(at)
+    loop {
+        let rc = SecureIO.sftp_read(h, mut buf.slice_mut(at, at + cap), cap)
+        if rc >= 0 { buf.truncate(at + rc.to_u64()); return rc.to_u64() }
+        if rc != -37 { fail FtpError { msg: "SFTP read failed ($rc)" } }
+        await_socket(start)?
+    }
+}
+
+priv fn sftp_write(h: u64, buf: std.bytes.Bytes)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let off = 0u64
+    let start = std.perf.now_ns()
+    // libssh2 may pipeline later packets before acknowledging the
+    // first one. Keep the entire buffer alive until all bytes are sent.
+    while off < buf.len() {
+        let rc = SecureIO.sftp_write(h, buf.view_range(off, buf.len()), buf.len() - off)
+        if rc > 0 {
+            off += rc.to_u64()
+            start = std.perf.now_ns()
+            continue
+        }
+        if rc != -37 && rc != 0 { fail FtpError { msg: "SFTP write failed ($rc)" } }
+        await_socket(start)?
+    }
+}
+
+priv fn sftp_digest(mut cli: FtpClient, path: str) -> str
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let h = sftp_open(cli, path, false, false)?
+    defer { let _ = try sftp_close(h) }
+    let hash = std.crypto.Sha256.new()
+    loop {
+        cli.io_buf.clear()
+        if sftp_read(h, mut cli.io_buf, DATA_CHUNK_BYTES)? == 0 { break }
+        hash.update(cli.io_buf.view_of())
+    }
+    hex_of_digest(hash.finish())
+}

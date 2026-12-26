@@ -165,7 +165,7 @@ priv fn change_local(job: SolJob, mut reply: SolReply)
 }
 
 priv fn change_remote(job: SolJob, mut reply: SolReply)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let cli = FtpClient.connect(job.cfg, job.feat)?
     defer FtpClient.close(move cli)
@@ -201,6 +201,13 @@ priv fn change_remote(job: SolJob, mut reply: SolReply)
                 if node.dir { cli.remove_dir(node.path)? } else { cli.remove_file(node.path)? }
             } else {
                 if !change_applies(job.change.apply_to, node.dir) { continue }
+                if cli.sftp != 0 {
+                    let .Some(bits) = parse_mode(job.change.mode) else { fail FtpError { msg: "Invalid permissions" } }
+                    let attrs = SftpAttrs { flags: 4, permissions: bits.to_u64() }
+                    sftp_stat(cli.sftp, node.path, 2, mut attrs)?
+                    reply.changed += 1
+                    continue
+                }
                 let response = cli.send_command("SITE CHMOD ${job.change.mode} ${node.path}")?
                 if response.code < 200 || response.code >= 300 {
                     fail FtpError { msg: "SITE CHMOD failed for ${node.path} (${response.text})" }
@@ -212,7 +219,7 @@ priv fn change_remote(job: SolJob, mut reply: SolReply)
 }
 
 priv fn change_files(job: SolJob, mut reply: SolReply)
-    needs { LocalFiles, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+    needs { LocalFiles, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     check_change(job)?
     if job.side is .Local { change_local(job, mut reply)? }

@@ -26,7 +26,7 @@ priv fn probe_sample(pane: Browser, feat: ServerFeatures) -> ProbeSample {
 }
 
 priv fn probe_client(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let cli = FtpClient.connect(cfg, feat)?
     defer FtpClient.close(move cli)
@@ -44,7 +44,7 @@ priv struct Trial {
 }
 
 priv fn measure_width(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, width: u64) -> Trial
-    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
     let start = std.perf.now_ns()
     let passed = true
@@ -82,7 +82,7 @@ priv struct Tuning {
 }
 
 priv fn probe_server(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, level: std.sync.Atomic<u64>) -> Tuning
-    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
     let trials: Vec<Trial> = []
     let selected = sample.clone()
@@ -130,7 +130,7 @@ priv fn apply_tuning(mut s: SolState, result: Tuning) {
 }
 
 priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
-    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+    needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
     s.optimize = false
     d.dirty = true
@@ -197,7 +197,7 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
 // Upload measurements are opt-in. Each trial sends two small files per
 // worker to a new, exclusively created directory. No user path is reused.
 priv fn small_file_trial(cfg: ServerConfig, feat: ServerFeatures, local: str, folder: str, id: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let cli = FtpClient.connect(cfg, feat)?
     defer FtpClient.close(move cli)
@@ -213,7 +213,7 @@ priv fn small_file_trial(cfg: ServerConfig, feat: ServerFeatures, local: str, fo
 }
 
 priv fn test_upload_width(cfg: ServerConfig, feat: ServerFeatures, local: str, remote: str, width: u64)
-    -> Trial needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+    -> Trial needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
     let start = std.perf.now_ns()
     let ok = true
@@ -231,14 +231,13 @@ priv fn test_upload_width(cfg: ServerConfig, feat: ServerFeatures, local: str, r
 
 priv fn probe_uploads(cfg: ServerConfig, feat: ServerFeatures, local: str, remote: str,
                       created: std.sync.Atomic<bool>, level: std.sync.Atomic<u64>) -> Tuning
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
     let tuning = Tuning { upload: true }
     {
         let .Ok(cli) = move (try FtpClient.connect(cfg, feat)) else { return tuning }
         defer FtpClient.close(move cli)
-        let .Ok(r) = try cli.send_command("MKD $remote") else { return tuning }
-        if r.code != 257 && r.code != 250 { return tuning }
+        if (try cli.make_dir(remote)).is_err() { return tuning }
         created.store(true, .Release)
     }
     let trials: Vec<Trial> = []
@@ -258,7 +257,7 @@ priv fn probe_uploads(cfg: ServerConfig, feat: ServerFeatures, local: str, remot
 }
 
 priv fn clear_upload_probe(cfg: ServerConfig, feat: ServerFeatures, remote: str)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let cli = FtpClient.connect(cfg, feat)?
     defer FtpClient.close(move cli)

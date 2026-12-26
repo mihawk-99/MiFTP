@@ -23,7 +23,7 @@ priv fn utc_stamp(value: str) -> Option<u64> {
 }
 
 priv fn source_is_newer(mut cli: FtpClient, job: FileJob, upload: bool) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { FtpError }
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if !upload && (try std.sys.Fs.exists(job.local_path)).ok() == .Some(false) { return true }
     let st = try { std.sys.Fs.lstat(job.local_path)? }
@@ -31,7 +31,9 @@ priv fn source_is_newer(mut cli: FtpClient, job: FileJob, upload: bool) -> bool
     if !(st.kind is .File) { fail FtpError { msg: "Not a regular file: ${job.local_path}" } }
     let local = utc_stamp(epoch_to_mfmt_utc(st.modified.ns/1000000000))
     let remote: Option<u64> = .None
-    if cli.feat.mdtm {
+    if cli.sftp != 0 {
+        if (try sftp_info(cli.sftp, job.remote_path)) is .Ok(attrs) { remote = utc_stamp(sftp_time(attrs)) }
+    } else if cli.feat.mdtm {
         let r = cli.send_command("MDTM ${job.remote_path}")?
         if r.code == 213 && r.text.len() > 4 { remote = utc_stamp(r.text[4..]) }
     }
