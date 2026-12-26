@@ -56,14 +56,21 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
     [RemoteEntry { name: basename_of(path), size: cli.file_size(path)? }]
 }
 
-priv fn scan_directory(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64) -> Vec<RemoteEntry>
+priv fn scan_directory(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64, slots: TransferSlots) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let n = 0u64
+    let since = 0u64
     loop {
         match (try scan_request(mut cli, kind, path)) {
             .Ok(entries) => return move entries,
             .Err(FtpError { msg }) => {
+                // A listing needs a passive port too. Give it the same
+                // TIME_WAIT recovery window as ordinary file transfers.
+                if port_pressure(msg) {
+                    if !wait_for_port(slots, mut since) { fail FtpError { msg } }
+                    continue
+                }
                 if n >= retries || !transient_connection(msg) { fail FtpError { msg } }
                 n += 1
                 if !retry_delay(n) { fail FtpError { msg: "Cancelled" } }

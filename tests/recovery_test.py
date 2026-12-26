@@ -21,6 +21,7 @@ class FTP(socketserver.StreamRequestHandler):
     def handle(self):
         s = self.server
         data = None
+        scanning = False
         self.connection.settimeout(10)
         self.wfile.write(b"220 test\r\n")
         try:
@@ -44,6 +45,10 @@ class FTP(socketserver.StreamRequestHandler):
                 elif cmd == "SIZE":
                     reply = f"213 {len(s.files[arg])}" if arg in s.files else "550 Missing"
                 elif cmd == "PASV":
+                    if scanning and s.busy_ports > 0:
+                        s.busy_ports -= 1
+                        self.wfile.write(b"550 Address already in use\r\n")
+                        continue
                     data = socket.create_server(("127.0.0.1", 0))
                     data.settimeout(5)
                     port = data.getsockname()[1]
@@ -56,6 +61,7 @@ class FTP(socketserver.StreamRequestHandler):
                     data.close()
                     with conn:
                         if arg == "/tree":
+                            scanning = True
                             conn.sendall(b"type=file;size=5; first\r\ntype=dir; slow\r\n")
                         elif not s.retried:
                             # A listing without its final 226 must be discarded.
@@ -158,15 +164,17 @@ def check_streaming(server, root):
     assert server.retried and server.writes == 2
     server.fault = "list-reset"
     server.listings = []
+    server.busy_ports = 4
     server.retried = False
     dest = root / "download"
     subprocess.run(cmd[:-3] + ["download", "/tree", str(dest)],
                    capture_output=True, text=True, timeout=12, check=True)
+    assert server.busy_ports == 0
     assert server.listings == ["/tree", "/tree/slow", "/tree/slow"], server.listings
     assert (dest / "tree/first").read_bytes() == b"first"
     assert (dest / "tree/slow/last").read_bytes() == b"last"
     assert not (dest / "tree/slow/bogus").exists()
-    print("PASS reconnect during folder creation and discard incomplete directory listings")
+    print("PASS wait for passive ports, reconnect during folder creation and discard partial listings")
 
 
 def check_cancel(server, root):

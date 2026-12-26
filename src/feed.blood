@@ -102,7 +102,7 @@ priv struct ScanDir {
 }
 
 priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
-                  upload: bool, row: u64, move root: ScanDir, retries: u64)
+                  upload: bool, row: u64, move root: ScanDir, retries: u64, slots: TransferSlots)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let stack: Vec<ScanDir> = []
@@ -115,7 +115,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
     while (try stack.pop()).ok() is .Some(dir) {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
         if upload {
-            let _ = scan_directory(mut cli, .Create, dir.remote, retries)?
+            let _ = scan_directory(mut cli, .Create, dir.remote, retries, slots)?
             let entries = try { std.sys.Fs.list(dir.local)? }
                           catch { e => fail FtpError { msg: "Cannot list ${dir.local} ($e)" } }
             for ent in entries {
@@ -137,7 +137,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
             }
         } else {
             ensure_download_dir(dir.local)?
-            for ent in scan_directory(mut cli, .List, dir.remote, retries)? {
+            for ent in scan_directory(mut cli, .List, dir.remote, retries, slots)? {
                 if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
                 if ent.is_symlink || !listing_name(ent.name) { continue }
                 let child = ScanDir {
@@ -157,19 +157,19 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
 
 priv fn mark_incomplete(slot: FileMeter) { slot.incomplete_scan.store(true, .Release) }
 
-priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, mut issues: Vec<str>)
+priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, mut issues: Vec<str>)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let upload = job.op is .Upload
     let cli = scan_connection(job.cfg, job.feat, job.opts.max_retries)?
     defer FtpClient.close(move cli)
     let entries = std.Map.new<str, RemoteEntry>()
-    if upload { let _ = scan_directory(mut cli, .Create, job.destination, job.opts.max_retries)? }
+    if upload { let _ = scan_directory(mut cli, .Create, job.destination, job.opts.max_retries, slots)? }
     else {
         ensure_download_dir(job.destination)?
         if job.paths.len() > 1 {
             let folder = if job.source_parent.is_empty() { job.remote.clone() } else { job.source_parent.clone() }
-            for item in scan_directory(mut cli, .List, folder, job.opts.max_retries)? { entries.insert_str_view(item.name, item.clone()) }
+            for item in scan_directory(mut cli, .List, folder, job.opts.max_retries, slots)? { entries.insert_str_view(item.name, item.clone()) }
         }
     }
     for i in 0..job.paths.len() {
@@ -178,7 +178,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
             if !meter.rows.is_empty() { expect_file(slot, 0); finish_file(slot, false, false) }
             continue
         }
-        if (try scan_source(mut cli, job, i, entries, queue, meter)) is .Err(FtpError { msg }) {
+        if (try scan_source(mut cli, job, i, entries, queue, meter, slots)) is .Err(FtpError { msg }) {
             // One inaccessible or cancelled folder must not discard the
             // other top-level files selected in the same drag.
             if !meter.rows.is_empty() {
@@ -192,7 +192,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
 }
 
 priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<str, RemoteEntry>,
-                    queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter)
+                    queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let upload = job.op is .Upload
@@ -213,20 +213,20 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         dir = e.is_dir
         size = e.size
     } else {
-        let probe = scan_directory(mut cli, .Inspect, path, job.opts.max_retries)?
+        let probe = scan_directory(mut cli, .Inspect, path, job.opts.max_retries, slots)?
         dir = probe[0].is_dir
         size = probe[0].size
     }
     let local = if upload { path.clone() } else { std.path.join(job.destination, name) }
     let remote = if upload { join_remote_path(job.destination, name) } else { path.clone() }
     if dir && job.folders_only {
-        if upload { let _ = scan_directory(mut cli, .Create, remote, job.opts.max_retries)? } else { ensure_download_dir(local)? }
+        if upload { let _ = scan_directory(mut cli, .Create, remote, job.opts.max_retries, slots)? } else { ensure_download_dir(local)? }
         if !meter.rows.is_empty() {
             expect_file(row_meter(meter, i), 0)
             finish_file(row_meter(meter, i), true, false)
         }
     } else if dir {
-        scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote }, job.opts.max_retries)?
+        scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote }, job.opts.max_retries, slots)?
     } else {
         feed_file(queue, meter, FileJob { local_path: local, remote_path: remote, size, mtime_sec: mtime, row: i })?
     }

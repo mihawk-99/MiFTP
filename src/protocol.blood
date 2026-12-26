@@ -505,6 +505,7 @@ priv fn hash_remote(mut cli: FtpClient, path: str, slots: TransferSlots, slot: F
         let hash = std.crypto.Sha256.new()
         {
             defer std.sys.Net.close_quiet(move data)
+            prepare_receiver(cli, data)
             let start = cli.send_command("RETR $path")?
             if start.code != 150 && start.code != 125 {
                 fail FtpError { msg: "Verification read rejected: ${start.text}" }
@@ -599,12 +600,24 @@ pub fn FtpClient.list_dir(mut cli: FtpClient, path: str) -> Vec<RemoteEntry>
     list_with_mode(mut cli, path, mut folder_mode)?
 }
 
+// Each passive RETR / PRETR / MLSD connection of the tuned plaintext
+// server sends bytes in only one direction. Finish our unused write side
+// first, so short downloads don't occupy the server's entire passive port
+// range in TIME_WAIT. Still consume the complete stream and final reply.
+// Other servers and TLS keep the normal bidirectional handshake.
+priv fn prepare_receiver(cli: FtpClient, data: std.os.Fd) needs { std.sys.Net } {
+    if cli.feat.turbo && cli.tls_ctx == 0 && cli.sftp == 0 {
+        let _ = try std.sys.Net.shutdown_write(data)
+    }
+}
+
 priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> Vec<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
     if cli.sftp != 0 { return sftp_list(cli, path, mut folder_mode)? }
     let data_fd = cli.open_data_socket()?
+    prepare_receiver(cli, data_fd)
     let use_mlsd: bool = cli.feat.mlsd
     let cmd: str = if use_mlsd {
         if path.is_empty() { "MLSD" } else { "MLSD $path" }
@@ -762,6 +775,7 @@ priv fn transfer_payload(
     {
         let data = cli.open_data_socket()?
         defer std.sys.Net.close_quiet(move data)
+        if !p.upload { prepare_receiver(cli, data) }
         let reply = cli.send_command(request)?
         if reply.code != 150 && reply.code != 125 {
             fail FtpError { msg: "$cmd rejected: ${reply.text}" }

@@ -318,7 +318,7 @@ priv fn fetch_remote(job: SolJob, mut reply: SolReply)
 
 // Use a fresh listing at execution time. A queued batch or an upload into
 // a subfolder may have a different destination than either visible pane.
-priv fn preflight(job: SolJob, mut reply: SolReply)
+priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio } fails { FtpError }
 {
     let seen = std.Set.new<str>()
@@ -327,7 +327,7 @@ priv fn preflight(job: SolJob, mut reply: SolReply)
     if job.op is .Upload {
         let cli = scan_connection(job.cfg, job.feat, job.opts.max_retries)?
         defer FtpClient.close(move cli)
-        let listing = scan_directory(mut cli, .List, job.destination, job.opts.max_retries)?
+        let listing = scan_directory(mut cli, .List, job.destination, job.opts.max_retries, slots)?
         for e in listing {
             if e.is_symlink { let _ = links.insert(e.name.clone()) }
             let _ = existing.insert(e.name.clone())
@@ -425,7 +425,7 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
     let result = try {
         if job.op is .FindTree | .CompareTree { reply.report = tree_report(job)?; return reply }
         if !job.guards.is_empty() { check_sync_plan(job)? }
-        else if copying(job.op) { preflight(job, mut reply)? }
+        else if copying(job.op) { preflight(job, slots, mut reply)? }
         if !reply.conflicts.is_empty() { return reply }
         if copying(job.op) { reply.summary = .Some(stream_selection(job, slots, meter, notices)) }
         let change = changing || job.op is .Create | .Rename | .Move | .CopyItems
