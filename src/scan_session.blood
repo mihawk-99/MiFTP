@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A large folder can outlive the listing connection's idle timeout.
+// Restart only the unfinished directory operation. Replaying the whole
+// producer would enqueue files that are already being written.
+priv fn transient_connection(msg: str) -> bool {
+    msg.starts_with("TCP connect failed") || msg.starts_with("Server closed control connection") ||
+    msg.starts_with("Socket receive failed") || msg.starts_with("Socket send failed") ||
+    msg.starts_with("Socket closed") || msg.starts_with("List recv error") ||
+    msg.starts_with("Timed out waiting") || msg.starts_with("TLS read failed") ||
+    msg.starts_with("TLS write failed") || msg.contains(": 421 ") || msg.contains(": 425 ") ||
+    msg.contains(": 426 ") || msg.starts_with("Unexpected FTP greeting: 421") ||
+    (msg.starts_with("SFTP ") && (msg.ends_with("(status 6)") || msg.ends_with("(status 7)") || msg.ends_with("(status 0)")))
+}
+
+priv fn retry_delay(attempt: u64) -> bool needs { std.tasks.Tasks } {
+    let delay = std.num.min(5000, attempt*attempt*400)
+    (try std.tasks.sleep(std.time.millis(delay.to_i64()))).is_ok()
+}
+
+priv fn scan_connection(cfg: ServerConfig, feat: ServerFeatures, retries: u64) -> FtpClient
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let n = 0u64
+    loop {
+        match move (try FtpClient.connect(cfg, feat)) {
+            .Ok(cli) => return move cli,
+            .Err(FtpError { msg }) => {
+                if n >= retries || !transient_connection(msg) { fail FtpError { msg } }
+                n += 1
+                if !retry_delay(n) { fail FtpError { msg: "Cancelled" } }
+            },
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ScanRequest { List, Create, Inspect }
+
+priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if kind is .List { return cli.list_dir(path)? }
+    if kind is .Create {
+        cli.mkdir_recursive(path)?
+        return []
+    }
+    let old = (try cli.pwd()).ok() ?? "/"
+    if (try cli.cwd(path)).is_ok() {
+        cli.cwd(old)?
+        return [RemoteEntry { name: basename_of(path), is_dir: true }]
+    }
+    [RemoteEntry { name: basename_of(path), size: cli.file_size(path)? }]
+}
+
+priv fn scan_directory(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64) -> Vec<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let n = 0u64
+    loop {
+        match (try scan_request(mut cli, kind, path)) {
+            .Ok(entries) => return move entries,
+            .Err(FtpError { msg }) => {
+                if n >= retries || !transient_connection(msg) { fail FtpError { msg } }
+                n += 1
+                if !retry_delay(n) { fail FtpError { msg: "Cancelled" } }
+                let fresh = scan_connection(cli.cfg, cli.feat, retries - n)?
+                FtpClient.close(std.mem.replace(mut cli, move fresh))
+            },
+        }
+    }
+}
+
+test "A directory scan only reconnects for transient communication errors" {
+    assert transient_connection("Socket send failed: broken pipe")
+    assert transient_connection("List completion error: 426 Transfer aborted")
+    assert transient_connection("Server closed control connection")
+    assert !transient_connection("FTP login rejected: 530 Incorrect password")
+    assert !transient_connection("SSH host key mismatch for localhost. Connection refused.")
+    assert !transient_connection("Cannot load trusted CA certificates")
+    assert !transient_connection("CWD /photos failed: 550 Denied")
+}

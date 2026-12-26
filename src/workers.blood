@@ -211,8 +211,7 @@ priv fn file_worker(
                     // Give a restarting server time to accept a fresh login.
                     // Backoff is cancellable, and a bad resume retries immediately.
                     if !error.starts_with("SHA-256 mismatch") {
-                        let delay = std.num.min(5000, attempts*attempts*400)
-                        if (try std.tasks.sleep(std.time.millis(delay.to_i64()))).is_err() { break }
+                        if !retry_delay(attempts) { break }
                     }
                 }
                 let cli = match move session {
@@ -224,7 +223,8 @@ priv fn file_worker(
                             error = msg
                             if port_pressure(error) {
                                 if !wait_for_port(slots, mut since) { break }
-                            } else { attempts += 1 }
+                            } else if transient_connection(error) { attempts += 1 }
+                            else { break }
                             continue
                         }
                     },
@@ -352,13 +352,14 @@ priv fn stream_selection(job: SolJob, slots: TransferSlots, meter: TransferMeter
     let summary = TransferSummary {}
     scope {
         let scan = fork {
-            let result = try { produce_files(job, queue, meter)?; "" } catch { FtpError { msg } => msg }
+            let issues: Vec<str> = []
+            if (try produce_files(job, queue, meter, mut issues)) is .Err(FtpError { msg }) { issues.push(msg) }
             meter.scanning.store(false, .Release)
-            result
+            issues
         }
         summary = consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices)
-        let reason = std.tasks.Task.join_ok(move scan)
-        if !reason.is_empty() {
+        let issues = std.tasks.Task.join_ok(move scan)
+        for reason in move issues {
             summary.failed_files += 1
             summary.errors.push(reason)
         }

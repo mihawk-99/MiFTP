@@ -31,13 +31,16 @@ class FTP(socketserver.StreamRequestHandler):
                     reply = "230 Ready"
                 elif cmd == "FEAT":
                     # Deliberately omit XSHA256. --verify must read back the file.
-                    reply = "211-Features\r\n SIZE\r\n MKDP\r\n211 End"
+                    reply = "211-Features\r\n SIZE\r\n MKDP\r\n MLSD\r\n211 End"
                 elif cmd == "MKDP" and arg.endswith("/slow"):
                     s.overlapped = s.first.wait(3)
+                    if s.fault == "scan-reset" and not s.retried:
+                        s.retried = True
+                        return
                 elif cmd == "PWD":
                     reply = '257 "/"'
                 elif cmd == "CWD":
-                    reply = "550 Not a directory"
+                    reply = "250 Changed" if s.fault == "list-reset" and arg in ("/tree", "/") else "550 Not a directory"
                 elif cmd == "SIZE":
                     reply = f"213 {len(s.files[arg])}" if arg in s.files else "550 Missing"
                 elif cmd == "PASV":
@@ -45,6 +48,23 @@ class FTP(socketserver.StreamRequestHandler):
                     data.settimeout(5)
                     port = data.getsockname()[1]
                     reply = f"227 Passive (127,0,0,1,{port // 256},{port % 256})"
+                elif cmd == "MLSD":
+                    assert s.fault == "list-reset"
+                    s.listings.append(arg)
+                    self.wfile.write(b"150 Opening\r\n")
+                    conn, _ = data.accept()
+                    data.close()
+                    with conn:
+                        if arg == "/tree":
+                            conn.sendall(b"type=file;size=5; first\r\ntype=dir; slow\r\n")
+                        elif not s.retried:
+                            # A listing without its final 226 must be discarded.
+                            conn.sendall(b"type=file;size=1; bogus\r\n")
+                            s.retried = True
+                            return
+                        else:
+                            conn.sendall(b"type=file;size=4; last\r\n")
+                    reply = "226 Listing complete"
                 elif cmd in ("RETR", "STOR"):
                     self.wfile.write(b"150 Opening\r\n")
                     conn, _ = data.accept()
@@ -63,7 +83,7 @@ class FTP(socketserver.StreamRequestHandler):
                         else:
                             assert arg != "/target", "STOR touched the live destination"
                             s.writes += 1
-                            if s.fault == 'scan':
+                            if s.fault in ("scan", "scan-reset"):
                                 s.first.set()
                             s.files[arg] = conn.makefile("rb").read()
                             if s.fault == "corrupt":
@@ -130,6 +150,23 @@ def check_streaming(server, root):
     assert server.overlapped, "No worker started until after the directory scan"
     assert server.files == {"/tree/first": b"first", "/tree/slow/last": b"last"}
     print("PASS first file starts before the scan finishes")
+    server.fault = "scan-reset"
+    server.writes = 0
+    server.retried = False
+    server.first.clear()
+    subprocess.run(cmd, capture_output=True, text=True, timeout=12, check=True)
+    assert server.retried and server.writes == 2
+    server.fault = "list-reset"
+    server.listings = []
+    server.retried = False
+    dest = root / "download"
+    subprocess.run(cmd[:-3] + ["download", "/tree", str(dest)],
+                   capture_output=True, text=True, timeout=12, check=True)
+    assert server.listings == ["/tree", "/tree/slow", "/tree/slow"], server.listings
+    assert (dest / "tree/first").read_bytes() == b"first"
+    assert (dest / "tree/slow/last").read_bytes() == b"last"
+    assert not (dest / "tree/slow/bogus").exists()
+    print("PASS reconnect during folder creation and discard incomplete directory listings")
 
 
 def check_cancel(server, root):
