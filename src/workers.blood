@@ -122,11 +122,20 @@ priv fn port_pressure(message: str) -> bool {
          message.contains("EADDRINUSE") || message.contains("EADDRNOTAVAIL"))
 }
 
+// An already authenticated control channel can stay healthy while a
+// new passive data connection times out. Don't replace it with a burst
+// of fresh logins. Initial connection attempts keep the normal retry cap.
+priv fn passive_retry(message: str) -> bool {
+    port_pressure(message) || (message.starts_with("TCP connect failed") &&
+        (message.contains("timed out") || message.contains("TimedOut") || message.contains("ETIMEDOUT")))
+}
+
 priv fn wait_for_port(slots: TransferSlots, mut since: u64) -> bool needs { std.tasks.Tasks } {
     let now = std.perf.now_ns()
     if since == 0 { since = now }
     let elapsed = now - since
-    if elapsed >= 75000000000 { return false }
+    // Some systems retain a closed connection for two minutes.
+    if elapsed >= 135000000000 { return false }
     let _ = slots.waiting_for_port.fetch_add(1, .Relaxed)
     defer { let _ = slots.waiting_for_port.fetch_sub(1, .Relaxed) }
     let delay = if elapsed < 1000000000 { 200u64 } else if elapsed < 5000000000 { 500u64 } else { 1500u64 }
@@ -207,7 +216,7 @@ priv fn file_worker(
             let attempts = 0u64
             while attempts <= opts.max_retries && !token.is_cancelled() {
                 if !wait_ready(slots, slot) { error = "Cancelled"; break }
-                if attempts > 0 && !port_pressure(error) {
+                if attempts > 0 && !passive_retry(error) {
                     // Give a restarting server time to accept a fresh login.
                     // Backoff is cancellable, and a bad resume retries immediately.
                     if !error.starts_with("SHA-256 mismatch") {
@@ -246,7 +255,7 @@ priv fn file_worker(
                             session = .None
                             break
                         }
-                        if port_pressure(error) {
+                        if passive_retry(error) {
                             session = .Some(move cli)
                             if !wait_for_port(slots, mut since) { break }
                         } else {
@@ -276,6 +285,11 @@ priv fn file_worker(
                 outcome: if !ok { FILE_FAILED } else if skipped { FILE_SKIPPED } else { FILE_OK },
             })
         }
+        if !ok && !child && !meter.rows.is_empty() {
+            post_notice(notices, ChildNotice {
+                batch: meter.id, row: job.row, worker, standalone: true, error: error.clone(), outcome: FILE_FAILED,
+            })
+        }
         if !meter.rows.is_empty() { finish_file(slot, ok, skipped) }
         let _ = meter.completed.fetch_add(1, .Release)
         if ok {
@@ -283,6 +297,7 @@ priv fn file_worker(
             if skipped { let _ = pool.skipped.fetch_add(1, .Relaxed) }
         } else {
             let _ = pool.failed.fetch_add(1, .Relaxed)
+            if cfg.verbose { std.sys.Stdio.eprintln("Transfer failed: ${job.remote_path}: $error") }
             errors.with { mut v => v.push("${job.remote_path}: $error") }
         }
     }

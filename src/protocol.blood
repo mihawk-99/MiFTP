@@ -748,12 +748,13 @@ priv fn pump_payload(
 
 priv fn transfer_payload(
     mut cli: FtpClient, local: std.os.Fd, path: str, p: Payload,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let progress = 0u64
     errdefer { undo_bytes(slot, current, progress) }
     if cli.sftp != 0 {
         let h = sftp_open(cli, path, false, p.upload, p.offset != 0)?
+        if p.upload { created = true }
         {
             errdefer { let _ = try sftp_close(h) }
             if p.offset != 0 { SecureIO.seek(h, p.offset) }
@@ -780,6 +781,7 @@ priv fn transfer_payload(
         if reply.code != 150 && reply.code != 125 {
             fail FtpError { msg: "$cmd rejected: ${reply.text}" }
         }
+        if p.upload { created = true }
         let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
         defer close_tls(tls)
         pump_payload(mut cli.io_buf, local, data, tls, 0, p, slot, slots, current, mut progress)?
@@ -792,26 +794,27 @@ priv fn transfer_payload(
 
 pub fn FtpClient.upload_file_standard(
     mut cli: FtpClient, local_path: str, remote_path: str, start_off: u64, total_size: u64,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let fd = try { std.sys.Fs.open(local_path, .Read)? }
              catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
     defer { let _ = try std.sys.Fs.close(move fd) }
     let _ = try std.sys.advise_file(fd.borrow(), start_off, 0, .Sequential)
     let p = Payload { offset: start_off, length: total_size - start_off, upload: true }
-    transfer_payload(mut cli, fd, remote_path, p, slot, slots, current)?
+    transfer_payload(mut cli, fd, remote_path, p, slot, slots, current, mut created)?
 }
 
 pub fn FtpClient.download_file_standard(
     mut cli: FtpClient, remote_path: str, local_path: str, start_off: u64, expected: u64,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
     let fd = try { std.sys.Fs.open(local_path, how)? }
              catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
     defer { let _ = try std.sys.Fs.close(move fd) }
+    created = true
     let p = Payload { offset: start_off, length: expected - start_off, upload: false }
-    transfer_payload(mut cli, fd, remote_path, p, slot, slots, current)?
+    transfer_payload(mut cli, fd, remote_path, p, slot, slots, current, mut created)?
 }
 
 pub fn FtpClient.upload_slice_pstor(
@@ -819,7 +822,8 @@ pub fn FtpClient.upload_slice_pstor(
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let p = Payload { upload: true, offset, length, ranged: true }
-    transfer_payload(mut cli, local_fd, remote_path, p, slot, slots, current)?
+    let allocated = true
+    transfer_payload(mut cli, local_fd, remote_path, p, slot, slots, current, mut allocated)?
 }
 
 pub fn FtpClient.download_slice_pretr(
@@ -827,7 +831,8 @@ pub fn FtpClient.download_slice_pretr(
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let p = Payload { upload: false, offset, length, ranged: true }
-    transfer_payload(mut cli, local_fd, remote_path, p, slot, slots, current)?
+    let allocated = true
+    transfer_payload(mut cli, local_fd, remote_path, p, slot, slots, current, mut allocated)?
 }
 
 /// Stream local file in 2 MiB chunks through native Blood `std.crypto.Sha256`.

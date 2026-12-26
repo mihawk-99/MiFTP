@@ -133,3 +133,19 @@ test "Cancel one stalled socket without interrupting the rest of the queue" {
         assert read_meter(meter.rows[0]).outcome == FILE_FAILED && read_meter(meter.rows[1]).outcome == FILE_OK
     }
 }
+
+test "Failed history keeps a reason but cannot retain credentials or server text" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/home/mihawk/notes.txt"], "/data")
+    s.running[0].outcome = FILE_FAILED
+    s.running[0].status = "STOR rejected: 550 private server text"
+    sync_queue_rows(mut s)
+    assert s.failed.len() == 1 && s.failed[0].status.contains("550")
+    let text = queue_text(s)
+    assert !text.contains("private server text")
+    let restored = fixture()
+    assert restore_queue(mut restored, text)
+    assert restored.failed[0].status == "Server refused the operation"
+    assert failure_hint("TCP connect failed (example): Operation timed out") == "Timed out"
+}

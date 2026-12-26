@@ -95,13 +95,14 @@ priv fn copy_remote(mut cli: FtpClient, source: str, target: str)
     }
 }
 
-priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, size: u64)
+priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, size: u64, mut writing: bool)
     -> u64 needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     if size == 0 || size >= job.size || !cli.feat.rest_stream { return 0 }
     if upload {
         if !cli.feat.site_copy { return 0 }
         copy_remote(mut cli, job.remote_path, stage.remote_path)?
+        writing = true
         if cli.file_size(stage.remote_path)? != size {
             fail FtpError { msg: "Cannot resume from incomplete remote copy" }
         }
@@ -109,6 +110,7 @@ priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bo
         let copied = try {
             std.sys.Fs.copy_file_with(job.local_path, stage.local_path, std.sys.CopyOptions { overwrite: .FailIfExists })?
         } catch { e => fail FtpError { msg: "Cannot stage partial download: $e" } }
+        writing = true
         if copied != size { fail FtpError { msg: "Partial download changed while resuming" } }
     }
     size
@@ -202,8 +204,7 @@ priv fn standard_file(
                     return true
                 }
             } else if offset == 0 && opts.conflict is .Resume && bytes > 0 && bytes < job.size {
-                writing = true
-                offset = seed_resume(mut cli, job, stage, upload, bytes)?
+                offset = seed_resume(mut cli, job, stage, upload, bytes, mut writing)?
             }
         }
     }
@@ -213,13 +214,12 @@ priv fn standard_file(
         let _ = current.fetch_sub(offset, .Relaxed)
         let _ = slot.existing.fetch_sub(offset, .Relaxed)
     }
-    writing = true
     if offset == job.size && offset > 0 {
         // The previous process may have stopped between verification and publication.
     } else if upload {
-        cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot, slots, current)?
+        cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot, slots, current, mut writing)?
     } else {
-        cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, slot, slots, current)?
+        cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, slot, slots, current, mut writing)?
     }
     errdefer { undo_bytes(slot, current, job.size - offset) }
     if opts.verify_sha256 || offset > 0 {
@@ -245,16 +245,17 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
     // A failed Turbo job may have finished several other slices. The failed
     // slices undid their own bytes. Remove the rest before rescheduling.
     errdefer { undo_bytes(slot, current, current.load(.Acquire)) }
+    let created = false
     if upload {
-        errdefer { remove_staged_upload(cfg, feat, stage.remote_path) }
-        upload_single_turbo(cfg, feat, opts, stage, slot, slots, current)?
+        errdefer { if created { remove_staged_upload(cfg, feat, stage.remote_path) } }
+        upload_single_turbo(cfg, feat, opts, stage, slot, slots, current, mut created)?
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
         publish_upload(mut cli, stage, job)?
     } else {
-        errdefer { let _ = try std.sys.Fs.remove(stage.local_path) }
-        download_single_turbo(cfg, feat, opts, stage, slot, slots, current)?
+        errdefer { if created { remove_local_partial(stage.local_path) } }
+        download_single_turbo(cfg, feat, opts, stage, slot, slots, current, mut created)?
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         publish_download(stage, job)?
     }

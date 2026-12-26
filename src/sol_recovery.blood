@@ -36,6 +36,7 @@ priv fn valid_plan(r: SavedTransfer) -> bool {
 // reply and the live ServerConfig must never reach the queue file.
 @derive(std.Json)
 priv struct SavedTransfer {
+    reason: str = ""
     incomplete_scan: bool = false
     protocol: str
     host: str
@@ -73,16 +74,36 @@ priv fn same_server(row: TransferRow, cfg: ServerConfig) -> bool {
     row.host == cfg.host && row.port == cfg.port && row.protocol == cfg.protocol && row.user == cfg.user
 }
 
+// Never serialize raw server messages or paths embedded in errors.
+// Keep a small, fixed set of human-readable categories across restarts.
+priv fn failure_hint(message: str) -> str {
+    if message == "Cancelled" { return "Cancelled" }
+    if message.starts_with("No passive ports") || port_pressure(message) { return "No passive ports available" }
+    if message.starts_with("SHA-256") { return "SHA-256 verification failed" }
+    if message.starts_with("Timed out") || message.contains("TimedOut") || message.contains("timed out") { return "Timed out" }
+    if message.starts_with("Connection lost") || transient_connection(message) { return "Connection lost" }
+    if message.starts_with("Incomplete") { return "Incomplete transfer" }
+    if message.starts_with("Folder scan") { return "Folder scan incomplete" }
+    if message.starts_with("Local file") || message.starts_with("Open local") || message.starts_with("Local read") ||
+       message.starts_with("Local write") || message.starts_with("Cannot stat") { return "Local file unavailable" }
+    if message.starts_with("Server refused") || message.starts_with("STOR rejected") ||
+       message.starts_with("RETR rejected") || message.starts_with("FTP login rejected") ||
+       message.starts_with("FTP USER rejected") || message.contains(": 550 ") { return "Server refused the operation" }
+    if message.starts_with("Cannot publish") || message.starts_with("Rename failed") { return "Cannot publish the new file" }
+    "Failed"
+}
+
 priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
     let children: Vec<ChildFile> = []
     if outcome != 0 {
         for child in row.children {
-            // Only retain a relative path and a result. Server messages may
-            // contain sensitive information.
-            children.push(ChildFile { name: child.name.clone(), size: child.size, transferred: child.transferred, outcome: child.outcome })
+            children.push(ChildFile { name: child.name.clone(), size: child.size, transferred: child.transferred, outcome: child.outcome,
+                                      error: if child.outcome == FILE_FAILED { failure_hint(child.error) } else { "" } })
         }
     }
     SavedTransfer {
+        reason: if row.incomplete_scan { "Folder scan incomplete" }
+                else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
         incomplete_scan: row.incomplete_scan, verify: row.verify, plan: row.plan.clone(), stage_id: if outcome == 0 { row.stage_id.clone() } else { "" },
         children, policy: policy_text(row.policy), protocol: row.protocol.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
@@ -130,6 +151,7 @@ priv fn restore_queue(mut s: SolState, text: str) -> bool {
     s.paused = saved.paused
     for r in move saved.rows {
         let row = TransferRow {
+            status: if r.outcome == FILE_FAILED { failure_hint(r.reason) } else { "" },
             op: if r.upload { .Upload } else { .Download },
             protocol: move r.protocol, host: move r.host, port: r.port, user: move r.user,
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,

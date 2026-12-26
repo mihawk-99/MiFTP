@@ -29,7 +29,9 @@ def stop(child):
             raise
 
 
-def name(i):
+def name(i, flat):
+    if flat:
+        return f"{i:07d}.txt"
     return f"{i // 500:04d}/{i:07d}.txt"
 
 
@@ -37,13 +39,13 @@ def content(i):
     return f"MiFTP small-file test {i}\n".encode()
 
 
-def check_tree(tree, count):
+def check_tree(tree, count, flat):
     assert sum(1 for p in tree.rglob("*") if p.is_file()) == count
     for i in range(count):
-        assert (tree / name(i)).read_bytes() == content(i)
+        assert (tree / name(i, flat)).read_bytes() == content(i)
 
 
-def run(root, port, count, workers):
+def run(root, port, count, workers, flat):
     config = root / "config/miftp"
     config.mkdir(parents=True)
     journal = config / "queue.json"
@@ -56,8 +58,8 @@ def run(root, port, count, workers):
         directory.mkdir()
     print(f"Generating {count:,} files for {workers} simultaneous transfers")
     for i in range(count):
-        p = source / "tree" / name(i)
-        if i % 500 == 0:
+        p = source / "tree" / name(i, flat)
+        if i == 0 or (i % 500 == 0 and not flat):
             p.parent.mkdir(parents=True)
         p.write_bytes(content(i))
 
@@ -68,10 +70,23 @@ def run(root, port, count, workers):
                    upload=upload, local=str((source if upload else dest) / "tree"),
                    remote=str(remote / "tree"), size=0, priority=2, paused=False,
                    started=False, outcome=0, policy="overwrite")
-        journal.write_text(json.dumps(dict(version=1, paused=False, rows=[row])))
+        expected = count if flat else 1
+        if flat:
+            target.mkdir()
+            items = [dict(row, local=row["local"] + "/" + name(i, True),
+                          remote=row["remote"] + "/" + name(i, True), size=len(content(i)))
+                     for i in range(count)]
+        else:
+            items = [row]
+        journal.write_text(json.dumps(dict(version=1, paused=False, rows=items)))
+        del items
         start = time.monotonic()
-        child = subprocess.Popen([MIFTP_BIN, "-H", "127.0.0.1", "-P", str(port),
-                                  "-j", str(workers), "--no-turbo", "gui", remote], env=env)
+        verbose = os.environ.get("MIFTP_TEST_TRACE") == "1"
+        trace = root / "protocol.log"
+        with trace.open("w") as log:
+            child = subprocess.Popen([MIFTP_BIN, "-H", "127.0.0.1", "-P", str(port),
+                                      "-j", str(workers), *(["-v"] if verbose else []),
+                                      "--no-turbo", "gui", remote], env=env, stderr=log)
         peak = 0
         modified = None
         report = start + 15
@@ -85,7 +100,7 @@ def run(root, port, count, workers):
                 if stamp != modified:
                     modified = stamp
                     rows = json.loads(journal.read_text())["rows"]
-                    if len(rows) == 1 and rows[0]["outcome"]:
+                    if len(rows) == expected and all(r['outcome'] for r in rows):
                         elapsed = time.monotonic() - start
                         break
                 if time.monotonic() >= report:
@@ -97,13 +112,17 @@ def run(root, port, count, workers):
         finally:
             stop(child)
         rows = json.loads(journal.read_text())["rows"]
-        assert len(rows) == 1, len(rows)
-        children = rows[0]["children"]
-        failures = [c["name"] for c in children if c["outcome"] != 1]
+        assert len(rows) == expected, len(rows)
+        children = rows if flat else rows[0]["children"]
+        key = "remote" if flat else "name"
+        failures = [(c[key], c.get("reason") or c.get("error")) for c in children if c["outcome"] != 1]
+        if failures and verbose:
+            with trace.open() as log:
+                print([line.strip() for line in log if "Transfer failed:" in line][:5])
         assert rows[0]["outcome"] == 1 and not failures, (
             rows[0].get("incomplete_scan"), len(children), len(failures), failures[:5])
-        assert len({c["name"] for c in children}) == len(children) == count
-        check_tree(target, count)
+        assert len({c[key] for c in children}) == len(children) == count
+        check_tree(target, count, flat)
         print(f"PASS {direction} {count:,} files, {elapsed:.2f} s including startup and history,"
               f" {count / elapsed:,.0f} files/s, peak RSS {peak / 1024:.1f} MiB")
 
@@ -112,6 +131,7 @@ if __name__ == "__main__":
     args = argparse.ArgumentParser()
     args.add_argument("--files", type=int, default=5000)
     args.add_argument("--workers", type=int, default=16)
+    args.add_argument("--flat", action="store_true", help="One queue row for every selected file")
     options = args.parse_args()
     assert 1 <= options.files <= 1000000 and 1 <= options.workers <= 128
     with tempfile.TemporaryDirectory(prefix="miftp-scale-") as folder:
@@ -120,6 +140,6 @@ if __name__ == "__main__":
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             wait_port(port)
-            run(Path(folder), port, options.files, options.workers)
+            run(Path(folder), port, options.files, options.workers, options.flat)
         finally:
             stop(server)

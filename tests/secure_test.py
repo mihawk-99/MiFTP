@@ -5,6 +5,7 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -78,6 +79,71 @@ async def roundtrip(port, args, root):
     print(f"PASS {args[0]} encrypted listings, nested uploads, verification, replacement, resume and removal")
 
 
+async def desktop(port, args, root):
+    """No access to the user's session, keyring, desktop or saved settings."""
+    protocol = args[0][2:]
+    config = root / "config/miftp"
+    config.mkdir(parents=True)
+    (root / "runtime").mkdir(mode=0o700)
+    env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
+               XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"),
+               XDG_RUNTIME_DIR=str(root / "runtime"), SDL_VIDEO_DRIVER="dummy",
+               SDL_RENDER_DRIVER="software", MIFTP_REDUCED_MOTION="1",
+               DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-session-bus")
+    local = root / "local"
+    server = root / "server"
+    (local / "desktop-up.txt").write_bytes(os.urandom(131072))
+    (server / "desktop-down.txt").write_bytes(os.urandom(131074))
+
+    def row(upload, name, account=USER, transport=protocol):
+        return dict(protocol=transport, host=HOST, port=port, user=account, upload=upload,
+                    local=str(local / name), remote="/" + name, size=0, priority=2, paused=False,
+                    started=True, outcome=0, verify=True)
+
+    journal = config / "queue.json"
+    rows = [row(True, "desktop-up.txt"), row(False, "desktop-down.txt"),
+            row(False, "wrong-user", account="other"), row(True, "wrong-protocol", transport="ftp")]
+    journal.write_text(json.dumps(dict(version=1, paused=False, rows=rows)))
+    child = await asyncio.create_subprocess_exec(
+        BINARY, "-H", HOST, "-P", str(port), "-u", USER, "-p", PASSWORD, "-j", "3",
+        *args, "gui", "/", env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        for _ in range(250):
+            assert child.returncode is None, child.returncode
+            state = json.loads(journal.read_text())["rows"]
+            if sum(r["outcome"] == 1 for r in state) == 2:
+                break
+            await asyncio.sleep(.05)
+        else:
+            raise AssertionError([(r["remote"], r["outcome"], r.get("reason")) for r in state])
+    finally:
+        if child.returncode is None:
+            child.terminate()
+        try:
+            output = await asyncio.wait_for(child.communicate(), 5)
+        except asyncio.TimeoutError:
+            child.kill()
+            await child.wait()
+            raise
+
+    assert child.returncode == 0, (child.returncode, output)
+    assert PASSWORD.encode() not in b"".join(output)
+    for file in config.glob("*.json"):
+        assert PASSWORD not in file.read_text(), file.name
+    quick = json.loads((config / "quickconnect.json").read_text())
+    assert quick["protocol"] == protocol and quick["host"] == HOST and quick["port"] == port
+    assert quick["user"] == USER and not quick["keyring"]
+    if protocol == "ftps":
+        assert quick["ca_file"] == str(args[2])
+    else:
+        assert quick["known_hosts"] == str(args[2]) and quick["identity"] == str(args[4])
+    for name in ("desktop-up.txt", "desktop-down.txt"):
+        assert (local / name).read_bytes() == (server / name).read_bytes()
+    pending = [r["remote"] for r in json.loads(journal.read_text())["rows"] if r["outcome"] == 0]
+    assert sorted(pending) == ["/wrong-protocol", "/wrong-user"]
+    print("PASS", protocol, "desktop transfers, account isolation and password-free Quickconnect")
+
+
 async def explicit_tls(root):
     config_logging(level=logging.ERROR)
     cert = root / "cert.pem"
@@ -114,6 +180,7 @@ async def explicit_tls(root):
         assert not logins
         print("PASS FTPS rejects unknown CA and hostname mismatch before login")
         await roundtrip(port, args, root)
+        await desktop(port, args, root)
         assert logins
     finally:
         server.close_all()
@@ -181,6 +248,7 @@ async def ssh(root):
         await client(port, [*args, "--identity", key], "ls", "/")
         print("PASS SSH encrypted private key authentication")
         await roundtrip(port, args, root)
+        await desktop(port, [*args, "--identity", key], root)
         assert auth_attempts
 
 

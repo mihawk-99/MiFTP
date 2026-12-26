@@ -45,7 +45,9 @@ class FTP(socketserver.StreamRequestHandler):
                 elif cmd == "SIZE":
                     reply = f"213 {len(s.files[arg])}" if arg in s.files else "550 Missing"
                 elif cmd == "PASV":
-                    if scanning and s.busy_ports > 0:
+                    if (scanning or s.fault == "port-pressure") and s.busy_ports > 0:
+                        if s.fault == "port-pressure":
+                            s.workers.add(self.connection)
                         s.busy_ports -= 1
                         self.wfile.write(b"550 Address already in use\r\n")
                         continue
@@ -108,6 +110,7 @@ class FTP(socketserver.StreamRequestHandler):
                         reply = "250 Renamed"
                 elif cmd == "DELE":
                     assert arg != "/target"
+                    s.deletes += 1
                     s.files.pop(arg, None)
                     reply = "250 Removed"
                 self.wfile.write((reply + "\r\n").encode())
@@ -123,13 +126,16 @@ def run(server, root, fault, direction="upload", *options):
     server.files = {"/target": ORIGINAL if uploading else PAYLOAD}
     server.fault = fault
     server.writes = 0
+    server.deletes = 0
+    server.busy_ports = 4
+    server.workers = set()
     paths = [str(target), "/"] if uploading else ["/target", str(root)]
     cmd = [str(BINARY), "-q", "-H", "127.0.0.1", "-P", str(server.server_address[1]),
            "--verify", *options, direction, *paths]
     start = time.monotonic()
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
     elapsed = time.monotonic() - start
-    success = fault in ("reset", "none")
+    success = fault in ("reset", "none", "port-pressure")
     assert result.returncode == (0 if success else 1), (result.stdout, result.stderr)
     assert list(root.iterdir()) == [target]
     assert list(server.files) == ["/target"], server.files.keys()
@@ -137,6 +143,8 @@ def run(server, root, fault, direction="upload", *options):
     assert target.read_bytes() == (PAYLOAD if success or uploading else ORIGINAL)
     if fault == "reset":
         assert server.writes == 2
+    if fault == "port-pressure":
+        assert server.writes == 1 and server.deletes == 0 and len(server.workers) == 1
     print(f"PASS {direction} / {fault}")
     return elapsed
 
@@ -202,8 +210,12 @@ def main():
             run(server, root, "short", "download")
             run(server, root, "corrupt")
             run(server, root, "rename")
+            run(server, root, "port-pressure")
             run(server, root, "reset")
             run(server, root, "none", "download")
+            duration = run(server, root, "none", "upload", "--download-limit", "128")
+            assert .95 < duration < 5, duration
+            print("PASS SHA-256 readback respects the download rate limit")
             check_cancel(server, root)
             check_streaming(server, root)
         finally:
