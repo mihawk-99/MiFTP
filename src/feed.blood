@@ -156,6 +156,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
                 if ent.is_dir { stack.push(move child); continue }
                 if report.cut { report.receipt.push(CutItem { local: child.local.clone(), remote: child.remote.clone() }) }
                 feed_file(queue, meter, FileJob {
+                    remote_ns: download_stamp(mut cli, child.remote, .Some(ent.modify.clone()))?,
                     local_path: move child.local, remote_path: move child.remote, size: ent.size,
                     row, child: move child.relative,
                 })?
@@ -211,6 +212,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
     let dir = false
     let size = 0u64
     let mtime = 0i64
+    let listed: Option<str> = .None
     if upload {
         let st = try { std.sys.Fs.lstat(path)? }
                  catch { e => fail FtpError { msg: "Cannot stat $path ($e)" } }
@@ -222,6 +224,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         if e.is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $path" } }
         dir = e.is_dir
         size = e.size
+        listed = .Some(e.modify.clone())
     } else {
         if job.cut { fail FtpError { msg: "Cannot verify cut source: $path" } }
         let probe = scan_directory(mut cli, .Inspect, path, job.opts.max_retries, slots)?
@@ -240,7 +243,8 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote }, job.opts.max_retries, slots, mut report)?
     } else {
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
-        feed_file(queue, meter, FileJob { local_path: local, remote_path: remote, size, mtime_sec: mtime, row: i })?
+        let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }
+        feed_file(queue, meter, FileJob { local_path: local, remote_path: remote, size, remote_ns, mtime_sec: mtime, row: i })?
     }
 }
 

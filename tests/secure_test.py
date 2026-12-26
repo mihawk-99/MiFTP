@@ -67,10 +67,12 @@ async def roundtrip(port, args, root):
     (remote / "héllo.bin").write_bytes(b"X" * len(payload))
     await client(port, args, "--resume", "--verify", "upload", source, "/dir")
     assert (remote / "héllo.bin").read_bytes() == payload
+    os.utime(remote / "héllo.bin", (1612325106,) * 2)
     partial = target / source.name / "héllo.bin"
     partial.parent.mkdir()
     partial.write_bytes(payload[:12345])
     await client(port, args, "--resume", "--verify", "download", "/dir/test files", target)
+    assert int(partial.stat().st_mtime) == 1612325106
     for f in source.rglob("*"):
         if f.is_file():
             assert f.read_bytes() == (target / source.name / f.relative_to(source)).read_bytes()

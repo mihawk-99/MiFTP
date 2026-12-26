@@ -27,7 +27,7 @@ Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/know
 
 ## Work with files
 
-The FileZilla-style layout puts the message log above the local and remote file browsers and the queue below. Drag splitters or column edges to resize them. Click **Last modified** in either list to sort by date. Local timestamps and remote MLSD dates use the desktop time zone. The blue butterflies stay in the log. **View** offers panel toggles, [Classic light](docs/classic.png) and **Reduce motion**.
+The FileZilla-style layout puts the message log above the local and remote file browsers and the queue below. Drag splitters or column edges to resize them. Click **Last modified** in either list to sort by date. Local timestamps and remote MLSD dates use the desktop time zone. Downloads preserve the modification time when the server provides a reliable UTC timestamp through MLSD, MDTM or SFTP. The blue butterflies stay in the log. **View** offers panel toggles, [Classic light](docs/classic.png) and **Reduce motion**.
 
 | Action | Desktop controls |
 |---|---|

@@ -56,7 +56,9 @@ class FTP(socketserver.StreamRequestHandler):
                     port = data.getsockname()[1]
                     reply = f"227 Passive (127,0,0,1,{port // 256},{port % 256})"
                 elif cmd == "MLSD":
-                    assert s.fault == "list-reset"
+                    if s.fault != "list-reset":
+                        self.wfile.write(b"550 Listing not available\r\n")
+                        continue
                     s.listings.append(arg)
                     self.wfile.write(b"150 Opening\r\n")
                     conn, _ = data.accept()

@@ -91,6 +91,7 @@ def verify_newer(port, root):
         os.utime(source, (1800000000,) * 2)
         run_miftp(port, "--newer", direction, str(source), str(target.parent))
         assert target.read_bytes() == b"source"
+        assert int(target.stat().st_mtime) == 1800000000
     print("PASS overwrite-if-newer compares timestamps in both directions")
 
 
@@ -370,6 +371,7 @@ def main() -> int:
         dl_turbo.mkdir()
         run_miftp(port, "-j", "16", "-s", "8", "--verify", "download", str(remote_big), str(dl_turbo))
         assert sha256_file(dl_turbo / "big_32m.bin") == expected_sha
+        assert int((dl_turbo / "big_32m.bin").stat().st_mtime) == int(remote_big.stat().st_mtime)
         print("PASS 1/5: 32 MiB Turbo 8-stream PSTOR/PRETR + XSHA256")
 
         # 3. Standard RFC 959 (--no-turbo) + --skip + --resume

@@ -48,13 +48,16 @@ priv fn stage_job(job: FileJob, upload: bool) -> FileJob needs { std.sys.Fs } {
     stage
 }
 
-priv fn publish_download(stage: FileJob, job: FileJob)
+priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool)
     needs { std.sys.Fs } fails { FtpError }
 {
     try {
         let st = std.sys.Fs.lstat(stage.local_path)?
         if !(st.kind is .File) || st.len != job.size {
             fail FtpError { msg: "Incomplete download of ${job.remote_path}" }
+        }
+        if preserve && job.remote_ns is .Some(ns) {
+            std.sys.Fs.set_times_nofollow(stage.local_path, .Omit, .At { value: std.time.Timestamp { ns } })?
         }
         std.sys.Fs.rename(stage.local_path, job.local_path)?
     } catch {
@@ -233,7 +236,7 @@ priv fn standard_file(
             cli.set_mtime(stage.remote_path, job.mtime_sec)
         }
         publish_upload(mut cli, stage, job)?
-    } else { publish_download(stage, job)? }
+    } else { publish_download(stage, job, opts.preserve_mtime)? }
     false
 }
 
@@ -257,6 +260,6 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         errdefer { if created { remove_local_partial(stage.local_path) } }
         download_single_turbo(cfg, feat, opts, stage, slot, slots, current, mut created)?
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-        publish_download(stage, job)?
+        publish_download(stage, job, opts.preserve_mtime)?
     }
 }
