@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// The first eleven words of Linux LP64 statvfs and LIBSSH2_SFTP_STATVFS
+// agree. The larger Linux struct also carries 24 bytes of reserved data.
+@repr(C)
+priv struct VolumeStats {
+    block: u64 = 0
+    fragment: u64 = 0
+    blocks: u64 = 0
+    free: u64 = 0
+    available: u64 = 0
+    files: u64 = 0
+    file_free: u64 = 0
+    file_available: u64 = 0
+    id: u64 = 0
+    flags: u64 = 0
+    name_max: u64 = 0
+    reserved1: u64 = 0
+    reserved2: u64 = 0
+    reserved3: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct Capacity {
+    available: u64
+    total: u64 = 0
+}
+
+priv fn capacity_from_stats(stats: VolumeStats) -> Option<Capacity> {
+    let unit = if stats.fragment != 0 { stats.fragment } else { stats.block }
+    if unit == 0 || stats.blocks == 0 || stats.blocks > std.u64.MAX/unit || stats.available > stats.blocks { return .None }
+    .Some(Capacity { available: stats.available*unit, total: stats.blocks*unit })
+}
+
+priv fn local_capacity(path: str) -> Option<Capacity> needs { SecureIO } {
+    let st = VolumeStats {}
+    if SecureIO.volume(terminated(path), mut st) != 0 { return .None }
+    capacity_from_stats(st)
+}
+
+priv fn sftp_capacity(sftp: u64, path: str) -> Option<Capacity> needs { SecureIO, std.tasks.Tasks } {
+    let st = VolumeStats {}
+    let name = terminated(path)
+    let start = std.perf.now_ns()
+    loop {
+        let rc = SecureIO.remote_volume(sftp, name, path.len(), mut st)
+        if rc == 0 { return capacity_from_stats(st) }
+        if rc != SSH_AGAIN || (try await_socket(start)).is_err() { return .None }
+    }
+}
+
+// Unknown space is different from a full filesystem. For FTP, the more
+// restrictive of volume space and the account quota wins.
+priv fn storage(mut cli: FtpClient, path: str) -> Option<Capacity>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+{
+    if cli.sftp != 0 { return sftp_capacity(cli.sftp, path) }
+    let available: Option<u64> = .None
+    if cli.feat.avbl && (try cli.send_command("AVBL $path")).ok() is .Some(r) && r.code == 213 && r.text.len() > 4 {
+        available = parse_u64_prefix(r.text[4..])
+    }
+    if (cli.feat.xquota || available is .None) && (try cli.send_command("XQUOTA $path")).ok() is .Some(q) && q.code == 213 {
+        let usage: Option<u64> = .None
+        let limit: Option<u64> = .None
+        for line in q.text.lines() {
+            if (try line.find(":")).ok() is .Some(i) {
+                if line.contains("Disk usage:") { usage = parse_u64_prefix(line[(i+1)..]) }
+                if line.contains("Disk limit:") { limit = parse_u64_prefix(line[(i+1)..]) }
+            }
+        }
+        if limit is .Some(total) && total > 0 && usage is .Some(used) {
+            let left = total - std.num.min(used, total)
+            return .Some(Capacity { available: std.num.min(available ?? left, left), total })
+        }
+    }
+    if available is .Some(n) { return .Some(Capacity { available: n }) }
+    .None
+}
+
+priv fn require_space(free: Option<Capacity>, bytes: u64, upload: bool) fails { FtpError } {
+    if free is .Some(disk) && bytes > disk.available {
+        let destination = if upload { "server" } else { "local disk" }
+        fail FtpError { msg: "Insufficient space on $destination. Need ${fmt_bytes(bytes)}, ${fmt_bytes(disk.available)} available." }
+    }
+}
+
+priv fn add_size(a: u64, b: u64) -> u64 { a + std.num.min(std.u64.MAX - a, b) }
+
+priv fn reserve_size(mut report: ScanReport, bytes: u64, upload: bool) fails { FtpError } {
+    let count = add_size(report.accounted, bytes)
+    require_space(report.capacity, count, upload)?
+    report.accounted = count
+}
+
+priv fn destination_capacity(mut cli: FtpClient, path: str, upload: bool) -> Option<Capacity>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+{
+    if upload { storage(mut cli, path) } else { local_capacity(path) }
+}

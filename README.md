@@ -83,6 +83,10 @@ Open **Transfer → [Transfer settings](docs/settings.png)** or use the sliders 
 | Upload and Download | Shared rate limits in KiB/s. Set either to `0` for unlimited throughput in that direction. |
 | Desktop notifications | Opt in to notifications when the queue finishes. Requires `notify-send`. |
 
+### Disk space
+
+MiFTP checks local storage and queries FTP `AVBL` or `XQUOTA` and SFTP filesystem statistics where supported. It checks the known selection before transferring, then checks each new folder listing as the scan progresses. Unfiltered folder downloads can also use the server’s `DSIZ` total. Large resumes account for a saved partial file. MiFTP stages replacements alongside the original, so both copies must fit until publication. If a server reports no space information, the transfer proceeds. Other applications and concurrent batches can still use space after a check.
+
 ### [Exclusion filters](docs/filters.png)
 
 Use **Transfer settings → Filters** to skip files and entire folders during uploads, downloads and synchronization. Separate names or patterns with semicolons. For example, use `*.tmp; .DS_Store; logs/*.txt` for files and `.git; node_modules` for folders. A pattern matches the entire name at any depth. A slash makes it relative to the selected folder. Use `*` for any number of characters and `?` for one. Matching ignores case unless **Match case** is on.

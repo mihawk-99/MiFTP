@@ -33,6 +33,13 @@ class FTP(socketserver.StreamRequestHandler):
                 elif cmd == "FEAT":
                     # Deliberately omit XSHA256. --verify must read back the file.
                     reply = "211-Features\r\n SIZE\r\n MKDP\r\n MLSD\r\n211 End"
+                    if s.fault in ("full", "quota"):
+                        reply = "211-Features\r\n AVBL\r\n XQUOTA\r\n SIZE\r\n MKDP\r\n211 End"
+                elif cmd == "AVBL":
+                    reply = "213 0" if s.fault == "full" else "213 9999999"
+                elif cmd == "XQUOTA" and s.fault in ("full", "quota"):
+                    used = 9999998 if s.fault == "quota" else 1
+                    reply = f"213-Quota\r\n Disk usage: {used}\r\n Disk limit: 9999999\r\n213 End"
                 elif cmd == "MKDP" and arg.endswith("/slow"):
                     s.overlapped = s.first.wait(3)
                     if s.fault == "scan-reset" and not s.retried:
@@ -44,6 +51,8 @@ class FTP(socketserver.StreamRequestHandler):
                     reply = "250 Changed" if s.fault in ("list-reset", "times") and arg in ("/tree", "/times", "/") else "550 Not a directory"
                 elif cmd == "SIZE":
                     reply = f"213 {len(s.files[arg])}" if arg in s.files else "550 Missing"
+                    if s.fault == "huge" and arg == "/target":
+                        reply = f"213 {1 << 60}"
                 elif cmd == "PASV":
                     if (scanning or s.fault == "port-pressure") and s.busy_ports > 0:
                         if s.fault == "port-pressure":
@@ -147,6 +156,9 @@ def run(server, root, fault, direction="upload", *options):
     assert list(server.files) == ["/target"], server.files.keys()
     assert server.files["/target"] == (PAYLOAD if success or not uploading else ORIGINAL)
     assert target.read_bytes() == (PAYLOAD if success or uploading else ORIGINAL)
+    if fault in ("full", "quota", "huge"):
+        assert "Insufficient space" in result.stderr + result.stdout, result
+        assert server.writes == 0 and server.deletes == 0
     if fault == "reset":
         assert server.writes == 2
     if fault == "port-pressure":
@@ -247,6 +259,9 @@ def main():
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
+            run(server, root, "full")
+            run(server, root, "quota")
+            run(server, root, "huge", "download")
             run(server, root, "short", "download")
             run(server, root, "corrupt")
             run(server, root, "rename")

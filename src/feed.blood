@@ -98,6 +98,8 @@ priv fn feed_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, move 
 }
 
 priv struct ScanReport {
+    capacity: Option<Capacity> = .None
+    accounted: u64 = 0
     exclude: Exclusions = Exclusions {}
     issues: Vec<str> = []
     ignored: u64 = 0
@@ -223,6 +225,11 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
                 })
             }
         }
+        if report.capacity is .Some(_) {
+            let bytes = 0u64
+            for file in page.files { bytes = add_size(bytes, file.size) }
+            reserve_size(mut report, bytes, upload)?
+        }
         for dir_name in page.dirs { stack.push(dir_name.clone()) }
         if !meter.rows.is_empty() {
             post_notice(notices, ChildNotice { batch: meter.id, row, worker: 0, page: .Some(page.clone()) })
@@ -248,6 +255,16 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
         if job.paths.len() > 1 || job.cut {
             let folder = if job.source_parent.is_empty() { job.remote.clone() } else { job.source_parent.clone() }
             for item in scan_directory(mut cli, .List, folder, job.opts.max_retries, slots)? { entries.insert_str_view(item.name, item.clone()) }
+        }
+    }
+    // Check the known selection before starting workers. Stream unknown
+    // trees one directory at a time, without an extra recursion or listing.
+    if job.opts.conflict is .Overwrite && !job.recovering && !job.folders_only {
+        report.capacity = destination_capacity(mut cli, job.destination, upload)
+        if report.capacity is .Some(_) && !has_exclusions(job.filters) {
+            let bytes = 0u64
+            for size in job.sizes { bytes = add_size(bytes, size) }
+            require_space(report.capacity, bytes, upload)?
         }
     }
     for i in 0..job.paths.len() {
@@ -316,8 +333,15 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
             finish_file(row_meter(meter, i), true, false)
         }
     } else if dir {
+        if !upload && cli.feat.dsiz && report.capacity is .Some(_) && !has_exclusions(job.filters) {
+            let size_reply = cli.send_command("DSIZ $remote")?
+            if size_reply.code == 213 && size_reply.text.len() > 4 && parse_u64_prefix(size_reply.text[4..]) is .Some(total) {
+                require_space(report.capacity, add_size(report.accounted, total), false)?
+            }
+        }
         scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote }, job, slots, notices, mut report)?
     } else {
+        reserve_size(mut report, size, upload)?
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }
         feed_file(queue, meter, FileJob { local_path: local, remote_path: remote, size, remote_ns, mtime_sec: mtime, row: i })?

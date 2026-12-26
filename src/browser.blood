@@ -54,6 +54,7 @@ priv struct Browser {
     column: Column = .Name
     reverse: bool = false
     free: u64 = 0
+    space_known: bool = false
     total: u64 = 0
     file_count: u64 = 0
     dir_count: u64 = 0
@@ -314,9 +315,10 @@ priv fn fetch_remote(job: SolJob, mut reply: SolReply)
     let folder_mode = ""
     let items = list_with_mode(mut cli, job.remote, mut folder_mode)?
     sort_items(mut items)
-    let (free, total) = cli.available_space(job.remote)
+    let disk = storage(mut cli, job.remote)
+    let space = disk ?? Capacity { available: 0 }
     reply.feat = cli.feat
-    reply.remote = .Some(Browser { path: job.remote.clone(), items, free, total, folder_mode })
+    reply.remote = .Some(Browser { path: job.remote.clone(), items, free: space.available, total: space.total, space_known: disk is .Some(_), folder_mode })
 }
 
 // Use a fresh listing at execution time. A queued batch or an upload into
@@ -439,6 +441,11 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
         if job.op is .Local | .ExpandLocal | .Refresh | .Download || (change && job.side is .Local) {
             let items = read_local_items(job.local, job.hidden)?
             let folder = Browser { path: job.local.clone(), items }
+            if local_capacity(job.local) is .Some(space) {
+                folder.free = space.available
+                folder.total = space.total
+                folder.space_known = true
+            }
             if (try std.sys.Fs.lstat(job.local)).ok() is .Some(st) { folder.folder_mode = mode_text(st.mode.to_u32()) }
             reply.local = .Some(move folder)
         }
