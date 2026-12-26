@@ -27,9 +27,13 @@ priv fn valid_plan(r: SavedTransfer) -> bool {
     if p.path.starts_with("/") || !valid_queue_path("/${p.path}") ||
        !p.local_root.starts_with("/") || !p.remote_root.starts_with("/") ||
        std.path.join(p.local_root, p.path) != r.local || std.path.join(p.remote_root, p.path) != r.remote { return false }
-    let source = if r.upload { p.local.clone() } else { p.remote.clone() }
-    if source is .Some(item) { return !item.link && item.path == p.path && item.dir == p.folders_only }
-    false
+    if p.local is .Some(item) {
+        if item.link || item.path != p.path || item.dir != p.folders_only { return false }
+    } else if r.upload { return false }
+    if p.remote is .Some(item) {
+        if item.link || item.path != p.path || item.dir != p.folders_only { return false }
+    } else if !r.upload { return false }
+    true
 }
 
 // Store only file identities and operation flags. A password, a raw server
@@ -132,19 +136,23 @@ priv fn valid_queue_path(path: str) -> bool {
     path.starts_with("/") && valid_setting(path) && std.path.normalize(path) == path && listing_name(basename_of(path))
 }
 
+priv fn valid_outcome(outcome: u8) -> bool {
+    outcome == 0 || outcome == FILE_OK || outcome == FILE_SKIPPED || outcome == FILE_FAILED
+}
+
 priv fn restore_queue(mut s: SolState, text: str) -> bool {
     let .Ok(saved) = move (try std.json.decode<SavedQueue>(text)) else { return false }
     if saved.version != 1 { return false }
     for r in saved.rows {
         for child in r.children {
-            if child.name.starts_with("/") || !valid_queue_path("/${child.name}") { return false }
+            if !valid_outcome(child.outcome) || child.name.starts_with("/") || !valid_queue_path("/${child.name}") { return false }
         }
         if !valid_plan(r) || !valid_stage_id(r.stage_id) || !valid_queue_path(r.local) || !valid_queue_path(r.remote) ||
             !valid_setting(r.user) || r.user.is_empty() || !valid_setting(r.host) || r.host.is_empty() ||
             r.host.contains("/") || r.host.contains("@") || r.port == 0 ||
-            (r.protocol != "ftp" && r.protocol != "ftps" && r.protocol != "sftp") ||
+            !valid_protocol(r.protocol) || policy_text(saved_policy(r.policy)) != r.policy ||
             r.priority < 1 || r.priority > 3 ||
-            (r.outcome != 0 && r.outcome != FILE_OK && r.outcome != FILE_SKIPPED && r.outcome != FILE_FAILED) {
+            !valid_outcome(r.outcome) {
             return false
         }
     }
@@ -168,12 +176,13 @@ priv fn restore_queue(mut s: SolState, text: str) -> bool {
 priv fn load_queue(mut s: SolState, path: str) needs { std.sys.Fs } {
     s.queue_path = path.clone()
     if path.is_empty() || (try std.sys.Fs.exists(path)).ok() == .Some(false) { return }
-    if (try std.sys.Fs.read_regular_bounded_nofollow(path, 268435456)).ok() is .Some(bytes) &&
-        restore_queue(mut s, (try bytes.to_str()).ok() ?? "") {
-        if !s.offline.is_empty() {
-            log_line(mut s, false, "Restored ${s.offline.len()} transfers. Connect to the original site to continue.")
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path, 268435456)).ok() is .Some(bytes) {
+        if restore_queue(mut s, (try bytes.to_str()).ok() ?? "") {
+            if !s.offline.is_empty() {
+                log_line(mut s, false, "Restored ${s.offline.len()} transfers. Connect to the original site to continue.")
+            }
+            return
         }
-        return
     }
     // Keep an unreadable version intact for recovery.
     s.queue_path = "$path.new"
