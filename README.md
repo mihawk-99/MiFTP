@@ -23,7 +23,7 @@ Open [Site Manager](docs/manager.png) with **Ctrl+S** to create, duplicate, edit
 
 Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/known_hosts`. Nonstandard ports use an entry for `[host]:port`. Unknown or changed keys and invalid TLS certificates stop the connection. MiFTP never retries an encrypted connection over plain FTP.
 
-**Remember in desktop keyring** uses the Secret Service through `/usr/bin/secret-tool`. If the keyring is unavailable, enter the password again. Anonymous FTP needs no saved password. MiFTP keeps passwords and key passphrases out of the settings and queue files.
+**Remember in desktop keyring** uses the Secret Service through `/usr/bin/secret-tool`. If the keyring is unavailable, enter the password again. Anonymous FTP and SSH keys without a passphrase work without a keyring. MiFTP keeps passwords and key passphrases out of the settings and queue files.
 
 ## Work with files
 
@@ -149,7 +149,7 @@ Keep [assets/sol](assets/sol) next to the executable. The installer registers th
 
 ## Test
 
-The integration tests use temporary files and loopback endpoints. For the PS5-compatible tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the OpenSSL command. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`.
+The integration tests use temporary files and loopback endpoints. For the PS5-compatible tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl` and `ssh-keygen` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`.
 
 ```bash
 export FTPSRV_BIN=/path/to/ftpsrv-posix.elf

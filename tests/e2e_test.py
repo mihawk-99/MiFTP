@@ -228,6 +228,7 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
                 "XDG_CONFIG_DIRS": str(config),
                 "XDG_DATA_DIRS": str(root / "xdg"),
                 "GIO_USE_VFS": "local",
+                "DBUS_SESSION_BUS_ADDRESS": f"unix:path={root}/no-session-bus",
                 "MIFTP_TEST_EDITOR": "isolated",
                 "MIFTP_TEST_PORT": str(port),
                 "MIFTP_TEST_STALL": str(stall.getsockname()[1]),

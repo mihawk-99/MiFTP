@@ -113,15 +113,28 @@ priv fn lookup_secret(cfg: ServerConfig) -> Option<str> needs { std.sys.Process 
     .Some(move output.stdout)
 }
 
+// A profile can request the keyring before a secret has ever been saved.
+// Only anonymous FTP and a user-selected SSH key have a passwordless path.
+priv fn passwordless_login(mut cfg: ServerConfig) -> bool {
+    if cfg.protocol == "sftp" { return !cfg.identity.is_empty() }
+    let defaults = ServerConfig {}
+    if cfg.user != defaults.user { return false }
+    cfg.pass = defaults.pass
+    true
+}
+
 priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResult
     needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process }
 {
     let request = job.clone()
+    let retrieved = false
     if keyring {
-        let .Some(secret) = lookup_secret(job.cfg) else {
+        if lookup_secret(job.cfg) is .Some(secret) {
+            request.cfg.pass = move secret
+            retrieved = true
+        } else if !passwordless_login(mut request.cfg) {
             return ConnectionResult { reply: SolReply { error: "Keyring unavailable. Enter the password to connect." } }
         }
-        request.cfg.pass = move secret
     }
     let reply = SolReply {}
     let opened = try { fetch_remote(request, mut reply)?; true } catch {
@@ -130,12 +143,12 @@ priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResu
     if !opened { return ConnectionResult { reply: move reply } }
     let cfg = request.cfg
     let defaults = ServerConfig {}
-    let custom = !cfg.pass.is_empty() && !(cfg.user == defaults.user && cfg.pass == defaults.pass)
+    let custom = !cfg.pass.is_empty() && !(cfg.protocol != "sftp" && cfg.user == defaults.user && cfg.pass == defaults.pass)
     let last = LastConnection {
         protocol: cfg.protocol.clone(), ca_file: cfg.ca_file.clone(), identity: cfg.identity.clone(),
         known_hosts: if cfg.protocol == "sftp" { cfg.known_hosts.clone() } else { "" },
         maximum: job.quota.maximum, remember: job.save_secret,
-        host: cfg.host.clone(), user: cfg.user.clone(), port: cfg.port, remote: request.remote.clone(), keyring,
+        host: cfg.host.clone(), user: cfg.user.clone(), port: cfg.port, remote: request.remote.clone(), keyring: retrieved,
     }
     let warning = ""
     if !job.site_local.is_empty() && job.site_local != job.local {
@@ -144,7 +157,7 @@ priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResu
         } else { warning = "Cannot open the site's local folder. Kept the current folder." }
     }
     if !path.is_empty() && valid_connection(last) {
-        if custom && !keyring && job.save_secret {
+        if custom && !retrieved && job.save_secret {
             last.keyring = store_secret(cfg)
             if !last.keyring { warning = "Keyring unavailable. Quickconnect will need your password next time." }
         }

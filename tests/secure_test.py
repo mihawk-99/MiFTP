@@ -26,9 +26,9 @@ USER = "test"
 PASSWORD = "loopback-only"
 
 
-async def client(port, args, *command, host=HOST, failure=None):
+async def client(port, args, *command, host=HOST, failure=None, password=True):
     p = await asyncio.create_subprocess_exec(
-        BINARY, "-H", host, "-P", str(port), "-u", USER, "-p", PASSWORD,
+        BINARY, "-H", host, "-P", str(port), "-u", USER, *(["-p", PASSWORD] if password else []),
         "-j", "4", "-q", "-v", *args, *command,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
@@ -210,6 +210,9 @@ async def ssh(root):
     key = root / "key"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", PASSWORD, "-f", key], check=True)
     user_key = asyncssh.read_public_key(str(key) + ".pub")
+    plain = root / "unprotected-test-key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", plain], check=True)
+    plain_key = asyncssh.read_public_key(str(plain) + ".pub")
     auth_attempts = []
 
     class Server(asyncssh.SSHServer):
@@ -227,7 +230,7 @@ async def ssh(root):
             return True
 
         def validate_public_key(self, username, key):
-            return username == USER and key == user_key
+            return username == USER and key in (user_key, plain_key)
 
     async with await asyncssh.create_server(
         Server, HOST, 0, server_host_keys=[host_key],
@@ -246,7 +249,8 @@ async def ssh(root):
         print("PASS SSH refuses missing, changed and wrong-port host keys before login")
         hosts.write_bytes(address + host_key.export_public_key())
         await client(port, [*args, "--identity", key], "ls", "/")
-        print("PASS SSH encrypted private key authentication")
+        await client(port, [*args, "--identity", plain], "ls", "/", password=False)
+        print("PASS SSH key authentication with and without a passphrase")
         await roundtrip(port, args, root)
         await desktop(port, [*args, "--identity", key], root)
         assert auth_attempts
