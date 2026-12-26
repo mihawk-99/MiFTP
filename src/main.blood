@@ -5,14 +5,14 @@ namespace miftp
 
 priv fn print_usage() needs { std.sys.Stdio } {
     let msg = """
-    MiFTP v1.0.0 (Pure Blood) — High-Speed Multi-Stream Open-Source FTP Client
+    MiFTP v1.0.0 — FTP, explicit FTPS and SFTP client written in Blood
 
     Usage:
       miftp                                 Open the Sol desktop on a graphical session
       miftp [options] <command> [args...]
 
     Options:
-      -H, --host <ip>       FTP host (default: 127.0.0.1)
+      -H, --host <host>     Hostname or IPv4 address (default: 127.0.0.1)
       -P, --port <port>     Port (FTP 2121, explicit FTPS 21, SFTP 22)
       --ftps                Require TLS on control and data sockets
       --ca-file <path>      FTPS CA certificate bundle (default: system)
@@ -26,10 +26,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
       -c, --chunk-mb <MB>   Min file size in MiB for multi-stream split (default: 8)
       --upload-limit <N>    Total upload KiB/s (0 = unlimited)
       --download-limit <N>  Total download KiB/s (0 = unlimited)
-      --no-turbo            Force standard RFC 959 mode (disable PSTOR/PRETR)
+      --no-turbo            Disable parallel FTP ranges (PSTOR/PRETR)
       --verify              Verify SHA-256 checksum after transfer (XSHA256 or readback)
       --skip                Skip existing files with matching size
-      --resume              Resume verified partial files via REST
+      --resume              Reuse partial files when possible and check SHA-256
       --newer               Replace only when the source is newer
       -q, --quiet           Disable live progress line
       -v, --verbose         Log FTP control commands
@@ -40,9 +40,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
       upload <local_path> <remote_dir>      Upload file or recursive folder
       download <remote_path> <local_dir>    Download file or recursive folder
       ls [remote_path]                      List remote directory + PS5 storage headroom
-      mkdir <remote_path>                   Create remote directory recursively (MKDP)
+      mkdir <remote_path>                   Create remote directory recursively
       rm <remote_path>                      Delete remote file or directory
-      sha256 <remote_path>                  Compute server-side SHA-256 (XSHA256)
+      sha256 <remote_path>                  Compute SHA-256 (XSHA256 or readback)
       bench <remote_dir> [size_mb]          Run upload + download + SHA-256 benchmark
     """
     let _ = try std.sys.Stdio.write_out(msg)
@@ -157,6 +157,12 @@ priv fn protocol_port(protocol: str) -> u16 {
     if protocol == "sftp" { 22 } else if protocol == "ftps" { 21 } else { 2121 }
 }
 
+priv fn connection_mode(cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions) -> str {
+    if cfg.protocol == "sftp" { return "SFTP" }
+    if cfg.protocol == "ftps" { return "FTPS" }
+    if feat.turbo && opts.prefer_turbo { "TURBO PSTOR/PRETR" } else { "STANDARD FTP" }
+}
+
 priv fn parse_options(args: Vec<str>) -> Launch {
     let requested_ssh = false
     let requested_tls = false
@@ -259,8 +265,7 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>) -> u8
             defer FtpClient.close(move probe)
             probe.feat
         }
-        let mode_lbl = if cfg.protocol == "sftp" { "SFTP" } else if cfg.protocol == "ftps" { "FTPS" }
-                       else if feat.turbo && opts.prefer_turbo { "TURBO PSTOR/PRETR" } else { "STANDARD FTP" }
+        let mode_lbl = connection_mode(cfg, feat, opts)
         println_out("Connected to ${cfg.host}:${cfg.port} [$mode_lbl, workers=${opts.max_workers}, streams=${opts.streams_per_file}]")
 
         if cmd == "ls" {

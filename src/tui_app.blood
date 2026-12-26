@@ -68,13 +68,13 @@ priv fn refresh_remote(mut st: TuiState) needs { std.sys.Net, std.tasks.Tasks, S
             st.remote_sel = st.remote_items.len() - 1
         }
         st.connected = true
-        let mode_lbl = if st.feat.turbo && st.opts.prefer_turbo { "TURBO PSTOR/PRETR" } else { "STANDARD FTP" }
+        let mode_lbl = connection_mode(st.cfg, st.feat, st.opts)
         st.status_line = "Connected to ${st.cfg.host}:${st.cfg.port} ($mode_lbl) — ${st.remote_items.len()} entries"
         true
     } catch {
         FtpError { msg } => {
             st.connected = false
-            st.status_line = "FTP error: $msg"
+            st.status_line = "Connection error: $msg"
             false
         }
     }
@@ -114,9 +114,11 @@ priv fn terminal_commands(s: TuiState) -> Vec<TuiCommand> {
     }
     commands.push(TuiCommand { name: "Increase simultaneous transfers", msg: .WorkersInc })
     commands.push(TuiCommand { name: "Decrease simultaneous transfers", msg: .WorkersDec })
-    commands.push(TuiCommand { name: "Increase streams per file", msg: .StreamsInc })
-    commands.push(TuiCommand { name: "Decrease streams per file", msg: .StreamsDec })
-    commands.push(TuiCommand { name: "Toggle Turbo FTP", msg: .ToggleTurbo })
+    if s.cfg.protocol != "sftp" {
+        commands.push(TuiCommand { name: "Increase streams per file", msg: .StreamsInc })
+        commands.push(TuiCommand { name: "Decrease streams per file", msg: .StreamsDec })
+        commands.push(TuiCommand { name: "Toggle Turbo FTP", msg: .ToggleTurbo })
+    }
     commands.push(TuiCommand { name: "Toggle SHA-256 verification", msg: .ToggleVerify })
     commands.push(TuiCommand { name: "Quit", msg: .Quit })
     commands
@@ -176,16 +178,11 @@ priv fn terminal_pane(mut v: tui.View<TuiMsg>, s: TuiState, side: ActivePane,
 
 priv fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
-    let mode_tag = if !s.connected {
-        "DISCONNECTED"
-    } else if s.feat.turbo && s.opts.prefer_turbo {
-        "TURBO PSTOR/PRETR"
-    } else {
-        "STANDARD FTP"
-    }
+    let mode_tag = if s.connected { connection_mode(s.cfg, s.feat, s.opts) } else { "DISCONNECTED" }
     let v_tag = if s.opts.verify_sha256 { "ON" } else { "OFF" }
     let hdr_left = "MiFTP (Blood)  //  ${s.cfg.host}:${s.cfg.port} [$mode_tag]"
-    let hdr_right = "Workers:${s.opts.max_workers}  Streams:${s.opts.streams_per_file}  SHA256:$v_tag"
+    let streams = if s.cfg.protocol == "sftp" { "" } else { "  Streams:${s.opts.streams_per_file}" }
+    let hdr_right = "Workers:${s.opts.max_workers}$streams  SHA256:$v_tag"
 
     v.col(tui.Box { width: .Fill, height: .Fill, background: th.sunken }) { v =>
         v.row_keyed("top_bar", width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { v =>
@@ -436,7 +433,7 @@ pub fn run_tui_with(cfg: ServerConfig, opts: EngineOptions, init_remote: str) ->
     state.local_items = load_local_items(state.local_dir)
     refresh_remote(mut state)
 
-    let config = tui.RunConfig { title: "MiFTP — High-Speed Blood FTP Commander" }
+    let config = tui.RunConfig { title: "MiFTP — Terminal Commander" }
     let caps = terminal.caps_from_env()
     let rt = tui.Runtime.new<TuiMsg>(120, 34, ui.tokens.Theme.Dark, caps, config)
     rt.set_theme(sol_terminal_theme(caps.color))
@@ -470,7 +467,8 @@ pub fn run_tui_from_args(args: Vec<str>) -> u8
     }
 {
     let launch = parse_options(args)
-    let dir = if !launch.pos.is_empty() && launch.pos[launch.pos.len() - 1] != "tui" { launch.pos[launch.pos.len() - 1].clone() } else { "/data" }
+    let dir = if !launch.pos.is_empty() && launch.pos[launch.pos.len() - 1] != "tui" { launch.pos[launch.pos.len() - 1].clone() }
+              else { protocol_folder(launch.cfg.protocol, "") }
     run_tui_with(launch.cfg, launch.opts, dir)
 }
 
@@ -497,6 +495,15 @@ test "tui draws dual pane commander" {
     assert app.contains("TURBO PSTOR/PRETR")
     assert app.contains("game.bin")
     assert app.contains("saves")
+    state.cfg.protocol = "ftps"
+    app.draw { mut v => draw_tui(state, mut v) }
+    assert app.contains("[FTPS]") && !app.contains("TURBO PSTOR/PRETR")
+    state.cfg.protocol = "sftp"
+    app.draw { mut v => draw_tui(state, mut v) }
+    assert app.contains("[SFTP]") && !app.contains("Streams:")
+    for command in terminal_commands(state) {
+        assert !(command.msg is .ToggleTurbo | .StreamsInc | .StreamsDec)
+    }
     for i in 0..24 { state.local_items.push(RemoteEntry { name: "sample-$i.txt" }) }
     state.local_sel = 24
     app.resize(100, 16)
