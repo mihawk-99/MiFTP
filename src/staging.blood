@@ -175,6 +175,21 @@ priv fn remove_local_partial(path: str) needs { std.sys.Fs } {
 
 // A verified skip and every resume require byte equality. A damaged prefix
 // fails verification and the worker's next attempt restarts at offset zero.
+priv fn batch_file(
+    mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool,
+    opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>,
+) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    if opts.conflict is .Newer && !source_is_newer(mut cli, job, upload, queue)? {
+        if job.reuse_stage {
+            let stage = stage_job(job, upload)
+            if previous_stage(mut cli, job, stage, upload)? > 0 { discard_partial(mut cli, job, stage, upload) }
+        }
+        credit_existing(slot, job.size)
+        return true
+    }
+    standard_file(mut cli, job, slot, slots, current, upload, opts)?
+}
+
 priv fn standard_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool, opts: EngineOptions,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
@@ -186,13 +201,7 @@ priv fn standard_file(
                    (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
         if writing && !keep { discard_partial(mut cli, job, stage, upload) }
     }
-    if opts.conflict is .Newer {
-        if !source_is_newer(mut cli, job, upload)? {
-            if offset > 0 { discard_partial(mut cli, job, stage, upload) }
-            credit_existing(slot, job.size)
-            return true
-        }
-    } else if !(opts.conflict is .Overwrite) {
+    if opts.conflict is .Resume | .SkipSameSize {
         let existing: Option<u64> = .None
         if upload { existing = (try cli.file_size(job.remote_path)).ok() }
         else if (try std.sys.Fs.lstat(job.local_path)).ok() is .Some(st) && st.kind is .File {

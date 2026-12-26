@@ -41,7 +41,7 @@ class FTP(socketserver.StreamRequestHandler):
                 elif cmd == "PWD":
                     reply = '257 "/"'
                 elif cmd == "CWD":
-                    reply = "250 Changed" if s.fault == "list-reset" and arg in ("/tree", "/") else "550 Not a directory"
+                    reply = "250 Changed" if s.fault in ("list-reset", "times") and arg in ("/tree", "/times", "/") else "550 Not a directory"
                 elif cmd == "SIZE":
                     reply = f"213 {len(s.files[arg])}" if arg in s.files else "550 Missing"
                 elif cmd == "PASV":
@@ -56,7 +56,7 @@ class FTP(socketserver.StreamRequestHandler):
                     port = data.getsockname()[1]
                     reply = f"227 Passive (127,0,0,1,{port // 256},{port % 256})"
                 elif cmd == "MLSD":
-                    if s.fault != "list-reset":
+                    if s.fault not in ("list-reset", "times"):
                         self.wfile.write(b"550 Listing not available\r\n")
                         continue
                     s.listings.append(arg)
@@ -64,7 +64,11 @@ class FTP(socketserver.StreamRequestHandler):
                     conn, _ = data.accept()
                     data.close()
                     with conn:
-                        if arg == "/tree":
+                        if s.fault == "times":
+                            assert arg == "/times"
+                            for name, content in s.files.copy().items():
+                                conn.sendall(f"type=file;size={len(content)};modify=20210203040506; {Path(name).name}\r\n".encode())
+                        elif arg == "/tree":
                             scanning = True
                             conn.sendall(b"type=file;size=5; first\r\ntype=dir; slow\r\n")
                         elif not s.retried:
@@ -187,6 +191,28 @@ def check_streaming(server, root):
     print("PASS wait for passive ports, reconnect during folder creation and discard partial listings")
 
 
+def check_newer(server, root):
+    server.files = {f"/times/{i}": str(i).encode() for i in range(40)}
+    server.fault = "times"
+    server.writes = 0
+    server.listings = []
+    args = [str(BINARY), "-q", "-H", "127.0.0.1", "-P", str(server.server_address[1]), "-j", "8"]
+    subprocess.run([*args, "download", "/times", str(root)], check=True, timeout=15)
+    tree = root / "times"
+    assert len(list(tree.iterdir())) == 40
+    assert all(f.stat().st_mtime == 1612325106 for f in tree.iterdir())
+    assert server.listings == ["/times"]
+    for writes in (0, 1):
+        server.listings.clear()
+        if writes:
+            (tree / "3").write_bytes(b"updated")
+        subprocess.run([*args, "--newer", "upload", str(tree), "/"], check=True, timeout=15)
+        assert server.listings == ["/times"], server.listings
+        assert server.writes == writes
+    assert server.files["/times/3"] == b"updated"
+    print("PASS preserve 40 dates, list once per batch without MDTM, replace only the changed file")
+
+
 def check_cancel(server, root):
     server.files = {"/target": PAYLOAD, "/next": b"new"}
     server.fault = "stall"
@@ -220,6 +246,7 @@ def main():
             print("PASS SHA-256 readback respects the download rate limit")
             check_cancel(server, root)
             check_streaming(server, root)
+            check_newer(server, root)
         finally:
             server.shutdown()
             thread.join()

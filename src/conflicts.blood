@@ -22,7 +22,39 @@ priv fn utc_stamp(value: str) -> Option<u64> {
     (try std.num.parse_u64(value[0..14])).ok()
 }
 
-priv fn source_is_newer(mut cli: FtpClient, job: FileJob, upload: bool) -> bool
+// One index per directory, owned by this transfer batch. Never hold the
+// ready queue lock while reading the network or building a large index.
+priv enum ListingLookup { Load, Wait, Found { entry: Option<RemoteEntry> } }
+
+priv fn cached_entry(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str) -> Option<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let dir = parent_remote_dir(path)
+    let name = basename_of(path)
+    loop {
+        let lookup = queue.with { mut ready =>
+            if ready.listings.get_view_str(dir) is .Some(index) {
+                ListingLookup.Found { entry: index.get_cloned_str(name) }
+            } else if ready.loading.insert(dir.clone()) { ListingLookup.Load }
+            else { ListingLookup.Wait }
+        }
+        if lookup is .Found { entry } { return entry.clone() }
+        if lookup is .Load { break }
+        if (try std.tasks.sleep(std.time.millis(3))).is_err() { fail FtpError { msg: "Cancelled" } }
+    }
+    defer queue.with { mut ready => let _ = ready.loading.remove(dir) }
+    let index = std.Map.new<str, RemoteEntry>()
+    for e in move cli.list_dir(dir)? {
+        if index.contains_str(e.name) { fail FtpError { msg: "Ambiguous entry: ${e.name}" } }
+        let key = e.name.clone()
+        index.insert(move key, move e)
+    }
+    let found = index.get_cloned_str(name)
+    queue.with { mut ready => ready.listings.insert_str_view(dir, move index) }
+    found
+}
+
+priv fn source_is_newer(mut cli: FtpClient, job: FileJob, upload: bool, queue: std.sync.Mutex<ReadyFiles>) -> bool
     needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if !upload && (try std.sys.Fs.exists(job.local_path)).ok() == .Some(false) { return true }
@@ -39,16 +71,20 @@ priv fn source_is_newer(mut cli: FtpClient, job: FileJob, upload: bool) -> bool
         if r.code == 213 && r.text.len() > 4 { remote = utc_stamp(r.text[4..]) }
     }
     if remote is .None {
-        let found = false
-        for e in cli.list_dir(parent_remote_dir(job.remote_path))? {
-            if e.name == basename_of(job.remote_path) {
-                if e.is_symlink || e.is_dir { fail FtpError { msg: "Not a regular file: ${e.name}" } }
-                remote = utc_stamp(e.modify)
-                found = true
-                break
+        let found = cached_entry(mut cli, queue, job.remote_path)?
+        if found is .Some(e) {
+            if e.is_symlink || e.is_dir { fail FtpError { msg: "Not a regular file: ${e.name}" } }
+            if remote_time_ns(e.modify) is .Some(_) { remote = utc_stamp(e.modify) }
+            if upload && cli.feat.size && local is .Some(a) && remote is .Some(b) && a > b &&
+               cli.file_size(job.remote_path)? != e.size {
+                fail FtpError { msg: "Remote file changed since listing: ${job.remote_path}" }
             }
+        } else if upload {
+            if cli.feat.size && (try cli.file_size(job.remote_path)).is_ok() {
+                fail FtpError { msg: "Remote file appeared since listing: ${job.remote_path}" }
+            }
+            return true
         }
-        if !found && upload { return true }
     }
     if local is .Some(a) && remote is .Some(b) {
         return if upload { a > b } else { b > a }
