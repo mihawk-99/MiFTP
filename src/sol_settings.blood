@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum SettingsTab { General, Parallel }
+
+@derive(Copy, Eq)
+priv enum TransferField { Upload, Download, SiteUp, SiteDown }
+
+priv fn limit_value(s: SolState, field: TransferField) -> u64 {
+    match field {
+        .Upload => s.opts.upload_workers, .Download => s.opts.download_workers,
+        .SiteUp => profile_workers(s, true), .SiteDown => profile_workers(s, false),
+    }
+}
+
+priv fn commit_limit(mut s: SolState, field: TransferField) {
+    let .Some(number) = (try std.num.parse_u64(s.input)).ok() else { return }
+    let value = std.num.min(128, number)
+    if field is .Upload { s.opts.upload_workers = value; s.prefs.upload_workers = value }
+    else if field is .Download { s.opts.download_workers = value; s.prefs.download_workers = value }
+    else if value != limit_value(s, field) {
+        let upload = field is .SiteUp
+        let streams = 0u64
+        let turbo = true
+        if profile_index(s.profiles, s.cfg, upload) is .Some(i) {
+            streams = s.profiles[i].streams
+            turbo = s.profiles[i].turbo
+        }
+        save_transfer_profile(mut s, upload, value, streams, turbo)
+        s.tuning_note = ""
+    }
+}
+
+priv fn settings_fields(s: SolState) -> Vec<Field> {
+    if s.settings_tab is .General { return [.MaxTransfers, .UpLimit, .DownLimit] }
+    let fields: Vec<Field> = [.Limit(.Upload), .Limit(.Download)]
+    if s.connected { fields.push(.Limit(.SiteUp)); fields.push(.Limit(.SiteDown)) }
+    fields
+}
+
+priv fn settings_key(mut s: SolState, key: u32, shift: bool, ctrl: bool) needs { Sol } {
+    if (key == KEY_UP || key == KEY_DOWN) && s.settings_tab is .General && s.field is .None | .MaxTransfers {
+        desktop_tune(mut s, if key == KEY_UP { .WorkersInc } else { .WorkersDec })
+        edit(mut s, .MaxTransfers)
+    } else if key == 9 {
+        let fields = settings_fields(s)
+        if fields.is_empty() { return }
+        let next = if shift { fields.len() - 1 } else { 0u64 }
+        for i in 0..fields.len() {
+            if s.field == fields[i] {
+                next = if shift { (i + fields.len() - 1)%fields.len() } else { (i+1)%fields.len() }
+                break
+            }
+        }
+        edit(mut s, fields[next])
+    } else if !(s.field is .None) { edit_key(mut s, key, ctrl) }
+}
+
+priv fn settings_toggle(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64,
+                        text: str, action: Action, on: bool) needs { Sol } {
+    ui_text(c, text, box(x, y, 430.0, 32.0), palette(s).text, .Left)
+    button(c, s, mut hits, box(x + 444.0, y, 82.0, 32.0), if on { "On" } else { "Off" }, action, on)
+}
+
+priv fn paired_limit(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64, up: Field, down: Field) needs { Sol } {
+    let p = palette(s)
+    ui_text(c, "Upload", box(x, y, 100.0, 32.0), p.text, .Left)
+    text_field(c, s, mut hits, box(x + 108.0, y, 120.0, 32.0), up, "")
+    ui_text(c, "Download", box(x + 278.0, y, 120.0, 32.0), p.text, .Left)
+    text_field(c, s, mut hits, box(x + 406.0, y, 120.0, 32.0), down, "")
+}
+
+priv fn draw_settings(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64) needs { Sol } {
+    let p = palette(s)
+    button(c, s, mut hits, box(x, y + 59.0, 117.0, 30.0), "Transfers", .SettingsTab(.General), s.settings_tab is .General)
+    button(c, s, mut hits, box(x + 123.0, y + 59.0, 143.0, 30.0), "Concurrency", .SettingsTab(.Parallel), s.settings_tab is .Parallel)
+    if s.settings_tab is .General {
+        setting_count(c, s, mut hits, x, y + 106.0, "Maximum simultaneous transfers", s.opts.max_workers, .WorkersDec, .WorkersInc)
+        ui_text(c, "1–128 files across all sites. Set direction limits in Concurrency.", box(x, y + 141.0, 526.0, 24.0), p.muted, .Left)
+        settings_toggle(c, s, mut hits, x, y + 174.0, "Turbo FTP", .Tune(.ToggleTurbo), s.opts.prefer_turbo)
+        setting_count(c, s, mut hits, x, y + 214.0, "Maximum streams per Turbo file", s.opts.streams_per_file, .StreamsDec, .StreamsInc)
+        settings_toggle(c, s, mut hits, x, y + 254.0, "Verify SHA-256", .Tune(.ToggleVerify), s.opts.verify_sha256)
+        let note = if s.connected && s.opts.verify_sha256 && !s.feat.xsha256 { "Verify uses a full readback here. Limits in KiB/s, 0 = unlimited." }
+                   else { "Shared bandwidth limits in KiB/s. Use 0 for unlimited." }
+        ui_text(c, note, box(x, y + 290.0, 526.0, 24.0), p.muted, .Left)
+        paired_limit(c, s, mut hits, x, y + 319.0, .UpLimit, .DownLimit)
+        settings_toggle(c, s, mut hits, x, y + 358.0, "Desktop notifications", .Notify, s.prefs.notify)
+    } else {
+        settings_toggle(c, s, mut hits, x, y + 106.0, "Adaptive concurrency", .Adaptive, s.opts.adaptive)
+        ui_text(c, "Back off on connection errors and recover as files succeed.", box(x, y + 140.0, 526.0, 24.0), p.muted, .Left)
+        label(c, "Simultaneous files across all sites", box(x, y + 172.0, 526.0, 24.0), 15.0, true, p.accent, .Left)
+        paired_limit(c, s, mut hits, x, y + 202.0, .Limit(.Upload), .Limit(.Download))
+        ui_text(c, "Use 0 to inherit the overall limit. The lowest limit applies.", box(x, y + 239.0, 526.0, 24.0), p.muted, .Left)
+        if s.connected {
+            label(c, "Profile for ${s.cfg.user}@${s.cfg.host}  ·  ${s.cfg.port}", box(x, y + 271.0, 526.0, 24.0), 15.0, true, p.accent, .MiddleEllipsis)
+            paired_limit(c, s, mut hits, x, y + 301.0, .Limit(.SiteUp), .Limit(.SiteDown))
+            button(c, s, mut hits, box(x + 397.0, y + 348.0, 129.0, 30.0), "Reset profile", .ResetProfile, false)
+            let details = "Applies to new transfers on this account."
+            if profile_index(s.profiles, s.cfg, false) is .Some(i) && s.profiles[i].streams > 0 {
+                details = if s.profiles[i].turbo { "Download profile  ·  ${s.profiles[i].streams} Turbo streams" } else { "Download profile  ·  Standard transfers" }
+            }
+            ui_text(c, details, box(x, y + 348.0, 388.0, 30.0), p.muted, .Left)
+        } else { ui_text(c, "Connect to edit this server’s upload and download profile.", box(x, y + 280.0, 526.0, 30.0), p.muted, .Left) }
+    }
+    segment(c.cr, x, y + 396.0, x + 526.0, y + 396.0, p.border, 1.0)
+    if s.connected { settings_toggle(c, s, mut hits, x, y + 402.0, "Test small uploads in this folder", .UploadTest, s.upload_test) }
+    let hint = if !s.tuning_note.is_empty() { s.tuning_note.clone() }
+               else if !s.connected { "Use a local estimate, or connect to test your server." }
+               else if !(s.busy is .Idle) { "Server tests are available when your transfers finish." }
+               else if s.upload_test { "Creates and removes temporary test files on this server." }
+               else { "Read-only test using up to 16 MiB from the remote folder." }
+    ui_text(c, hint, box(x, y + 437.0, 526.0, 32.0), if s.tuning_note.is_empty() { p.muted } else { p.accent }, .Left)
+    button(c, s, mut hits, box(x, y + 474.0, 234.0, 34.0), if s.measuring { "Stop test" } else { "Find optimized settings" }, .Optimize, false)
+}

@@ -76,6 +76,8 @@ Open **Transfer → [Transfer settings](docs/settings.png)** or use the sliders 
 | Setting | Behavior |
 |---|---|
 | Maximum simultaneous transfers | Type a number from 1 to 128. The default is 16. Uploads, downloads, separate drops and files inside folders share this limit. Raising it can start waiting files. Lowering it lets active files finish. |
+| Adaptive concurrency | Enabled by default. Temporarily reduces starts for the affected server and direction after connection failures. Successful transfers gradually restore capacity. |
+| Upload and download workers | The [Concurrency tab](docs/concurrency.png) sets separate caps across all sites and for the connected account. Zero inherits the overall limit. The lowest applicable limit wins. |
 | Turbo FTP | Compatible servers can split a large file across multiple streams. The default threshold is 8 MiB. Set 1–32 streams per Turbo file. Multiple files have priority over extra streams. |
 | Verify SHA-256 | Check file contents before publishing. Uses `XSHA256` when supported. Otherwise MiFTP reads the remote file back, which adds download traffic. |
 | Upload and Download | Shared rate limits in KiB/s. Set either to `0` for unlimited throughput in that direction. |
@@ -84,6 +86,8 @@ Open **Transfer → [Transfer settings](docs/settings.png)** or use the sliders 
 ### Find optimized settings
 
 Connect to the destination, open the folder you expect to use and wait for any current transfers to finish. Click **Find optimized settings**. MiFTP applies the smallest worker count within 10% of the best rate in the test. A site limit also caps every trial.
+
+On a connected site, **Find optimized settings** saves a separate upload or download profile for the protocol, host, port and username. Review or clear it under **Concurrency**. Profiles apply to new batches. The global maximum, Site Manager limit, verification and speed caps remain in force. Offline estimates change the global defaults.
 
 - The default read-only test tries up to 16 workers. It samples up to 15.5 MiB from a suitable file, or times server responses if none is available. It adjusts simultaneous transfers, Turbo and streams. Offline, MiFTP uses a local CPU estimate.
 - For a folder with thousands of small files, enable **Test small uploads in this folder** before running the optimizer. It creates a temporary directory on the server and uploads two 4 KiB files per worker per trial. It increases the worker count until gains level off or the limit is reached. It adjusts only simultaneous transfers and cleans up its test files.
@@ -128,7 +132,7 @@ Run `./miftp tui` for the dual-pane terminal commander. Type a name to select, p
 ./miftp --sftp -H files.example.org -u alice --identity "$HOME/.ssh/id_ed25519" ls /
 ```
 
-Run `./miftp --help` for all options. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
+Run `./miftp --help` for all options. Use `--upload-workers` and `--download-workers` for direction caps or `--fixed-workers` to disable adaptive backoff. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
 
 FTP uses passive `EPSV` or `PASV` data connections, `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On compatible servers Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. The default transfer buffer is 2 MiB. Use `--no-turbo` to disable ranged transfers.
 

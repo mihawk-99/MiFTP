@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// One controller per endpoint and direction. Congestion reduces admission
+// for new files. In-flight work keeps its slot until it can finish safely.
+priv struct FlowLane {
+    active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    cap: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(128)
+    next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+priv struct DirectionBudget {
+    limit: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(128)
+    active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+priv fn direction_budget(slots: TransferSlots, upload: bool) -> view DirectionBudget {
+    if upload { return slots.outgoing }
+    slots.incoming
+}
+
+priv fn lane(slots: TransferSlots, quota: SiteQuota, upload: bool) -> view FlowLane {
+    slots.flows[quota.index*2 + if upload { 1 } else { 0 }]
+}
+
+priv fn bounded_workers(limit: u64) -> u64 { if limit == 0 { 128 } else { std.num.min(128, limit) } }
+
+priv fn flow_limit(slots: TransferSlots, quota: SiteQuota, upload: bool) -> u64 {
+    let direction = direction_budget(slots, upload)
+    let cap = std.num.min(worker_ceiling(slots, quota), sampled_bytes(direction.limit))
+    cap = std.num.min(cap, bounded_workers(quota.direction))
+    if slots.adaptive.load(.Acquire) { cap = std.num.min(cap, sampled_bytes(lane(slots, quota, upload).cap)) }
+    cap
+}
+
+priv fn claim_capacity(count: std.sync.Atomic<u64>, limit: u64) -> bool {
+    loop {
+        let current = count.load(.Acquire)
+        if current >= limit { return false }
+        let (_, won) = count.compare_exchange(current, current + 1, .AcqRel, .Relaxed)
+        if won { return true }
+    }
+}
+
+priv fn take_transfer(slots: TransferSlots, quota: SiteQuota, upload: bool) -> bool {
+    let flow = lane(slots, quota, upload)
+    if !claim_capacity(flow.active, flow_limit(slots, quota, upload)) { return false }
+    let direction = direction_budget(slots, upload)
+    if claim_capacity(direction.active, sampled_bytes(direction.limit)) {
+        if take_site_slot(slots, quota) { return true }
+        release_counter(direction.active)
+    }
+    release_counter(flow.active)
+    false
+}
+
+priv fn release_transfer(slots: TransferSlots, quota: SiteQuota, upload: bool) {
+    release_site_slot(slots, quota)
+    release_counter(direction_budget(slots, upload).active)
+    release_counter(lane(slots, quota, upload).active)
+}
+
+priv fn reset_flow(flow: FlowLane) {
+    flow.cap.store(128, .Release)
+    flow.next.store(0, .Release)
+}
+
+priv fn pressure(flow: FlowLane, now: u64) {
+    // A burst of replies from the same incident must count only once.
+    let next = flow.next.load(.Acquire)
+    if next > now + 1000000000 { return }
+    let (_, won) = flow.next.compare_exchange(next, now + 2000000000, .AcqRel, .Relaxed)
+    if !won { return }
+    let active = std.num.min(flow.cap.load(.Acquire), flow.active.load(.Acquire))
+    flow.cap.store(std.num.max(1, active/2), .Release)
+}
+
+priv fn recover_capacity(flow: FlowLane, now: u64) {
+    let cap = flow.cap.load(.Acquire)
+    if cap >= 128 { return }
+    let next = flow.next.load(.Acquire)
+    if next > now { return }
+    let (_, won) = flow.next.compare_exchange(next, now + 1000000000, .AcqRel, .Relaxed)
+    if won {
+        let _ = flow.cap.compare_exchange(cap, std.num.min(128, cap + std.num.max(1, cap/4)), .AcqRel, .Relaxed)
+    }
+}
+
+priv fn observe_failure(slots: TransferSlots, quota: SiteQuota, upload: bool, message: str) {
+    if !slots.adaptive.load(.Acquire) { return }
+    if transient_connection(message) || port_pressure(message) || message.contains("Too many connections") {
+        pressure(lane(slots, quota, upload), std.perf.now_ns())
+    }
+}
+
+test "Adaptive transfer slots isolate accounts, share direction caps and recover gradually" {
+    let slots = transfer_slots(12)
+    let opts = EngineOptions { max_workers: 12, upload_workers: 8, download_workers: 2 }
+    update_limits(slots, opts)
+    let site = SiteQuota { maximum: 10 }
+    let other = SiteQuota { index: 1, direction: 6 }
+    for _ in 0..8 { assert take_transfer(slots, site, true) }
+    assert !take_transfer(slots, other, true)
+    assert take_transfer(slots, site, false) && take_transfer(slots, site, false)
+    assert !take_transfer(slots, other, false)
+    let flow = lane(slots, site, true)
+    pressure(flow, 100)
+    pressure(flow, 200)
+    assert flow_limit(slots, site, true) == 4 && flow_limit(slots, site, false) == 2
+    assert flow_limit(slots, other, true) == 6
+    for _ in 0..4 { release_transfer(slots, site, true) }
+    assert !take_transfer(slots, site, true) && take_transfer(slots, other, true)
+    recover_capacity(flow, 1000000000)
+    assert flow_limit(slots, site, true) == 4
+    recover_capacity(flow, 3000000000)
+    assert flow_limit(slots, site, true) == 5 && take_transfer(slots, site, true)
+    opts.adaptive = false
+    update_limits(slots, opts)
+    assert flow_limit(slots, site, true) == 8
+    for _ in 0..5 { release_transfer(slots, site, true) }
+    for _ in 0..2 { release_transfer(slots, site, false) }
+    release_transfer(slots, other, true)
+    assert slots.active.load(.Acquire) == 0 && slots.streams.load(.Acquire) == 0
+}

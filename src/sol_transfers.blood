@@ -12,6 +12,8 @@ priv struct BatchWork {
 }
 
 priv struct LiveBatch {
+    endpoint: str = ""
+    upload: bool = false
     quota: SiteQuota = SiteQuota {}
     id: u64
     first: u64
@@ -51,7 +53,7 @@ priv fn dispatch_options(current: EngineOptions, queued: EngineOptions) -> Engin
 }
 
 priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.Channel<BatchWork>,
-                     move job: SolJob, id: u64) needs { std.sys.Fs } {
+                     move job: SolJob, id: u64, slots: TransferSlots) needs { std.sys.Fs } {
     let reuse = !job.stage_id.is_empty()
     if !reuse && !s.queue_path.is_empty() {
         let (pid, nonce) = std.sys.Fs.temp_seed(job.destination)
@@ -63,21 +65,26 @@ priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.
         sync_queue_rows(mut s)
     }
     // At most 128 batches can be live. Allocate one counter for each
-    // endpoint with a configured ceiling, shared by overlapping drops.
+    // endpoint, shared by overlapping drops but independent of tab order.
+    let endpoint = endpoint_key(job.cfg)
+    apply_profile(s.profiles, mut job)
     let quota = job.quota
-    if quota.maximum > 0 {
+    {
         let used = [false; 128]
         let shared = false
         for batch in live {
-            if batch.quota.maximum == 0 { continue }
             used[batch.quota.index] = true
-            if batch.first < s.running.len() && same_server(s.running[batch.first], job.cfg) {
+            if batch.endpoint == endpoint {
                 quota.index = batch.quota.index
                 shared = true
                 break
             }
         }
-        if !shared { while used[quota.index] { quota.index += 1 } }
+        if !shared {
+            while used[quota.index] { quota.index += 1 }
+            reset_flow(lane(slots, quota, true))
+            reset_flow(lane(slots, quota, false))
+        }
     }
     if id == 0 {
         for row in 0..s.running.len() { s.running[row].stage_id = job.stage_id.clone() }
@@ -89,7 +96,7 @@ priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.
     let handle = std.sync.Shared.new(move meter)
     let children: Vec<ChildSlot> = []
     for _ in 0..128 { children.push(ChildSlot {}) }
-    live.push_linear(LiveBatch { id, quota, first, children, count: job.paths.len(), meter: handle.share() })
+    live.push_linear(LiveBatch { id, endpoint, upload: job.op is .Upload, quota, first, children, count: job.paths.len(), meter: handle.share() })
     let work = BatchWork { id, job: move job, meter: move handle }
     match move inbox.try_send(move work) {
         .Ok(_) => {},
@@ -214,7 +221,9 @@ priv fn report_batches(mut s: SolState, live: Vec<LiveBatch>, slots: TransferSlo
     let left = total - std.num.min(total, done + existing)
     let eta = if totals.scanning { "Scanning…" } else if done == 0 || s.paused { "" }
               else { eta_text(left, done, now - start) }
-    s.status = "$state  ·  $n/${s.opts.max_workers} active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta"
+    let limit = if live.len() == 1 && !s.paused { flow_limit(slots, live[0].quota, live[0].upload) }
+                else { s.opts.max_workers }
+    s.status = "$state  ·  $n/$limit active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta"
 }
 
 priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, move result: BatchResult) -> bool {
@@ -316,7 +325,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     let inbox = std.sync.Channel.unbounded<BatchWork>()
     let replies = std.sync.Channel.unbounded<BatchResult>()
     let live: Vec<LiveBatch> = Vec.new_linear()
-    submit_batch(mut s, mut live, inbox, move initial, 0)
+    submit_batch(mut s, mut live, inbox, move initial, 0, slots)
     let start = std.perf.now_ns()
     let finished = TransferTotals {}
     let last = start
@@ -346,7 +355,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
                         blocked = true
                     } else {
                         job.opts = dispatch_options(s.opts, job.opts)
-                        submit_batch(mut s, mut live, inbox, move job, tasks.len())
+                        submit_batch(mut s, mut live, inbox, move job, tasks.len(), slots)
                         let task = fork { run_batch(inbox, replies, slots, notices) }
                         tasks.push_linear(move task)
                         d.dirty = true

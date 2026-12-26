@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A measured ceiling belongs to one login and one transfer direction. A
+// console's small upload test says nothing about another host's read speed.
+@derive(std.Json)
+priv struct TransferProfile {
+    host: str
+    protocol: str
+    user: str
+    port: u16
+    upload: bool
+    files: u64 = 0
+    streams: u64 = 0
+    turbo: bool = true
+}
+
+priv fn endpoint_key(cfg: ServerConfig) -> str {
+    "${cfg.protocol}\0${cfg.host}\0${cfg.port}\0${cfg.user}"
+}
+
+priv fn profile_index(profiles: Vec<TransferProfile>, cfg: ServerConfig, upload: bool) -> Option<u64> {
+    for i in 0..profiles.len() {
+        let p = profiles[i]
+        if p.host == cfg.host && p.port == cfg.port && p.user == cfg.user && p.protocol == cfg.protocol && p.upload == upload {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn profile_workers(s: SolState, upload: bool) -> u64 {
+    if !s.connected { return 0 }
+    let .Some(i) = profile_index(s.profiles, s.cfg, upload) else { return 0 }
+    s.profiles[i].files
+}
+
+priv fn save_transfer_profile(mut s: SolState, upload: bool, files: u64, streams: u64, turbo: bool) {
+    if !s.connected { return }
+    if profile_index(s.profiles, s.cfg, upload) is .Some(i) {
+        let _ = try s.profiles.remove(i)
+    }
+    if files > 0 {
+        s.profiles.push(TransferProfile {
+            host: s.cfg.host.clone(), port: s.cfg.port, user: s.cfg.user.clone(), protocol: s.cfg.protocol.clone(),
+            upload, files: std.num.min(files, 128), streams, turbo,
+        })
+    }
+    s.sites_changed = true
+}
+
+priv fn apply_profile(profiles: Vec<TransferProfile>, mut job: SolJob) {
+    let .Some(i) = profile_index(profiles, job.cfg, job.op is .Upload) else { return }
+    let p = profiles[i]
+    job.quota.direction = p.files
+    if p.streams > 0 {
+        job.opts.streams_per_file = std.num.min(job.opts.streams_per_file, p.streams)
+        job.opts.prefer_turbo = job.opts.prefer_turbo && p.turbo
+    }
+}
+
+test "Server tuning preserves independent upload and download limits and global settings" {
+    let s = SolState {}
+    s.connected = true
+    let initial = s.opts
+    s.cfg.pass = "private-password"
+    apply_tuning(mut s, Tuning { files: 3, streams: 2, turbo: true, tested: 8 })
+    apply_tuning(mut s, Tuning { files: 12, upload: true, tested: 16 })
+    assert s.opts == initial && s.profiles.len() == 2
+    let text = settings_text(s)
+    assert !text.contains("private-password")
+    let t = SolState {}
+    assert restore_settings(mut t, text)
+    let up = new_job(t, .Upload)
+    let down = new_job(t, .Download)
+    apply_profile(t.profiles, mut up)
+    apply_profile(t.profiles, mut down)
+    assert up.quota.direction == 12 && down.quota.direction == 3
+    assert up.opts.streams_per_file == initial.streams_per_file && down.opts.streams_per_file == 2
+    t.cfg.user = "another-account"
+    let other = new_job(t, .Upload)
+    apply_profile(t.profiles, mut other)
+    assert other.quota.direction == 0
+}

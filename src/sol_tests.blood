@@ -172,6 +172,9 @@ test "Sol loads the blue butterfly and renders the desktop offscreen" {
         s.page = .Settings
         let settings = sample_frame(art, 1360, 810, s, "settings")
         assert hit(settings, 492.0, 631.0).action == .Optimize
+        s.settings_tab = .Parallel
+        let _ = sample_frame(art, 1360, 810, s, "concurrency")
+        s.settings_tab = .General
         s.page = .Shortcuts
         let _ = sample_frame(art, 1360, 810, s, "shortcuts")
         s.page = .None
@@ -702,7 +705,15 @@ test "Sol desktop window and file actions" {
             click_action(mut d, mut reopened, .Optimize)
             optimize_transfers(mut d, mut reopened)
             assert reopened.tuning_note.starts_with("Small uploads")
-            assert reopened.opts.max_workers >= 1 && reopened.opts.max_workers <= 3
+            assert profile_workers(reopened, true) >= 1 && profile_workers(reopened, true) <= 3
+            click_action(mut d, mut reopened, .SettingsTab(.Parallel))
+            assert present(mut d, reopened)
+            click_action(mut d, mut reopened, .Edit(.Limit(.Download)))
+            insert_text(mut reopened, "2")
+            click_action(mut d, mut reopened, .Adaptive)
+            assert !reopened.opts.adaptive && reopened.opts.download_workers == 2
+            click_action(mut d, mut reopened, .Adaptive)
+            assert reopened.opts.adaptive
             assert reopened.tuning_note.contains("tested up to 3 workers")
             reopened.quota.maximum = 0
             assert !reopened.upload_test && present(mut d, reopened)
@@ -1251,8 +1262,8 @@ test "A completed drop stays in aggregate progress and leaves the waiting tab ex
     let inbox = std.sync.Channel.unbounded<BatchWork>()
     begin_job(mut s, first.clone())
     provide { std.sys.Host } {
-        submit_batch(mut s, mut live, inbox, first.clone(), 0)
-        submit_batch(mut s, mut live, inbox, second.clone(), 1)
+        submit_batch(mut s, mut live, inbox, first.clone(), 0, slots)
+        submit_batch(mut s, mut live, inbox, second.clone(), 1, slots)
     }
     std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
     for i in 0..2 {

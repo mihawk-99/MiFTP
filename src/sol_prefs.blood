@@ -7,6 +7,7 @@ namespace miftp
 // settings file ever serializes the live ServerConfig or its password.
 @derive(std.Json)
 priv struct DesktopConfig {
+    profiles: Vec<TransferProfile> = []
     layout: Preferences
     sites: Vec<Site>
     bookmarks: Vec<Site>
@@ -24,7 +25,7 @@ priv fn config_file(name: str) -> str needs { std.sys.Env } {
 
 priv fn settings_text(s: SolState) -> str {
     std.json.encode(DesktopConfig {
-        layout: s.prefs, sites: s.sites.clone(), bookmarks: s.bookmarks.clone(),
+        profiles: s.profiles.clone(), layout: s.prefs, sites: s.sites.clone(), bookmarks: s.bookmarks.clone(),
     })
 }
 
@@ -45,14 +46,23 @@ priv fn valid_site(site: Site) -> bool {
 priv fn restore_settings(mut s: SolState, text: str) -> bool {
     let .Some(cfg) = (try std.json.decode<DesktopConfig>(text)).ok() else { return false }
     if cfg.bookmarks.len() > 18 { return false }
+    for profile in cfg.profiles {
+        if profile.files == 0 || profile.files > 128 || profile.streams > 32 || !valid_protocol(profile.protocol) ||
+           profile.port == 0 || !valid_setting(profile.user) || !valid_setting(profile.host) || profile.host.is_empty() { return false }
+    }
     let p = cfg.layout
     if p.left > 1000 || p.log_height > 1000 || p.tree_height > 1000 || p.queue_height > 1000 { return false }
     for site in cfg.sites { if !valid_site(site) || site.host.is_empty() { return false } }
     for site in cfg.bookmarks { if !valid_site(site) { return false } }
     if p.max_transfers < 1 || p.max_transfers > 128 || p.streams < 1 || p.streams > 32 { return false }
     if p.upload_kib > 100000000 || p.download_kib > 100000000 { return false }
+    if p.upload_workers > 128 || p.download_workers > 128 { return false }
     s.opts.upload_kib = p.upload_kib
     s.opts.download_kib = p.download_kib
+    s.opts.upload_workers = p.upload_workers
+    s.opts.download_workers = p.download_workers
+    s.opts.adaptive = p.adaptive
+    s.profiles = move cfg.profiles
     s.prefs = p
     s.opts.max_workers = p.max_transfers
     s.opts.streams_per_file = p.streams

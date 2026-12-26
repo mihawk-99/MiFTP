@@ -69,6 +69,14 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         else if action is .Cancel { s.page = .None; blur(mut s) }
         else if action is .Tune(msg) { desktop_tune(mut s, msg) }
         else if action is .Edit(field) && s.page is .Settings { edit(mut s, field) }
+        else if action is .SettingsTab(tab) && s.page is .Settings { blur(mut s); s.settings_tab = tab }
+        else if action is .Adaptive && s.page is .Settings { blur(mut s); s.opts.adaptive = !s.opts.adaptive; s.prefs.adaptive = s.opts.adaptive }
+        else if action is .ResetProfile && s.page is .Settings && s.connected {
+            blur(mut s)
+            save_transfer_profile(mut s, true, 0, 0, true)
+            save_transfer_profile(mut s, false, 0, 0, true)
+            s.tuning_note = "Profile reset. Global limits apply."
+        }
         else if action is .Notify && s.page is .Settings { blur(mut s); s.prefs.notify = !s.prefs.notify }
         else if action is .UploadTest && s.page is .Settings && s.connected {
             blur(mut s)
@@ -111,7 +119,7 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         .CurrentPermissions => prompt_files(mut s, .Permissions, true),
         .Page(page) => {
             s.page = page
-            if page is .Settings { s.tuning_note = ""; s.upload_test = false }
+            if page is .Settings { s.settings_tab = .General; s.tuning_note = ""; s.upload_test = false }
             if page is .Search { s.field = .Search; s.naming_error = "" }
         },
         .Toggle(part) => view_action(mut s, part),
@@ -329,18 +337,10 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
     }
     if !(s.page is .None) {
         if key == 27 {
-            if s.field is .MaxTransfers | .UpLimit | .DownLimit { s.field = .None }
+            if s.page is .Settings { s.field = .None }
             activate(mut s, .Cancel, false)
         } else if s.page is .Settings && !enter {
-            if key == KEY_UP || key == KEY_DOWN {
-                desktop_tune(mut s, if key == KEY_UP { .WorkersInc } else { .WorkersDec })
-                edit(mut s, .MaxTransfers)
-            } else if key == 9 {
-                let next = if s.field is .MaxTransfers { if shift { Field.DownLimit } else { Field.UpLimit } }
-                           else if s.field is .UpLimit { if shift { Field.MaxTransfers } else { Field.DownLimit } }
-                           else if s.field is .DownLimit && shift { Field.UpLimit } else { Field.MaxTransfers }
-                edit(mut s, next)
-            } else if s.field is .MaxTransfers | .UpLimit | .DownLimit { edit_key(mut s, key, ctrl) }
+            settings_key(mut s, key, shift, ctrl)
         } else if enter { activate(mut s, .Cancel, false) }
         return
     }

@@ -4,7 +4,7 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Field { Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
+priv enum Field { Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
 
 @derive(Copy, Eq)
 priv enum Menu { Transport, Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
@@ -90,6 +90,9 @@ priv enum Action {
     Optimize
     UploadTest
     Notify
+    Adaptive
+    SettingsTab { tab: SettingsTab }
+    ResetProfile
     Confirm
     Cancel
     Quit
@@ -119,6 +122,8 @@ priv struct Drag {
 }
 
 priv struct SolState {
+    settings_tab: SettingsTab = .General
+    profiles: Vec<TransferProfile> = []
     editor: EditWatch = EditWatch {}
     manager: Manager = Manager {}
     secret_pending: Option<ServerConfig> = .None
@@ -213,6 +218,7 @@ priv struct SolState {
 priv fn field_value(s: SolState, field: Field) -> str {
     if field == s.field { return s.input.clone() }
     match field {
+        .Limit(f) => "${limit_value(s, f)}",
         .Site(key) => site_value(s.manager, key),
         .Host => s.cfg.host.clone(),
         .Port => s.port.clone(),
@@ -232,6 +238,7 @@ priv fn field_value(s: SolState, field: Field) -> str {
 
 priv fn blur(mut s: SolState) {
     match s.field {
+        .Limit(f) => commit_limit(mut s, f),
         .Site(key) => change_site_value(mut s.manager, key, s.input),
         .Host => s.cfg.host = s.input.trim(),
         .Port => s.port = s.input.trim(),
@@ -264,16 +271,16 @@ priv fn edit(mut s: SolState, field: Field) {
     s.field = field
     s.cursor = s.input.len()
     s.all_selected = !s.input.is_empty()
-    if !(field is .Site(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
+    if !(field is .Site(_) | .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
 }
 
 priv fn insert_text(mut s: SolState, text: str) {
     if s.field is .None || text.contains("\n") || text.contains("\r") || text.contains("\t") { return }
-    if s.field is .Site(.Port) | .Site(.Limit) | .Port | .MaxTransfers | .UpLimit | .DownLimit | .MinSize | .MaxSize {
+    if s.field is .Site(.Port) | .Site(.Limit) | .Limit(_) | .Port | .MaxTransfers | .UpLimit | .DownLimit | .MinSize | .MaxSize {
         let bytes: [u8] = text
         for b in bytes { if b < '0' || b > '9' { return } }
     }
-    let limit: u64 = if s.field is .Site(.Port) | .Port { 5 } else if s.field is .Site(.Limit) | .MaxTransfers { 3 }
+    let limit: u64 = if s.field is .Site(.Port) | .Port { 5 } else if s.field is .Site(.Limit) | .Limit(_) | .MaxTransfers { 3 }
                      else if s.field is .UpLimit | .DownLimit { 9 } else if s.field is .MinSize | .MaxSize { 13 } else if s.field is .Mode { 4 } else { 4096 }
     if s.all_selected {
         if text.len() > limit { return }

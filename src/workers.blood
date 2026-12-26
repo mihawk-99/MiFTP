@@ -8,11 +8,16 @@ namespace miftp
 // A lower limit lets already active files finish. Zero pauses new starts.
 @derive(Copy)
 priv struct SiteQuota {
+    direction: u64 = 0
     maximum: u64 = 0
     index: u64 = 0
 }
 
 priv struct TransferSlots {
+    adaptive: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+    incoming: DirectionBudget = DirectionBudget {}
+    outgoing: DirectionBudget = DirectionBudget {}
+    flows: Vec<FlowLane> = []
     preserve: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     sites: Vec<std.sync.Atomic<u64>> = []
     send: RateLane = RateLane {}
@@ -26,7 +31,9 @@ priv struct TransferSlots {
 priv fn transfer_slots(limit: u64) -> TransferSlots {
     let sites: Vec<std.sync.Atomic<u64>> = []
     for _ in 0..128 { sites.push(std.sync.Atomic.new<u64>(0)) }
-    TransferSlots { sites, limit: std.sync.Atomic.new<u64>(std.num.clamp(limit, 1, 128)) }
+    let flows: Vec<FlowLane> = []
+    for _ in 0..256 { flows.push(FlowLane {}) }
+    TransferSlots { sites, flows, limit: std.sync.Atomic.new<u64>(std.num.clamp(limit, 1, 128)) }
 }
 
 // Every active file needs a primary stream. Additional Turbo streams
@@ -157,7 +164,7 @@ priv fn file_worker(
             if (try std.tasks.sleep(std.time.millis(4))).is_err() { break }
             continue
         }
-        if !take_site_slot(slots, meter.quota) {
+        if !take_transfer(slots, meter.quota, pool.upload) {
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             if (try std.tasks.sleep(std.time.millis(12))).is_err() { break }
@@ -165,13 +172,13 @@ priv fn file_worker(
         }
         let item = claim_file(queue, meter)
         let .Some(job) = move item else {
-            release_site_slot(slots, meter.quota)
+            release_transfer(slots, meter.quota, pool.upload)
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             if (try std.tasks.sleep(std.time.millis(15))).is_err() { break }
             continue
         }
-        defer release_site_slot(slots, meter.quota)
+        defer release_transfer(slots, meter.quota, pool.upload)
         job.stage_id = meter.stage_id.clone()
         job.reuse_stage = job.reuse_stage || meter.reuse_stage
         let _ = pool.next.fetch_add(1, .Relaxed)
@@ -185,7 +192,7 @@ priv fn file_worker(
             })
         }
         if !meter.rows.is_empty() { start_file(slot, std.perf.now_ns()) }
-        let limit = worker_ceiling(slots, meter.quota)
+        let limit = flow_limit(slots, meter.quota, pool.upload)
         let wanted = file_streams(opts, feat, pool.upload, job.size, count, limit)
         let extra = reserve_streams(slots, wanted - 1, limit)
         let ok = false
@@ -209,7 +216,7 @@ priv fn file_worker(
                 turbo_file(cfg, feat, job, slot, slots, current, pool.upload, turbo)?
                 true
             } catch {
-                FtpError { msg } => { error = msg; false }
+                FtpError { msg } => { observe_failure(slots, meter.quota, pool.upload, msg); error = msg; false }
             }
         } else {
             let since = 0u64
@@ -230,6 +237,7 @@ priv fn file_worker(
                         .Err(FtpError { msg }) => {
                             session = .None
                             error = msg
+                            observe_failure(slots, meter.quota, pool.upload, msg)
                             if port_pressure(error) {
                                 if !wait_for_port(slots, mut since) { break }
                             } else if transient_connection(error) { attempts += 1 }
@@ -250,6 +258,7 @@ priv fn file_worker(
                     },
                     .Err(FtpError { msg }) => {
                         error = msg
+                        observe_failure(slots, meter.quota, pool.upload, msg)
                         if file_stopped(slot) {
                             FtpClient.close(move cli)
                             session = .None
@@ -293,6 +302,9 @@ priv fn file_worker(
         if !meter.rows.is_empty() { finish_file(slot, ok, skipped) }
         let _ = meter.completed.fetch_add(1, .Release)
         if ok {
+            if !skipped && slots.adaptive.load(.Acquire) {
+                recover_capacity(lane(slots, meter.quota, pool.upload), std.perf.now_ns())
+            }
             let _ = pool.completed.fetch_add(1, .Relaxed)
             if skipped { let _ = pool.skipped.fetch_add(1, .Relaxed) }
         } else {
