@@ -58,6 +58,8 @@ priv struct TransferRow {
     cancelled: bool = false
     recovering: bool = false
     children: Vec<ChildFile> = []
+    scanned: bool = false
+    remaining_dirs: Vec<str> = []
     expanded: bool = false
     rank: u64 = 0
     status: str = ""
@@ -74,7 +76,7 @@ priv fn transfer_row(job: SolJob, i: u64) -> TransferRow {
     let upload = job.op is .Upload
     let path = job.paths[i]
     let destination = std.path.join(job.destination, transfer_name(job, path))
-    TransferRow {
+    let row = TransferRow {
         op: job.op, tab_id: job.tab_id, host: job.cfg.host.clone(), port: job.cfg.port,
         user: job.cfg.user.clone(), protocol: job.cfg.protocol.clone(),
         verify: job.opts.verify_sha256 || job.cut, plan: transfer_guard(job, path), stage_id: job.stage_id.clone(),
@@ -83,6 +85,12 @@ priv fn transfer_row(job: SolJob, i: u64) -> TransferRow {
         remote: if upload { destination.clone() } else { path.clone() },
         size: if i < job.sizes.len() { job.sizes[i] } else { 0 },
     }
+    if job.resume_tree is .Some(tree) {
+        row.scanned = true
+        row.children = tree.files.clone()
+        row.remaining_dirs = tree.dirs.clone()
+    }
+    row
 }
 
 priv fn transfer_rows(job: SolJob) -> Vec<TransferRow> {
@@ -120,8 +128,9 @@ priv fn apply_reading(mut row: TransferRow, part: FileReading, now: u64, complet
 
 priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter, now: u64, complete: bool) -> FileReading {
     let sum = read_meter(meter.batch)
-    sum.files = meter.discovered.load(.Acquire)
-    sum.finished = meter.completed.load(.Acquire)
+    let restored = meter.restored.load(.Acquire)
+    sum.files = meter.discovered.load(.Acquire) + restored
+    sum.finished = meter.completed.load(.Acquire) + restored
     sum.scanning = meter.scanning.load(.Acquire)
     for i in 0..meter.rows.len() {
         let index = first + i

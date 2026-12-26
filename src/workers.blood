@@ -181,7 +181,7 @@ priv fn file_worker(
         let child = !job.child.is_empty() && !meter.rows.is_empty()
         if child {
             post_notice(notices, ChildNotice {
-                batch: meter.id, row: job.row, worker, name: job.child.clone(), size: job.size, suspended: job.suspended,
+                batch: meter.id, row: job.row, worker, index: job.child_index, name: job.child.clone(), size: job.size, suspended: job.suspended,
             })
         }
         if !meter.rows.is_empty() { start_file(slot, std.perf.now_ns()) }
@@ -368,13 +368,15 @@ priv fn stream_selection(job: SolJob, slots: TransferSlots, meter: TransferMeter
     scope {
         let scan = fork {
             let report = ScanReport { cut: job.cut }
-            if (try produce_files(job, queue, meter, slots, mut report)) is .Err(FtpError { msg }) { report.issues.push(msg) }
+            if (try produce_files(job, queue, meter, slots, notices, mut report)) is .Err(FtpError { msg }) { report.issues.push(msg) }
             meter.scanning.store(false, .Release)
             report
         }
         summary = consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices)
         let report = std.tasks.Task.join_ok(move scan)
-        summary.skipped_files += report.ignored
+        summary.skipped_files += report.ignored + report.restored_skips
+        summary.completed_files += report.restored
+        summary.total_files += report.restored
         summary.total_files += report.ignored
         summary.completed_files += report.ignored
         summary.receipt = move report.receipt

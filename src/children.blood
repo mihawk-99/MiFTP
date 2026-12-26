@@ -3,7 +3,16 @@
 
 namespace miftp
 
+priv struct FolderResume {
+    files: Vec<ChildFile>
+    dirs: Vec<str>
+}
+
 priv struct ChildNotice {
+    // A directory and its file inventory are applied together. Its children
+    // are queued by stable index, regardless of which worker starts first.
+    page: Option<FolderResume> = .None
+    index: u64 = 0
     batch: u64
     row: u64
     worker: u64
@@ -19,6 +28,8 @@ priv struct ChildNotice {
 priv struct ChildFile {
     name: str
     size: u64
+    modified: Option<i64> = .None
+    active: bool = false
     transferred: u64 = 0
     outcome: u8 = 0
     error: str = ""
@@ -46,23 +57,25 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
         if i >= live.len() || event.row >= live[i].count || event.worker >= live[i].children.len() { continue }
         let row = live[i].first + event.row
         if row >= s.running.len() || s.running[row].archived { continue }
-        if event.standalone {
+        if move event.page is .Some(page) {
+            let _ = try s.running[row].remaining_dirs.pop()
+            s.running[row].scanned = true
+            for dir in move page.dirs { s.running[row].remaining_dirs.push(move dir) }
+            for file in move page.files { s.running[row].children.push(move file) }
+            s.queue_dirty = true
+        } else if event.standalone {
             s.running[row].status = move event.error
         } else if event.outcome == 0 && event.name.is_empty() {
+            let pos = live[i].children[event.worker]
+            if pos.active && pos.index < s.running[row].children.len() { s.running[row].children[pos.index].active = false }
             live[i].children[event.worker].active = false
         } else if event.outcome == 0 {
-            let index = s.running[row].children.len()
-            if event.suspended {
-                // Resuming the same relative file must not create a second
-                // child, even if the retry is assigned to another worker.
-                for j in 0..index {
-                    if s.running[row].children[j].name == event.name { index = j; break }
-                }
-            }
+            let index = event.index
+            if index >= s.running[row].children.len() { continue }
             live[i].children[event.worker] = ChildSlot { row: event.row, index, active: true }
-            if index == s.running[row].children.len() {
-                s.running[row].children.push(ChildFile { name: move event.name, size: event.size })
-            }
+            s.running[row].children[index].active = true
+            s.running[row].children[index].outcome = 0
+            s.running[row].children[index].error = ""
         } else {
             let pos = live[i].children[event.worker]
             live[i].children[event.worker].active = false
@@ -71,6 +84,8 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
             if event.outcome != FILE_FAILED { s.running[row].children[pos.index].transferred = size }
             else { s.running[row].children[pos.index].error = move event.error }
             s.running[row].children[pos.index].outcome = event.outcome
+            s.running[row].children[pos.index].active = false
+            s.queue_dirty = true
         }
     }
 }
@@ -96,7 +111,7 @@ priv fn child_row(parent: TransferRow, file: ChildFile) -> TransferRow {
     TransferRow {
         op: parent.op, local: std.path.join(parent.local, file.name), remote: join_remote_path(parent.remote, file.name),
         host: parent.host.clone(), user: parent.user.clone(), protocol: parent.protocol.clone(), port: parent.port,
-        priority: parent.priority, started: true, paused: parent.paused && file.outcome == 0, size: file.size, status,
+        priority: parent.priority, started: file.active || file.outcome != 0, paused: parent.paused && file.outcome == 0, size: file.size, status,
         verify: parent.verify, policy: parent.policy,
         outcome: file.outcome, transferred: file.transferred,
         progress: if file.size > 0 { file.transferred.to_f64()/file.size.to_f64() } else { 0.0 },

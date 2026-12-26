@@ -100,6 +100,8 @@ priv fn feed_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, move 
 priv struct ScanReport {
     issues: Vec<str> = []
     ignored: u64 = 0
+    restored: u64 = 0
+    restored_skips: u64 = 0
     cut: bool = false
     receipt: Vec<CutItem> = []
 }
@@ -107,23 +109,88 @@ priv struct ScanReport {
 priv struct ScanDir {
     local: str
     remote: str
-    relative: str = ""
+}
+
+priv fn enqueue_children(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, row: u64, root: ScanDir,
+                         upload: bool, files: Vec<ChildFile>, first: u64, restoring: bool, mut report: ScanReport)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    let slot = row_meter(meter, row)
+    let parents = std.Set.new<str>()
+    for n in 0..files.len() {
+        if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+        let file = files[n]
+        if restoring && (file.outcome == FILE_OK || file.outcome == FILE_SKIPPED) {
+            report.restored += 1
+            if file.outcome == FILE_SKIPPED { report.restored_skips += 1 }
+            let _ = meter.restored.fetch_add(1, .Relaxed)
+            let _ = meter.batch.total.fetch_add(file.size, .Relaxed)
+            expect_file(slot, file.size)
+            credit_existing(slot, file.size)
+            finish_file(slot, true, file.outcome == FILE_SKIPPED)
+            continue
+        }
+        let local = std.path.join(root.local, file.name)
+        let remote = join_remote_path(root.remote, file.name)
+        if restoring {
+            // Do not walk a link substituted for an ancestor since shutdown.
+            let parent = parent_remote_dir(local)
+            if parents.insert(parent.clone()) { check_saved_parent(root.local, parent)? }
+            if upload {
+                let .Ok(st) = try std.sys.Fs.lstat(local) else { fail FtpError { msg: "Missing source: $local" } }
+                if !(st.kind is .File) || st.len != file.size || file.modified != .Some(st.modified.ns) {
+                    fail FtpError { msg: "Source changed since shutdown: $local" }
+                }
+            }
+        }
+        if report.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
+        feed_file(queue, meter, FileJob {
+            local_path: move local, remote_path: move remote, size: file.size, child: file.name.clone(),
+            mtime_sec: if upload { (file.modified ?? 0)/1000000000 } else { 0 },
+            remote_ns: if upload { .None } else { file.modified }, row, child_index: first + n,
+        })?
+    }
+}
+
+priv fn check_saved_parent(root: str, path: str) needs { std.sys.Fs } fails { FtpError } {
+    let dir = path.clone()
+    loop {
+        if (try std.sys.Fs.lstat(dir)).ok() is .Some(st) && st.kind is .Dir {
+            if dir == root { return }
+            if dir.len() > root.len() { dir = parent_remote_dir(dir); continue }
+        }
+        fail FtpError { msg: "Missing or unsafe folder since shutdown: $dir" }
+    }
 }
 
 priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
-                  upload: bool, row: u64, move root: ScanDir, retries: u64, slots: TransferSlots, mut report: ScanReport)
+                  upload: bool, row: u64, root: ScanDir, job: SolJob, slots: TransferSlots,
+                  notices: std.sync.Mutex<Vec<ChildNotice>>, mut report: ScanReport)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
-    let stack: Vec<ScanDir> = []
-    stack.push(move root)
+    let retries = job.opts.max_retries
+    let stack: Vec<str> = []
+    let first = 0u64
     let slot = row_meter(meter, row)
     // Hold the parent open while work can still arrive for this directory.
     if !meter.rows.is_empty() { expect_file(slot, 0) }
     let complete = false
     defer { if !meter.rows.is_empty() { finish_file(slot, complete, false) } }
-    while (try stack.pop()).ok() is .Some(dir) {
+    if job.resume_tree is .Some(saved) {
+        stack = saved.dirs.clone()
+        enqueue_children(queue, meter, row, root, upload, saved.files, 0, true, mut report)?
+        first = saved.files.len()
+    } else { stack.push("") }
+    while (try stack.pop()).ok() is .Some(relative) {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+        let dir = if relative.is_empty() { root.clone() } else {
+            ScanDir { local: std.path.join(root.local, relative), remote: join_remote_path(root.remote, relative) }
+        }
+        if job.resume_tree is .Some(_) {
+            check_saved_parent(root.local, if upload { dir.local } else { parent_remote_dir(dir.local) })?
+        }
         if report.cut { report.receipt.push(CutItem { local: dir.local.clone(), remote: dir.remote.clone(), dir: true }) }
+        let page = FolderResume { files: [], dirs: [] }
         if upload {
             let _ = scan_directory(mut cli, .Create, dir.remote, retries, slots)?
             let entries = try { std.sys.Fs.list(dir.local)? }
@@ -131,46 +198,41 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
             for ent in entries {
                 if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
                 if !listing_name(ent.name) { fail FtpError { msg: "Unsupported filename in ${dir.local}" } }
-                let child = ScanDir {
-                    local: std.path.join(dir.local, ent.name), remote: join_remote_path(dir.remote, ent.name),
-                    relative: std.path.join(dir.relative, ent.name),
-                }
-                if ent.kind is .Dir { stack.push(move child); continue }
+                let name = std.path.join(relative, ent.name)
+                if ent.kind is .Dir { page.dirs.push(move name); continue }
                 if !(ent.kind is .File) { report.ignored += 1; continue }
-                let st = try { std.sys.Fs.lstat(child.local)? }
-                         catch { e => fail FtpError { msg: "Cannot stat ${child.local} ($e)" } }
-                if !(st.kind is .File) { fail FtpError { msg: "Source changed: ${child.local}" } }
-                if report.cut { report.receipt.push(CutItem { local: child.local.clone(), remote: child.remote.clone() }) }
-                feed_file(queue, meter, FileJob {
-                    local_path: move child.local, remote_path: move child.remote, size: st.len,
-                    mtime_sec: st.modified.ns/1000000000, row, child: move child.relative,
-                })?
+                let path = std.path.join(dir.local, ent.name)
+                let st = try { std.sys.Fs.lstat(path)? }
+                         catch { e => fail FtpError { msg: "Cannot stat $path ($e)" } }
+                if !(st.kind is .File) { fail FtpError { msg: "Source changed: $path" } }
+                page.files.push(ChildFile { name, size: st.len, modified: .Some(st.modified.ns) })
             }
         } else {
             ensure_download_dir(dir.local)?
             for ent in scan_directory(mut cli, .List, dir.remote, retries, slots)? {
                 if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
                 if ent.is_symlink || !listing_name(ent.name) { report.ignored += 1; continue }
-                let child = ScanDir {
-                    local: std.path.join(dir.local, ent.name), remote: join_remote_path(dir.remote, ent.name),
-                    relative: std.path.join(dir.relative, ent.name),
-                }
-                if ent.is_dir { stack.push(move child); continue }
-                if report.cut { report.receipt.push(CutItem { local: child.local.clone(), remote: child.remote.clone() }) }
-                feed_file(queue, meter, FileJob {
-                    remote_ns: download_stamp(mut cli, child.remote, .Some(ent.modify.clone()))?,
-                    local_path: move child.local, remote_path: move child.remote, size: ent.size,
-                    row, child: move child.relative,
-                })?
+                let name = std.path.join(relative, ent.name)
+                if ent.is_dir { page.dirs.push(move name); continue }
+                let path = join_remote_path(dir.remote, ent.name)
+                page.files.push(ChildFile {
+                    name, size: ent.size, modified: download_stamp(mut cli, path, .Some(ent.modify.clone()))?,
+                })
             }
         }
+        for dir_name in page.dirs { stack.push(dir_name.clone()) }
+        if !meter.rows.is_empty() {
+            post_notice(notices, ChildNotice { batch: meter.id, row, worker: 0, page: .Some(page.clone()) })
+        }
+        enqueue_children(queue, meter, row, root, upload, page.files, first, false, mut report)?
+        first += page.files.len()
     }
     complete = true
 }
 
 priv fn mark_incomplete(slot: FileMeter) { slot.incomplete_scan.store(true, .Release) }
 
-priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, mut report: ScanReport)
+priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, notices: std.sync.Mutex<Vec<ChildNotice>>, mut report: ScanReport)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let upload = job.op is .Upload
@@ -191,7 +253,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
             if !meter.rows.is_empty() { expect_file(slot, 0); finish_file(slot, false, false) }
             continue
         }
-        if (try scan_source(mut cli, job, i, entries, queue, meter, slots, mut report)) is .Err(FtpError { msg }) {
+        if (try scan_source(mut cli, job, i, entries, queue, meter, slots, notices, mut report)) is .Err(FtpError { msg }) {
             // One inaccessible or cancelled folder must not discard the
             // other top-level files selected in the same drag.
             if !meter.rows.is_empty() {
@@ -205,7 +267,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
 }
 
 priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<str, RemoteEntry>,
-                    queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, mut report: ScanReport)
+                    queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, notices: std.sync.Mutex<Vec<ChildNotice>>, mut report: ScanReport)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let upload = job.op is .Upload
@@ -215,7 +277,8 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
     let size = 0u64
     let mtime = 0i64
     let listed: Option<str> = .None
-    if upload {
+    if job.resume_tree is .Some(_) { dir = true }
+    else if upload {
         let st = try { std.sys.Fs.lstat(path)? }
                  catch { e => fail FtpError { msg: "Cannot stat $path ($e)" } }
         dir = st.kind is .Dir
@@ -242,7 +305,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
             finish_file(row_meter(meter, i), true, false)
         }
     } else if dir {
-        scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote }, job.opts.max_retries, slots, mut report)?
+        scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote }, job, slots, notices, mut report)?
     } else {
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }

@@ -59,6 +59,8 @@ priv struct SavedTransfer {
     plan: Option<SavedPlan> = .None
     policy: str = "overwrite"
     children: Vec<ChildFile> = []
+    scanned: bool = false
+    remaining_dirs: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -99,9 +101,9 @@ priv fn failure_hint(message: str) -> str {
 
 priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
     let children: Vec<ChildFile> = []
-    if outcome != 0 {
+    if outcome != 0 || row.scanned {
         for child in row.children {
-            children.push(ChildFile { name: child.name.clone(), size: child.size, transferred: child.transferred, outcome: child.outcome,
+            children.push(ChildFile { name: child.name.clone(), size: child.size, modified: child.modified, transferred: child.transferred, outcome: child.outcome,
                                       error: if child.outcome == FILE_FAILED { failure_hint(child.error) } else { "" } })
         }
     }
@@ -109,9 +111,10 @@ priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
         reason: if row.incomplete_scan { "Folder scan incomplete" }
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
         incomplete_scan: row.incomplete_scan, verify: row.verify, plan: row.plan.clone(), stage_id: if outcome == 0 { row.stage_id.clone() } else { "" },
-        children, policy: policy_text(row.policy), protocol: row.protocol.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
+        children, scanned: row.scanned && outcome == 0, remaining_dirs: if outcome == 0 { row.remaining_dirs.clone() } else { [] },
+        policy: policy_text(row.policy), protocol: row.protocol.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
-        priority: row.priority, paused: row.paused, outcome, started: row.started || row.recovering,
+        priority: row.priority, paused: row.paused, outcome, started: row.started || row.recovering || row.scanned,
     }
 }
 
@@ -144,8 +147,15 @@ priv fn restore_queue(mut s: SolState, text: str) -> bool {
     let .Ok(saved) = move (try std.json.decode<SavedQueue>(text)) else { return false }
     if saved.version != 1 { return false }
     for r in saved.rows {
+        if r.scanned && (!r.started || r.outcome != 0 || r.plan is .Some(_)) { return false }
+        if !r.scanned && !r.remaining_dirs.is_empty() { return false }
+        let names = std.Set.new<str>()
+        for dir in r.remaining_dirs {
+            if dir.starts_with("/") || !valid_queue_path("/$dir") || !names.insert(dir.clone()) { return false }
+        }
         for child in r.children {
-            if !valid_outcome(child.outcome) || child.name.starts_with("/") || !valid_queue_path("/${child.name}") { return false }
+            if !valid_outcome(child.outcome) || child.name.starts_with("/") || !valid_queue_path("/${child.name}") ||
+               !names.insert(child.name.clone()) { return false }
         }
         if !valid_plan(r) || !valid_stage_id(r.stage_id) || !valid_queue_path(r.local) || !valid_queue_path(r.remote) ||
             !valid_setting(r.user) || r.user.is_empty() || !valid_setting(r.host) || r.host.is_empty() ||
@@ -164,6 +174,7 @@ priv fn restore_queue(mut s: SolState, text: str) -> bool {
             protocol: move r.protocol, host: move r.host, port: r.port, user: move r.user,
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
             incomplete_scan: r.incomplete_scan, verify: r.verify, plan: move r.plan, stage_id: move r.stage_id,
+            scanned: r.scanned, remaining_dirs: move r.remaining_dirs,
             policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering: r.started, outcome: r.outcome,
         }
         if r.outcome == 0 { s.offline.push(move row) }
@@ -222,6 +233,9 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     }
     job.paused = row.paused
     job.recovering = row.recovering
+    if row.scanned && row.recovering && row.outcome == 0 {
+        job.resume_tree = .Some(FolderResume { files: row.children.clone(), dirs: row.remaining_dirs.clone() })
+    }
     if basename_of(source) != basename_of(dest) { job.target_name = basename_of(dest) }
     job.paths.push(move source)
     job.sizes.push(row.size)
@@ -238,7 +252,7 @@ priv fn restore_connected_queue(mut s: SolState) {
         if !same_server(row, s.cfg) { s.offline.push(move row); continue }
         let next = row_job(s, row)
         if std.mem.replace(mut current, .None) is .Some(job) {
-            if job.op == next.op && job.opts.conflict == next.opts.conflict && job.destination == next.destination && job.paused == next.paused &&
+            if job.resume_tree is .None && next.resume_tree is .None && job.op == next.op && job.opts.conflict == next.opts.conflict && job.destination == next.destination && job.paused == next.paused &&
                 job.stage_id == next.stage_id && job.opts.verify_sha256 == next.opts.verify_sha256 &&
                 job.guards.is_empty() == next.guards.is_empty() && job.folders_only == next.folders_only &&
                 job.local == next.local && job.remote == next.remote &&

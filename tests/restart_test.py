@@ -53,6 +53,7 @@ def integration(root):
     for directory in (local, remote, queue.parent):
         directory.mkdir(parents=True)
     offsets = []
+    listings, reads = [], []
     auth = DummyAuthorizer()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -60,6 +61,14 @@ def integration(root):
 
     class Handler(FTPHandler):
         authorizer = auth
+
+        def ftp_MLSD(self, path):
+            listings.append(Path(path))
+            return super().ftp_MLSD(path)
+
+        def ftp_RETR(self, path):
+            reads.append(Path(path))
+            return super().ftp_RETR(path)
 
         def ftp_REST(self, arg):
             offsets.append(int(arg))
@@ -133,6 +142,38 @@ def integration(root):
                 assert (local / name).read_bytes() == (remote / name).read_bytes()
             print("PASS", "damaged prefixes detected and replaced" if corrupt else
                   "resumed both directions from persisted offsets", lengths)
+        source = remote / "tree"
+        (source / "nested").mkdir(parents=True)
+        for n in range(32):
+            parent = source if n % 2 else source / "nested"
+            (parent / f"{n}.bin").write_bytes(bytes([n]) * 131072)
+        queue.write_text(json.dumps(dict(version=1, rows=[row(False, "tree")])))
+        child = start("--download-limit", "768")
+        try:
+            def checkpointed():
+                saved_row = saved()[0]
+                files = saved_row.get("children", [])
+                return (saved_row.get("scanned") and not saved_row.get("remaining_dirs") and
+                        len(files) == 32 and 0 < sum(f["outcome"] == 1 for f in files) < 32)
+
+            wait_for(child, checkpointed, "completed child checkpoints during a folder transfer")
+        finally:
+            stop(child, crash=True)
+        completed = {source / f["name"] for f in saved()[0]["children"] if f["outcome"] == 1}
+        listings.clear()
+        reads.clear()
+        child = start()
+        try:
+            wait_for(child, lambda: saved()[0]["outcome"] == 1, "restored folder completion")
+        finally:
+            stop(child)
+        assert not completed.intersection(reads), completed.intersection(reads)
+        assert source not in listings and source / "nested" not in listings, listings
+        assert len(saved()[0]["children"]) == 32
+        assert not list(local.rglob(".miftp-*.part"))
+        for f in source.rglob("*.bin"):
+            assert f.read_bytes() == (local / "tree" / f.relative_to(source)).read_bytes()
+        print("PASS restored folder without relisting or rereading", len(completed), "completed children")
     finally:
         server.close_all()
         thread.join(2)

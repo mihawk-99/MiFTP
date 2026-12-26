@@ -91,7 +91,7 @@ priv fn desktop_pause_test(s: SolState, root: str)
     assert read.outcome == FILE_OK && read.total == 2097152 && read.existing > 0 && read.existing + read.done == read.total
     assert (try compute_local_sha256("$root/pause/large/blob.bin")).ok() == (try compute_local_sha256("$root/pause/out/large/blob.bin")).ok()
     let events = std.sync.Mutex.into_inner(move notices)
-    assert events.len() == 4 && events[1].suspended && events[2].suspended && events[3].outcome == FILE_OK
+    assert events.len() == 5 && events[0].page is .Some(_) && events[2].suspended && events[3].suspended && events[4].outcome == FILE_OK
 }
 
 // The loopback fixture sends one byte and leaves the socket open.
@@ -158,4 +158,31 @@ test "Failed history keeps a reason but cannot retain credentials or server text
     assert restore_queue(mut restored, text)
     assert restored.failed[0].status == "Server refused the operation"
     assert failure_hint("TCP connect failed (example): Operation timed out") == "Timed out"
+}
+
+test "An interrupted folder keeps its discovery stack and completed children through reconnect" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/home/mihawk/Project"], "/data")
+    s.running[0].stage_id = "13-15"
+    s.running[0].scanned = true
+    s.running[0].remaining_dirs = ["pending", "pending-2"]
+    s.running[0].children = [
+        ChildFile { name: "done/a", size: 123, transferred: 123, outcome: FILE_OK, modified: .Some(451) },
+        ChildFile { name: "b", size: 7, transferred: 3, active: true },
+    ]
+    let saved = queue_text(s)
+    let t = fixture()
+    t.connected = true
+    assert !restore_queue(mut t, saved.replace("pending-2", "../escape"))
+    assert !restore_queue(mut t, saved.replace("done/a", "/escape"))
+    assert !restore_queue(mut t, saved.replace("done/a", "pending"))
+    assert restore_queue(mut t, saved)
+    restore_connected_queue(mut t)
+    let .Some(item) = t.queue.get(0) else { assert false; return }
+    assert item.recovering && item.stage_id == "13-15"
+    let row = transfer_row(item, 0)
+    assert row.scanned && row.remaining_dirs.len() == 2 && row.remaining_dirs[1] == "pending-2"
+    assert row.children.len() == 2 && row.children[0].outcome == FILE_OK && row.children[0].modified == .Some(451)
+    assert row.children[1].outcome == 0 && !row.children[1].active
 }
