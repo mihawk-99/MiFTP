@@ -33,7 +33,10 @@ priv fn probe_client(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSampl
     if sample.length > 0 {
         for _ in 0..2 { probe_read(mut cli, sample.path, sample.offset, sample.length)? }
     } else {
-        for _ in 0..4 { let _ = cli.pwd()? }
+        for _ in 0..4 {
+            if cli.sftp != 0 { let _ = sftp_info(cli.sftp, "/")? }
+            else { let _ = cli.pwd()? }
+        }
     }
 }
 
@@ -81,13 +84,23 @@ priv struct Tuning {
     tested: u64 = 0
 }
 
-priv fn probe_server(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, level: std.sync.Atomic<u64>) -> Tuning
+// Include the exact configured ceiling when it falls between powers of two.
+priv fn probe_widths(site_limit: u64, ceiling: u64) -> Vec<u64> {
+    let limit = if site_limit == 0 { ceiling } else { std.num.min(site_limit, ceiling) }
+    let widths: Vec<u64> = []
+    let n = 1u64
+    while n < limit { widths.push(n); n *= 2 }
+    widths.push(limit)
+    widths
+}
+
+priv fn probe_server(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, level: std.sync.Atomic<u64>, limit: u64) -> Tuning
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
     let trials: Vec<Trial> = []
     let selected = sample.clone()
     let measured = Tuning {}
-    for width in [1u64, 2u64, 4u64, 8u64, 16u64] {
+    for width in probe_widths(limit, 16) {
         level.store(width, .Release)
         let trial = measure_width(cfg, feat, selected, width)
         if width == 1 && selected.length > 0 && trial.rate == 0.0 {
@@ -121,9 +134,10 @@ priv fn apply_tuning(mut s: SolState, result: Tuning) {
         s.prefs.streams = result.streams
         s.prefs.turbo = result.turbo
     }
-    let source = if result.tested == 0 { "Local estimate" } else if result.measured_data { "Read test" } else { "FTP response test" }
+    let protocol = std.text.upper(s.cfg.protocol)
+    let source = if result.tested == 0 { "Local estimate" } else if result.measured_data { "Read test" } else { "$protocol response test" }
     let unit = if result.files == 1 { "file" } else { "files" }
-    let streams = if result.turbo { "${result.streams} streams per file" } else { "standard FTP" }
+    let streams = if result.turbo { "${result.streams} streams per file" } else if protocol == "FTP" { "standard FTP" } else { protocol.clone() }
     s.tuning_note = if result.upload { "Small uploads   ·   ${result.files} $unit   ·   tested up to ${result.tested} workers" }
                     else { "$source   ·   ${result.files} $unit   ·   $streams" }
     log_line(mut s, false, s.tuning_note.clone())
@@ -143,6 +157,8 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
     let feat = s.feat
     let sample = probe_sample(s.remote, feat)
     let upload = s.upload_test
+    let limit = s.quota.maximum
+    let protocol = std.text.upper(cfg.protocol)
     let local = std.path.join("/tmp", scratch_leaf("probe"))
     let remote = join_remote_path(s.remote.path, scratch_leaf("probe"))
     let created = std.sync.Atomic.new<bool>(false)
@@ -162,8 +178,8 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
     s.stop_test = false
     scope {
         let task = fork {
-            let result = if upload { probe_uploads(cfg, feat, local, remote, created, level) }
-                         else { probe_server(cfg, feat, sample, level) }
+            let result = if upload { probe_uploads(cfg, feat, local, remote, created, level, limit) }
+                         else { probe_server(cfg, feat, sample, level, limit) }
             ready.store(true, .Release)
             result
         }
@@ -171,7 +187,7 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
         while !s.quit && !s.stop_test && !ready.load(.Acquire) && std.perf.now_ns() - start < 15000000000 {
             let n = level.load(.Acquire)
             if n != prior {
-                s.tuning_note = if n == 1 { "Testing one FTP connection…" } else { "Testing $n parallel FTP connections…" }
+                s.tuning_note = if n == 1 { "Testing one $protocol connection…" } else { "Testing $n parallel $protocol connections…" }
                 prior = n
                 d.dirty = true
             }
@@ -231,7 +247,7 @@ priv fn test_upload_width(cfg: ServerConfig, feat: ServerFeatures, local: str, r
 }
 
 priv fn probe_uploads(cfg: ServerConfig, feat: ServerFeatures, local: str, remote: str,
-                      created: std.sync.Atomic<bool>, level: std.sync.Atomic<u64>) -> Tuning
+                      created: std.sync.Atomic<bool>, level: std.sync.Atomic<u64>, limit: u64) -> Tuning
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
     let tuning = Tuning { upload: true }
@@ -244,7 +260,7 @@ priv fn probe_uploads(cfg: ServerConfig, feat: ServerFeatures, local: str, remot
     let trials: Vec<Trial> = []
     let best = 0.0
     let flat = 0u64
-    for n in [1u64, 2u64, 4u64, 8u64, 16u64, 32u64, 64u64, 128u64] {
+    for n in probe_widths(limit, 128) {
         level.store(n, .Release)
         let trial = test_upload_width(cfg, feat, local, remote, n)
         if trial.rate <= 0.0 { break }
