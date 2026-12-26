@@ -28,22 +28,17 @@ priv enum TuiMsg {
     Quit
 }
 
-priv struct LocalItem {
-    pub name: str
-    pub full_path: str
-    pub is_dir: bool
-    pub size: u64
-}
-
 priv struct TuiState {
     pub cfg: ServerConfig
     pub feat: ServerFeatures
     pub opts: EngineOptions
     pub connected: bool
     pub active_pane: ActivePane = .Local
+    typeahead: TypeAhead = TypeAhead {}
+    actions: Option<u64> = .None
     pub local_dir: str = "/"
     pub remote_dir: str = "/"
-    pub local_items: Vec<LocalItem> = []
+    pub local_items: Vec<RemoteEntry> = []
     pub remote_items: Vec<RemoteEntry> = []
     pub local_sel: u64 = 0
     pub remote_sel: u64 = 0
@@ -54,28 +49,8 @@ priv struct TuiState {
     pub progress_pm: u64 = 0
 }
 
-priv fn load_local_items(dir: str) -> Vec<LocalItem> needs { std.sys.Fs } {
-    let out: Vec<LocalItem> = []
-    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
-    let dirs: Vec<LocalItem> = []
-    let files: Vec<LocalItem> = []
-    for e in entries {
-        let full = std.path.join(dir, e.name)
-        let is_dir = e.kind is .Dir
-        let sz: u64 = if is_dir {
-            0
-        } else {
-            match (try std.sys.Fs.stat(full)).ok() {
-                .Some(st) => st.len,
-                .None => 0,
-            }
-        }
-        let item = LocalItem { name: e.name.clone(), full_path: full, is_dir, size: sz }
-        if is_dir { dirs.push(move item) } else { files.push(move item) }
-    }
-    for d in move dirs { out.push(move d) }
-    for f in move files { out.push(move f) }
-    out
+priv fn load_local_items(dir: str) -> Vec<RemoteEntry> needs { std.sys.Fs } {
+    (try read_local_items(dir, true)).ok() ?? []
 }
 
 priv fn refresh_remote(mut st: TuiState) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
@@ -87,14 +62,8 @@ priv fn refresh_remote(mut st: TuiState) needs { std.sys.Net, std.sys.Dns, std.s
         let (av, tot) = cli.available_space(st.remote_dir)
         st.remote_avail = av
         st.remote_total = tot
-        let dirs: Vec<RemoteEntry> = []
-        let files: Vec<RemoteEntry> = []
-        for e in move entries {
-            if e.is_dir { dirs.push(move e) } else { files.push(move e) }
-        }
-        st.remote_items = []
-        for d in move dirs { st.remote_items.push(move d) }
-        for f in move files { st.remote_items.push(move f) }
+        sort_items(mut entries)
+        st.remote_items = move entries
         if st.remote_sel >= st.remote_items.len() && st.remote_items.len() > 0 {
             st.remote_sel = st.remote_items.len() - 1
         }
@@ -112,6 +81,99 @@ priv fn refresh_remote(mut st: TuiState) needs { std.sys.Net, std.sys.Dns, std.s
     let _ = res
 }
 
+// Keep the terminal's own accessible palette when RGB is unavailable.
+priv fn sol_terminal_theme(depth: terminal.ColorDepth) -> tui.Theme {
+    let th = tui.Theme.dark(depth)
+    if depth is .Truecolor {
+        th.sunken = tui.Color.hex(INK)
+        th.base = tui.Color.hex(NAVY)
+        th.raised = tui.Color.hex(BLUE)
+        th.selected = tui.Color.hex(PINK)
+        th.text.foreground = tui.Color.hex(WHITE)
+        th.title.foreground = tui.Color.hex(CYAN)
+        th.quiet.foreground = tui.Color.hex(ICE)
+        th.accent.foreground = tui.Color.hex(CYAN)
+        th.border = tui.Color.hex(ROYAL)
+        th.border_focus = tui.Color.hex(AQUA)
+    }
+    th
+}
+
+priv struct TuiCommand {
+    name: str
+    msg: TuiMsg
+}
+
+priv fn terminal_commands(s: TuiState) -> Vec<TuiCommand> {
+    let commands: Vec<TuiCommand> = []
+    if s.connected && s.active_pane is .Local && s.local_sel < s.local_items.len() {
+        commands.push(TuiCommand { name: "Upload selected item", msg: .UploadSelected })
+    }
+    if s.connected && s.active_pane is .Remote && s.remote_sel < s.remote_items.len() {
+        commands.push(TuiCommand { name: "Download selected item", msg: .DownloadSelected })
+    }
+    commands.push(TuiCommand { name: "Increase simultaneous transfers", msg: .WorkersInc })
+    commands.push(TuiCommand { name: "Decrease simultaneous transfers", msg: .WorkersDec })
+    commands.push(TuiCommand { name: "Increase streams per file", msg: .StreamsInc })
+    commands.push(TuiCommand { name: "Decrease streams per file", msg: .StreamsDec })
+    commands.push(TuiCommand { name: "Toggle Turbo FTP", msg: .ToggleTurbo })
+    commands.push(TuiCommand { name: "Toggle SHA-256 verification", msg: .ToggleVerify })
+    commands.push(TuiCommand { name: "Quit", msg: .Quit })
+    commands
+}
+
+priv fn terminal_pane(mut v: tui.View<TuiMsg>, s: TuiState, side: ActivePane,
+                      items: Vec<RemoteEntry>, selected: u64) {
+    let th = v.theme()
+    let local = side is .Local
+    let focused = s.active_pane == side
+    let key = if local { "local_pane" } else { "remote_pane" }
+    let name = if local { "LOCAL FILES" } else { "REMOTE FILES" }
+    let path = if local { s.local_dir.clone() } else { s.remote_dir.clone() }
+    let space = if !local && s.remote_avail > 0 { "  ·  ${fmt_bytes(s.remote_avail)} free" } else { "" }
+    let mark = if focused { "▶" } else { " " }
+    let heading = "$mark $name  /  $path  (${items.len()})$space"
+    let panel = tui.Box {
+        width: .Fill, height: .Fill, border: .Single,
+        border_color: if focused { th.border_focus } else { th.border },
+    }
+    if !focused && s.actions is .Some(choice) {
+        let commands = terminal_commands(s)
+        tui.kit.panel(mut v, "actions", "ACTIONS", panel) { v =>
+            for i in 0..commands.len() {
+                let marker = if choice == i { "▶ " } else { "  " }
+                v.text("$marker${commands[i].name}", tui.TextOptions { reverse: choice == i, width: .Fill })
+            }
+        }
+        return
+    }
+    let height = v.height().to_u64()
+    let rows = if height > 8 { height - 8 } else { 1u64 }
+    tui.kit.panel(mut v, key, terminal.sanitize(heading), panel) { v =>
+        if !local && !s.connected {
+            v.text("Not connected. Press F5 to reconnect.", tui.TextOptions { dim: true })
+        } else if items.is_empty() {
+            v.text("(empty directory)", tui.TextOptions { dim: true })
+        } else {
+            let start = if selected >= rows { selected - rows + 1 } else { 0u64 }
+            let end = std.num.min(start + rows, items.len())
+            for i in start..end {
+                let it = items[i]
+                let current = focused && i == selected
+                let marker = if current { "▶ " } else { "  " }
+                let kind = if it.is_dir { "[DIR] " } else { "      " }
+                let size = if it.is_dir { "" } else { "  (${fmt_bytes(it.size)})" }
+                let fg = if current && th.depth is .Truecolor { th.sunken }
+                         else if it.is_dir { th.accent.foreground } else { th.text.foreground }
+                v.text_untrusted("$marker$kind${it.name}$size", tui.TextOptions {
+                    foreground: fg, background: if current { th.selected } else { th.base },
+                    bold: current, width: .Fill, reverse: current && th.depth is .Mono,
+                })
+            }
+        }
+    }
+}
+
 priv fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
     let mode_tag = if !s.connected {
@@ -122,99 +184,69 @@ priv fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
         "STANDARD FTP"
     }
     let v_tag = if s.opts.verify_sha256 { "ON" } else { "OFF" }
-    let hdr_left = "MiFTP (Blood) | ${s.cfg.host}:${s.cfg.port} [$mode_tag]"
+    let hdr_left = "MiFTP (Blood)  //  ${s.cfg.host}:${s.cfg.port} [$mode_tag]"
     let hdr_right = "Workers:${s.opts.max_workers}  Streams:${s.opts.streams_per_file}  SHA256:$v_tag"
 
-    v.col(tui.Box { width: .Fill, height: .Fill }) { v =>
-        tui.kit.status_bar(mut v, "top_bar", hdr_left, hdr_right)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: th.sunken }) { v =>
+        v.row_keyed("top_bar", width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { v =>
+            // A text butterfly respects the blue palette even on systems with orange emoji.
+            if !(th.depth is .Mono) {
+                let wing = if th.depth is .Truecolor { tui.Color.hex(AQUA) } else { tui.Color.ansi(12) }
+                v.text("ƸӜƷ", foreground: wing, bold: true)
+            }
+            v.text_untrusted(hdr_left, tui.TextOptions { foreground: th.text.foreground, bold: true })
+            v.spacer(.Fill, .fixed(1))
+            v.text(hdr_right, foreground: th.quiet.foreground)
+        }
 
         v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
-            // Left pane: Local filesystem
-            let l_mark = if s.active_pane is .Local { "*" } else { " " }
-            let l_title = "[$l_mark] LOCAL: ${s.local_dir} (${s.local_items.len()})"
-            tui.kit.panel(mut v, "local_pane", l_title, tui.Box { width: .Fill, height: .Fill }) { v =>
-                let max_rows: u64 = 24
-                let start: u64 = if s.local_sel >= max_rows { s.local_sel - max_rows + 1 } else { 0 }
-                let end: u64 = std.num.min(start + max_rows, s.local_items.len())
-                if s.local_items.is_empty() {
-                    v.text("(empty directory)", tui.TextOptions { dim: true })
-                } else {
-                    for i in start..end {
-                        let it = s.local_items[i]
-                        let sel = (s.active_pane is .Local) && i == s.local_sel
-                        let prefix = if sel { "> " } else { "  " }
-                        let kind = if it.is_dir { "[DIR] " } else { "      " }
-                        let sz = if it.is_dir { "" } else { "  (${fmt_bytes(it.size)})" }
-                        let row_txt = "$prefix$kind${it.name}$sz"
-                        if sel {
-                            v.text_untrusted(row_txt, tui.TextOptions {
-                                foreground: th.accent.foreground,
-                                bold: true,
-                                width: .Fill,
-                            })
-                        } else {
-                            v.text_untrusted(row_txt, tui.TextOptions {
-                                dim: !it.is_dir && !(s.active_pane is .Local),
-                                width: .Fill,
-                            })
-                        }
-                    }
-                }
-            }
-
-            // Right pane: Remote FTP server
-            let r_mark = if s.active_pane is .Remote { "*" } else { " " }
-            let sp_txt = if s.remote_avail > 0 { " | Free: ${fmt_bytes(s.remote_avail)}" } else { "" }
-            let r_title = "[$r_mark] REMOTE: ${s.remote_dir} (${s.remote_items.len()})$sp_txt"
-            tui.kit.panel(mut v, "remote_pane", r_title, tui.Box { width: .Fill, height: .Fill }) { v =>
-                let max_rows: u64 = 24
-                let start: u64 = if s.remote_sel >= max_rows { s.remote_sel - max_rows + 1 } else { 0 }
-                let end: u64 = std.num.min(start + max_rows, s.remote_items.len())
-                if !s.connected {
-                    v.text("Not connected — press r to reconnect", tui.TextOptions { dim: true })
-                } else if s.remote_items.is_empty() {
-                    v.text("(empty directory)", tui.TextOptions { dim: true })
-                } else {
-                    for i in start..end {
-                        let it = s.remote_items[i]
-                        let sel = (s.active_pane is .Remote) && i == s.remote_sel
-                        let prefix = if sel { "> " } else { "  " }
-                        let kind = if it.is_dir { "[DIR] " } else { "      " }
-                        let sz = if it.is_dir { "" } else { "  (${fmt_bytes(it.size)})" }
-                        let row_txt = "$prefix$kind${it.name}$sz"
-                        if sel {
-                            v.text_untrusted(row_txt, tui.TextOptions {
-                                foreground: th.accent.foreground,
-                                bold: true,
-                                width: .Fill,
-                            })
-                        } else {
-                            v.text_untrusted(row_txt, tui.TextOptions {
-                                dim: !it.is_dir && !(s.active_pane is .Remote),
-                                width: .Fill,
-                            })
-                        }
-                    }
-                }
-            }
+            terminal_pane(mut v, s, .Local, s.local_items, s.local_sel)
+            terminal_pane(mut v, s, .Remote, s.remote_items, s.remote_sel)
         }
 
         v.progress(tui.ProgressOptions { permille: s.progress_pm.to_u16(), width: .Fill })
-        tui.kit.status_bar(mut v, "status_bar", s.status_line, s.last_speed)
+        tui.kit.status_bar(mut v, "status_bar", terminal.sanitize(s.status_line), s.last_speed)
 
-        let hints: Vec<tui.kit.KeyHint> = [
-            tui.kit.KeyHint { key: "Tab", label: "Pane" },
-            tui.kit.KeyHint { key: "Enter/Bksp", label: "Open/Up" },
-            tui.kit.KeyHint { key: "u", label: "Upload" },
-            tui.kit.KeyHint { key: "d", label: "Download" },
-            tui.kit.KeyHint { key: "+/-", label: "Workers" },
-            tui.kit.KeyHint { key: "[/]", label: "Streams" },
-            tui.kit.KeyHint { key: "t", label: "Turbo" },
-            tui.kit.KeyHint { key: "v", label: "SHA256" },
-            tui.kit.KeyHint { key: "r", label: "Refresh" },
-            tui.kit.KeyHint { key: "q", label: "Quit" },
-        ]
+        let hints: Vec<tui.kit.KeyHint> = if s.actions is .Some(_) {
+            [tui.kit.KeyHint { key: "↑/↓", label: "Choose" },
+             tui.kit.KeyHint { key: "Enter", label: "Apply" },
+             tui.kit.KeyHint { key: "Esc", label: "Close" }]
+        } else {
+            [tui.kit.KeyHint { key: "Tab", label: "Pane" },
+             tui.kit.KeyHint { key: "Enter/Bksp", label: "Open/Up" },
+             tui.kit.KeyHint { key: "F2", label: "Actions" },
+             tui.kit.KeyHint { key: "F5", label: "Refresh" },
+             tui.kit.KeyHint { key: "Ctrl+Q", label: "Quit" }]
+        }
         tui.kit.key_hints(mut v, "key_hints", hints)
+    }
+}
+
+priv fn tune(mut opts: EngineOptions, msg: TuiMsg) {
+    match msg {
+        .WorkersInc => {
+            if opts.max_workers < 128 {
+                opts.max_workers = std.num.min(opts.max_workers + 4, 128)
+            }
+        },
+        .WorkersDec => {
+            if opts.max_workers > 1 {
+                opts.max_workers = if opts.max_workers > 4 { opts.max_workers - 4 } else { 1 }
+            }
+        },
+        .StreamsInc => {
+            if opts.streams_per_file < 32 { opts.streams_per_file += 1 }
+        },
+        .StreamsDec => {
+            if opts.streams_per_file > 1 { opts.streams_per_file -= 1 }
+        },
+        .ToggleTurbo => {
+            opts.prefer_turbo = !opts.prefer_turbo
+        },
+        .ToggleVerify => {
+            opts.verify_sha256 = !opts.verify_sha256
+        },
+        _ => {},
     }
 }
 
@@ -246,7 +278,7 @@ priv fn handle_tui_msg(mut s: TuiState, msg: TuiMsg) -> tui.Action
         .OpenSelected => {
             if s.active_pane is .Local {
                 if s.local_sel < s.local_items.len() && s.local_items[s.local_sel].is_dir {
-                    s.local_dir = s.local_items[s.local_sel].full_path.clone()
+                    s.local_dir = std.path.join(s.local_dir, s.local_items[s.local_sel].name)
                     s.local_items = load_local_items(s.local_dir)
                     s.local_sel = 0
                 }
@@ -278,37 +310,13 @@ priv fn handle_tui_msg(mut s: TuiState, msg: TuiMsg) -> tui.Action
             refresh_remote(mut s)
             .Redraw
         },
-        .WorkersInc => {
-            if s.opts.max_workers < 128 {
-                s.opts.max_workers = std.num.min(s.opts.max_workers + 4, 128)
-            }
-            .Redraw
-        },
-        .WorkersDec => {
-            if s.opts.max_workers > 1 {
-                s.opts.max_workers = if s.opts.max_workers > 4 { s.opts.max_workers - 4 } else { 1 }
-            }
-            .Redraw
-        },
-        .StreamsInc => {
-            if s.opts.streams_per_file < 32 { s.opts.streams_per_file += 1 }
-            .Redraw
-        },
-        .StreamsDec => {
-            if s.opts.streams_per_file > 1 { s.opts.streams_per_file -= 1 }
-            .Redraw
-        },
-        .ToggleTurbo => {
-            s.opts.prefer_turbo = !s.opts.prefer_turbo
-            .Redraw
-        },
-        .ToggleVerify => {
-            s.opts.verify_sha256 = !s.opts.verify_sha256
+        .WorkersInc | .WorkersDec | .StreamsInc | .StreamsDec | .ToggleTurbo | .ToggleVerify => {
+            tune(mut s.opts, msg)
             .Redraw
         },
         .UploadSelected => {
             if !s.connected || s.local_sel >= s.local_items.len() { return .Redraw }
-            let src = s.local_items[s.local_sel].full_path.clone()
+            let src = std.path.join(s.local_dir, s.local_items[s.local_sel].name)
             let quiet_opts = EngineOptions { show_progress: false, ..s.opts }
             let r = try {
                 let jobs: Vec<FileJob> = []
@@ -361,27 +369,52 @@ priv fn handle_tui_msg(mut s: TuiState, msg: TuiMsg) -> tui.Action
 priv fn on_tui_event(mut s: TuiState, ev: terminal.Event) -> tui.Action
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
-    if tui.matches_chord(tui.chord('q', 0), ev) { return .Quit }
+    if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+        // The terminal protocol encodes navigation and function keys in
+        // the private-use block. Leave those for the command handler.
+        if s.actions is .None && code >= 32 && code != 127 && code <= 0x10ffff &&
+            !(code >= 0xe000 && code <= 0xf8ff) && (mods & ~terminal.MOD_SHIFT) == 0 {
+            let now = std.perf.now_ns()
+            if s.active_pane is .Local {
+                if type_to_find(mut s.typeahead, s.local_items, .Some(s.local_sel), code, now) is .Some(i) {
+                    s.local_sel = i
+                    return .Redraw
+                }
+            } else if s.connected && type_to_find(mut s.typeahead, s.remote_items, .Some(s.remote_sel), code, now) is .Some(i) {
+                s.remote_sel = i
+                return .Redraw
+            }
+            return .None
+        }
+        s.typeahead = TypeAhead {}
+    }
+    if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) { return .Quit }
+    let actions = tui.matches_chord(tui.chord(terminal.KEY_F1 + 1, 0), ev)
+    let up = tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev)
+    let down = tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev)
+    let enter = tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev)
+    if s.actions is .Some(choice) {
+        if actions || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+            s.actions = .None
+        } else if up || down || enter {
+            let commands = terminal_commands(s)
+            if enter {
+                let msg = commands[choice].msg
+                if msg is .UploadSelected | .DownloadSelected { s.actions = .None }
+                return handle_tui_msg(mut s, msg)
+            }
+            let n = commands.len()
+            s.actions = .Some((choice + if up { n - 1 } else { 1 })%n)
+        } else { return .None }
+        return .Redraw
+    }
+    if actions { s.actions = .Some(0); return .Redraw }
     if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) { return handle_tui_msg(mut s, .SwitchPane) }
-    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) || tui.matches_chord(tui.chord('k', 0), ev) {
-        return handle_tui_msg(mut s, .MoveUp)
-    }
-    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) || tui.matches_chord(tui.chord('j', 0), ev) {
-        return handle_tui_msg(mut s, .MoveDown)
-    }
-    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) { return handle_tui_msg(mut s, .OpenSelected) }
+    if up { return handle_tui_msg(mut s, .MoveUp) }
+    if down { return handle_tui_msg(mut s, .MoveDown) }
+    if enter { return handle_tui_msg(mut s, .OpenSelected) }
     if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) { return handle_tui_msg(mut s, .GoUp) }
-    if tui.matches_chord(tui.chord('r', 0), ev) { return handle_tui_msg(mut s, .Refresh) }
-    if tui.matches_chord(tui.chord('u', 0), ev) { return handle_tui_msg(mut s, .UploadSelected) }
-    if tui.matches_chord(tui.chord('d', 0), ev) { return handle_tui_msg(mut s, .DownloadSelected) }
-    if tui.matches_chord(tui.chord('+', 0), ev) || tui.matches_chord(tui.chord('=', 0), ev) {
-        return handle_tui_msg(mut s, .WorkersInc)
-    }
-    if tui.matches_chord(tui.chord('-', 0), ev) { return handle_tui_msg(mut s, .WorkersDec) }
-    if tui.matches_chord(tui.chord(']', 0), ev) { return handle_tui_msg(mut s, .StreamsInc) }
-    if tui.matches_chord(tui.chord('[', 0), ev) { return handle_tui_msg(mut s, .StreamsDec) }
-    if tui.matches_chord(tui.chord('t', 0), ev) { return handle_tui_msg(mut s, .ToggleTurbo) }
-    if tui.matches_chord(tui.chord('v', 0), ev) { return handle_tui_msg(mut s, .ToggleVerify) }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 4, 0), ev) { return handle_tui_msg(mut s, .Refresh) }
     .None
 }
 
@@ -404,7 +437,9 @@ pub fn run_tui_with(cfg: ServerConfig, opts: EngineOptions, init_remote: str) ->
     refresh_remote(mut state)
 
     let config = tui.RunConfig { title: "MiFTP — High-Speed Blood FTP Commander" }
-    let rt = tui.Runtime.new<TuiMsg>(120, 34, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<TuiMsg>(120, 34, ui.tokens.Theme.Dark, caps, config)
+    rt.set_theme(sol_terminal_theme(caps.color))
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<TuiMsg>(32)
@@ -434,40 +469,9 @@ pub fn run_tui_from_args(args: Vec<str>) -> u8
         std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
     }
 {
-    let cfg = ServerConfig {}
-    let opts = EngineOptions {}
-    let remote_dir: str = "/data"
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        if (a == "-H" || a == "--host") && i + 1 < args.len() {
-            i += 1
-            cfg.host = args[i].clone()
-        } else if (a == "-P" || a == "--port") && i + 1 < args.len() {
-            i += 1
-            cfg.port = ((try std.num.parse_u64(args[i])).ok() ?? 2121).to_u16()
-        } else if (a == "-u" || a == "--user") && i + 1 < args.len() {
-            i += 1
-            cfg.user = args[i].clone()
-        } else if (a == "-p" || a == "--pass") && i + 1 < args.len() {
-            i += 1
-            cfg.pass = args[i].clone()
-        } else if (a == "-j" || a == "--workers") && i + 1 < args.len() {
-            i += 1
-            opts.max_workers = std.num.clamp((try std.num.parse_u64(args[i])).ok() ?? 16, 1, 128)
-        } else if (a == "-s" || a == "--streams") && i + 1 < args.len() {
-            i += 1
-            opts.streams_per_file = std.num.clamp((try std.num.parse_u64(args[i])).ok() ?? 8, 1, 32)
-        } else if a == "--no-turbo" {
-            opts.prefer_turbo = false
-        } else if a == "--verify" {
-            opts.verify_sha256 = true
-        } else if a != "tui" && !a.starts_with("-") {
-            remote_dir = a.clone()
-        }
-        i += 1
-    }
-    run_tui_with(cfg, opts, remote_dir)
+    let launch = parse_options(args)
+    let dir = if !launch.pos.is_empty() && launch.pos[launch.pos.len() - 1] != "tui" { launch.pos[launch.pos.len() - 1].clone() } else { "/data" }
+    run_tui_with(launch.cfg, launch.opts, dir)
 }
 
 test "tui draws dual pane commander" {
@@ -478,7 +482,7 @@ test "tui draws dual pane commander" {
         connected: true,
         local_dir: "/tmp",
         remote_dir: "/data",
-        local_items: [LocalItem { name: "game.bin", full_path: "/tmp/game.bin", is_dir: false, size: 1048576 }],
+        local_items: [RemoteEntry { name: "game.bin", is_dir: false, size: 1048576 }],
         remote_items: [RemoteEntry { name: "saves", is_dir: true, size: 4096 }],
         remote_avail: 536870912000,
         status_line: "Connected",
@@ -486,9 +490,20 @@ test "tui draws dual pane commander" {
         progress_pm: 500,
     }
     let app = tui.TestApp.new<TuiMsg>(120, 30)
+    app.rt.set_theme(sol_terminal_theme(.Truecolor))
     app.draw { mut v => draw_tui(state, mut v) }
+    assert app.contains("ƸӜƷ")
     assert app.contains("MiFTP (Blood)")
     assert app.contains("TURBO PSTOR/PRETR")
     assert app.contains("game.bin")
     assert app.contains("saves")
+    for i in 0..24 { state.local_items.push(RemoteEntry { name: "sample-$i.txt" }) }
+    state.local_sel = 24
+    app.resize(100, 16)
+    app.draw { mut v => draw_tui(state, mut v) }
+    assert app.contains("sample-23.txt") && !app.contains("game.bin")
+    let mono = tui.TestApp.new_mono<TuiMsg>(100, 16)
+    mono.rt.set_theme(sol_terminal_theme(.Mono))
+    mono.draw { mut v => draw_tui(state, mut v) }
+    assert mono.contains("sample-23.txt") && mono.contains("saves")
 }

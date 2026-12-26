@@ -1,0 +1,1555 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn fixture() -> SolState {
+    let s = SolState { local: Browser { path: "/home/mihawk", items: [
+        RemoteEntry { name: "Desktop", is_dir: true },
+        RemoteEntry { name: "Documents", is_dir: true },
+        RemoteEntry { name: "Downloads", is_dir: true },
+        RemoteEntry { name: "PS5_Homebrews", is_dir: true },
+        RemoteEntry { name: "archive.bin", size: 536870912 },
+        RemoteEntry { name: "notes.txt", size: 1058 },
+        RemoteEntry { name: "readme.md", size: 4158 },
+        RemoteEntry { name: "test.bin", size: 1024 },
+    ] } }
+    for i in 0..s.local.items.len() {
+        s.local.items[i].modify = epoch_to_mfmt_utc(1797594720 + i.to_i64()*64081)
+    }
+    count_items(mut s.local)
+    populate_tree(mut s.local_tree, s.local, true)
+    select_row(mut s.local, 0, s.local_rows)
+    s
+}
+
+priv fn sample_frame(art: SolArt, w: i32, h: i32, state: SolState, name: str) -> Vec<Target>
+    needs { Sol, std.sys.Env }
+{
+    let surface = Sol.surface(0, w, h)
+    defer Sol.drop_surface(surface)
+    let v = layout_custom(w, h, state.prefs)
+    let c = canvas(surface, art, v.scale)
+    defer drop_canvas(c)
+    let hits: Vec<Target> = []
+    draw_dashboard(c, v, state, mut hits)
+    draw_motion(c, v, state, 0.8)
+    assert Sol.status(surface) == 0
+    if std.sys.Env.var("MIFTP_TEST_DIR") is .Some(dir) {
+        assert Sol.save_png(surface, terminated("$dir/$name.png")) == 0
+    }
+    hits
+}
+
+test "Sol loads the blue butterfly and renders the desktop offscreen" {
+    provide { Sol, std.sys.Host } {
+        assert std.mem.size_of<SdlEvent>() == 128
+        let art = load_art()
+        defer drop_art(art)
+        assert Sol.status(art.atlas) == 0 && Sol.status(art.sky) == 0
+        assert Sol.status(art.app_icon) == 0 && Sol.image_width(art.app_icon) == 256 && Sol.image_height(art.app_icon) == 256
+        let s = fixture()
+        {
+            let surface = Sol.surface(0, 640, 100)
+            defer Sol.drop_surface(surface)
+            let c = canvas(surface, art, 1.0)
+            defer drop_canvas(c)
+            let field = box(8.0, 20.0, 500.0, 42.0)
+            let entry = fixture()
+            for f in [Field.LocalPath, Field.Password] {
+                edit(mut entry, f)
+                insert_text(mut entry, "水éブルー")
+                entry.cursor = "水é".len()
+                let (_, _, caret) = editor_layout(c, entry, field)
+                entry.cursor = 0
+                place_cursor(c, mut entry, field, caret + 0.1)
+                assert entry.cursor == "水é".len() && !entry.all_selected
+                insert_text(mut entry, "!")
+                assert entry.input == "水é!ブルー"
+            }
+        }
+        clear_marks(mut s.local)
+        quick_form(mut s)
+        let hits = sample_frame(art, 1280, 720, s, "connect")
+        let v = layout_for(1280, 720)
+        assert hit(hits, 80.0, v.quick.y + 19.0).action == .Edit(.Host)
+        assert hit(hits, 704.0, v.quick.y + 19.0).action == .Connect
+        assert hit(hits, v.local.x + 65.0, v.local.y + LIST_TOP + 12.0).action == .Row { pane: .Local, index: 0 }
+        let light = SolState {}
+        quick_form(mut light)
+        light.prefs.light = true
+        light.local = Browser { path: "/home/mihawk/Videos/Gameplay", column: .Size,
+            items: [RemoteEntry { name: "Clips", is_dir: true, modify: "20261220185900" }] }
+        for i in 1..14 {
+            let n = if i < 10 { "0$i" } else { "$i" }
+            light.local.items.push(RemoteEntry { name: "Capture $n.mp4", size: 9312834 + i*1152004, modify: epoch_to_mfmt_utc(1797594720 + i.to_i64()*3600) })
+        }
+        count_items(mut light.local)
+        populate_tree(mut light.local_tree, light.local, true)
+        let _ = sample_frame(art, 2102, 1279, light, "classic")
+        assert s.field is .Host && s.input.is_empty() && s.port.is_empty()
+        insert_text(mut s, "console.example")
+        connect_server(mut s)
+        assert s.pending is .Some(start) && start.cfg.port == 2121 && start.cfg.user == "anonymous" && start.remote == "/data"
+        s.pending = .None
+        s.busy = .Idle
+        s.log.clear()
+        blur(mut s)
+        s.cfg = ServerConfig {}
+        s.port = "2121"
+        s.connected = true
+        s.active = .Remote
+        s.cfg.host = "192.168.1.100"
+        s.feat = ServerFeatures { turbo: true, probed: true, xsha256: true }
+        s.opts.verify_sha256 = true
+        select_row(mut s.local, 4, s.local_rows)
+        s.remote = Browser { path: "/data", selected: 2, free: 385623175168, total: 1000204886016, items: [
+            RemoteEntry { name: "apps", is_dir: true, modify: "20261201120200", mode: "0755" },
+            RemoteEntry { name: "homebrew", is_dir: true, modify: "20261204173100", mode: "0755" },
+            RemoteEntry { name: "ps5_smart", is_dir: true, modify: "20261220035100", mode: "0755" },
+            RemoteEntry { name: "saves", is_dir: true, modify: "20261221095300", mode: "0755" },
+            RemoteEntry { name: "backup.zip", size: 182067100, modify: "20261223045900", mode: "0644" },
+            RemoteEntry { name: "config.json", size: 5423, modify: "20261223120700", mode: "0644" },
+            RemoteEntry { name: "ftpsrv.elf", size: 214344, modify: "20261224180900", mode: "0755" },
+            RemoteEntry { name: "report.txt", size: 7312, modify: "20261225093700", mode: "0644" },
+        ] }
+        count_items(mut s.remote)
+        populate_tree(mut s.remote_tree, s.remote, true)
+        s.active = .Local
+        s.status = "Connected to 192.168.1.100:2121"
+        log_line(mut s, false, "Connecting to 192.168.1.100:2121…")
+        log_line(mut s, false, "Connected to 192.168.1.100:2121")
+        log_line(mut s, false, "Directory listing of /data successful")
+        let desktop = layout_for(1360, 810)
+        sync_rows(mut s, desktop)
+        choose(mut s.local, 6, s.local_rows, false, true)
+        let remote_hits = sample_frame(art, 1360, 810, s, "connected")
+        s.active = .Remote
+        select_row(mut s.remote, 2, s.remote_rows)
+        context_menu(mut s, .Row { pane: .Remote, index: 2 }, 590.0, 466.0)
+        let _ = sample_frame(art, 1360, 810, s, "file-menu")
+        activate(mut s, .Page(.Permissions), false)
+        assert s.input == "755" && s.field is .Mode
+        activate(mut s, .ApplyTo(.All), false)
+        let _ = sample_frame(art, 1360, 810, s, "permissions")
+        activate(mut s, .Cancel, false)
+        handle_key(mut s, 127, 0, false)
+        let _ = sample_frame(art, 1360, 810, s, "delete")
+        handle_key(mut s, 27, 0, false)
+        assert s.pending is .None && s.held is .None
+        clear_marks(mut s.remote)
+        s.active = .Local
+        let local = desktop.local
+        let sort_date = Action.Sort { pane: .Local, column: .Modified }
+        assert hit(remote_hits, local.x + local.w - 75.0, local.y + 15.0).action == sort_date
+        let remote = layout_for(1360, 810).remote
+        assert hit(remote_hits, remote.x + 90.0, remote.y + LIST_TOP + 12.0).action == .Row { pane: .Remote, index: 0 }
+        begin_drag(mut s, .Local, 4, 53.0, desktop.local.y + LIST_TOP + 4.5*LINE_H, 0)
+        update_drag(mut s, desktop, 49.0, local.y + 45.0)
+        assert s.drag is .Some(parent) && parent.target == .Some(.Local) && parent.parent
+        let _ = sample_frame(art, 1360, 810, s, "move-parent")
+        update_drag(mut s, desktop, remote.x + 155.0, remote.y + LIST_TOP + 2.5*LINE_H)
+        let _ = sample_frame(art, 1360, 810, s, "drag")
+        finish_drag(mut s)
+        assert s.running.len() == 3 && s.running[0].remote == "/data/ps5_smart/archive.bin"
+        s.progress = 0.66
+        s.speed = "84.48 MiB/s"
+        s.elapsed = 4
+        s.running[0].started = true
+        s.running[0].transferred = 354334801
+        s.running[0].progress = s.progress
+        s.running[0].speed = s.speed.clone()
+        s.running[1].outcome = FILE_OK
+        s.running[2].outcome = FILE_OK
+        sync_queue_rows(mut s)
+        let _ = sample_frame(art, 1440, 900, s, "transfer")
+        s.busy = .Idle
+        s.running.clear()
+        s.pending_rows.clear()
+        s.succeeded.clear()
+        s.status = "Ready to transfer"
+        s.speed = ""
+        s.page = .Settings
+        let settings = sample_frame(art, 1360, 810, s, "settings")
+        assert hit(settings, 492.0, 578.0).action == .Optimize
+        s.page = .Shortcuts
+        let _ = sample_frame(art, 1360, 810, s, "shortcuts")
+        s.page = .None
+        s.pending = .None
+        s.running.clear()
+        s.busy = .Idle
+        s.status = "Connected to 192.168.1.100:2121"
+        s.speed = ""
+        s.progress = 0.0
+        select_row(mut s.local, 0, s.local_rows)
+        s.local.path = "/home/mihawk/${std.text.repeat("Desktop/", 22)}projects"
+        s.local.items[1].name = std.text.repeat("Directory こんにちは ", 10)
+        let _ = sample_frame(art, 920, 560, s, "compact")
+        s.confirm = .Upload
+        s.conflicts = ["archive.bin"]
+        s.destination = "/data"
+        let modal = sample_frame(art, 1280, 720, s, "overwrite")
+        assert modal.len() == 3
+    }
+}
+
+test "Sol changes paths only after a successful listing and clamps selection" {
+    let s = fixture()
+    s.local_rows = 3
+    move_row(mut s.local, KEY_END, s.local_rows)
+    assert s.local.selected == 7 && s.local.top == 5
+    move_row(mut s.local, KEY_PAGE_UP, s.local_rows)
+    assert s.local.selected == 4 && s.local.top == 4
+    replace_listing(mut s.local, Browser { path: "/home/mihawk", items: [
+        RemoteEntry { name: "archive.bin" }, RemoteEntry { name: "readme.md" },
+    ] }, s.local_rows)
+    assert s.local.selected == 0 && s.local.top == 0
+    navigate(mut s, .Local, "/missing")
+    assert s.pending is .Some(job) && job.local == "/missing"
+    finish_job(mut s, SolReply { error: "Cannot open folder" })
+    assert s.local.path == "/home/mihawk" && s.error
+    replace_listing(mut s.local, Browser { path: "/empty" }, s.local_rows)
+    assert s.local.selected == 0 && s.local.top == 0 && s.local.items.is_empty()
+}
+
+test "Sol scroll thumb follows the pointer without changing selection" {
+    let s = fixture()
+    let v = layout_for(1280, 720)
+    for i in 0..35 { s.local.items.push(RemoteEntry { name: "file-$i" }) }
+    let (rail, thumb) = scrollbar(v.local, s.local)
+    let grab = 0.0
+    drag_scroll(mut s.local, v.local, thumb.y + thumb.h*0.5, mut grab, true)
+    assert s.local.top == 0 && s.local.selected == 0
+    drag_scroll(mut s.local, v.local, rail.y + rail.h, mut grab, false)
+    assert s.local.top == s.local.items.len() - list_rows(v.local) && s.local.selected == 0
+    drag_scroll(mut s.local, v.local, rail.y, mut grab, false)
+    assert s.local.top == 0 && s.local.selected < list_rows(v.local)
+}
+
+test "Sol reports skipped files and distinguishes a failed refresh from a failed transfer" {
+    let s = fixture()
+    s.busy = .Upload
+    finish_job(mut s, SolReply {
+        summary: .Some(TransferSummary { completed_files: 3, skipped_files: 2, transferred_bytes: 25 }),
+        error: "Listing failed",
+    })
+    assert s.status.contains("Uploaded 1 file") && s.status.contains("2 skipped")
+    assert s.progress == 1.0 && s.status.contains("Refresh failed")
+    s.busy = .Download
+    finish_job(mut s, SolReply { summary: .Some(TransferSummary { failed_files: 1, errors: ["Write failed"] }) })
+    assert s.error && s.status.contains("Write failed") && s.progress == 0.0
+}
+
+test "Sol connection fields validate ports, edit UTF-8 and isolate keyboard shortcuts" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        step_field(mut s, false)
+        insert_text(mut s, "test.invalid")
+        insert_text(mut s, "\r\n")
+        step_field(mut s, false)
+        assert s.cfg.host == "test.invalid" && s.field is .User
+        edit(mut s, .Port)
+        insert_text(mut s, "65536")
+        connect_server(mut s)
+        assert s.error && s.pending is .None && s.field is .Port
+        insert_text(mut s, "2021")
+        edit(mut s, .User)
+        insert_text(mut s, "José")
+        handle_key(mut s, 8, 0, false)
+        assert s.input == "Jos"
+        insert_text(mut s, "é")
+        step_field(mut s, false)
+        insert_text(mut s, "secret")
+        handle_key(mut s, 'q', 0, false)
+        assert !s.quit
+        handle_key(mut s, 13, 0, false)
+        assert s.pending is .Some(j) && j.cfg.user == "José" && j.cfg.port == 2021 && j.cfg.pass == "secret"
+    }
+}
+
+test "Typing printable keys in either file list never invokes commands" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.remote.items = [RemoteEntry { name: "first.bin" }, RemoteEntry { name: "second.bin" }]
+        select_row(mut s.local, 4, s.local_rows)
+        select_row(mut s.remote, 1, s.remote_rows)
+        let opts = s.opts
+        for pane in [ActivePane.Local, ActivePane.Remote] {
+            s.active = pane
+            for code in 32..127 {
+                for mods in [0u32, 1u32] {
+                    handle_key(mut s, code.to_u32(), mods, false)
+                    assert !s.quit && s.connected && s.busy is .Idle && s.pending is .None && waiting_count(s) == 0
+                    assert s.opts == opts && s.active == pane
+                }
+            }
+            for menu in [Menu.Context, Menu.Transfer] {
+                for item in menu_entries(s, menu) { if item.action is .Transfer(_) { assert item.key.is_empty() } }
+            }
+        }
+        handle_key(mut s, KEY_UP, 0, false)
+        assert s.remote.selected == 0
+        handle_key(mut s, 'a', 0x40, false)
+        assert s.remote.marked.len() == 2
+        handle_key(mut s, 0x4000003e, 0, false)
+        assert s.pending is .Some(job) && job.op is .Refresh
+    }
+}
+
+test "Type to select cycles, wraps, scrolls, and keeps each pane independent" {
+    provide { Sol } {
+        let s = fixture()
+        s.local_rows = 2
+        clear_marks(mut s.local)
+        handle_key(mut s, 'D', 0, false)
+        assert s.local.selected == 0 && s.local.marked.contains_str("Desktop")
+        handle_key(mut s, 'd', 0, false)
+        assert s.local.selected == 1 && s.local.marked.contains_str("Documents")
+        handle_key(mut s, 'd', 1, false)
+        assert s.local.selected == 2 && s.local.top == 1 && s.local.anchor == 2
+        handle_key(mut s, 'd', 0, false)
+        assert s.local.selected == 0 && s.local.top == 0
+        handle_key(mut s, 'z', 0, false)
+        assert s.local.marked.len() == 1 && s.local.marked.contains_str("Desktop")
+        handle_key(mut s, 'a', 0, false)
+        assert s.local.selected == 4 && s.local.bytes == 536870912 && s.local.anchor == 4
+        handle_key(mut s, KEY_DOWN, 1, false)
+        assert s.local.marked.len() == 2 && s.local.marked.contains_str("notes.txt")
+        s.connected = true
+        s.remote.items = [RemoteEntry { name: "Delta" }, RemoteEntry { name: "drop.zip" }]
+        handle_key(mut s, KEY_RIGHT, 0, false)
+        handle_key(mut s, 'd', 0, false)
+        assert s.remote.marked.contains_str("Delta")
+        handle_key(mut s, 'd', 0, false)
+        assert s.remote.marked.contains_str("drop.zip") && s.remote.marked.len() == 1
+        assert s.local.marked.len() == 2 && s.pending is .None && waiting_count(s) == 0
+        edit(mut s, .RemotePath)
+        handle_key(mut s, 'd', 0, false)
+        assert s.remote.selected == 1 && s.field is .RemotePath
+    }
+}
+
+test "Every letter starts at the first match regardless of the selected row" {
+    for code in 65..91 {
+        let key = code.to_u32()
+        let upper = std.text.from_scalar(key)
+        let lower = std.text.from_scalar(key + 32)
+        let items: Vec<RemoteEntry> = [RemoteEntry { name: "${lower}1.txt" }, RemoteEntry { name: "_middle" },
+                                      RemoteEntry { name: "${upper}2.txt" }]
+        let find = TypeAhead {}
+        assert type_to_find(mut find, items, .Some(1), key, 1) == .Some(0)
+        assert type_to_find(mut find, items, .Some(0), key + 32, 2) == .Some(2)
+        assert type_to_find(mut find, items, .Some(2), key, 3) == .Some(0)
+        assert type_to_find(mut find, items, .Some(0), key, 1000000000) == .Some(0)
+    }
+}
+
+test "Typing a prefix extends a match, resets on timeout and folds Unicode case" {
+    let items: Vec<RemoteEntry> = [RemoteEntry { name: "Desktop" }, RemoteEntry { name: "Documents" },
+                 RemoteEntry { name: "Downloads" }, RemoteEntry { name: "One" },
+                 RemoteEntry { name: "Été" }, RemoteEntry { name: "éclair" }]
+    let find = TypeAhead {}
+    assert type_to_find(mut find, items, .None, 'd', 1) == .Some(0)
+    assert type_to_find(mut find, items, .Some(0), 'o', 2) == .Some(1)
+    assert type_to_find(mut find, items, .Some(1), 'w', 3) == .Some(2)
+    assert type_to_find(mut find, items, .Some(2), 'o', 1000000000) == .Some(3)
+    assert type_to_find(mut find, items, .Some(3), 0xe9, 1000000001) == .Some(4)
+    assert type_to_find(mut find, items, .Some(4), 0xc9, 1000000002) == .Some(5)
+    assert type_to_find(mut find, [], .None, 'd', 2000000000) is .None
+}
+
+test "Terminal printable keys only select and transfers require an explicit menu choice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = TuiState {
+            cfg: ServerConfig {}, feat: ServerFeatures {}, opts: EngineOptions {}, connected: false,
+            local_items: [RemoteEntry { name: "a" }, RemoteEntry { name: "b" }],
+            remote_items: [RemoteEntry { name: "c" }],
+        }
+        let initial = s.opts
+        for code in 32..127 {
+            let key = terminal.Event.Key { code: code.to_u32(), mods: 0, kind: terminal.KEY_PRESS }
+            assert on_tui_event(mut s, key) is .None | .Redraw
+        }
+        assert s.actions is .None && s.opts == initial && s.local_sel == 1
+        s.connected = true
+        let f2 = terminal.Event.Key { code: terminal.KEY_F1 + 1, mods: 0, kind: terminal.KEY_PRESS }
+        assert on_tui_event(mut s, f2) is .Redraw && s.actions == .Some(0)
+        assert terminal_commands(s)[0].msg is .UploadSelected
+        s.active_pane = .Remote
+        assert terminal_commands(s)[0].msg is .DownloadSelected
+        let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+        assert on_tui_event(mut s, down) is .Redraw && s.actions == .Some(1)
+        assert on_tui_event(mut s, enter) is .Redraw && s.opts.max_workers > initial.max_workers
+        let escape = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }
+        assert on_tui_event(mut s, escape) is .Redraw && s.actions is .None
+    }
+}
+
+test "Sol and the commander share worker limits and transfer flags" {
+    let launch = parse_options(["-H", "localhost", "-p", "tui", "-j", "250", "gui", "/data", "--verify", "--no-turbo"])
+    assert launch.host_given && launch.pos[0] == "gui" && launch.cfg.pass == "tui"
+    let opts = launch.opts
+    assert opts.max_workers == 128 && opts.verify_sha256 && !opts.prefer_turbo
+    for _ in 0..40 {
+        tune(mut opts, .WorkersDec)
+        tune(mut opts, .StreamsInc)
+    }
+    assert opts.max_workers == 1 && opts.streams_per_file == 32
+}
+
+priv extern service SolTest {
+    fn set_mods(mods: u16) = "SDL_SetModState"
+    fn dup(@ptr text: [u8]) -> u64 = "SDL_strdup"
+    fn hint(key: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetHint"
+    fn window_size(win: u64, w: i32, h: i32) -> bool = "SDL_SetWindowSize"
+    fn compare(a: u64, b: u64, bytes: u64) -> i32 = "SDL_memcmp"
+}
+
+// SDL_PushEvent is safe from any thread. All rendering stays on the main thread.
+priv shareable extern service TestEvents {
+    fn push(mut ev: SdlEvent) -> bool = "SDL_PushEvent"
+}
+
+priv fn cancel_when_ready(root: str) -> bool needs { std.sys.Fs, TestEvents } {
+    // The harness signals only once the connection has reached the server.
+    let .Some(signal) = (try std.sys.Fs.open("$root/ready", .Read)).ok() else { return false }
+    defer std.sys.Fs.close_quiet(move signal)
+    let flag = std.bytes.Bytes.with_capacity(1)
+    if (try std.sys.Fs.read_some(signal, mut flag)).ok() != .Some(1u64) { return false }
+    let escape: SdlEvent = std.Default.default()
+    escape.kind = 0x300
+    escape.b = 27
+    TestEvents.push(mut escape)
+}
+
+priv fn test_job(mut d: Desktop, mut s: SolState)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    let next = std.mem.replace(mut s.pending, .None)
+    let .Some(job) = move next else { assert false; return }
+    process_job(mut d, mut s, move job)
+    if s.error { std.sys.Stdio.eprintln(s.status) }
+    assert !s.error && s.busy is .Idle && !s.quit
+    assert present(mut d, s)
+}
+
+priv fn click_action(mut d: Desktop, mut s: SolState, want: Action) needs { Sol, std.sys.Fs } {
+    for target in d.hits {
+        if target.action == want {
+            let r = target.bounds
+            let click: SdlEvent = std.Default.default()
+            click.kind = 0x401
+            click.a = 0x010101
+            click.b = std.f32.to_bits(((r.x + r.w*0.5)*d.layout.scale).to_f32())
+            click.c = std.f32.to_bits(((r.y + r.h*0.5)*d.layout.scale).to_f32())
+            event(mut d, mut s, click)
+            click.kind = 0x402
+            event(mut d, mut s, click)
+            return
+        }
+    }
+    assert false
+}
+
+priv fn choose_transfer(mut d: Desktop, mut s: SolState, op: Operation) needs { Sol, std.sys.Fs } {
+    let key: SdlEvent = std.Default.default()
+    key.kind = 0x300
+    key.b = if op is .Upload { 'u' } else { 'd' }
+    event(mut d, mut s, key)
+    assert s.pending is .None && s.queue.is_empty() && s.busy is .Idle
+    click_action(mut d, mut s, .MenuBar(.Transfer))
+    assert present(mut d, s)
+    click_action(mut d, mut s, .Transfer(op))
+    assert s.pending is .Some(job) && job.op == op
+}
+
+test "Sol desktop window and file actions" {
+    provide { Sol, SolTest, TestEvents, std.sys.Host, std.tasks.PoolTasks, LocalFiles } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"MiFTP test", 1280, 720, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        let art = load_art()
+        defer drop_art(art)
+        let d = Desktop { window: win, renderer, art, hand: 0, beam: 0, start: std.perf.now_ns() }
+        let s = fixture()
+        assert resize(mut d, mut s)
+        assert present(mut d, s)
+        let lost_focus: SdlEvent = std.Default.default()
+        lost_focus.kind = 0x20f
+        handle_key(mut s, 'd', 0, false)
+        assert !s.typeahead.prefix.is_empty()
+        event(mut d, mut s, lost_focus)
+        assert s.typeahead.prefix.is_empty()
+        select_row(mut s.local, 0, s.local_rows)
+        assert SolTest.window_size(win, 920, 560)
+        assert resize(mut d, mut s)
+        assert d.width == 920 && d.height == 560 && present(mut d, s)
+        // Compare full frames at two independent times, using the actual SDL layer.
+        s.still = true
+        assert present(mut d, s)
+        let saved = Sol.surface(0, d.pixels_w, d.pixels_h)
+        defer Sol.drop_surface(saved)
+        let cr = Sol.context(saved)
+        Sol.source(cr, d.front, 0.0, 0.0)
+        Sol.paint(cr)
+        Sol.drop_context(cr)
+        Sol.flush(saved)
+        let bytes = Sol.stride(saved).to_u64()*d.pixels_h.to_u64()
+        d.start = std.perf.now_ns()
+        assert present(mut d, s)
+        assert SolTest.compare(Sol.pixels(saved), Sol.pixels(d.front), bytes) == 0
+        s.still = false
+        assert present(mut d, s)
+        assert SolTest.compare(Sol.pixels(saved), Sol.pixels(d.front), bytes) != 0
+        test_layout_interactions(mut d, mut s)
+        click_action(mut d, mut s, .Page(.Settings))
+        assert s.page is .Settings && present(mut d, s)
+        let defaults = s.opts
+        click_action(mut d, mut s, .Optimize)
+        assert s.optimize
+        optimize_transfers(mut d, mut s)
+        assert s.tuning_note.starts_with("Local estimate") && !s.connected
+        assert s.opts.max_workers >= 1 && s.opts.max_workers <= 16
+        assert s.opts.streams_per_file >= 1 && s.opts.streams_per_file <= 8
+        assert s.opts.verify_sha256 == defaults.verify_sha256
+        let saved = SolState {}
+        assert restore_settings(mut saved, settings_text(s))
+        assert saved.opts.max_workers == s.opts.max_workers && saved.opts.streams_per_file == s.opts.streams_per_file
+        assert saved.opts.prefer_turbo == s.opts.prefer_turbo
+        set_transfer_limit(mut s, 16)
+        assert present(mut d, s)
+        click_action(mut d, mut s, .Tune(.WorkersInc))
+        assert s.opts.max_workers == 17
+        click_action(mut d, mut s, .Edit(.MaxTransfers))
+        insert_text(mut s, "6")
+        click_action(mut d, mut s, .Cancel)
+        assert s.page is .None && present(mut d, s)
+        assert s.opts.max_workers == 6 && s.prefs.max_transfers == 6
+        click_action(mut d, mut s, .Edit(.Host))
+        assert s.field is .Host && d.typing
+        let text: std.ffi.CStr = c"127.0.0.1"
+        let ev: SdlEvent = std.Default.default()
+        ev.kind = 0x303
+        ev.a = (text.as_ptr() & 0xffffffff).to_u32()
+        ev.b = (text.as_ptr() >> 32).to_u32()
+        event(mut d, mut s, ev)
+        assert s.input == "127.0.0.1" && present(mut d, s)
+        click_action(mut d, mut s, .Edit(.Host))
+        assert s.cursor == "127.0.0.1".len() && !s.all_selected
+        click_action(mut d, mut s, .Edit(.Port))
+        insert_text(mut s, "0")
+        click_action(mut d, mut s, .Connect)
+        assert s.error && s.busy is .Idle
+        assert present(mut d, s)
+        // tests/e2e_test.py --desktop supplies its loopback port and scratch directories.
+        if std.sys.Env.var("MIFTP_TEST_ROOT") is .Some(root) {
+            d.connection_file = "$root/settings/quickconnect.json"
+            let port = std.sys.Env.var("MIFTP_TEST_PORT") ?? ""
+            assert !port.is_empty()
+            if std.sys.Env.var("MIFTP_TEST_STALL") is .Some(stall) {
+                insert_text(mut s, stall)
+                click_action(mut d, mut s, .Connect)
+                let .Some(job) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+                let start = std.perf.now_ns()
+                scope {
+                    let sender = fork { cancel_when_ready(root) }
+                    process_job(mut d, mut s, move job)
+                    assert std.tasks.Task.join_ok(move sender)
+                }
+                assert std.perf.now_ns() - start < 3000000000
+                assert s.busy is .Idle && !s.connected && s.status == "Cancelled"
+                assert (try std.sys.Fs.exists(d.connection_file)).ok() == .Some(false)
+                assert present(mut d, s)
+                click_action(mut d, mut s, .Edit(.Port))
+            }
+            insert_text(mut s, port)
+            click_action(mut d, mut s, .Edit(.Directory))
+            insert_text(mut s, "$root/remote")
+            click_action(mut d, mut s, .Connect)
+            test_job(mut d, mut s)
+            assert s.connected && s.remote.items.is_empty()
+            click_action(mut d, mut s, .Page(.Settings))
+            assert present(mut d, s)
+            if std.sys.Env.var("MIFTP_TEST_STALL") is .Some(stall) {
+                let cfg = s.cfg.clone()
+                let old = s.opts
+                s.cfg.port = ((try std.num.parse_u64(stall)).ok() ?? 0).to_u16()
+                let start = std.perf.now_ns()
+                click_action(mut d, mut s, .Optimize)
+                scope {
+                    let sender = fork { cancel_when_ready(root) }
+                    optimize_transfers(mut d, mut s)
+                    assert std.tasks.Task.join_ok(move sender)
+                }
+                assert std.perf.now_ns() - start < 3000000000
+                assert s.tuning_note.starts_with("Test cancelled") && s.opts == old && !s.measuring
+                s.cfg = move cfg
+                assert present(mut d, s)
+            }
+            click_action(mut d, mut s, .Optimize)
+            optimize_transfers(mut d, mut s)
+            assert s.tuning_note.starts_with("FTP response test") && s.opts.max_workers >= 1
+            assert present(mut d, s)
+            click_action(mut d, mut s, .Cancel)
+            assert present(mut d, s)
+            let reopened = SolState {}
+            quick_form(mut reopened)
+            load_connection(mut reopened, d.connection_file, false)
+            assert !reopened.connected && reopened.pending is .None
+            assert reopened.input == "127.0.0.1" && reopened.port == port && reopened.remote.path == "$root/remote"
+            navigate(mut s, .Local, "$root/local")
+            test_job(mut d, mut s)
+            assert s.local.items.len() == 1 && s.local.marked.is_empty()
+            click_action(mut d, mut s, .Row { pane: .Local, index: 0 })
+            choose_transfer(mut d, mut s, .Upload)
+            test_job(mut d, mut s)
+            assert s.progress == 1.0 && s.remote.items[0].name == "MiFTP test.bin"
+            assert s.succeeded[0].transferred == 10*1048576 && s.succeeded[0].started
+            let standard = ServerFeatures { pretr: false, rest_stream: true, ..s.feat }
+            let tail = probe_sample(s.remote, standard)
+            assert tail.length == 262144 && tail.offset + tail.length == 10*1048576
+            assert (try probe_client(s.cfg, standard, tail)).is_ok()
+            let old_verify = s.opts.verify_sha256
+            click_action(mut d, mut s, .Page(.Settings))
+            assert present(mut d, s)
+            click_action(mut d, mut s, .Optimize)
+            assert s.optimize
+            optimize_transfers(mut d, mut s)
+            assert !s.measuring && !s.optimize && s.tuning_note.starts_with("Read test")
+            assert s.opts.max_workers >= 1 && s.opts.max_workers <= 16 && s.opts.verify_sha256 == old_verify
+            assert s.opts.max_workers == s.prefs.max_transfers && s.opts.streams_per_file == s.prefs.streams
+            assert present(mut d, s)
+            click_action(mut d, mut s, .Cancel)
+            assert present(mut d, s)
+            click_action(mut d, mut s, .Row { pane: .Remote, index: 0 })
+            if std.sys.Env.var("MIFTP_TEST_STALL") is .Some(stall) {
+                // Stall the move only. The refresh uses the working server.
+                drag_within(mut d, mut s, .Remote, 0, true)
+                let .Some(attempt) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+                attempt.cfg.port = ((try std.num.parse_u64(stall)).ok() ?? 0).to_u16()
+                let start = std.perf.now_ns()
+                scope {
+                    let sender = fork { cancel_when_ready(root) }
+                    process_job(mut d, mut s, move attempt)
+                    assert std.tasks.Task.join_ok(move sender)
+                }
+                assert std.perf.now_ns() - start < 3000000000
+                assert s.pending is .Some(reload) && reload.op is .Remote && reload.remote == "$root/remote"
+                test_job(mut d, mut s)
+                assert s.remote.marked.contains_str("MiFTP test.bin") && s.remote.items.len() == 1
+            }
+            choose_transfer(mut d, mut s, .Download)
+            test_job(mut d, mut s)
+            assert s.confirm is .Download && s.pending is .None
+            assert present(mut d, s)
+            click_action(mut d, mut s, .Cancel)
+            assert s.confirm is .Idle && s.pending is .None
+            navigate(mut s, .Local, "$root/download")
+            test_job(mut d, mut s)
+            choose_transfer(mut d, mut s, .Download)
+            test_job(mut d, mut s)
+            assert s.local.items.len() == 1 && s.progress == 1.0
+            assert s.succeeded[1].transferred == 10*1048576 && s.succeeded[1].started
+            s.opts.conflict = .SkipSameSize
+            choose_transfer(mut d, mut s, .Download)
+            test_job(mut d, mut s)
+            assert s.status.contains("1 skipped") && s.status.contains("0 B") && s.speed.is_empty()
+            assert s.succeeded[2].status == "Skipped" && s.succeeded[2].transferred == 0
+            desktop_batches(mut d, mut s, root)
+            click_action(mut d, mut s, .Disconnect)
+            assert !s.connected && s.field is .Host
+            desktop_moves(mut d, mut s, .Local, "$root/move-local")
+            desktop_file_changes(mut d, mut s, .Local, "$root/actions-local")
+            assert present(mut d, reopened)
+            click_action(mut d, mut reopened, .Connect)
+            test_job(mut d, mut reopened)
+            assert reopened.connected && reopened.remote.path == "$root/remote"
+            assert reopened.remote.items.len() == 2
+            set_transfer_limit(mut reopened, 3)
+            enqueue(mut reopened, .Upload, ["$root/multi/a.bin"], "$root/remote")
+            enqueue(mut reopened, .Upload, ["$root/multi/b.bin", "$root/multi/c.bin"], "$root/remote")
+            enqueue(mut reopened, .Download, ["$root/remote/MiFTP test.bin"], "$root/inbox")
+            assert reopened.queue.len() == 2
+            test_job(mut d, mut reopened)
+            while reopened.queue.pop_front() is .Some(queued) {
+                begin_job(mut reopened, move queued)
+                test_job(mut d, mut reopened)
+            }
+            assert reopened.succeeded.len() == 4 && reopened.failed.is_empty()
+            assert reopened.running.is_empty() && reopened.queue.is_empty()
+            desktop_moves(mut d, mut reopened, .Remote, "$root/move-remote")
+            desktop_file_changes(mut d, mut reopened, .Remote, "$root/actions-remote")
+        }
+        destroy_layers(d)
+    }
+}
+
+priv fn mouse_event(mut d: Desktop, mut s: SolState, kind: u32, a: u32, x: f64, y: f64)
+    needs { Sol, std.sys.Fs }
+{
+    let ev: SdlEvent = std.Default.default()
+    ev.kind = kind
+    ev.a = a
+    ev.b = std.f32.to_bits((x*d.layout.scale).to_f32())
+    ev.c = std.f32.to_bits((y*d.layout.scale).to_f32())
+    event(mut d, mut s, ev)
+}
+
+priv fn test_layout_interactions(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs } {
+    let old = d.layout.local.w
+    let bar = site_split(d.layout)
+    mouse_event(mut d, mut s, 0x401, 0x010101, bar.x + 2.0, bar.y + 15.0)
+    mouse_event(mut d, mut s, 0x400, 1, bar.x + 75.0, bar.y + 15.0)
+    mouse_event(mut d, mut s, 0x402, 1, bar.x + 75.0, bar.y + 15.0)
+    assert d.layout.local.w > old + 60.0 && present(mut d, s)
+    for grid in [Grid.Local, Grid.Remote, Grid.Transfers] {
+        let r = match grid { .Local => d.layout.local, .Remote => d.layout.remote, .Transfers => d.layout.queue }
+        let width = if grid is .Transfers { queue_columns(r.w, s.prefs.transfer_cols).local }
+                    else { columns(r, grid is .Local, s.prefs).name }
+        let gx = r.x + width
+        let gy = r.y + 16.0
+        let grip = Action.ResizeColumn(ColumnGrip { grid, edge: 0 })
+        assert hit(d.hits, gx, gy).action == grip
+        mouse_event(mut d, mut s, 0x401, 0x010101, gx, gy)
+        mouse_event(mut d, mut s, 0x400, 1, gx - 32.0, gy)
+        mouse_event(mut d, mut s, 0x402, 1, gx - 32.0, gy)
+        assert d.column is .None && present(mut d, s)
+        assert hit(d.hits, gx - 32.0, gy).action == grip
+        mouse_event(mut d, mut s, 0x401, 0x020101, gx - 32.0, gy)
+        mouse_event(mut d, mut s, 0x402, 1, gx - 32.0, gy)
+        assert present(mut d, s) && hit(d.hits, gx, gy).action == grip
+    }
+    click_action(mut d, mut s, .MenuBar(.View))
+    assert present(mut d, s)
+    click_action(mut d, mut s, .Toggle(.Classic))
+    assert s.prefs.light && present(mut d, s)
+    click_action(mut d, mut s, .MenuBar(.View))
+    assert present(mut d, s)
+    click_action(mut d, mut s, .Toggle(.Classic))
+    assert !s.prefs.light && present(mut d, s)
+    click_action(mut d, mut s, .Toggle(.Queue))
+    assert !s.prefs.queue && d.layout.queue.h == 0.0 && present(mut d, s)
+    click_action(mut d, mut s, .Toggle(.Queue))
+    assert s.prefs.queue && present(mut d, s)
+    let y = d.layout.local.y
+    click_action(mut d, mut s, .Toggle(.LocalTree))
+    assert d.layout.local.y < y && d.layout.remote.y == y && s.local_rows > s.remote_rows
+    assert present(mut d, s)
+    let bar_y = d.layout.remote.y - GUTTER*0.5
+    assert hit(d.hits, d.layout.remote.x + 10.0, bar_y).action == .Split(.Trees)
+    assert hit(d.hits, 20.0, bar_y).action != .Split(.Trees)
+    click_action(mut d, mut s, .Toggle(.RemoteTree))
+    assert d.layout.local.y == d.layout.remote.y && d.layout.local.y < y && present(mut d, s)
+    click_action(mut d, mut s, .Toggle(.LocalTree))
+    assert d.layout.local.y == y && s.local_rows < s.remote_rows && present(mut d, s)
+    click_action(mut d, mut s, .Toggle(.RemoteTree))
+    assert d.layout.remote.y == y && s.remote_rows == s.local_rows && present(mut d, s)
+}
+
+priv fn drag_between(mut d: Desktop, mut s: SolState, source: Rect, dest: Rect) needs { Sol, std.sys.Fs } {
+    let y = source.y + LIST_TOP + 12.0
+    let ty = dest.y + LIST_TOP + 12.0
+    mouse_event(mut d, mut s, 0x401, 0x010101, source.x + 69.0, y)
+    mouse_event(mut d, mut s, 0x400, 1, dest.x + 67.0, ty)
+    assert s.drag is .Some(drag) && drag.moving && drag.folder == .Some(0u64)
+    assert present(mut d, s)
+    mouse_event(mut d, mut s, 0x402, 1, dest.x + 67.0, ty)
+}
+
+priv fn drag_within(mut d: Desktop, mut s: SolState, side: ActivePane, index: u64, parent: bool)
+    needs { Sol, std.sys.Fs }
+{
+    let r = if side is .Local { d.layout.local } else { d.layout.remote }
+    let top = if side is .Local { s.local.top } else { s.remote.top }
+    let y = r.y + LIST_TOP + (index - top).to_f64()*LINE_H + 12.0
+    let ty = if parent { r.y + 44.0 } else { r.y + LIST_TOP + 12.0 }
+    mouse_event(mut d, mut s, 0x401, 0x010101, r.x + 54.0, y)
+    mouse_event(mut d, mut s, 0x400, 1, r.x + 45.0, ty)
+    assert s.drag is .Some(drag) && drag.moving && drag.target == .Some(side) && drag.parent == parent
+    assert present(mut d, s)
+    mouse_event(mut d, mut s, 0x402, 1, r.x + 45.0, ty)
+    assert s.pending is .Some(job) && job.op is .Move && job.side == side && waiting_count(s) == 0
+}
+
+priv fn desktop_moves(mut d: Desktop, mut s: SolState, side: ActivePane, parent: str)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    let history = s.succeeded.len()
+    navigate(mut s, side, "$parent/start")
+    test_job(mut d, mut s)
+    click_action(mut d, mut s, .Row { pane: side, index: 1 })
+    let key: SdlEvent = std.Default.default()
+    key.kind = 0x300
+    key.b = 't'
+    event(mut d, mut s, key)
+    assert active_paths(s) == ["$parent/start/Target"]
+    key.b = 'd'
+    event(mut d, mut s, key)
+    assert active_paths(s) == ["$parent/start/Daffodil blue 水.bin"]
+    event(mut d, mut s, key)
+    assert active_paths(s) == ["$parent/start/Delta.bin"]
+    assert s.pending is .None && waiting_count(s) == 0
+    handle_key(mut s, KEY_UP, 1, false)
+    assert selected_count(s, side) == 2 && present(mut d, s)
+    drag_within(mut d, mut s, side, 2, true)
+    assert s.pending is .Some(up) && up.destination == parent && up.paths.len() == 2
+    test_job(mut d, mut s)
+    assert s.status.starts_with("Moved 2 items") && selected_count(s, side) == 0
+    assert s.status == s.last_result
+    // Move a folder with a nested file to the parent. Target is now row 0.
+    drag_within(mut d, mut s, side, 0, true)
+    test_job(mut d, mut s)
+    click_action(mut d, mut s, .Row { pane: side, index: 1 })
+    handle_key(mut s, KEY_DOWN, 1, false)
+    assert selected_count(s, side) == 2 && present(mut d, s)
+    drag_within(mut d, mut s, side, 1, true)
+    let .Some(conflict) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+    process_job(mut d, mut s, move conflict)
+    assert s.error && s.status.contains("taken.bin") && selected_count(s, side) == 2
+    assert present(mut d, s)
+    click_action(mut d, mut s, .Row { pane: side, index: 1 })
+    assert selected_count(s, side) == 1 && present(mut d, s)
+    drag_within(mut d, mut s, side, 1, false)
+    assert s.pending is .Some(down) && down.destination == "$parent/start/Target"
+    test_job(mut d, mut s)
+    assert s.succeeded.len() == history && s.queue.is_empty() && s.running.is_empty()
+    if side is .Local { assert !s.connected && s.local.items.len() == 2 }
+    else { assert s.connected && s.remote.items.len() == 2 }
+}
+
+priv fn test_native_drop(mut d: Desktop, mut s: SolState, path: str) needs { Sol, SolTest, std.sys.Fs } {
+    let ev: SdlEvent = std.Default.default()
+    ev.kind = 0x1002
+    event(mut d, mut s, ev)
+    ev.kind = 0x1004
+    ev.device_id = std.f32.to_bits(((d.layout.remote.x + 110.0)*d.layout.scale).to_f32())
+    ev.a = std.f32.to_bits(((d.layout.remote.y + LIST_TOP + 10.0)*d.layout.scale).to_f32())
+    event(mut d, mut s, ev)
+    ev.kind = 0x1000
+    let p = SolTest.dup(terminated(path))
+    defer Sol.free(p)
+    ev.e = (p & 0xffffffff).to_u32()
+    ev.padding[0] = (p >> 32).to_u32()
+    event(mut d, mut s, ev)
+    ev.kind = 0x1003
+    event(mut d, mut s, ev)
+}
+
+priv fn desktop_batches(mut d: Desktop, mut s: SolState, root: str)
+    needs { Sol, SolTest, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    s.opts.conflict = .Overwrite
+    assert SolTest.window_size(d.window, 1360, 810)
+    assert resize(mut d, mut s)
+    assert present(mut d, s)
+    click_action(mut d, mut s, .Row { pane: .Remote, index: 0 })
+    handle_key(mut s, 'n', 0x41, false)
+    assert s.naming is .Create
+    insert_text(mut s, "Drop target")
+    assert present(mut d, s)
+    click_action(mut d, mut s, .ApplyName)
+    test_job(mut d, mut s)
+    assert s.remote.items[0].name == "Drop target"
+    navigate(mut s, .Local, "$root/multi")
+    test_job(mut d, mut s)
+    click_action(mut d, mut s, .Row { pane: .Local, index: 0 })
+    SolTest.set_mods(1)
+    click_action(mut d, mut s, .Row { pane: .Local, index: 2 })
+    assert s.local.marked.len() == 3
+    SolTest.set_mods(0x40)
+    click_action(mut d, mut s, .Row { pane: .Local, index: 1 })
+    click_action(mut d, mut s, .Row { pane: .Local, index: 3 })
+    SolTest.set_mods(0)
+    assert s.local.marked.len() == 3 && !s.local.marked.contains_str("b.bin")
+    let local = d.layout.local
+    let remote = d.layout.remote
+    drag_between(mut d, mut s, local, remote)
+    assert s.pending is .Some(job) && job.paths.len() == 3 && job.destination == "$root/remote/Drop target"
+    test_job(mut d, mut s)
+    handle_key(mut s, 'a', 0x40, false)
+    assert s.local.marked.len() == 4
+    drag_between(mut d, mut s, local, remote)
+    test_job(mut d, mut s)
+    assert s.confirm is .Upload && s.conflicts.len() == 3
+    click_action(mut d, mut s, .Skip)
+    assert s.pending is .Some(next) && next.paths.len() == 1 && next.paths[0] == "$root/multi/b.bin"
+    test_job(mut d, mut s)
+    test_native_drop(mut d, mut s, "$root/from desktop.txt")
+    test_job(mut d, mut s)
+    mouse_event(mut d, mut s, 0x401, 0x020101, remote.x + 80.0, remote.y + LIST_TOP + 11.0)
+    test_job(mut d, mut s)
+    assert s.remote.path == "$root/remote/Drop target" && s.remote.items.len() == 5
+    mouse_event(mut d, mut s, 0x401, 0x010103, remote.x + 60.0, remote.y + LIST_TOP + 3.5*LINE_H)
+    assert s.menu is .Some(_) && present(mut d, s)
+    click_action(mut d, mut s, .Rename)
+    assert s.naming is .Rename
+    insert_text(mut s, "renamed.bin")
+    handle_key(mut s, 13, 0, false)
+    test_job(mut d, mut s)
+    navigate(mut s, .Local, "$root/inbox")
+    test_job(mut d, mut s)
+    click_action(mut d, mut s, .Row { pane: .Remote, index: 0 })
+    handle_key(mut s, 'a', 0x40, false)
+    drag_between(mut d, mut s, remote, local)
+    assert s.pending is .Some(down) && down.paths.len() == 5 && down.destination == "$root/inbox/received"
+    test_job(mut d, mut s)
+    assert s.succeeded.len() >= 10
+    for i in 0..3 {
+        let row = s.succeeded[i + 3]
+        let expected: u64 = if i == 0 { 2048 } else { 2049 + i }
+        assert row.started && row.transferred == expected && row.status == "Successful"
+    }
+    click_action(mut d, mut s, .QueueTab(.Successful))
+    assert s.chosen_tab is .Successful && present(mut d, s)
+}
+
+test "Sol restores layout and explicit sites without persisting credentials or connecting" {
+    provide { std.sys.Host } {
+        let s = fixture()
+        s.cfg.host = "console.example"
+        s.cfg.user = "José"
+        s.cfg.pass = "not-a-saved-password"
+        s.prefs.left = 451
+        s.prefs.local_cols.first = 5170
+        view_action(mut s, .Classic)
+        view_action(mut s, .RemoteTree)
+        view_action(mut s, .Motion)
+        remember(mut s, false)
+        remember(mut s, false)
+        remember(mut s, true)
+        assert s.sites.len() == 1 && s.bookmarks.len() == 1 && s.sites_changed
+        let text = settings_text(s)
+        assert !text.contains(s.cfg.pass) && !text.contains("password")
+        let t = SolState {}
+        assert !restore_settings(mut t, "invalid")
+        assert restore_settings(mut t, text)
+        assert t.prefs == s.prefs && t.still && !t.prefs.remote_tree && t.prefs.light
+        assert t.sites[0].user == "José" && t.bookmarks[0].host.is_empty()
+        assert !t.connected && t.pending is .None
+        visit_history(mut t, .Sites, 0)
+        assert t.cfg.host == "console.example" && t.field is .Password && t.cfg.pass.is_empty()
+        if std.sys.Env.var("MIFTP_TEST_DIR") is .Some(dir) {
+            let path = "$dir/settings/test.json"
+            assert store_settings(s, path)
+            let u = SolState {}
+            load_settings(mut u, path)
+            assert settings_text(u) == text
+        }
+    }
+}
+
+test "Sol synchronizes relative paths and leaves both sides unchanged on failure" {
+    let s = fixture()
+    s.connected = true
+    s.synced = true
+    navigate(mut s, .Local, "Downloads")
+    assert s.pending is .Some(j) && j.local == "/home/mihawk/Downloads" && j.remote == "/data/Downloads"
+    finish_job(mut s, SolReply {
+        local: .Some(Browser { path: "/home/mihawk/Downloads" }), error: "No remote counterpart",
+    })
+    assert s.error && s.local.path == "/home/mihawk" && s.remote.path == "/data"
+    navigate(mut s, .Remote, "/data/Downloads")
+    assert s.busy is .Refresh
+    finish_job(mut s, SolReply {
+        local: .Some(Browser { path: "/home/mihawk/Downloads" }),
+        remote: .Some(Browser { path: "/data/Downloads" }),
+    })
+    assert !s.error && s.local.path == "/home/mihawk/Downloads" && s.remote.path == "/data/Downloads"
+    navigate(mut s, .Remote, "..")
+    assert s.pending is .Some(up) && up.local == "/home/mihawk" && up.remote == "/data"
+}
+
+test "Sol preserves selection on sort and drops onto trees and parent directories" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    s.remote.path = "/data/saves"
+    populate_tree(mut s.remote_tree, s.remote, true)
+    select_row(mut s.local, 4, s.local_rows)
+    choose(mut s.local, 6, s.local_rows, false, true)
+    sort_column(mut s.local, .Size, s.local_rows)
+    assert s.local.marked.len() == 3 && s.local.items[s.local.anchor].name == "archive.bin"
+    assert s.local.items[s.local.selected].name == "readme.md"
+    let v = layout_for(1440, 900)
+    let i = s.local.selected
+    let y = v.local.y + LIST_TOP + i.to_f64()*LINE_H + 9.0
+    let x = v.remote.x + 60.0
+    begin_drag(mut s, .Local, i, 35.0, y, 0)
+    update_drag(mut s, v, x, v.remote_tree.y + 9.0)
+    assert s.drag is .Some(d) && d.tree == .Some(1u64) && drop_path(s, .Remote, d) == "/data"
+    update_drag(mut s, v, x, v.remote.y + 44.0)
+    assert s.drag is .Some(p) && p.parent && drop_path(s, .Remote, p) == "/data"
+    finish_drag(mut s)
+    assert s.pending is .None && waiting_count(s) == 3
+    enqueue(mut s, .Upload, ["/home/mihawk/test.bin"], "/data/saves")
+    remove_waiting(mut s, 1)
+    assert waiting_count(s) == 3 && s.queue.len() == 2
+    assert s.queue.get(0) is .Some(job) && job.destination == "/data" && job.paths.len() == 2 && job.sizes.len() == 2
+    remove_waiting(mut s, 2)
+    assert s.queue.len() == 1 && waiting_count(s) == 2
+}
+
+test "Same-pane moves accept an ancestor and reject self, descendants, blank space and the root parent" {
+    let s = fixture()
+    let v = layout_for(1360, 810)
+    assert move_target(s.local, "/home")
+    assert move_target(s.local, "/home/mihawk/Documents")
+    assert !move_target(s.local, s.local.path)
+    assert !move_target(s.local, "/home/mihawk/Desktop")
+    assert !move_target(s.local, "/home/mihawk/Desktop/nested")
+    let x = v.local.x + 36.0
+    let y = v.local.y + LIST_TOP + 8.0
+    begin_drag(mut s, .Local, 0, x, y, 0)
+    update_drag(mut s, v, x + 24.0, y)
+    assert s.drag is .Some(same) && same.target is .None
+    update_drag(mut s, v, x, y + 4.0*LINE_H)
+    assert s.drag is .Some(file) && file.target is .None
+    update_drag(mut s, v, x, v.local.y + v.local.h - 3.0)
+    assert s.drag is .Some(blank) && blank.target is .None
+    update_drag(mut s, v, x, v.local_tree.y + 9.0)
+    assert s.drag is .Some(tree) && tree.target == .Some(.Local) && tree.tree == .Some(1u64)
+    finish_drag(mut s)
+    assert s.pending is .Some(job) && job.op is .Move && job.destination == "/home" && job.paths.len() == 1
+    assert !s.connected && s.busy is .Move
+
+    let root = fixture()
+    root.local.path = "/"
+    begin_drag(mut root, .Local, 0, x, y, 0)
+    update_drag(mut root, v, x, v.local.y + 44.0)
+    assert root.drag is .Some(parent) && parent.target is .None
+    finish_drag(mut root)
+    assert root.pending is .None && root.busy is .Idle
+}
+
+test "Moves protect active and queued sources and destinations without blocking unrelated files" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    enqueue(mut s, .Upload, ["/home/mihawk/Desktop/a.bin"], "/data")
+    request_move(mut s, .Local, "/home")
+    assert s.pending is .None && s.error && s.status.contains("queued transfer") && waiting_count(s) == 1
+    let remote = new_job(s, .Move)
+    remote.side = .Remote
+    remote.paths = ["/data/sub/a.bin"]
+    remote.destination = "/data"
+    assert paths_in_use(s, remote)
+    select_row(mut s.local, 4, s.local_rows)
+    request_move(mut s, .Local, "/home")
+    assert s.pending is .Some(ok) && ok.op is .Move && !s.error && waiting_count(s) == 1
+
+    let active = fixture()
+    active.connected = true
+    enqueue(mut active, .Download, ["/data/Desktop"], "/home/mihawk")
+    assert active.running.len() == 1 && active.busy is .Download
+    active.pending = .None
+    request_move(mut active, .Local, "/home")
+    assert active.error && active.pending is .None && active.busy is .Download
+    remote.paths = ["/data/Desktop/child.txt"]
+    assert paths_in_use(active, remote)
+    remote.paths = ["/data/Desktopé/child.txt"]
+    assert !paths_in_use(active, remote)
+    assert !overlapping_path("/x", "/xé")
+    assert !overlapping_path("/x水", "/x")
+}
+
+test "Sol keeps the reference proportions and clamps extreme desktop resizes" {
+    let wide = layout_for(2102, 1279)
+    assert wide.local.w*wide.scale >= 593.0 && wide.local.w*wide.scale <= 596.0
+    assert wide.log.h*wide.scale > 193.0 && wide.log.h*wide.scale < 196.0
+    assert wide.queue.y*wide.scale > 989.0 && wide.queue.y*wide.scale < 992.0
+    for ratio in [0u64, 285u64, 500u64, 1000u64] {
+        let p = Preferences { left: ratio, log_height: ratio, tree_height: ratio, queue_height: ratio }
+        p.local_cols.first = ratio*10
+        p.remote_cols.second = ratio*10
+        p.transfer_cols.third = ratio*10
+        for size in [920i32, 1280i32, 2102i32, 3840i32] {
+            let v = layout_custom(size, 560, p)
+            assert v.local.w > 300.0 && v.remote.w > 325.0
+            assert v.local.h > 130.0 && v.queue.h >= 90.0
+            assert v.queue.y > v.local.y + v.local.h && v.log.y + v.log.h <= v.local_path.y
+            assert list_rows(v.local) >= 1 && list_rows(v.remote) >= 1
+            let lc = columns(v.local, true, p)
+            let rc = columns(v.remote, false, p)
+            let qc = queue_columns(v.w, p.transfer_cols)
+            assert lc.name >= 99.0 && lc.size >= 72.0 && lc.date >= 120.0 && (lc.kind == 0.0 || lc.kind >= 72.0)
+            assert rc.name >= 99.0 && rc.size >= 72.0 && rc.date >= 120.0 && (rc.kind == 0.0 || rc.kind >= 72.0)
+            assert qc.remote >= 120.0 && qc.size >= 70.0
+        }
+    }
+}
+
+test "Sol separates mixed batch results, including a nested failure and a retry" {
+    let s = fixture()
+    s.connected = true
+    let job = new_job(s, .Upload)
+    job.paths = ["/home/mihawk/archive.bin", "/home/mihawk/notes.txt", "/home/mihawk/Documents"]
+    job.destination = "/data"
+    begin_job(mut s, move job)
+    let meter = TransferMeter {}
+    watch_rows(mut meter, s.running, 0)
+    for path in ["/data/archive.bin", "/data/notes.txt", "/data/Documents/reports/readme.md", "/data/Documents/later.txt"] {
+        expect_file(file_meter(meter, path), 32)
+    }
+    finish_file(file_meter(meter, "/data/notes.txt"), true, true)
+    finish_file(file_meter(meter, "/data/Documents/reports/readme.md"), false, false)
+    let _ = update_rows(mut s.running, 0, meter, 1, false)
+    assert s.running[0].outcome == 0 && s.running[1].outcome == FILE_SKIPPED && s.running[2].outcome == 0
+    finish_file(file_meter(meter, "/data/Documents/later.txt"), true, false)
+    finish_file(file_meter(meter, "/data/archive.bin"), true, false)
+    let _ = update_rows(mut s.running, 0, meter, 2, true)
+    assert s.running[2].outcome == FILE_FAILED && s.running[2].size == 64
+    finish_job(mut s, SolReply {
+        summary: .Some(TransferSummary { total_files: 4, completed_files: 3, skipped_files: 1, failed_files: 1, errors: ["Write failed"] }),
+    })
+    assert s.succeeded.len() == 2 && s.failed.len() == 1
+    assert s.succeeded[0].status == "Successful" && s.succeeded[1].status == "Skipped"
+    assert s.failed[0].remote == "/data/Documents"
+    retry_row(mut s, 0)
+    assert s.failed.is_empty() && s.pending is .Some(j) && j.paths.len() == 1 && j.paths[0] == "/home/mihawk/Documents"
+}
+
+priv fn test_bytes(slot: FileMeter, n: u64) {
+    let _ = slot.done.fetch_add(n, .Relaxed)
+}
+
+test "Sol shows independent file progress when the whole queue reaches 26 percent" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.connected = true
+        s.cfg.host = "192.168.1.100"
+        s.local = Browser { path: "/home/mihawk/Backups" }
+        s.remote = Browser { path: "/data/Backups" }
+        let job = new_job(s, .Upload)
+        let jobs: Vec<FileJob> = []
+        job.destination = "/data/Backups"
+        let mib: u64 = 1048576
+        for i in 1..6 {
+            let local = "/home/mihawk/Backups/Part $i.bin"
+            let remote = "/data/Backups/Part $i.bin"
+            s.local.items.push(RemoteEntry { name: basename_of(local), size: i*100*mib })
+            job.paths.push(local.clone())
+            jobs.push(FileJob { local_path: local, remote_path: remote, size: i*100*mib })
+        }
+        count_items(mut s.local)
+        select_all(mut s.local)
+        populate_tree(mut s.local_tree, s.local, true)
+        populate_tree(mut s.remote_tree, s.remote, true)
+        log_line(mut s, false, "Connected to 192.168.1.100:2121")
+        log_line(mut s, false, "Directory listing of /data/Backups successful")
+        begin_job(mut s, move job)
+        let meter = TransferMeter {}
+        watch_rows(mut meter, s.running, 0)
+        assert measure_batch(meter, jobs) == 1500*mib
+        for i in 0..2 {
+            let slot = file_meter(meter, jobs[i].remote_path)
+            start_file(slot, (i + 1)*1000000000)
+            test_bytes(slot, jobs[i].size)
+            finish_file(slot, true, false)
+        }
+        let third = file_meter(meter, jobs[2].remote_path)
+        start_file(third, 4000000000)
+        // Two PSTOR slices belong to the same file.
+        test_bytes(third, 52*mib)
+        test_bytes(third, 38*mib)
+        let now = 4900000000u64
+        let _ = update_rows(mut s.running, 0, meter, now, false)
+        let batch = batch_reading(meter)
+        assert batch.done == 390*mib && batch.total == 1500*mib
+        s.speed = short_speed(batch.done, now)
+        s.progress = batch.done.to_f64()/batch.total.to_f64()
+        assert (s.progress*100.0).to_u64() == 26
+        assert row_status(s.running[0]) == "Successful" && row_status(s.running[1]) == "Successful"
+        assert row_status(s.running[2]) == "30%    100.00 MiB/s"
+        assert row_status(s.running[3]) == "Queued" && row_status(s.running[4]) == "Queued"
+        sync_queue_rows(mut s)
+        assert waiting_count(s) == 3 && s.succeeded.len() == 2
+        assert s.pending_rows[0] == 2 && s.succeeded[0].transferred == 100*mib
+        let art = load_art()
+        defer drop_art(art)
+        let _ = sample_frame(art, 1620, 1000, s, "progress")
+        // Concurrent standard transfers can each be partway through.
+        let fourth = file_meter(meter, jobs[3].remote_path)
+        start_file(fourth, 4500000000)
+        credit_existing(fourth, 100*mib)
+        test_bytes(fourth, 20*mib)
+        let _ = update_rows(mut s.running, 0, meter, 5000000000, false)
+        assert row_status(s.running[2]) == "30%    90.00 MiB/s"
+        assert row_status(s.running[3]) == "30%    40.00 MiB/s"
+        assert batch_reading(meter).done == 410*mib && batch_reading(meter).existing == 100*mib
+        test_bytes(fourth, 40*mib)
+        let _ = update_rows(mut s.running, 0, meter, 5500000000, false)
+        assert row_status(s.running[3]) == "40%    60.00 MiB/s"
+        assert row_status(s.running[4]) == "Queued"
+        sync_queue_rows(mut s)
+        archive_transfer(mut s, true, "Cancelled")
+        assert s.succeeded.len() == 2 && s.failed.len() == 3 && waiting_count(s) == 0
+    }
+}
+
+test "A completed drop stays in aggregate progress and leaves the waiting tab exactly once" {
+    let s = fixture()
+    let slots = transfer_slots(2)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    let finished = TransferTotals {}
+    let mib = 1048576u64
+    let first = new_job(s, .Upload)
+    first.paths = ["/local/first.bin"]
+    first.destination = "/remote"
+    let second = new_job(s, .Download)
+    second.paths = ["/remote/second.bin"]
+    second.destination = "/local"
+    let inbox = std.sync.Channel.unbounded<BatchWork>()
+    begin_job(mut s, first.clone())
+    submit_batch(mut s, mut live, inbox, first.clone(), 0)
+    submit_batch(mut s, mut live, inbox, second.clone(), 1)
+    std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
+    for i in 0..2 {
+        live[i].meter.with { meter =>
+            meter.batch.total.store(2*mib, .Release)
+            let slot = file_meter(meter, if i == 0 { "/remote/first.bin" } else { "/remote/second.bin" })
+            expect_file(slot, 2*mib)
+            start_file(slot, 1)
+            test_bytes(slot, if i == 0 { 2*mib } else { mib })
+            if i == 0 { finish_file(slot, true, false) }
+        }
+    }
+    report_batches(mut s, live, slots, finished, 0, 1000000000)
+    assert waiting_count(s) == 1 && s.succeeded.len() == 1
+    assert s.progress == 0.75 && s.speed == "3.00 MiB/s"
+    let reply = SolReply { summary: .Some(TransferSummary { total_files: 1, completed_files: 1 }) }
+    let result = BatchResult { id: 0, job: move first, reply: move reply }
+    assert !complete_batch(mut s, mut live, mut finished, move result)
+    report_batches(mut s, live, slots, finished, 0, 2000000000)
+    assert s.progress == 0.75 && s.speed == "1.50 MiB/s"
+    assert s.pending_rows[0] == 0 && s.running[0].remote == "/remote/second.bin"
+    assert waiting_count(s) == 1 && s.succeeded.len() == 1
+    for batch in move live { release_monitor(move batch) }
+}
+
+test "Sol reads local modification dates on files and folders and preserves selection on date sort" {
+    provide { std.sys.Host, Sol } {
+        assert epoch_to_mfmt_utc(-1) == "19691231235959"
+        assert display_time("Dec 20 15:20") == "Dec 20 15:20"
+        assert display_time("20261220152000").len() == 16
+        let .Some(items) = (try read_local_items(".", false)).ok() else { assert false; return }
+        let files = 0u64
+        let dirs = 0u64
+        for item in items {
+            if item.name == "README.md" || item.name == "src" {
+                let .Some(st) = (try std.sys.Fs.stat(item.name)).ok() else { assert false; return }
+                assert item.modify == epoch_to_mfmt_utc(st.modified.ns/1000000000)
+                if item.is_dir { dirs += 1 } else { files += 1 }
+            }
+        }
+        assert files == 1 && dirs == 1
+        let s = fixture()
+        select_row(mut s.local, 5, s.local_rows)
+        sort_column(mut s.local, .Modified, s.local_rows)
+        assert s.local.items[4].name == "archive.bin" && s.local.items[7].name == "test.bin"
+        sort_column(mut s.local, .Modified, s.local_rows)
+        assert s.local.items[4].name == "test.bin" && s.local.items[7].name == "archive.bin"
+        assert s.local.items[s.local.anchor].name == "notes.txt"
+        assert s.local.items[s.local.selected].name == "notes.txt"
+    }
+}
+
+test "Sol keeps existing desktop settings and restores the exact file limit independently of streams" {
+    provide { Sol } {
+        let s = SolState {}
+        let text = settings_text(s)
+        let legacy = text.replace("\"max_transfers\":16,\"streams\":8,\"turbo\":true,\"verify\":false,", "")
+        assert !legacy.contains("max_transfers")
+        assert restore_settings(mut s, legacy)
+        assert s.opts.max_workers == 16 && s.opts.streams_per_file == 8
+        set_transfer_limit(mut s, 3)
+        desktop_tune(mut s, .WorkersDec)
+        assert s.opts.max_workers == 2 && s.prefs.max_transfers == 2
+        for n in 0..130 { desktop_tune(mut s, .WorkersInc) }
+        assert s.opts.max_workers == 128
+        activate(mut s, .Page(.Settings), false)
+        activate(mut s, .Edit(.MaxTransfers), false)
+        insert_text(mut s, "9")
+        insert_text(mut s, "bad")
+        handle_key(mut s, 13, 0, false)
+        assert s.opts.max_workers == 9
+        desktop_tune(mut s, .StreamsDec)
+        desktop_tune(mut s, .ToggleTurbo)
+        desktop_tune(mut s, .ToggleVerify)
+        view_action(mut s, .Reset)
+        let t = SolState {}
+        assert restore_settings(mut t, settings_text(s))
+        assert t.opts.max_workers == 9 && t.opts.streams_per_file == 7
+        assert !t.opts.prefer_turbo && t.opts.verify_sha256
+    }
+}
+
+test "Sol saves a usable Quickconnect site, never serializes passwords and scopes keyring lookup" {
+    provide { std.sys.Host } {
+        let last = LastConnection { host: "console.example", port: 2122, user: "anonymous", remote: "/games", keyring: false }
+        let saved = std.json.encode(last)
+        assert !saved.contains("pass") && !saved.contains("anonymous@")
+        let cfg = ServerConfig { host: "console.example", port: 2122, user: "Player", pass: "" }
+        let key = LastConnection { user: "Player", keyring: true, ..last.clone() }
+        assert use_keyring(.Some(key.clone()), cfg)
+        assert !use_keyring(.Some(key.clone()), ServerConfig { host: "other.example", ..cfg.clone() })
+        assert !use_keyring(.Some(key.clone()), ServerConfig { user: "other", ..cfg.clone() })
+        assert !use_keyring(.Some(key.clone()), ServerConfig { port: 21, ..cfg.clone() })
+        cfg.pass = "private-sample"
+        assert !use_keyring(.Some(key), cfg)
+        let command = keyring_command(cfg, true)
+        assert !command.args.contains(cfg.pass) && command.program == "/usr/bin/secret-tool"
+        if std.sys.Env.var("MIFTP_TEST_DIR") is .Some(dir) {
+            let path = "$dir/settings/quickconnect-test.json"
+            assert save_connection(path, last)
+            let t = SolState {}
+            quick_form(mut t)
+            load_connection(mut t, path, false)
+            assert t.field is .Host && t.input == last.host && t.cfg.user == "anonymous"
+            assert t.port == "2122" && t.remote.path == "/games" && t.pending is .None && !t.connected
+            connect_server(mut t)
+            assert t.pending is .Some(job) && job.cfg.host == last.host && job.cfg.port == 2122 &&
+                job.cfg.pass == "anonymous@miftp" && job.remote == "/games"
+            let u = SolState {}
+            u.remote.path = "/other"
+            load_connection(mut u, path, true)
+            assert u.remote.path == "/other"
+            assert !save_connection(path, LastConnection { host: "name:private@example", ..last.clone() })
+        }
+    }
+}
+
+test "Shared file limit, pause, Turbo streams and blocked destinations" {
+    let slots = transfer_slots(2)
+    assert take_slot(slots) && take_slot(slots) && !take_slot(slots)
+    slots.limit.store(1, .Release)
+    release_slot(slots)
+    assert !take_slot(slots)
+    release_slot(slots)
+    slots.limit.store(0, .Release)
+    assert !take_slot(slots)
+    slots.limit.store(3, .Release)
+    assert take_slot(slots) && take_slot(slots) && take_slot(slots) && !take_slot(slots)
+    for _ in 0..3 { release_slot(slots) }
+    assert slots.streams.load(.Acquire) == 0
+    assert take_slot(slots) && reserve_streams(slots, 7, 3) == 2
+    assert take_slot(slots) && reserve_streams(slots, 7, 3) == 0
+    assert slots.active.load(.Acquire) == 2 && slots.streams.load(.Acquire) == 4
+    let _ = slots.streams.fetch_sub(2, .Release)
+    release_slot(slots)
+    release_slot(slots)
+    assert slots.streams.load(.Acquire) == 0
+    let opts = EngineOptions {}
+    let feat = ServerFeatures { pstor: true, pretr: true, alloc: true }
+    assert file_streams(opts, feat, true, 2000000000, 5, 16) == 3
+    assert file_streams(opts, feat, false, 2000000000, 1, 16) == 8
+    assert file_streams(opts, feat, true, 123, 100000, 16) == 1
+    assert port_pressure("PASV failed: 550 Address already in use")
+    assert port_pressure("TCP connect failed (localhost): Cannot assign requested address")
+    assert !port_pressure("STOR rejected: 550 Permission denied")
+    let s = fixture()
+    s.connected = true
+    select_row(mut s.local, 4, s.local_rows)
+    transfer(mut s, .Upload)
+    let next = new_job(s, .Upload)
+    next.paths = ["/other/archive.bin"]
+    next.destination = "/data"
+    assert collides(s.running, next)
+    next.destination = "/data/another"
+    assert !collides(s.running, next)
+    assert overlapping_path("/folder", "/folder/child")
+    assert !overlapping_path("/folder", "/folder2")
+}
+
+test "Optimized transfer settings choose a measured plateau and leave verification untouched" {
+    let samples: Vec<Trial> = [Trial { width: 1, rate: 12.0 }, Trial { width: 2, rate: 26.0 },
+                   Trial { width: 4, rate: 48.0 }, Trial { width: 8, rate: 50.0 }]
+    assert efficient_width(samples, 8) == 4 && efficient_width(samples, 2) == 2
+    assert efficient_width([], 16) == 0
+    let s = fixture()
+    s.opts.verify_sha256 = true
+    let old = s.opts
+    apply_tuning(mut s, Tuning {})
+    assert s.opts == old
+    apply_tuning(mut s, Tuning { files: 4, streams: 2, turbo: true, tested: 8, measured_data: true })
+    assert s.opts.max_workers == 4 && s.opts.streams_per_file == 2 && s.opts.prefer_turbo && s.opts.verify_sha256
+    let pane = Browser { path: "/data", items: [
+        RemoteEntry { name: "directory", is_dir: true, size: 8192 },
+        RemoteEntry { name: "symlink", is_symlink: true, size: 8192 },
+        RemoteEntry { name: "large.bin", size: 9000000000 },
+        RemoteEntry { name: "small.bin", size: 1024 },
+    ] }
+    assert probe_sample(pane, ServerFeatures {}).path == "/data/small.bin"
+    let ranged = probe_sample(pane, ServerFeatures { pretr: true })
+    assert ranged.length == 262144 && ranged.path == "/data/large.bin" && ranged.offset == 0
+    let tail = probe_sample(pane, ServerFeatures { rest_stream: true })
+    assert tail.length == 262144 && tail.offset + tail.length == 9000000000 && tail.path == ranged.path
+    provide { Sol } {
+        s.connected = true
+        s.busy = .Upload
+        activate(mut s, .Page(.Settings), false)
+        activate(mut s, .Optimize, false)
+        assert !s.optimize && s.tuning_note.contains("Finish active transfers")
+    }
+}
+
+priv fn test_access(path: str, expected: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { assert false; return }
+    let actual = mode_text(st.mode.to_u32())
+    if actual != expected { std.sys.Stdio.eprintln("Expected $expected on $path, got $actual") }
+    assert expected == actual
+}
+
+priv fn desktop_file_changes(mut d: Desktop, mut s: SolState, side: ActivePane, root: str)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    navigate(mut s, side, root)
+    test_job(mut d, mut s)
+    let keep = "$root/Keep dir"
+    let pane = if side is .Local { d.layout.local } else { d.layout.remote }
+    let x = pane.x + 38.0
+    let y = pane.y + LIST_TOP + 12.0
+    mouse_event(mut d, mut s, 0x401, 0x010103, x, y)
+    assert active_paths(s) == [keep.clone()] && present(mut d, s)
+    click_action(mut d, mut s, .Page(.Permissions))
+    assert s.input == "750" && present(mut d, s)
+    click_action(mut d, mut s, .PermissionBit(1))
+    assert s.input == "751" && present(mut d, s)
+    click_action(mut d, mut s, .Confirm)
+    test_job(mut d, mut s)
+    test_access(keep, "751")
+    test_access("$keep/Nested", "711")
+    test_access("$keep/direct.txt", "600")
+
+    navigate(mut s, side, keep)
+    test_job(mut d, mut s)
+    for to in [PermissionScope.All, PermissionScope.Files, PermissionScope.Folders, PermissionScope.Selected] {
+        click_action(mut d, mut s, .MenuBar(.Edit))
+        assert present(mut d, s)
+        click_action(mut d, mut s, .CurrentPermissions)
+        assert s.page is .Permissions && present(mut d, s)
+        let expected = if to is .All { "751" } else if to is .Selected { "755" } else { "750" }
+        assert s.input == expected
+        let target = if to is .Files { "640" } else if to is .Folders { "755" } else { "750" }
+        let text: std.ffi.CStr = if to is .Files { c"640" } else if to is .Folders { c"755" } else { c"750" }
+        let event_text: SdlEvent = std.Default.default()
+        event_text.kind = 0x303
+        event_text.a = (text.as_ptr() & 0xffffffff).to_u32()
+        event_text.b = (text.as_ptr() >> 32).to_u32()
+        event(mut d, mut s, event_text)
+        if !(to is .Selected) {
+            click_action(mut d, mut s, .ApplyTo(.All))
+            assert present(mut d, s)
+            if !(to is .All) { click_action(mut d, mut s, .ApplyTo(to)) }
+        }
+        assert s.input == target && present(mut d, s)
+        click_action(mut d, mut s, .Confirm)
+        assert s.pending is .Some(job) && job.change.apply_to == to && job.paths == [keep.clone()]
+        test_job(mut d, mut s)
+        test_access(keep, if to is .Folders { "755" } else { "750" })
+        test_access("$keep/Nested", if to is .All | .Files { "750" } else { "755" })
+        let file = if to is .All { "750" } else { "640" }
+        test_access("$keep/direct.txt", file)
+        test_access("$keep/.hidden", file)
+        test_access("$keep/Nested/child 水.txt", file)
+    }
+    navigate(mut s, side, root)
+    test_job(mut d, mut s)
+    click_action(mut d, mut s, .Row { pane: side, index: 1 })
+    handle_key(mut s, 127, 0, false)
+    assert s.page is .Delete && s.pending is .None && present(mut d, s)
+    click_action(mut d, mut s, .Cancel)
+    assert s.pending is .None && s.held is .None
+    test_access("$root/Trash/Nested", "711")
+    handle_key(mut s, KEY_DOWN, 1, false)
+    assert active_paths(s) == ["$root/Trash", "$root/a.tmp"] && present(mut d, s)
+    mouse_event(mut d, mut s, 0x401, 0x010103, x, y + LINE_H)
+    assert present(mut d, s)
+    click_action(mut d, mut s, .Page(.Delete))
+    assert s.pending is .None && present(mut d, s)
+    click_action(mut d, mut s, .Confirm)
+    assert s.pending is .Some(del) && del.op is .Delete && del.paths.len() == 2 && del.approved
+    test_job(mut d, mut s)
+    assert selected_count(s, side) == 0 && s.status.starts_with("Deleted ")
+    assert (try std.sys.Fs.exists("$root/Trash")).ok() == .Some(false)
+    assert (try std.sys.Fs.exists("$root/a.tmp")).ok() == .Some(false)
+}
+
+
+test "Permission editor validates octal values and distinguishes selected items from the current folder" {
+    provide { Sol } {
+        assert entry_mode("drwxr-x---") == "750"
+        assert entry_mode("-rw-r--r--") == "644"
+        assert entry_mode("-rwsr-Sr-t") == "7745"
+        assert entry_mode("invalid") == ""
+        assert entry_mode("0755") == "755"
+        for n in 0..4096 { assert parse_mode(mode_text(n.to_u32())) == .Some(n.to_u32()) }
+        for bad in ["", "77", "888", "0x77", "10000", "777\n", "-01"] { assert parse_mode(bad) is .None }
+        let s = fixture()
+        s.local.folder_mode = "0751"
+        s.local.items[0].mode = "drwxr-xr-x"
+        s.local.items[1].mode = "0700"
+        choose(mut s.local, 1, s.local_rows, true, false)
+        activate(mut s, .Page(.Permissions), false)
+        assert s.input.is_empty() && s.field is .Mode
+        insert_text(mut s, "999")
+        handle_key(mut s, 13, 0, false)
+        assert s.pending is .None && s.page is .Permissions
+        handle_key(mut s, 'a', 0x40, false)
+        insert_text(mut s, "0755")
+        activate(mut s, .PermissionBit(0o020), false)
+        assert s.input == "775"
+        activate(mut s, .ApplyTo(.All), false)
+        activate(mut s, .ApplyTo(.Files), false)
+        handle_key(mut s, 27, 0, false)
+        assert s.pending is .None && s.held is .None && s.field is .None
+        activate(mut s, .CurrentPermissions, false)
+        assert s.input == "751" && s.held is .Some(cur) && cur.change.apply_to is .Selected && cur.change.current
+        insert_text(mut s, "750")
+        activate(mut s, .Confirm, false)
+        assert s.pending is .Some(job) && job.paths == ["/home/mihawk"] && job.change.mode == "750" && job.approved
+    }
+}
+
+test "Delete needs a confirmed selection and never acts on fields, root, parent or queued paths" {
+    provide { Sol } {
+        let s = fixture()
+        edit(mut s, .LocalPath)
+        handle_key(mut s, 127, 0, false)
+        assert s.input.is_empty() && s.page is .None && s.pending is .None
+        blur(mut s)
+        clear_marks(mut s.local)
+        handle_key(mut s, 127, 0, false)
+        assert s.page is .None && s.held is .None
+        select_row(mut s.local, 0, s.local_rows)
+        handle_key(mut s, 127, 0, true)
+        assert s.page is .None
+        handle_key(mut s, 127, 0, false)
+        assert s.page is .Delete && s.pending is .None
+        handle_key(mut s, 13, 0, true)
+        assert s.pending is .None
+        handle_key(mut s, 27, 0, false)
+        s.connected = true
+        s.paused = true
+        enqueue(mut s, .Upload, ["/home/mihawk/Desktop/photo.jpg"], "/data")
+        handle_key(mut s, 127, 0, false)
+        assert s.error && s.page is .None && s.pending is .None && waiting_count(s) == 1
+        activate(mut s, .CurrentPermissions, false)
+        assert s.error && s.page is .None && s.held is .None
+        let job = new_job(s, .Delete)
+        job.paths = ["/home/mihawk/Desktop"]
+        assert (try check_change(job)).is_err()
+        job.approved = true
+        for path in ["/", "/home/mihawk", "/home/mihawk/..", "/home/mihawk/.", "/unrelated/file"] {
+            job.paths = [path.clone()]
+            assert (try check_change(job)).is_err()
+        }
+    }
+}

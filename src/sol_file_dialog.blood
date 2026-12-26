@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn capture_targets(mut job: SolJob, pane: Browser) {
+    if job.change.current {
+        job.paths.push(pane.path.clone())
+        let _ = job.change.folders.insert(pane.path.clone())
+        job.change.mode = entry_mode(pane.folder_mode)
+        return
+    }
+    let first = true
+    for e in pane.items {
+        if !pane.marked.contains_str(e.name) { continue }
+        let path = std.path.join(pane.path, e.name)
+        if e.is_dir && !e.is_symlink { let _ = job.change.folders.insert(path.clone()) }
+        job.paths.push(move path)
+        if job.op is .Permissions && !e.is_symlink {
+            let mode = entry_mode(e.mode)
+            if first { job.change.mode = mode.clone(); first = false }
+            else if mode != job.change.mode { job.change.mode = "" }
+        }
+    }
+}
+
+priv fn prompt_files(mut s: SolState, op: Operation, current: bool) {
+    if !interactive(s) || s.drag is .Some(_) || (s.active is .Remote && !s.connected) { return }
+    if current && !(op is .Permissions) { return }
+    let job = new_job(s, op)
+    job.change.current = current
+    if job.side is .Local { capture_targets(mut job, s.local) }
+    else { capture_targets(mut job, s.remote) }
+    if job.paths.is_empty() { return }
+    if current && job.side is .Local && job.paths[0] == "/" {
+        problem(mut s, "To change permissions in the root folder, select the items to update.")
+        return
+    }
+    if paths_in_use(s, job) {
+        problem(mut s, "An active or queued transfer is using this selection.")
+        return
+    }
+    blur(mut s)
+    s.typeahead = TypeAhead {}
+    s.menu = .None
+    s.hover = .None
+    s.page = if op is .Delete { .Delete } else { .Permissions }
+    if op is .Permissions {
+        s.field = .Mode
+        s.input = job.change.mode.clone()
+        s.cursor = s.input.len()
+        s.all_selected = !s.input.is_empty()
+    }
+    s.held = .Some(move job)
+}
+
+priv fn file_dialog_action(mut s: SolState, action: Action) {
+    if s.page is .Permissions && action is .PermissionBit(bit) {
+        let mode = parse_mode(s.input) ?? 0u32
+        s.input = mode_text(mode ^ bit)
+        s.cursor = s.input.len()
+        s.all_selected = true
+        return
+    }
+    if s.page is .Permissions && action is .ApplyTo(to) {
+        if std.mem.replace(mut s.held, .None) is .Some(job) {
+            if !job.change.folders.is_empty() { job.change.apply_to = to }
+            s.held = .Some(move job)
+        }
+        return
+    }
+    if !(action is .Confirm | .Cancel) { return }
+    if action is .Confirm && s.page is .Permissions && parse_mode(s.input) is .None { return }
+    let mode = s.input.clone()
+    let page = s.page
+    s.page = .None
+    s.hover = .None
+    blur(mut s)
+    let .Some(job) = std.mem.replace(mut s.held, .None) else { return }
+    if action is .Cancel { return }
+    if page is .Permissions && job.op is .Permissions { job.change.mode = mode }
+    else if !(page is .Delete && job.op is .Delete) { return }
+    if paths_in_use(s, job) {
+        problem(mut s, "An active or queued transfer is using this selection.")
+        return
+    }
+    job.approved = true
+    if copying(s.busy) { s.pending = .Some(move job) }
+    else { begin_job(mut s, move job) }
+}
+
+
+priv fn permission_check(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect, a: Action,
+                         on: bool, mixed: bool) needs { Sol } {
+    let p = palette(s)
+    let x = r.x + r.w*0.5 - 8.0
+    let y = r.y + r.h*0.5 - 8.0
+    let square = box(x, y, 16.0, 16.0)
+    if s.hover == a { fill(c.cr, inset(r, 1.0), 3.0, p.hovered, 1.0) }
+    fill(c.cr, square, 3.0, if on { p.focus } else { p.input }, 1.0)
+    outline(c.cr, inset(square, 0.5), 3.0, if on { p.focus } else { p.muted }, 1.0)
+    if on {
+        let ink = if s.prefs.light { WHITE } else { INK }
+        segment(c.cr, x + 3.0, y + 8.0, x + 7.0, y + 12.0, ink, 2.0)
+        segment(c.cr, x + 7.0, y + 12.0, x + 13.0, y + 4.0, ink, 2.0)
+    } else if mixed { segment(c.cr, x + 4.0, y + 8.0, x + 12.0, y + 8.0, p.muted, 2.0) }
+    target(mut hits, r, a)
+}
+
+priv fn draw_file_dialog(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect, job: SolJob) needs { Sol } {
+    let p = palette(s)
+    let x = r.x + 22.0
+    let y = r.y
+    let bottom = y + r.h - 56.0
+    let local = job.side is .Local
+    let side = if local { "Local" } else { "Remote" }
+    let count = job.paths.len()
+    let dirs = job.change.folders.len()
+    let folder = if local { job.local.clone() } else { job.remote.clone() }
+    let subject = if count == 1 { job.paths[0].clone() } else { "$count items in $folder" }
+    let summary = "$side   ·   $subject"
+    label(c, summary, box(x, y + 56.0, 526.0, 26.0), 14.6, true, p.accent, .MiddleEllipsis)
+    button(c, s, mut hits, box(x + 251.0, bottom, 127.0, 34.0), "Cancel", .Cancel, false)
+    let submit = box(x + 390.0, bottom, 136.0, 34.0)
+    if job.op is .Delete {
+        let what = if count == 1 { basename_of(job.paths[0]) } else { "${count - dirs} files and $dirs folders" }
+        label(c, what, box(x, y + 95.0, 526.0, 28.0), 17.0, true, p.text, .MiddleEllipsis)
+        let warn = if dirs > 0 { "This includes all subfolders and files, including hidden items." }
+                   else { "The selected items will be permanently removed." }
+        ui_text(c, warn, box(x, y + 129.0, 526.0, 26.0), p.text, .Left)
+        ui_text(c, "This action cannot be undone.", box(x, y + 157.0, 526.0, 26.0), p.error, .Left)
+        let over = s.hover is .Confirm
+        fill(c.cr, submit, 4.0, if over { 0x9c142f } else { 0xc52242 }, 1.0)
+        label(c, "Delete", submit, 15.0, true, WHITE, .Center)
+        target(mut hits, submit, .Confirm)
+        return
+    }
+    let parsed = parse_mode(s.input)
+    let bits = parsed ?? 0u32
+    let subjects = ["Owner", "Group", "Others"]
+    let flags = ["Read", "Write", "Execute"]
+    fill(c.cr, box(x, y + 88.0, 526.0, 27.0), 3.0, p.header, 1.0)
+    for i in 0..3 {
+        let top = y + 115.0 + 27.0*i.to_f64()
+        let start = x + 160.0 + i.to_f64()*122.0
+        ui_text(c, flags[i], box(start, y + 88.0, 122.0, 27.0), p.text, .Center)
+        ui_text(c, subjects[i], box(x + 8.0, top, 152.0, 27.0), p.text, .Left)
+        for j in 0..3 {
+            let bit = 0o400u32 >> (i*3 + j).to_u32()
+            let cell = box(x + 160.0 + j.to_f64()*122.0, top, 122.0, 27.0)
+            permission_check(c, s, mut hits, cell, .PermissionBit(bit), (bits & bit) != 0, parsed is .None)
+        }
+    }
+    segment(c.cr, x, y + 199.0, x + 526.0, y + 199.0, p.border, 1.0)
+    ui_text(c, "Numeric value", box(x, y + 209.0, 128.0, 34.0), p.text, .Left)
+    text_field(c, s, mut hits, box(x + 128.0, y + 209.0, 88.0, 34.0), .Mode, "")
+    let hint = if s.input.is_empty() { "Mixed or unknown. Enter a mode." }
+               else if parsed is .None { "Use 3 or 4 digits between 0 and 7." }
+               else { "Octal, e.g. 755 or 644" }
+    ui_text(c, hint, box(x + 232.0, y + 209.0, 294.0, 34.0), if parsed is .None { p.error } else { p.muted }, .Left)
+    let to = job.change.apply_to
+    if dirs > 0 {
+        let recursive = !(to is .Selected)
+        let action = Action.ApplyTo(if recursive { .Selected } else { .All })
+        let check = box(x, y + 256.0, 22.0, 31.0)
+        permission_check(c, s, mut hits, check, action, recursive, false)
+        ui_text(c, "Recurse into subdirectories", box(x + 31.0, check.y, 452.0, check.h), p.text, .Left)
+        target(mut hits, box(x, check.y, 262.0, check.h), action)
+        let options = [PermissionScope.All, PermissionScope.Files, PermissionScope.Folders]
+        let labels = ["Files and folders", "Files only", "Folders only"]
+        for i in 0..3 {
+            let choice = box(x + i.to_f64()*178.0, y + 295.0, 170.0, 33.0)
+            if recursive {
+                button(c, s, mut hits, choice, labels[i], .ApplyTo(options[i]), to == options[i])
+            } else {
+                outline(c.cr, inset(choice, 0.5), 3.0, p.border, 1.0)
+                ui_text(c, labels[i], choice, p.muted, .Center)
+            }
+        }
+    }
+    let root = job.change.current && folder == "/"
+    let note = if root && !(to is .Selected) { "This will affect the entire remote directory tree." }
+               else if to is .Selected && job.change.current { "Only the current folder will change." }
+               else if to is .Selected { "Only selected items will change. Symbolic links are skipped." }
+               else if to is .Files { "Change files throughout the tree. Folders keep their permissions." }
+               else if to is .Folders { "Change the selected folders and all subfolders. Files stay unchanged." }
+               else { "Change selected items and all their contents. Symbolic links are skipped." }
+    ui_text(c, note, box(x, bottom - 36.0, 526.0, 27.0), if root { p.error } else { p.muted }, .Left)
+    if parsed is .Some(_) { button(c, s, mut hits, submit, "Apply", .Confirm, true) }
+    else { fill(c.cr, submit, 4.0, p.header, 1.0); ui_text(c, "Apply", submit, p.muted, .Center) }
+}

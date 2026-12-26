@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn menu_caption(menu: Menu) -> str {
+    match menu {
+        .File => "File", .Edit => "Edit", .View => "View", .Transfer => "Transfer",
+        .Server => "Server", .Bookmarks => "Bookmarks", .Help => "Help", _ => "",
+    }
+}
+
+priv fn menu_strip(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    let p = palette(s)
+    fill(c.cr, box(0.0, 0.0, v.w, 26.0), 0.0, if s.prefs.light { 0xdfe1e3 } else { 0x061333 }, 1.0)
+    let x = 0.0
+    for menu in [Menu.File, Menu.Edit, Menu.View, Menu.Transfer, Menu.Server, Menu.Bookmarks, Menu.Help] {
+        let name = menu_caption(menu)
+        let w = match menu {
+            .File => 38.0, .Edit => 42.0, .View => 49.0, .Transfer => 72.0, .Server => 62.0, .Bookmarks => 94.0,
+            _ => 44.0,
+        }
+        let a = Action.MenuBar(menu)
+        let r = box(x, 0.0, w, 26.0)
+        let open = s.menu is .Some(m) && m.menu == menu
+        if open || s.hover == a { fill(c.cr, r, 1.0, p.hovered, 1.0) }
+        ui_text(c, name, r, p.text, .Center)
+        target(mut hits, r, a)
+        x += w
+    }
+}
+
+priv fn tool_icon(c: Canvas, p: Palette, x: f64, y: f64, a: Action, enabled: bool) needs { Sol } {
+    let cr = c.cr
+    let blue = if enabled { p.focus } else { p.muted }
+    let green: u32 = if enabled { 0x18b859 } else { p.muted }
+    let red: u32 = if enabled { 0xe45569 } else { p.muted }
+    match a {
+        .MenuBar(_) => {
+            for i in 0..3 {
+                let xx = x + i.to_f64()*7.0 - 7.0
+                fill(cr, box(xx - 2.5, y - 9.0, 5.0, 14.0), 0.7, p.muted, 1.0)
+                fill(cr, box(xx - 2.0, y - 8.0, 4.0, 5.5), 0.0, if i == 1 { green } else { blue }, 1.0)
+                segment(cr, xx, y + 4.0, xx, y + 9.0, p.muted, 1.5)
+            }
+            segment(cr, x - 10.0, y + 9.0, x + 10.0, y + 9.0, p.muted, 1.5)
+        },
+        .Toggle(.Queue) => {
+            icon(cr, .Right, x, y - 4.2, 20.0, green)
+            icon(cr, .Left, x, y + 4.2, 20.0, blue)
+        },
+        .Toggle(_) => {
+            let r = box(x - 9.0, y - 8.0, 18.0, 16.0)
+            fill(cr, r, 1.0, p.body, 1.0)
+            outline(cr, r, 1.0, p.muted, 1.0)
+            fill(cr, box(x - 9.0, y - 8.0, 18.0, 3.0), 0.4, p.muted, 1.0)
+            if a is .Toggle(.Log) {
+                for i in 0..3 {
+                    let yy = y - 2.0 + i.to_f64()*3.5
+                    segment(cr, x - 5.0, yy, x + 5.0, yy, if i == 1 { green } else { blue }, 1.6)
+                }
+            } else {
+                segment(cr, x, y - 5.0, x, y + 8.0, p.border, 1.0)
+                let local = a is .Toggle(.LocalTree)
+                fill(cr, box(if local { x - 8.5 } else { x + 0.5 }, y - 5.0, 8.0, 5.0), 0.0,
+                     if local { green } else { blue }, 1.0)
+            }
+        },
+        .RefreshAll => icon(cr, .Refresh, x, y, 22.0, blue),
+        .Pause => {
+            icon(cr, .Sliders, x + 4.0, y, 15.0, p.muted)
+            segment(cr, x - 7.0, y - 8.0, x - 7.0, y + 8.0, green, 2.0)
+            segment(cr, x - 3.0, y - 8.0, x - 3.0, y + 8.0, blue, 2.0)
+        },
+        .Cancel => {
+            fill(cr, box(x - 9.0, y - 9.0, 18.0, 18.0), 9.0, red, 1.0)
+            segment(cr, x - 3.0, y - 3.0, x + 3.0, y + 3.0, WHITE, 2.0)
+            segment(cr, x - 3.0, y + 3.0, x + 3.0, y - 3.0, WHITE, 2.0)
+        },
+        .Disconnect | .Connect => {
+            icon(cr, .Server, x - 2.0, y - 1.0, 17.0, blue)
+            if a is .Disconnect {
+                segment(cr, x + 3.0, y + 2.0, x + 10.0, y + 9.0, red, 2.7)
+                segment(cr, x + 3.0, y + 9.0, x + 10.0, y + 2.0, red, 2.7)
+            } else {
+                segment(cr, x + 1.0, y + 6.0, x + 5.0, y + 9.0, green, 2.6)
+                segment(cr, x + 5.0, y + 9.0, x + 10.0, y + 2.0, green, 2.6)
+            }
+        },
+        .Compare => {
+            for i in 0..5 {
+                let yy = y - 7.0 + i.to_f64()*3.6
+                segment(cr, x - 9.0, yy, x - 1.0, yy, if i == 1 { red } else { p.muted }, 2.2)
+                segment(cr, x + 1.0, yy, x + 9.0, yy, if i == 3 { green } else { p.muted }, 2.2)
+            }
+        },
+        .Hidden => icon(cr, .Eye, x, y, 21.0, blue),
+        .Sync => icon(cr, .Link, x, y, 20.0, green),
+        .Page(.Search) => {
+            outline(cr, box(x - 8.0, y - 8.0, 13.5, 13.5), 7.0, p.muted, 2.2)
+            segment(cr, x + 4.5, y + 4.5, x + 10.0, y + 10.0, blue, 3.0)
+        },
+        _ => icon(cr, .Sliders, x, y, 19.0, blue),
+    }
+}
+
+priv fn toolbar(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    let p = palette(s)
+    let y = v.toolbar.y + 21.0
+    let x = 2.0
+    let tools: [Action; 15] = [
+        .MenuBar(.Sites), .Toggle(.Log), .Toggle(.LocalTree), .Toggle(.RemoteTree), .Toggle(.Queue),
+        .RefreshAll, .Pause, .Cancel, .Disconnect, .Connect, .Compare, .Hidden, .Sync, .Page(.Search), .Page(.Settings),
+    ]
+    for i in 0..tools.len() {
+        let a = tools[i]
+        if i == 1 || i == 5 || i == 10 {
+            segment(c.cr, x + 4.0, y - 16.0, x + 4.0, y + 16.0, p.border, 1.0)
+            x += 10.0
+        }
+        let r = box(x, y - 14.5, if i == 0 { 58.0 } else { 29.0 }, 29.0)
+        let on = match a {
+            .Toggle(.Log) => s.prefs.log, .Toggle(.Queue) => s.prefs.queue,
+            .Toggle(.LocalTree) => s.prefs.local_tree, .Toggle(.RemoteTree) => s.prefs.remote_tree,
+            .Pause => !s.paused, .Compare => s.compare, .Hidden => s.hidden, .Sync => s.synced,
+            _ => false,
+        }
+        let enabled = match a {
+            .Cancel => !(s.busy is .Idle),
+            .Disconnect => s.connected && s.busy is .Idle && s.queue.is_empty(),
+            .Connect => !s.connected && s.busy is .Idle,
+            .Compare | .Sync => s.connected,
+            _ => true,
+        }
+        if s.hover == a || on {
+            fill(c.cr, r, 4.0, if s.hover == a { p.hovered } else if s.prefs.light { 0xd5d6d8 } else { p.selected }, 1.0)
+            outline(c.cr, inset(r, 0.5), 4.0, p.border, 1.0)
+        }
+        tool_icon(c, p, r.x + 14.5, y, a, enabled)
+        if i == 0 { ui_text(c, "▾", box(x + 32.0, y - 12.0, 23.0, 24.0), p.text, .Center) }
+        if enabled { target(mut hits, r, a) }
+        x += r.w + 0.8
+    }
+    let bottom = v.toolbar.y + v.toolbar.h - 0.5
+    segment(c.cr, 0.0, bottom, v.w, bottom, p.border, 1.2)
+}
+
+priv fn quick_field(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64, w: f64, caption: str, label_w: f64, f: Field) needs { Sol } {
+    ui_text(c, caption, box(x, y, label_w, 33.0), palette(s).text, .Left)
+    text_field(c, s, mut hits, box(x + label_w, y, w, 33.0), f, "")
+}
+
+priv fn quickconnect(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    let y = v.quick.y + 6.0
+    quick_field(c, s, mut hits, 0.0, y, 131.0, "Host:", 42.0, .Host)
+    quick_field(c, s, mut hits, 185.0, y, 102.0, "Username:", 80.0, .User)
+    quick_field(c, s, mut hits, 379.0, y, 102.0, "Password:", 74.0, .Password)
+    quick_field(c, s, mut hits, 567.0, y, 57.0, "Port:", 40.0, .Port)
+    let op = if s.busy is .Connect { Action.Cancel } else if s.connected { Action.Disconnect } else { Action.Connect }
+    let name = if s.busy is .Connect { "Cancel" } else if s.connected { "Disconnect" } else { "Quickconnect" }
+    button(c, s, mut hits, box(677.0, y, 109.0, 33.0), name, op, true)
+    button(c, s, mut hits, box(786.0, y, 28.0, 33.0), "▾", .MenuBar(.Sites), false)
+    let bottom = v.quick.y + v.quick.h - 0.5
+    segment(c.cr, 0.0, bottom, v.w, bottom, palette(s).border, 1.0)
+}
+
+priv fn message_log(c: Canvas, v: Layout, s: SolState) needs { Sol } {
+    let p = palette(s)
+    let r = v.log
+    fill(c.cr, r, 0.0, p.body, 1.0)
+    if !s.prefs.light && Sol.status(c.art.sky) == 0 {
+        let art = box(v.w - 520.0, r.y, 520.0, r.h)
+        sprite(c.cr, c.art.sky, image_bounds(c.art.sky), art, false)
+        let pat = Sol.gradient(art.x, r.y, v.w, r.y)
+        defer Sol.drop_pattern(pat)
+        Sol.stop_alpha(pat, 0.0, red(p.body), green(p.body), blue(p.body), 1.0)
+        Sol.stop_alpha(pat, 1.0, red(p.body), green(p.body), blue(p.body), 0.32)
+        Sol.rect(c.cr, art.x, r.y, art.w, art.h)
+        Sol.pattern(c.cr, pat)
+        Sol.fill(c.cr)
+    }
+    let height = 20.5
+    let n = std.f64.floor(r.h/height).to_u64()
+    let end = s.log.len() - std.num.min(s.log_offset, s.log.len())
+    let first = if end > n { end - n } else { 0u64 }
+    for i in first..end {
+        let msg = s.log[i]
+        let y = r.y + 2.0 + (i - first).to_f64()*height
+        let color = if msg.error { p.error } else { p.text }
+        ui_text(c, if msg.error { "Error:" } else { "Status:" }, box(5.0, y, 89.0, height), if msg.error { color } else { p.accent }, .Left)
+        ui_text(c, msg.text, box(94.0, y, r.w - if s.prefs.light { 110.0 } else { 371.0 }, height), color, .Left)
+    }
+}
+
+priv fn action_hint(a: Action) -> str {
+    match a {
+        .MenuBar(.Sites) => "Saved sites",
+        .Edit(.Port) => "Leave blank for port 2121",
+        .Edit(.User) => "Leave blank for anonymous FTP",
+        .Edit(.Directory) => "Leave blank for /data, or enter / for the server root",
+        .Toggle(.Log) => "Show or hide the message log",
+        .Toggle(.LocalTree) => "Show or hide the local directory tree",
+        .Toggle(.RemoteTree) => "Show or hide the remote directory tree",
+        .Toggle(.Queue) => "Show or hide the transfer queue",
+        .Pause => "Start or pause processing queued transfers",
+        .RefreshAll => "Refresh the file and folder lists (F5)",
+        .Compare => "Highlight different names and file sizes",
+        .Sync => "Follow matching subdirectories on both sides",
+        .Page(.Settings) => "Transfer settings",
+        .Page(.Search) => "Find a file in the active folder (Ctrl+F)",
+        .Page(.Delete) => "Review the selection before permanently deleting it.",
+        .Page(.Permissions) => "Change permissions for selected files and folders.",
+        .CurrentPermissions => "Change permissions for the current folder and optionally its contents.",
+        .Connect => "Connect to the server",
+        .Disconnect => "Disconnect from the server",
+        .Cancel => "Cancel (Esc)",
+        .Parent(_) => "Go up one folder. Drop selected items here to move them up.",
+        .Hidden => "Show or hide local dotfiles (Ctrl+H)",
+        .Unqueue(_) => "Remove this waiting transfer",
+        .Retry(_) => "Retry this transfer",
+        .Split(_) => "Drag to resize",
+        .ResizeColumn(_) => "Drag to resize the column. Double-click to reset.",
+        .Row { .. } => "Double-click to open or transfer. Use Ctrl or Shift to select multiple items.",
+        _ => "",
+    }
+}

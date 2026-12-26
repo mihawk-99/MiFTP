@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Linux's no-replace rename covers the gap between preflight and the
+// actual drop, including a destination created by another program.
+priv shareable extern service LocalFiles {
+    fn rename(old_dir: i32, @ptr old_path: [u8], new_dir: i32, @ptr new_path: [u8], flags: u32)
+        -> i32 fails { std.os.Errno } = "renameat2"
+    fn permissions(dir: i32, @ptr path: [u8], mode: u32, flags: i32)
+        -> i32 fails { std.os.Errno } = "fchmodat"
+}
+
+priv fn move_local(source: str, target: str) needs { LocalFiles } fails { FtpError } {
+    let dir = std.os.AT_FDCWD
+    if (try LocalFiles.rename(dir, terminated(source), dir, terminated(target), std.os.RENAME_NOREPLACE)) is .Err(err) {
+        let reason = if err.code == std.os.EXDEV { "Cannot move between filesystems" }
+                     else { err.message() }
+        fail FtpError { msg: "Cannot move ${basename_of(source)} ($reason)" }
+    }
+}
+
+priv fn move_remote(mut cli: FtpClient, source: str, target: str)
+    needs { std.sys.Net, std.sys.Stdio } fails { FtpError }
+{
+    let old = cli.send_command("RNFR $source")?
+    if old.code != 350 { fail FtpError { msg: "Cannot move ${basename_of(source)} (${old.text})" } }
+    let next = cli.send_command("RNTO $target")?
+    if next.code != 250 { fail FtpError { msg: "Cannot move ${basename_of(source)} (${next.text})" } }
+}
+
+// Reject blank space, the current folder, and any point below a selected
+// folder. Work up the target path instead of scanning a large selection
+// on every mouse motion.
+priv fn move_target(pane: Browser, destination: str) -> bool {
+    if destination == pane.path || pane.marked.is_empty() || !destination.starts_with("/") { return false }
+    let child = destination.clone()
+    while child != "/" {
+        let parent = parent_remote_dir(child)
+        if parent == pane.path { return !pane.marked.contains_str(basename_of(child)) }
+        child = parent
+    }
+    true
+}
+
+priv fn paths_in_use(s: SolState, job: SolJob) -> bool {
+    if s.running.is_empty() && s.queue.is_empty() { return false }
+    let busy = PathIndex {}
+    let local = job.side is .Local
+    for row in s.running {
+        if row.archived { continue }
+        if local { index_path(mut busy, row.local) } else { index_path(mut busy, row.remote) }
+    }
+    for i in 0..s.queue.len() {
+        let .Some(queued) = s.queue.get(i) else { continue }
+        for j in 0..queued.paths.len() {
+            if local == (queued.op is .Upload) { index_path(mut busy, queued.paths[j]) }
+            else { index_path(mut busy, std.path.join(queued.destination, basename_of(queued.paths[j]))) }
+        }
+    }
+    for path in job.paths {
+        if intersects(busy, path) { return true }
+        if job.op is .Move && intersects(busy, std.path.join(job.destination, basename_of(path))) { return true }
+    }
+    false
+}
+
+priv fn request_move(mut s: SolState, side: ActivePane, destination: str) {
+    if side is .Remote && !s.connected { return }
+    let job = new_job(s, .Move)
+    job.side = side
+    job.destination = destination.clone()
+    job.paths = if side is .Local { selected_paths(s.local) } else { selected_paths(s.remote) }
+    if job.paths.is_empty() { return }
+    if paths_in_use(s, job) {
+        problem(mut s, "Cannot move items used by an active or queued transfer.")
+        return
+    }
+    if copying(s.busy) { s.pending = .Some(move job) }
+    else { begin_job(mut s, move job) }
+}
+
+// Validate the entire selection before the first rename. RNFR and RNTO
+// must be adjacent on the same authenticated FTP control connection.
+priv fn move_selection(job: SolJob, mut reply: SolReply)
+    needs { LocalFiles, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+    fails { FtpError }
+{
+    let source = if job.side is .Local { job.local.clone() } else { job.remote.clone() }
+    if job.destination == source || !job.destination.starts_with("/") || !valid_setting(job.destination) {
+        fail FtpError { msg: "Choose a different destination folder." }
+    }
+    for path in job.paths {
+        if !listing_name(basename_of(path)) || parent_remote_dir(path) != source || !valid_setting(path) {
+            fail FtpError { msg: "Invalid move source." }
+        }
+        if path.len() <= job.destination.len() && overlapping_path(path, job.destination) {
+            fail FtpError { msg: "A folder cannot be moved into itself." }
+        }
+    }
+    if job.side is .Local {
+        try {
+            if !(std.sys.Fs.lstat(job.destination)?.kind is .Dir) {
+                fail FtpError { msg: "The destination is no longer a folder." }
+            }
+            for path in job.paths {
+                let _ = std.sys.Fs.lstat(path)?
+                let name = basename_of(path)
+                if std.sys.Fs.exists(std.path.join(job.destination, name))? {
+                    fail FtpError { msg: "Already exists: $name. Nothing was moved." }
+                }
+            }
+        } catch {
+            std.sys.IoError { kind, path } => fail FtpError { msg: "Cannot check $path ($kind)" },
+            FtpError { msg } => fail FtpError { msg },
+        }
+        scope {
+            for path in job.paths {
+                if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+                move_local(path, std.path.join(job.destination, basename_of(path)))?
+                reply.moved += 1
+            }
+        }
+    } else {
+        let cli = FtpClient.connect(job.cfg, job.feat)?
+        defer FtpClient.close(move cli)
+        let existing = std.Set.new<str>()
+        for item in cli.list_dir(job.destination)? { let _ = existing.insert(item.name.clone()) }
+        for path in job.paths {
+            let name = basename_of(path)
+            if existing.contains_str(name) { fail FtpError { msg: "Already exists: $name. Nothing was moved." } }
+        }
+        for path in job.paths {
+            move_remote(mut cli, path, join_remote_path(job.destination, basename_of(path)))?
+            reply.moved += 1
+        }
+    }
+}

@@ -1,0 +1,207 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum PermissionScope { Selected, All, Files, Folders }
+
+// The prompt snapshots its targets. A background refresh cannot add a new
+// selection or turn a file confirmation into a recursive directory delete.
+priv struct FileChange {
+    current: bool = false
+    folders: std.Set<str> = std.Set.new<str>()
+    apply_to: PermissionScope = .Selected
+    mode: str = ""
+}
+
+priv fn mode_text(bits: u32) -> str {
+    let access = "${(bits >> 6) & 7}${(bits >> 3) & 7}${bits & 7}"
+    let special = (bits >> 9) & 7
+    if special == 0 { access } else { "$special$access" }
+}
+
+priv fn parse_mode(text: str) -> Option<u32> {
+    if text.len() != 3 && text.len() != 4 { return .None }
+    let mode = 0u32
+    let bytes: [u8] = text
+    for b in bytes {
+        if b < '0' || b > '7' { return .None }
+        mode = mode*8 + (b - '0').to_u32()
+    }
+    .Some(mode)
+}
+
+// MLSD supplies UNIX.mode in octal. LIST uses a symbolic mode with an
+// initial file type and, sometimes, a trailing ACL marker.
+priv fn entry_mode(text: str) -> str {
+    if parse_mode(text) is .Some(bits) { return mode_text(bits) }
+    if text.len() < 10 { return "" }
+    let bytes: [u8] = text
+    let flags: [u8] = "rwxrwxrwx"
+    let mode = 0u32
+    for i in 0..9 {
+        let c = bytes[i + 1]
+        if c == '-' { continue }
+        let set = c == flags[i]
+        if i == 2 && (c == 's' || c == 'S') { mode |= 0o4000; set = c == 's' }
+        else if i == 5 && (c == 's' || c == 'S') { mode |= 0o2000; set = c == 's' }
+        else if i == 8 && (c == 't' || c == 'T') { mode |= 0o1000; set = c == 't' }
+        else if !set { return "" }
+        if set { mode |= 0o400u32 >> i.to_u32() }
+    }
+    mode_text(mode)
+}
+
+priv fn change_applies(to: PermissionScope, folder: bool) -> bool {
+    if to is .Files { !folder } else if to is .Folders { folder } else { true }
+}
+
+priv fn change_summary(op: Operation, count: u64, skipped_links: u64) -> str {
+    let unit = if count == 1 { "item" } else { "items" }
+    let text = if op is .Delete { "Deleted $count $unit" } else { "Changed permissions on $count $unit" }
+    if skipped_links > 0 { text.push("  ·  Skipped links: $skipped_links") }
+    text
+}
+
+priv fn check_change(job: SolJob) fails { FtpError } {
+    let folder = if job.side is .Local { job.local.clone() } else { job.remote.clone() }
+    if !(job.op is .Permissions | .Delete) || !job.approved || job.paths.is_empty() || !folder.starts_with("/") || !valid_setting(folder) ||
+        std.path.normalize(folder) != folder {
+        fail FtpError { msg: "Check the selected paths and try again." }
+    }
+    if job.op is .Permissions && parse_mode(job.change.mode) is .None {
+        fail FtpError { msg: "Enter three or four octal digits." }
+    }
+    if job.change.current {
+        if !(job.op is .Permissions) || job.paths.len() != 1 || job.paths[0] != folder ||
+            (job.side is .Local && folder == "/") || !job.change.folders.contains_str(folder) {
+            fail FtpError { msg: "Invalid current folder." }
+        }
+        return
+    }
+    for path in job.paths {
+        if path == "/" || !valid_setting(path) || !listing_name(basename_of(path)) ||
+            parent_remote_dir(path) != folder || std.path.normalize(path) != path {
+            fail FtpError { msg: "Select an item inside a folder." }
+        }
+    }
+}
+
+priv struct FileNode {
+    path: str
+    dir: bool
+    link: bool = false
+    visited: bool = false
+}
+
+priv fn check_entry(job: SolJob, path: str, dir: bool) fails { FtpError } {
+    if dir != job.change.folders.contains_str(path) {
+        fail FtpError { msg: "The type of $path has changed. Refresh and try again." }
+    }
+}
+
+priv fn descend(job: SolJob, node: FileNode) -> bool {
+    node.dir && !node.link && !node.visited && (job.op is .Delete || !(job.change.apply_to is .Selected))
+}
+
+priv fn change_local(job: SolJob, mut reply: SolReply)
+    needs { LocalFiles, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    let bits = parse_mode(job.change.mode) ?? 0u32
+    let pending: Vec<FileNode> = []
+    try {
+        for path in job.paths {
+            let st = std.sys.Fs.lstat(path)?
+            check_entry(job, path, st.kind is .Dir)?
+            pending.push(FileNode { path: path.clone(), dir: st.kind is .Dir })
+        }
+        scope {
+            while (try pending.pop()) is .Ok(node) {
+                if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+                let st = std.sys.Fs.lstat(node.path)?
+                if node.dir != (st.kind is .Dir) {
+                    fail FtpError { msg: "The type of ${node.path} has changed." }
+                }
+                if st.kind is .Symlink && job.op is .Permissions { reply.skipped_links += 1; continue }
+                if descend(job, node) {
+                    // Postorder keeps a directory accessible until all children
+                    // have been handled, including hidden files.
+                    pending.push(FileNode { path: node.path.clone(), dir: true, visited: true })
+                    for entry in std.sys.Fs.list(node.path)? {
+                        let path = std.path.join(node.path, entry.name)
+                        pending.push(FileNode { path: move path, dir: entry.kind is .Dir })
+                    }
+                    continue
+                }
+                if job.op is .Delete {
+                    std.sys.Fs.remove(node.path)?
+                } else {
+                    if !change_applies(job.change.apply_to, node.dir) { continue }
+                    if (try LocalFiles.permissions(std.os.AT_FDCWD, terminated(node.path), bits, std.os.AT_SYMLINK_NOFOLLOW)) is .Err(err) {
+                        fail FtpError { msg: "Cannot change permissions on ${node.path} (${err.message()})" }
+                    }
+                }
+                reply.changed += 1
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail FtpError { msg: "Cannot update $path ($kind)" },
+        FtpError { msg } => fail FtpError { msg },
+    }
+}
+
+priv fn change_remote(job: SolJob, mut reply: SolReply)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let cli = FtpClient.connect(job.cfg, job.feat)?
+    defer FtpClient.close(move cli)
+    let pending: Vec<FileNode> = []
+    if job.change.current && job.remote == "/" {
+        pending.push(FileNode { path: "/", dir: true })
+    } else {
+        let parent = if job.change.current { parent_remote_dir(job.remote) } else { job.remote.clone() }
+        let wanted = std.Set.new<str>()
+        for path in job.paths { let _ = wanted.insert(path.clone()) }
+        for e in cli.list_dir(parent)? {
+            let path = join_remote_path(parent, e.name)
+            if !wanted.remove(path) { continue }
+            let dir = e.is_dir && !e.is_symlink
+            check_entry(job, path, dir)?
+            pending.push(FileNode { path: move path, dir, link: e.is_symlink })
+        }
+        if !wanted.is_empty() { fail FtpError { msg: "The server could not confirm the selection. Refresh and try again." } }
+    }
+    scope {
+        while (try pending.pop()) is .Ok(node) {
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+            if node.link && job.op is .Permissions { reply.skipped_links += 1; continue }
+            if descend(job, node) {
+                pending.push(FileNode { path: node.path.clone(), dir: true, visited: true })
+                for e in cli.list_dir(node.path)? {
+                    let path = join_remote_path(node.path, e.name)
+                    pending.push(FileNode { path: move path, dir: e.is_dir && !e.is_symlink, link: e.is_symlink })
+                }
+                continue
+            }
+            if job.op is .Delete {
+                if node.dir { cli.remove_dir(node.path)? } else { cli.remove_file(node.path)? }
+            } else {
+                if !change_applies(job.change.apply_to, node.dir) { continue }
+                let response = cli.send_command("SITE CHMOD ${job.change.mode} ${node.path}")?
+                if response.code < 200 || response.code >= 300 {
+                    fail FtpError { msg: "SITE CHMOD failed for ${node.path} (${response.text})" }
+                }
+            }
+            reply.changed += 1
+        }
+    }
+}
+
+priv fn change_files(job: SolJob, mut reply: SolReply)
+    needs { LocalFiles, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    check_change(job)?
+    if job.side is .Local { change_local(job, mut reply)? }
+    else { change_remote(job, mut reply)? }
+}

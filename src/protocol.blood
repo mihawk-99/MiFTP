@@ -190,6 +190,9 @@ pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
     needs { std.sys.Net, std.sys.Stdio }
     fails { FtpError }
 {
+    if cmd.contains("\r") || cmd.contains("\n") || cmd.contains("\0") {
+        fail FtpError { msg: "Unsupported control character in FTP command" }
+    }
     if cli.cfg.verbose {
         if cmd.starts_with("PASS ") {
             std.sys.Stdio.eprintln(">> PASS ********")
@@ -444,7 +447,41 @@ pub fn FtpClient.set_mtime(mut cli: FtpClient, path: str, epoch_sec: i64)
     let _ = try cli.send_command("MFMT $ts $path")
 }
 
+// Request a bounded range with PRETR, the tail of a large file with REST,
+// or a small whole file. Stop at the cap even if the listing was stale.
+priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
+    needs { std.sys.Net, std.sys.Stdio } fails { FtpError }
+{
+    let command = if cli.feat.pretr { "PRETR $offset $length $path" } else { "RETR $path" }
+    {
+        let fd = cli.open_data_socket()?
+        defer std.sys.Net.close_quiet(move fd)
+        if !cli.feat.pretr && offset > 0 {
+            let restart = cli.send_command("REST $offset")?
+            if restart.code != 350 { fail FtpError { msg: "Read probe offset rejected" } }
+        }
+        let reply = cli.send_command(command)?
+        if reply.code != 150 && reply.code != 125 { fail FtpError { msg: "Read probe rejected" } }
+        cli.io_buf.clear()
+        while cli.io_buf.len() < length {
+            let n = length - cli.io_buf.len()
+            let got = try { std.sys.Net.recv_upto(fd, mut cli.io_buf, n)? }
+                      catch { _ => fail FtpError { msg: "Read probe interrupted" } }
+            if got == 0 { fail FtpError { msg: "Short read during probe" } }
+        }
+    }
+    if !cli.read_reply()?.ok() { fail FtpError { msg: "Read probe failed" } }
+}
+
 pub fn FtpClient.list_dir(mut cli: FtpClient, path: str) -> Vec<RemoteEntry>
+    needs { std.sys.Net, std.sys.Stdio }
+    fails { FtpError }
+{
+    let folder_mode = ""
+    list_with_mode(mut cli, path, mut folder_mode)?
+}
+
+priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> Vec<RemoteEntry>
     needs { std.sys.Net, std.sys.Stdio }
     fails { FtpError }
 {
@@ -469,7 +506,7 @@ pub fn FtpClient.list_dir(mut cli: FtpClient, path: str) -> Vec<RemoteEntry>
         std.sys.Net.close_quiet(move data_fd)
         if use_mlsd {
             cli.feat.mlsd = false
-            return cli.list_dir(path)?
+            return list_with_mode(mut cli, path, mut folder_mode)?
         }
         fail FtpError { msg: "$cmd failed: ${r.text}" }
     }
@@ -502,7 +539,9 @@ pub fn FtpClient.list_dir(mut cli: FtpClient, path: str) -> Vec<RemoteEntry>
     let text = std.text.from_utf8_lossy(raw.view_of())
     let out: Vec<RemoteEntry> = []
     for line in text.lines() {
-        let parsed = if use_mlsd { parse_mlsd_line(line) } else { parse_list_line(line) }
+        let parsed = if !use_mlsd { parse_list_line(line) }
+                     else if folder_mode.is_empty() { parse_mlsd_record(line, mut folder_mode) }
+                     else { parse_mlsd_line(line) }
         if parsed is .Some(ent) {
             out.push(move ent)
         }
@@ -551,6 +590,7 @@ pub fn FtpClient.upload_file_standard(
     }
 
     let off: u64 = start_off
+    errdefer { let _ = done_counter.fetch_sub(off - start_off, .Relaxed) }
     let send_err: str = ""
     while off < total_size {
         let rem = total_size - off
@@ -602,14 +642,6 @@ pub fn FtpClient.download_file_standard(
     start_off: u64,
     done_counter: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
-    let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateTrunc } else { std.sys.OpenHow.ReadWriteCreate }
-    let fd = try {
-        std.sys.Fs.open(local_path, how)?
-    } catch {
-        e => fail FtpError { msg: "Open local $local_path failed: $e" }
-    }
-    defer { let _ = try std.sys.Fs.close(move fd) }
-
     if start_off > 0 {
         let rr = cli.send_command("REST $start_off")?
         if rr.code != 350 {
@@ -631,7 +663,22 @@ pub fn FtpClient.download_file_standard(
         fail FtpError { msg: "RETR rejected: ${rr.text}" }
     }
 
+    // Do not truncate an existing local file while the passive port or
+    // RETR request can still be rejected.
+    let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateTrunc } else { std.sys.OpenHow.ReadWriteCreate }
+    let fd = try {
+        std.sys.Fs.open(local_path, how)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move data_fd)
+            fail FtpError { msg: "Open local $local_path failed: $e" }
+        }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+
     let write_off: u64 = start_off
+    let received = 0u64
+    errdefer { let _ = done_counter.fetch_sub(received, .Relaxed) }
     let rx_err: str = ""
     cli.io_buf.clear()
     loop {
@@ -646,6 +693,7 @@ pub fn FtpClient.download_file_standard(
         }
         if !rx_err.is_empty() { break }
         if got > 0 {
+            received += got
             let _ = done_counter.fetch_add(got, std.sync.Ordering.Relaxed)
         }
         if got == 0 || cli.io_buf.len() >= DATA_CHUNK_BYTES {
@@ -704,6 +752,7 @@ pub fn FtpClient.upload_slice_pstor(
 
     let cur_off: u64 = offset
     let remaining: u64 = length
+    errdefer { let _ = done_counter.fetch_sub(length - remaining, .Relaxed) }
     let send_err: str = ""
     while remaining > 0 {
         let want = if remaining > DATA_CHUNK_BYTES { DATA_CHUNK_BYTES } else { remaining }
@@ -772,6 +821,7 @@ pub fn FtpClient.download_slice_pretr(
 
     let write_off: u64 = offset
     let remaining: u64 = length
+    errdefer { let _ = done_counter.fetch_sub(length - remaining, .Relaxed) }
     let rx_err: str = ""
     cli.io_buf.clear()
 

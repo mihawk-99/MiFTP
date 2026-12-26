@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Probe only the connected server. The five levels together can read at
+// most (1+2+4+8+16) * 2 * 256 KiB, with no server writes or local files.
+priv struct ProbeSample {
+    path: str = ""
+    offset: u64 = 0
+    length: u64 = 0
+}
+
+priv fn probe_sample(pane: Browser, feat: ServerFeatures) -> ProbeSample {
+    let cap = 262144u64
+    let sample = ProbeSample {}
+    for entry in pane.items {
+        if entry.is_dir || entry.is_symlink || entry.size <= sample.length || !listing_name(entry.name) { continue }
+        if !feat.pretr && !feat.rest_stream && entry.size > cap { continue }
+        let length = std.num.min(cap, entry.size)
+        let offset = if feat.pretr { 0u64 } else { entry.size - length }
+        sample = ProbeSample { path: join_remote_path(pane.path, entry.name), offset, length }
+        if sample.length == cap { break }
+    }
+    sample
+}
+
+priv fn probe_client(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+{
+    let cli = FtpClient.connect(cfg, feat)?
+    defer FtpClient.close(move cli)
+    if sample.length > 0 {
+        for _ in 0..2 { probe_read(mut cli, sample.path, sample.offset, sample.length)? }
+    } else {
+        for _ in 0..4 { let _ = cli.pwd()? }
+    }
+}
+
+@derive(Copy)
+priv struct Trial {
+    width: u64
+    rate: f64
+}
+
+priv fn measure_width(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, width: u64) -> Trial
+    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+{
+    let start = std.perf.now_ns()
+    let passed = true
+    scope {
+        let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..width {
+            let t = fork { (try probe_client(cfg, feat, sample)).is_ok() }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks {
+            if !std.tasks.Task.join_ok(move t) { passed = false }
+        }
+    }
+    let duration = std.num.max(1, std.perf.now_ns() - start)
+    Trial { width, rate: if passed { width.to_f64()*1000000000.0/duration.to_f64() } else { 0.0 } }
+}
+
+// Prefer the smallest setting close to peak throughput. Avoid doubling
+// the load on a console for a marginal improvement in one short test.
+priv fn efficient_width(samples: Vec<Trial>, cap: u64) -> u64 {
+    let best = 0.0
+    for t in samples { if t.width <= cap { best = std.f64.max(best, t.rate) } }
+    if best <= 0.0 { return 0 }
+    for t in samples { if t.width <= cap && t.rate >= best*0.90 { return t.width } }
+    0
+}
+
+priv struct Tuning {
+    files: u64 = 0
+    streams: u64 = 1
+    turbo: bool = false
+    measured_data: bool = false
+    tested: u64 = 0
+}
+
+priv fn probe_server(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, level: std.sync.Atomic<u64>) -> Tuning
+    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+{
+    let trials: Vec<Trial> = []
+    let selected = sample.clone()
+    let measured = Tuning {}
+    for width in [1u64, 2u64, 4u64, 8u64, 16u64] {
+        level.store(width, .Release)
+        let trial = measure_width(cfg, feat, selected, width)
+        if width == 1 && selected.length > 0 && trial.rate == 0.0 {
+            // A listing can be readable even if the files themselves are not.
+            selected = ProbeSample {}
+            trial = measure_width(cfg, feat, selected, width)
+        }
+        if trial.rate == 0.0 { break }
+        measured.tested = width
+        trials.push(trial)
+    }
+    measured.files = efficient_width(trials, 16)
+    measured.measured_data = selected.length > 0
+    let supported = feat.pretr || (feat.alloc && feat.pstor)
+    if supported && measured.files > 1 {
+        measured.streams = std.num.max(1, efficient_width(trials, std.num.min(8, measured.files)))
+        measured.turbo = measured.streams > 1
+    }
+    measured
+}
+
+priv fn apply_tuning(mut s: SolState, result: Tuning) {
+    if result.files == 0 {
+        s.tuning_note = "Could not measure the server. Settings unchanged."
+        return
+    }
+    set_transfer_limit(mut s, result.files)
+    s.opts.streams_per_file = result.streams
+    s.opts.prefer_turbo = result.turbo
+    s.prefs.streams = result.streams
+    s.prefs.turbo = result.turbo
+    let source = if result.tested == 0 { "Local estimate" } else if result.measured_data { "Read test" } else { "FTP response test" }
+    let unit = if result.files == 1 { "file" } else { "files" }
+    let streams = if result.turbo { "${result.streams} streams per file" } else { "standard FTP" }
+    s.tuning_note = "$source   ·   ${result.files} $unit   ·   $streams"
+    log_line(mut s, false, s.tuning_note.clone())
+}
+
+priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+{
+    s.optimize = false
+    d.dirty = true
+    if !s.connected {
+        let cores = std.num.clamp(std.tasks.Tasks.width(), 1, 16)
+        apply_tuning(mut s, Tuning { files: cores, streams: std.num.min(cores, 8), turbo: cores > 1 })
+        return
+    }
+    let cfg = s.cfg.clone()
+    let feat = s.feat
+    let sample = probe_sample(s.remote, feat)
+    let level = std.sync.Atomic.new<u64>(1)
+    let ready = std.sync.Atomic.new<bool>(false)
+    let start = std.perf.now_ns()
+    s.measuring = true
+    s.stop_test = false
+    scope {
+        let task = fork {
+            let result = probe_server(cfg, feat, sample, level)
+            ready.store(true, .Release)
+            result
+        }
+        let prior = 0u64
+        while !s.quit && !s.stop_test && !ready.load(.Acquire) && std.perf.now_ns() - start < 15000000000 {
+            let n = level.load(.Acquire)
+            if n != prior {
+                s.tuning_note = if n == 1 { "Testing one FTP connection…" } else { "Testing $n parallel FTP connections…" }
+                prior = n
+                d.dirty = true
+            }
+            pump(mut d, mut s)
+        }
+        if !s.quit && !s.stop_test && ready.load(.Acquire) {
+            apply_tuning(mut s, std.tasks.Task.join_ok(move task))
+        } else {
+            std.tasks.Task.cancel(move task)
+            s.tuning_note = if s.stop_test { "Test cancelled. Settings unchanged." } else { "Server test timed out. Settings unchanged." }
+        }
+    }
+    s.measuring = false
+    s.stop_test = false
+    d.dirty = true
+}

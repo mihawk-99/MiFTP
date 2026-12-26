@@ -1,0 +1,364 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Pointer targets are recorded as the view is drawn, in paint order.
+@derive(Copy)
+priv struct Target {
+    bounds: Rect
+    action: Action
+}
+
+priv fn hit(targets: Vec<Target>, x: f64, y: f64) -> Target {
+    let n = targets.len()
+    while n > 0 {
+        n -= 1
+        let r = targets[n].bounds
+        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
+            return targets[n]
+        }
+    }
+    Target { bounds: box(0.0, 0.0, 0.0, 0.0), action: .None }
+}
+
+priv fn interactive(s: SolState) -> bool {
+    (s.busy is .Idle || copying(s.busy)) && s.confirm is .Idle && s.naming is .Idle && s.page is .None
+}
+
+priv fn set_transfer_limit(mut s: SolState, n: u64) {
+    s.tuning_note = ""
+    s.opts.max_workers = std.num.clamp(n, 1, 128)
+    s.prefs.max_transfers = s.opts.max_workers
+}
+
+priv fn desktop_tune(mut s: SolState, msg: TuiMsg) {
+    blur(mut s)
+    if msg is .WorkersInc { set_transfer_limit(mut s, s.opts.max_workers + 1) }
+    else if msg is .WorkersDec { set_transfer_limit(mut s, s.opts.max_workers - 1) }
+    else {
+        tune(mut s.opts, msg)
+        s.tuning_note = ""
+        if msg is .StreamsInc | .StreamsDec { s.prefs.streams = s.opts.streams_per_file }
+        if msg is .ToggleTurbo { s.prefs.turbo = s.opts.prefer_turbo }
+        if msg is .ToggleVerify { s.prefs.verify = s.opts.verify_sha256 }
+    }
+}
+
+priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
+    let menu = if s.menu is .Some(m) { m.menu } else { Menu.Context }
+    s.menu = .None
+    if action is .Quit { s.quit = true; return }
+    if s.measuring {
+        if action is .Cancel | .Optimize { s.stop_test = true }
+        return
+    }
+    if s.page is .Delete | .Permissions {
+        file_dialog_action(mut s, action)
+        return
+    }
+    if !(s.page is .None) {
+        if action is .Optimize && s.page is .Settings {
+            blur(mut s)
+            if s.busy is .Idle { s.optimize = true }
+            else { s.tuning_note = "Finish active transfers before testing the server." }
+        }
+        else if action is .Cancel { s.page = .None; blur(mut s) }
+        else if action is .Tune(msg) { desktop_tune(mut s, msg) }
+        else if action is .Edit(.MaxTransfers) && s.page is .Settings { edit(mut s, .MaxTransfers) }
+        else if action is .FindNext { search_next(mut s) }
+        return
+    }
+    if !(s.naming is .Idle) {
+        if action is .ApplyName { apply_name(mut s) }
+        else if action is .Cancel { s.naming = .Idle; blur(mut s) }
+        return
+    }
+    if !(s.confirm is .Idle) {
+        if action is .Confirm | .Cancel | .Skip { resolve_conflict(mut s, action) }
+        return
+    }
+    if !(s.busy is .Idle) {
+        if action is .Cancel { s.cancel = true; return }
+        if !copying(s.busy) || action is .Disconnect | .Connect | .Create | .Rename { return }
+    }
+    if !(action is .Edit(_)) { blur(mut s) }
+    match action {
+        .Page(.Delete) => prompt_files(mut s, .Delete, false),
+        .Page(.Permissions) => prompt_files(mut s, .Permissions, false),
+        .CurrentPermissions => prompt_files(mut s, .Permissions, true),
+        .Page(page) => {
+            s.page = page
+            if page is .Settings { s.tuning_note = "" }
+            if page is .Search { s.field = .Search; s.naming_error = "" }
+        },
+        .Toggle(part) => view_action(mut s, part),
+        .History(i) => visit_history(mut s, menu, i),
+        .Bookmark => remember(mut s, true),
+        .SaveSite => remember(mut s, false),
+        .Compare => s.compare = !s.compare,
+        .Sync => if s.connected { s.synced = !s.synced },
+        .Retry(i) => retry_row(mut s, i),
+        .Pane(pane) => {
+            s.active = pane
+            if pane is .Local { clear_marks(mut s.local) } else { clear_marks(mut s.remote) }
+        },
+        .SelectAll => {
+            if s.active is .Local { select_all(mut s.local) } else { select_all(mut s.remote) }
+        },
+        .CopyPath => {
+            let paths = active_paths(s)
+            let text = if paths.is_empty() {
+                if s.active is .Local { s.local.path.clone() } else { s.remote.path.clone() }
+            } else { std.text.join(paths, "\n") }
+            let _ = Sol.set_clipboard(terminated(text))
+        },
+        .Open => open_item(mut s),
+        .ClearQueue => { s.queue.clear(); s.queue_top = 0 },
+        .QueueTab(tab) => { s.chosen_tab = tab; s.queue_top = 0 },
+        .Pause => s.paused = !s.paused,
+        .Tree { pane, index, expand } => tree_action(mut s, pane, index, expand),
+        .ClearLog => { s.log.clear(); s.log_offset = 0 },
+        .ClearHistory => {
+            if s.chosen_tab is .Failed { s.failed.clear() }
+            else if s.chosen_tab is .Successful { s.succeeded.clear() }
+            s.queue_top = 0
+        },
+        .RefreshAll => {
+            if s.connected { request(mut s, .Refresh, "") }
+            else { navigate(mut s, .Local, "") }
+        },
+        .Unqueue(i) => remove_waiting(mut s, i),
+        .Create => prompt_name(mut s, .Create),
+        .Rename => prompt_name(mut s, .Rename),
+        .Sort { pane, column } => {
+            s.active = pane
+            if pane is .Local { sort_column(mut s.local, column, s.local_rows) }
+            else { sort_column(mut s.remote, column, s.remote_rows) }
+        },
+        .Edit(field) => edit(mut s, field),
+        .Row { pane, index } => {
+            s.active = pane
+            if pane is .Local { select_row(mut s.local, index, s.local_rows) }
+            else { select_row(mut s.remote, index, s.remote_rows) }
+            if double { open_item(mut s) }
+        },
+        .Parent(pane) => {
+            let path = if pane is .Local { parent_remote_dir(s.local.path) } else { parent_remote_dir(s.remote.path) }
+            navigate(mut s, pane, path)
+        },
+        .Refresh(pane) => navigate(mut s, pane, ""),
+        .Hidden => {
+            s.hidden = !s.hidden
+            navigate(mut s, .Local, "")
+        },
+        .FocusConnection => {
+            if !s.connected {
+                s.prefs.quick = true
+                s.cfg = ServerConfig { verbose: s.cfg.verbose }
+                s.remote.path = ""
+                quick_form(mut s)
+            }
+        },
+        .Connect => connect_server(mut s),
+        .Disconnect => {
+            if !s.queue.is_empty() { problem(mut s, "Resume or clear the queue before disconnecting."); return }
+            s.connected = false
+            s.cfg.pass = ""
+            s.compare = false
+            s.synced = false
+            s.remote_tree = FolderTree {}
+            s.remote = Browser { path: s.remote.path.clone() }
+            s.queue.clear()
+            s.feat = ServerFeatures {}
+            s.status = "Disconnected"
+            log_line(mut s, false, "Disconnected")
+            s.speed = ""
+            s.progress = 0.0
+            s.error = false
+            if s.prefs.quick { edit(mut s, .Host) }
+        },
+        .Transfer(op) => transfer(mut s, op),
+        .Tune(msg) => desktop_tune(mut s, msg),
+        _ => {},
+    }
+}
+
+priv const KEY_HOME: u32 = 0x4000004a
+priv const KEY_PAGE_UP: u32 = 0x4000004b
+priv const KEY_END: u32 = 0x4000004d
+priv const KEY_PAGE_DOWN: u32 = 0x4000004e
+priv const KEY_RIGHT: u32 = 0x4000004f
+priv const KEY_LEFT: u32 = 0x40000050
+priv const KEY_DOWN: u32 = 0x40000051
+priv const KEY_UP: u32 = 0x40000052
+
+priv fn edit_key(mut s: SolState, key: u32, ctrl: bool) needs { Sol } {
+    let i = s.cursor
+    if ctrl && key == 'a' {
+        s.all_selected = true
+    } else if ctrl && key == 'v' {
+        let p = Sol.clipboard()
+        defer Sol.free(p)
+        let text = native_string(p)
+        if !text.is_empty() { insert_text(mut s, text) }
+    } else if ctrl && key == 'c' && s.all_selected && !(s.field is .Password) {
+        let _ = Sol.set_clipboard(terminated(s.input))
+    } else if key == 8 || key == 127 {
+        if s.all_selected { insert_text(mut s, ""); return }
+        if key == 8 && i > 0 {
+            let prev = std.text.prev_grapheme(s.input, i)
+            s.input = "${s.input[0..prev]}${s.input[i..]}"
+            s.cursor = prev
+        } else if key == 127 && i < s.input.len() {
+            let next = std.text.next_grapheme(s.input, i)
+            s.input = "${s.input[0..i]}${s.input[next..]}"
+        }
+    } else if key == KEY_LEFT || key == KEY_HOME {
+        if key == KEY_HOME || s.all_selected { s.cursor = 0 }
+        else if i > 0 { s.cursor = std.text.prev_grapheme(s.input, i) }
+        s.all_selected = false
+    } else if key == KEY_RIGHT || key == KEY_END {
+        if key == KEY_END || s.all_selected { s.cursor = s.input.len() }
+        else if i < s.input.len() { s.cursor = std.text.next_grapheme(s.input, i) }
+        s.all_selected = false
+    }
+}
+
+priv fn move_row(mut pane: Browser, key: u32, rows: u64) {
+    move_focus(mut pane, key, rows, false, false)
+}
+
+priv fn move_focus(mut pane: Browser, key: u32, rows: u64, shift: bool, ctrl: bool) {
+    let step: u64 = if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN { rows } else { 1 }
+    let i = pane.selected
+    let next = if key == KEY_HOME { 0u64 }
+               else if key == KEY_END { pane.items.len() }
+               else if key == KEY_UP || key == KEY_PAGE_UP { if i < step { 0 } else { i - step } }
+               else if key == KEY_DOWN || key == KEY_PAGE_DOWN { i + step }
+               else { return }
+    if !ctrl && !shift && pane.marked.is_empty() && i == 0 && key == KEY_DOWN { next = 0 }
+    if ctrl && !shift { reveal(mut pane, next, rows) }
+    else { choose(mut pane, next, rows, ctrl, shift) }
+}
+
+priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
+    needs { Sol }
+{
+    let enter = key == 13 || key == 0x40000058
+    let ctrl = (mods & 0xc0) != 0
+    if key >= 32 && key != 127 && key <= 0x10ffff && (mods & 0xfc0) == 0 &&
+        s.field is .None && s.menu is .None && s.drag is .None && interactive(s) {
+        if s.active is .Local { jump_to_name(mut s.local, mut s.typeahead, key, s.local_rows) }
+        else if s.connected { jump_to_name(mut s.remote, mut s.typeahead, key, s.remote_rows) }
+        return
+    }
+    s.typeahead = TypeAhead {}
+    if ctrl && key == 'q' { s.quit = true; return }
+    let shift = (mods & 3) != 0
+    if s.menu is .Some(m) {
+        let entries = menu_entries(s, m.menu)
+        if (key == KEY_UP || key == KEY_DOWN) && !entries.is_empty() {
+            let step = if key == KEY_UP { entries.len() - 1 } else { 1u64 }
+            let choice = if key == KEY_DOWN { 0u64 } else { entries.len() - 1 }
+            for i in 0..entries.len() {
+                if entries[i].action == s.hover { choice = (i + step)%entries.len(); break }
+            }
+            s.hover = entries[choice].action
+            return
+        }
+        if enter {
+            let a = s.hover
+            for entry in entries { if entry.action == a { activate(mut s, a, false); return } }
+        }
+        s.menu = .None
+        if key == 27 || enter { return }
+    }
+    if s.measuring { if key == 27 { s.stop_test = true }; return }
+    if s.page is .Delete | .Permissions {
+        if key == 27 { file_dialog_action(mut s, .Cancel) }
+        else if enter && !repeated { file_dialog_action(mut s, .Confirm) }
+        else if s.page is .Permissions { edit_key(mut s, key, ctrl) }
+        return
+    }
+    if !(s.page is .None) {
+        if key == 27 {
+            if s.field is .MaxTransfers { s.field = .None }
+            activate(mut s, .Cancel, false)
+        } else if s.page is .Settings && !enter {
+            if key == KEY_UP || key == KEY_DOWN {
+                desktop_tune(mut s, if key == KEY_UP { .WorkersInc } else { .WorkersDec })
+                edit(mut s, .MaxTransfers)
+            } else if key == 9 { edit(mut s, .MaxTransfers) }
+            else if s.field is .MaxTransfers { edit_key(mut s, key, ctrl) }
+        } else if s.page is .Search {
+            if enter { search_next(mut s) } else { edit_key(mut s, key, ctrl) }
+        } else if enter { activate(mut s, .Cancel, false) }
+        return
+    }
+    if key == 27 && s.drag is .Some(_) { s.drag = .None; return }
+    if !(s.naming is .Idle) {
+        if key == 27 { activate(mut s, .Cancel, false) }
+        else if enter && !repeated { apply_name(mut s) }
+        else { edit_key(mut s, key, ctrl) }
+        return
+    }
+    if !interactive(s) {
+        if key == 27 { activate(mut s, .Cancel, false) }
+        else if enter && !repeated { activate(mut s, .Confirm, false) }
+        return
+    }
+    if key == 0x4000003a { activate(mut s, .Page(.Shortcuts), false); return }
+    if ctrl && key == 'f' { activate(mut s, .Page(.Search), false); return }
+    if ctrl && !shift && key == 'n' && !s.connected { activate(mut s, .FocusConnection, false); return }
+    if ctrl && key == 'd' && s.connected { activate(mut s, .Disconnect, false); return }
+    if key == 9 { step_field(mut s, shift); return }
+    if key == 27 {
+        if s.field is .None {
+            if copying(s.busy) { s.cancel = true }
+            else if s.active is .Local { clear_marks(mut s.local) } else { clear_marks(mut s.remote) }
+        }
+        s.field = .None
+        blur(mut s)
+        return
+    }
+    if !(s.field is .None) {
+        if enter && !repeated {
+            if s.field is .LocalPath | .RemotePath {
+                let path = s.input.clone()
+                let pane = s.active
+                blur(mut s)
+                navigate(mut s, pane, path)
+            } else { connect_server(mut s) }
+        } else { edit_key(mut s, key, ctrl) }
+        return
+    }
+    let pane = s.active
+    if ctrl && key == 'a' { activate(mut s, .SelectAll, false) }
+    else if ctrl && key == 'c' { activate(mut s, .CopyPath, false) }
+    else if ctrl && shift && key == 'n' { activate(mut s, .Create, false) }
+    else if key == 0x4000003b { activate(mut s, .Rename, false) }
+    else if key == 127 && !repeated && !ctrl && s.drag is .None { activate(mut s, .Page(.Delete), false) }
+    else if ctrl && key == 32 {
+        let index = if pane is .Local { s.local.selected } else { s.remote.selected }
+        if pane is .Local { choose(mut s.local, index, s.local_rows, true, false) }
+        else { choose(mut s.remote, index, s.remote_rows, true, false) }
+    } else if ctrl && key == 'l' {
+        edit(mut s, if pane is .Local { .LocalPath } else if s.connected { .RemotePath } else { .Host })
+    } else if ctrl && key == 'h' {
+        activate(mut s, .Hidden, false)
+    } else if ctrl {
+        if pane is .Local { move_focus(mut s.local, key, s.local_rows, shift, true) }
+        else { move_focus(mut s.remote, key, s.remote_rows, shift, true) }
+    } else if key == KEY_LEFT { s.active = .Local }
+    else if key == KEY_RIGHT {
+        if s.connected { s.active = .Remote } else { edit(mut s, .Host) }
+    } else if enter && !repeated {
+        if pane is .Remote && !s.connected { connect_server(mut s) } else { open_item(mut s) }
+    } else if key == 8 { activate(mut s, .Parent(pane), false) }
+    else if key == 0x4000003e {
+        if s.connected { request(mut s, .Refresh, "") }
+        else { navigate(mut s, .Local, "") }
+    } else if pane is .Local { move_focus(mut s.local, key, s.local_rows, shift, false) }
+    else { move_focus(mut s.remote, key, s.remote_rows, shift, false) }
+}

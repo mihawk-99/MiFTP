@@ -1,0 +1,197 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A target can be a same-pane move, a pane-to-pane copy or a native drop.
+priv fn inside(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+priv fn row_at(pane: Browser, v: Layout, r: Rect, y: f64) -> Option<u64> {
+    let offset = y - r.y - LIST_TOP
+    if offset < 0.0 || offset >= list_rows(r).to_f64()*v.row_h { return .None }
+    let row = pane.top + (offset/v.row_h).to_u64()
+    if row < pane.items.len() { .Some(row) } else { .None }
+}
+
+priv fn folder_at(pane: Browser, v: Layout, r: Rect, y: f64) -> Option<u64> {
+    if row_at(pane, v, r, y) is .Some(i) && pane.items[i].is_dir && !pane.items[i].is_symlink {
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn update_drag(mut s: SolState, v: Layout, x: f64, y: f64) {
+    let .Some(drag) = s.drag else { return }
+    let dx = (x - drag.start_x)*v.scale
+    let dy = (y - drag.start_y)*v.scale
+    if !drag.moving && dx*dx + dy*dy < 25.0 { return }
+    drag.moving = true
+    drag.x = x
+    drag.y = y
+    drag.target = .None
+    drag.folder = .None
+    drag.tree = .None
+    drag.parent = false
+    let local = inside(v.local, x, y) || inside(v.local_path, x, y) || inside(v.local_tree, x, y)
+    let remote = inside(v.remote, x, y) || inside(v.remote_path, x, y) || inside(v.remote_tree, x, y)
+    if local { drag.target = .Some(.Local) }
+    else if remote && s.connected { drag.target = .Some(.Remote) }
+    if drag.target is .Some(side) && !(drag.external && local) {
+        let r = if local { v.local } else { v.remote }
+        let tree = if local { v.local_tree } else { v.remote_tree }
+        drag.parent = inside(parent_row(r), x, y)
+        if inside(tree, x, y) {
+            let j = ((y - tree.y)/TREE_LINE).to_u64()
+            if side is .Local && s.prefs.local_tree && j + s.local_tree.top < s.local_tree.nodes.len() {
+                drag.tree = .Some(j + s.local_tree.top)
+            }
+            if side is .Remote && s.prefs.remote_tree && j + s.remote_tree.top < s.remote_tree.nodes.len() {
+                drag.tree = .Some(j + s.remote_tree.top)
+            }
+        } else {
+            drag.folder = if local { folder_at(s.local, v, r, y) } else { folder_at(s.remote, v, r, y) }
+        }
+        if !drag.external && side == drag.source {
+            let destination = drop_path(s, side, drag)
+            let valid = if local { move_target(s.local, destination) } else { move_target(s.remote, destination) }
+            if !valid { drag.target = .None }
+        }
+    }
+    s.drag = .Some(drag)
+}
+
+priv fn drop_folder(pane: Browser, folder: Option<u64>) -> str {
+    if folder is .Some(i) && i < pane.items.len() && pane.items[i].is_dir {
+        return std.path.join(pane.path, pane.items[i].name)
+    }
+    pane.path.clone()
+}
+
+priv fn drop_path(s: SolState, side: ActivePane, drag: Drag) -> str {
+    if side is .Local {
+        if drag.tree is .Some(i) && i < s.local_tree.nodes.len() { return s.local_tree.nodes[i].path.clone() }
+        if drag.parent { return parent_remote_dir(s.local.path) }
+        return drop_folder(s.local, drag.folder)
+    }
+    if drag.tree is .Some(i) && i < s.remote_tree.nodes.len() { return s.remote_tree.nodes[i].path.clone() }
+    if drag.parent { return parent_remote_dir(s.remote.path) }
+    drop_folder(s.remote, drag.folder)
+}
+
+priv fn row_press(mut pane: Browser, i: u64, rows: u64, mods: u16) -> bool {
+    let ctrl = (mods & 0xc0) != 0
+    let shift = (mods & 3) != 0
+    // Wait for button-up before collapsing a multi-selection. Otherwise a
+    // drag starting on one of its rows would transfer just that row.
+    if !ctrl && !shift && pane.marked.len() > 1 && pane.marked.contains_str(pane.items[i].name) {
+        pane.selected = i
+        return true
+    }
+    choose(mut pane, i, rows, ctrl, shift)
+    false
+}
+
+priv fn begin_drag(mut s: SolState, side: ActivePane, i: u64, x: f64, y: f64, mods: u16) {
+    if side is .Local && i >= s.local.items.len() || side is .Remote && i >= s.remote.items.len() { return }
+    blur(mut s)
+    s.active = side
+    let collapse = if side is .Local { row_press(mut s.local, i, s.local_rows, mods) }
+                   else { row_press(mut s.remote, i, s.remote_rows, mods) }
+    let selected = if side is .Local { s.local.marked.contains_str(s.local.items[i].name) }
+                   else { s.remote.marked.contains_str(s.remote.items[i].name) }
+    if selected {
+        s.drag = .Some(Drag { source: side, index: i, start_x: x, start_y: y, x, y, collapse })
+    }
+}
+
+priv fn finish_drag(mut s: SolState) {
+    let .Some(drag) = s.drag else { return }
+    s.drag = .None
+    if !drag.moving {
+        if drag.collapse {
+            if drag.source is .Local { select_row(mut s.local, drag.index, s.local_rows) }
+            else { select_row(mut s.remote, drag.index, s.remote_rows) }
+        }
+        return
+    }
+    if drag.target is .Some(side) && !drag.external {
+        let dest = drop_path(s, side, drag)
+        if side == drag.source { request_move(mut s, side, dest) }
+        else if s.connected { send_selection(mut s, if side is .Remote { .Upload } else { .Download }, dest) }
+    }
+}
+
+priv fn file_drop(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sys.Fs } {
+    if !interactive(s) { return }
+    d.dirty = true
+    if ev.kind == 0x1002 {
+        d.drops.clear()
+        s.drag = .None
+        s.menu = .None
+        return
+    }
+    if s.drag is .None {
+        s.drag = .Some(Drag { source: .Local, index: 0, start_x: 0.0, start_y: 0.0,
+                              x: 0.0, y: 0.0, moving: true, external: true })
+    }
+    // SDL_DropEvent stores x/y at offsets 20/24, and data at offset 40.
+    let x = std.f32.from_bits(ev.device_id).to_f64()/d.layout.scale
+    let y = std.f32.from_bits(ev.a).to_f64()/d.layout.scale
+    if x != 0.0 || y != 0.0 { update_drag(mut s, d.layout, x, y) }
+    if ev.kind == 0x1000 {
+        let data = ev.e.to_u64() | (ev.padding[0].to_u64() << 32)
+        let path = native_string(data)
+        if path.starts_with("/") { d.drops.push(std.path.normalize(path)) }
+    } else if ev.kind == 0x1003 {
+        let paths = std.mem.replace(mut d.drops, [])
+        let .Some(drag) = s.drag else { return }
+        s.drag = .None
+        if paths.is_empty() { return }
+        blur(mut s)
+        if drag.target is .Some(.Remote) && s.connected {
+            let dest = drop_path(s, .Remote, drag)
+            enqueue(mut s, .Upload, move paths, dest)
+        } else if drag.target is .Some(.Local) {
+            // Dropping locally reveals files, without moving or replacing them.
+            if paths.len() == 1 && (try std.sys.Fs.stat(paths[0])).ok() is .Some(st) && st.kind is .Dir {
+                navigate(mut s, .Local, paths[0])
+            } else {
+                let path = parent_remote_dir(paths[0])
+                navigate(mut s, .Local, path)
+                s.reveal_paths = move paths
+            }
+        }
+    }
+}
+
+priv fn context_menu(mut s: SolState, a: Action, x: f64, y: f64) {
+    s.drag = .None
+    s.menu = .None
+    if !interactive(s) { return }
+    blur(mut s)
+    if a is .Row { pane, index } {
+        s.active = pane
+        if pane is .Local {
+            if index >= s.local.items.len() { return }
+            if !s.local.marked.contains_str(s.local.items[index].name) { select_row(mut s.local, index, s.local_rows) }
+            else { s.local.selected = index }
+        } else {
+            if index >= s.remote.items.len() { return }
+            if !s.remote.marked.contains_str(s.remote.items[index].name) { select_row(mut s.remote, index, s.remote_rows) }
+            else { s.remote.selected = index }
+        }
+    } else if a is .Tree { pane, index, .. } {
+        let tree = if pane is .Local { s.local_tree } else { s.remote_tree }
+        let path = if pane is .Local { s.local.path.clone() } else { s.remote.path.clone() }
+        if index >= tree.nodes.len() || tree.nodes[index].path != path { return }
+        s.active = pane
+        if pane is .Local { clear_marks(mut s.local) } else { clear_marks(mut s.remote) }
+    } else if a is .Pane(side) {
+        if side is .Remote && !s.connected { return }
+        s.active = side
+        if side is .Local { clear_marks(mut s.local) } else { clear_marks(mut s.remote) }
+    } else { return }
+    s.menu = .Some(Popup { x, y })
+}

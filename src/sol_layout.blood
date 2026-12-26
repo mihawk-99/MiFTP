@@ -1,0 +1,227 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum Divider { Sites, Log, Trees, Queue }
+
+@derive(Copy, Eq)
+priv enum Grid { Local, Remote, Transfers }
+
+@derive(Copy, Eq)
+priv struct ColumnGrip {
+    grid: Grid
+    edge: u64
+}
+
+// Each nonzero stop is a fraction of its grid, in ten-thousandths.
+// Zero leaves the corresponding column on its responsive default.
+@derive(Copy, Eq, std.Json)
+priv struct ColumnStops {
+    first: u64 = 0
+    second: u64 = 0
+    third: u64 = 0
+    fourth: u64 = 0
+    fifth: u64 = 0
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct Preferences {
+    max_transfers: u64 = 16
+    streams: u64 = 8
+    turbo: bool = true
+    verify: bool = false
+    left: u64 = 0
+    log_height: u64 = 152
+    tree_height: u64 = 57
+    queue_height: u64 = 199
+    toolbar: bool = true
+    quick: bool = true
+    log: bool = true
+    local_tree: bool = true
+    remote_tree: bool = true
+    queue: bool = true
+    light: bool = false
+    reduced_motion: bool = false
+    local_cols: ColumnStops = ColumnStops {}
+    remote_cols: ColumnStops = ColumnStops {}
+    transfer_cols: ColumnStops = ColumnStops {}
+}
+
+priv const LIST_TOP: f64 = 58.0
+priv const GUTTER: f64 = 7.0
+priv const LINE_H: f64 = 25.6
+priv const TAB_H: f64 = 29.0
+priv const STATUS_H: f64 = 27.0
+priv const TREE_LINE: f64 = 26.0
+
+// The parent row is pinned above the scrollable entries. Use the same
+// bounds for drawing, click handling and the drop highlight.
+priv fn parent_row(r: Rect) -> Rect {
+    box(r.x, r.y + 33.0, r.w, LIST_TOP - 33.0)
+}
+
+// Sizes are in logical desktop pixels. Native window decorations and the
+// output pixel density are controlled by SDL and the window manager.
+priv struct Layout {
+    w: f64
+    h: f64
+    scale: f64
+    prefs: Preferences
+    toolbar: Rect
+    quick: Rect
+    log: Rect
+    local_path: Rect
+    remote_path: Rect
+    local_tree: Rect
+    remote_tree: Rect
+    local: Rect
+    remote: Rect
+    queue: Rect
+    row_h: f64
+}
+
+priv fn layout_for(width: i32, height: i32) -> Layout {
+    layout_custom(width, height, Preferences {})
+}
+
+priv fn layout_custom(width: i32, height: i32, p: Preferences) -> Layout {
+    let scale = std.f64.clamp(std.f64.min(width.to_f64()/1682.0, height.to_f64()/1023.0), 1.0, 1.25)
+    if height < 680 || width < 1020 { scale = std.f64.min(0.88, std.f64.min(width.to_f64()/960.0, height.to_f64()/636.0)) }
+    let w = width.to_f64()/scale
+    let h = height.to_f64()/scale
+    let preferred = if p.left == 0 { std.f64.max(464.0, w*0.285) } else { w*p.left.to_f64()/1000.0 }
+    let split = std.f64.clamp(std.f64.round(preferred), 313.0, w - 336.0)
+    let left = split - GUTTER*0.5
+    let right = split + GUTTER*0.5
+    let tools = box(0.0, 26.0, w, if p.toolbar { 42.0 } else { 0.0 })
+    let quick = box(0.0, tools.y + tools.h, w, if p.quick { 45.0 } else { 0.0 })
+    let start = quick.y + quick.h
+    let trees = p.local_tree || p.remote_tree
+    let available = h - start - STATUS_H - 43.0 - 182.0
+    let queue_h = if p.queue { std.f64.clamp(h*p.queue_height.to_f64()/1000.0, 90.0, available - 106.0) } else { 0.0 }
+    let qy = h - STATUS_H - queue_h
+    let bottom = if p.queue { qy - GUTTER } else { qy }
+    let lh = if p.log { std.f64.clamp(h*p.log_height.to_f64()/1000.0, 40.0, available - queue_h - 53.0) } else { 0.0 }
+    let log = box(0.0, start, w, lh)
+    let y = start + lh + if p.log { GUTTER } else { 0.0 }
+    let ty = y + 43.0
+    let th = if trees { std.f64.clamp(h*p.tree_height.to_f64()/1000.0, TREE_LINE*2.0, bottom - ty - 159.0) } else { 0.0 }
+    let left_y = if p.local_tree { ty + th + GUTTER } else { ty }
+    let right_y = if p.remote_tree { ty + th + GUTTER } else { ty }
+    Layout {
+        w, h, scale, prefs: p, toolbar: tools, quick, log,
+        local_path: box(0.0, y, left, 43.0),
+        remote_path: box(right, y, w - right, 43.0),
+        local_tree: box(0.0, ty, left, if p.local_tree { th } else { 0.0 }),
+        remote_tree: box(right, ty, w - right, if p.remote_tree { th } else { 0.0 }),
+        local: box(0.0, left_y, left, bottom - left_y),
+        remote: box(right, right_y, w - right, bottom - right_y),
+        row_h: LINE_H,
+        queue: box(0.0, qy, w, queue_h),
+    }
+}
+
+priv fn list_rows(r: Rect) -> u64 {
+    std.f64.max(1.0, std.f64.floor((r.h - LIST_TOP - 24.0)/LINE_H)).to_u64()
+}
+
+priv fn sync_rows(mut s: SolState, v: Layout) {
+    s.local_rows = list_rows(v.local)
+    s.remote_rows = list_rows(v.remote)
+    // Resizing should not jump back to a selection the user scrolled past.
+    s.local.top = std.num.min(s.local.top, s.local.items.len() - std.num.min(s.local_rows, s.local.items.len()))
+    s.remote.top = std.num.min(s.remote.top, s.remote.items.len() - std.num.min(s.remote_rows, s.remote.items.len()))
+}
+
+priv fn site_split(v: Layout) -> Rect {
+    box(v.local.w, v.local_path.y, GUTTER, v.local.y + v.local.h - v.local_path.y)
+}
+
+priv fn divider_bar(v: Layout, divider: Divider) -> Rect {
+    match divider {
+        .Sites => site_split(v),
+        .Log => box(0.0, v.log.y + v.log.h, v.w, GUTTER),
+        .Trees => {
+            let left = if v.prefs.local_tree { 0.0 } else { v.remote.x }
+            let right = if v.prefs.remote_tree { v.w } else { v.local.w }
+            box(left, std.f64.max(v.local.y, v.remote.y) - GUTTER, right - left, GUTTER)
+        },
+        .Queue => box(0.0, v.queue.y - GUTTER, v.w, GUTTER),
+    }
+}
+
+priv fn move_divider(mut p: Preferences, v: Layout, divider: Divider, x: f64, y: f64) {
+    let ratio = match divider {
+        .Sites => x/v.w,
+        .Log => (y - v.log.y)/v.h,
+        .Trees => (y - v.local_tree.y)/v.h,
+        .Queue => (v.h - STATUS_H - y)/v.h,
+    }
+    let n = std.f64.clamp(ratio*1000.0, 0.0, 1000.0).to_u64()
+    match divider {
+        .Sites => p.left = std.num.max(n, 1),
+        .Log => p.log_height = n,
+        .Trees => p.tree_height = n,
+        .Queue => p.queue_height = n,
+    }
+}
+
+priv fn scrollbar(r: Rect, pane: Browser) -> (Rect, Rect) {
+    let rail = box(r.x + r.w - 10.0, r.y + 32.0, 9.0, r.h - 56.0)
+    let count = pane.items.len()
+    let rows = list_rows(r)
+    if count <= rows { return (rail, rail) }
+    let height = std.f64.max(20.0, rail.h*rows.to_f64()/count.to_f64())
+    let ty = rail.y + (rail.h - height)*pane.top.to_f64()/(count - rows).to_f64()
+    (rail, box(rail.x + 1.0, ty, rail.w - 2.0, height))
+}
+
+priv fn adjusted_columns(width: f64, stops: ColumnStops, base: [f64; 6], minimum: [f64; 6]) -> [f64; 6] {
+    let points = [stops.first, stops.second, stops.third, stops.fourth, stops.fifth]
+    let widths = base
+    let x = 0.0
+    for i in 0..5 {
+        if widths[i] == 0.0 { continue }
+        let next = i + 1
+        while next < 6 && widths[next] == 0.0 { next += 1 }
+        if next == 6 { break }
+        if points[i] > 0 {
+            let requested = width*points[i].to_f64()/10000.0 - x
+            let combined = widths[i] + widths[next]
+            widths[i] = std.f64.clamp(requested, minimum[i], combined - minimum[next])
+            widths[next] = combined - widths[i]
+        }
+        x += widths[i]
+    }
+    widths
+}
+
+priv fn column_grips(mut hits: Vec<Target>, grid: Grid, r: Rect, widths: [f64; 6]) {
+    let x = r.x
+    for i in 0..5 {
+        if widths[i] == 0.0 { continue }
+        x += widths[i]
+        if x >= r.x + r.w - 0.5 { break }
+        target(mut hits, box(x - 3.5, r.y, 7.0, 32.0), .ResizeColumn(ColumnGrip { grid, edge: i }))
+    }
+}
+
+priv fn set_stop(mut stops: ColumnStops, index: u64, value: u64) {
+    if index == 0 { stops.first = value }
+    else if index == 1 { stops.second = value }
+    else if index == 2 { stops.third = value }
+    else if index == 3 { stops.fourth = value }
+    else if index == 4 { stops.fifth = value }
+}
+
+priv fn resize_column(mut p: Preferences, v: Layout, grip: ColumnGrip, x: f64, reset: bool) {
+    let r = match grip.grid { .Local => v.local, .Remote => v.remote, .Transfers => v.queue }
+    let value = if reset { 0u64 } else { std.f64.clamp(10000.0*(x - r.x)/r.w, 1.0, 9999.0).to_u64() }
+    match grip.grid {
+        .Local => set_stop(mut p.local_cols, grip.edge, value),
+        .Remote => set_stop(mut p.remote_cols, grip.edge, value),
+        .Transfers => set_stop(mut p.transfer_cols, grip.edge, value),
+    }
+}

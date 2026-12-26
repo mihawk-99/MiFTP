@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn target(mut hits: Vec<Target>, bounds: Rect, action: Action) {
+    hits.push(Target { bounds, action })
+}
+
+priv fn field_bounds(r: Rect) -> Rect { box(r.x + 8.0, r.y, r.w - 16.0, r.h) }
+
+priv fn ui_width(c: Canvas, text: str) -> f64 needs { Sol } {
+    Sol.font_size(c.art.regular, 14.3*1024.0)
+    Sol.layout_font(c.layout, c.art.regular)
+    Sol.layout_width(c.layout, -1)
+    Sol.ellipsize(c.layout, 0)
+    Sol.set_text(c.layout, text, text.len().to_i32())
+    let w = 0i32
+    let h = 0i32
+    Sol.measure(c.layout, mut w, mut h)
+    w.to_f64()
+}
+
+priv fn ui_text(c: Canvas, text: str, r: Rect, col: u32, align: Align) needs { Sol } {
+    type_line(c, text, r, 14.3, c.art.regular, col, align)
+}
+
+priv fn text_field(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect, field: Field, caption: str) needs { Sol } {
+    let active = field == s.field
+    let action = Action.Edit(field)
+    let p = palette(s)
+    let locked = s.connected && field is .Host | .Port | .User | .Password
+    if !caption.is_empty() {
+        ui_text(c, caption, box(r.x, r.y - 24.0, r.w, 22.0), p.text, .Left)
+    }
+    fill(c.cr, r, 4.0, if locked { p.header } else { p.input }, 1.0)
+    outline(c.cr, inset(r, 0.5), 4.0, if active || s.hover == action { p.focus } else { p.border }, 1.0)
+    let bounds = field_bounds(r)
+    if active {
+        if s.all_selected && !s.input.is_empty() { fill(c.cr, inset(r, 4.0), 1.0, ROYAL, 0.88) }
+        editor_line(c, s, bounds)
+    } else {
+        let value = field_value(s, field)
+        if field is .Password { value = std.text.repeat("•", std.text.grapheme_count(value)) }
+        let path = field is .LocalPath | .RemotePath | .Directory
+        ui_text(c, value, bounds, if field is .Directory { p.muted } else { p.text }, if path { .Path } else { .Left })
+    }
+    if !locked { target(mut hits, r, action) }
+}
+
+priv fn button(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect, caption: str, action: Action, primary: bool) needs { Sol } {
+    let p = palette(s)
+    let hover = s.hover == action
+    let accent = primary && !s.prefs.light
+    fill(c.cr, r, 4.0, if hover { p.hovered } else if accent { p.accent } else { p.header }, 1.0)
+    outline(c.cr, inset(r, 0.5), 4.0, if hover { p.focus } else { p.border }, 1.0)
+    let fg = if accent && !hover { INK } else { p.text }
+    if accent { title(c, caption, inset(r, 5.0), 16.8, fg, .Center) }
+    else { ui_text(c, caption, inset(r, 2.0), fg, .Center) }
+    target(mut hits, r, action)
+}
+
+@derive(Copy)
+priv struct Palette {
+    window: u32
+    body: u32
+    header: u32
+    border: u32
+    split: u32
+    text: u32
+    muted: u32
+    focus: u32
+    accent: u32
+    hovered: u32
+    active: u32
+    selected: u32
+    highlight: u32
+    folder: u32
+    input: u32
+    error: u32
+}
+
+priv fn palette(s: SolState) -> Palette {
+    if s.prefs.light {
+        Palette {
+            window: 0xedeff0, body: WHITE, header: 0xfafafa, border: 0xbfc2c4, split: 0xc7c9ca,
+            text: 0x25282b, muted: 0x676d72, focus: 0x218bea, accent: 0x0066bf,
+            hovered: 0xd8eafa, active: 0x227bd1, selected: 0xd6e5f3, highlight: WHITE,
+            folder: 0xffbc09, input: WHITE, error: 0xb92039,
+        }
+    } else {
+        Palette {
+            window: 0x0c2151, body: 0x061537, header: 0x102e68, border: 0x214785, split: 0x122f62,
+            text: 0xf2f7ff, muted: 0xa8c4e9, focus: AQUA, accent: CYAN,
+            hovered: 0x163c7e, active: PINK, selected: 0x193c79, highlight: INK,
+            folder: 0x48dbff, input: 0x030e2a, error: WARNING,
+        }
+    }
+}
+
+priv fn draw_dashboard(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    hits.clear()
+    let p = palette(s)
+    fill(c.cr, box(0.0, 0.0, v.w, v.h), 0.0, p.window, 1.0)
+    menu_strip(c, v, s, mut hits)
+    if v.toolbar.h > 0.0 { toolbar(c, v, s, mut hits) }
+    if v.quick.h > 0.0 { quickconnect(c, v, s, mut hits) }
+    if v.log.h > 0.0 { message_log(c, v, s) }
+    sites(c, v, s, mut hits)
+    if v.queue.h > 0.0 { queue_view(c, v, s, mut hits) }
+    status_bar(c, v, s)
+    for divider in [Divider.Sites, Divider.Log, Divider.Trees, Divider.Queue] {
+        if divider is .Log && !s.prefs.log { continue }
+        if divider is .Trees && !s.prefs.local_tree && !s.prefs.remote_tree { continue }
+        if divider is .Queue && !s.prefs.queue { continue }
+        let bar = divider_bar(v, divider)
+        let a = Action.Split(divider)
+        fill(c.cr, bar, 0.0, if s.hover == a { p.focus } else { p.split }, 1.0)
+        target(mut hits, bar, a)
+    }
+    if !(s.page is .None) || !(s.confirm is .Idle) || !(s.naming is .Idle) {
+        hits.clear()
+        dialog(c, v, s, mut hits)
+    } else if !interactive(s) {
+        hits.retain { h => h.action is .Cancel }
+    } else if s.menu is .Some(popup) {
+        hits.retain { h => h.action is .MenuBar(_) && h.bounds.y == 0.0 }
+        draw_menu(c, v, s, mut hits, popup)
+    } else if s.drag is .Some(drag) {
+        draw_drag(c, v, s, drag)
+    }
+}
+
+priv fn draw_motion(c: Canvas, v: Layout, s: SolState, seconds: f64) needs { Sol } {
+    if s.menu is .Some(_) || !(s.page is .None) || !(s.confirm is .Idle) || !(s.naming is .Idle) { return }
+    if v.log.h > 60.0 && !s.prefs.light {
+        let w = std.f64.min(88.0, v.log.h*0.60)
+        let t = if s.still { -10.0 } else { seconds }
+        monarch(c, v.w - w*0.94, v.log.y + v.log.h*0.45, w, true, t)
+        monarch(c, v.w - w*1.92, v.log.y + v.log.h*0.71, w*0.46, false, t + 1.4)
+    }
+}

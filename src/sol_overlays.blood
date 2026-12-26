@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+priv fn draw_drag(c: Canvas, v: Layout, s: SolState, drag: Drag) needs { Sol } {
+    if !drag.moving { return }
+    let n = selected_count(s, drag.source)
+    let what = if drag.external { "files" } else if n == 1 { "1 item" } else { "$n items" }
+    let text = if s.connected { "Drop on a folder or the other pane" } else { "Drop on a folder or .. to move" }
+    let valid = drag.target is .Some(_)
+    if drag.target is .Some(side) {
+        let local = side is .Local
+        let r = if local { v.local } else { v.remote }
+        let top = if local { s.local.top } else { s.remote.top }
+        let dest = drop_path(s, side, drag)
+        let verb = if !drag.external && side == drag.source { "Move" } else if local { "Download" } else { "Upload" }
+        text = if drag.external && local { "Show in local files" } else { "$verb $what  →  $dest" }
+        outline(c.cr, inset(r, 3.0), 0.0, CYAN, 2.0)
+        if drag.tree is .Some(j) {
+            let tree = if local { v.local_tree } else { v.remote_tree }
+            let offset = if local { s.local_tree.top } else { s.remote_tree.top }
+            if j >= offset { outline(c.cr, box(tree.x + 1.0, tree.y + (j - offset).to_f64()*TREE_LINE, tree.w - 2.0, TREE_LINE), 0.0, CYAN, 2.0) }
+        } else if drag.parent {
+            let row = inset(parent_row(r), 1.0)
+            fill(c.cr, row, 1.0, CYAN, 0.24)
+            outline(c.cr, row, 0.0, CYAN, 2.0)
+        } else if drag.folder is .Some(i) && i >= top && i < top + list_rows(r) {
+            let row = box(r.x + 1.0, r.y + LIST_TOP + (i - top).to_f64()*v.row_h, r.w - 2.0, v.row_h - 2.0)
+            fill(c.cr, row, 1.0, CYAN, 0.24)
+            outline(c.cr, row, 1.0, CYAN, 2.0)
+        }
+    }
+    let width = std.f64.clamp(text.char_count().to_f64()*8.5 + 63.0, 196.0, 452.0)
+    let x = std.f64.clamp(drag.x + 14.0, v.local.x, v.remote.x + v.remote.w - width)
+    let y = if drag.y > v.h - 68.0 { drag.y - 46.0 } else { drag.y + 18.0 }
+    slash(c.cr, box(x + 4.0, y + 4.0, width, 37.0), 11.0, INK)
+    slash(c.cr, box(x, y, width, 37.0), 11.0, if valid { CYAN } else { ICE })
+    icon(c.cr, if valid { .Folder } else { .File }, x + 26.0, y + 18.0, 17.0, NAVY)
+    label(c, text, box(x + 43.0, y, width - 62.0, 37.0), 15.0, true, INK, .MiddleEllipsis)
+}
+
+priv fn setting_count(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64,
+                      text: str, count: u64, dec: TuiMsg, inc: TuiMsg) needs { Sol } {
+    let p = palette(s)
+    ui_text(c, text, box(x, y, 370.0, 32.0), p.text, .Left)
+    button(c, s, mut hits, box(x + 390.0, y, 34.0, 32.0), "−", .Tune(dec), false)
+    let value = box(x + 429.0, y, 58.0, 32.0)
+    if inc is .WorkersInc { text_field(c, s, mut hits, value, .MaxTransfers, "") }
+    else { label(c, "$count", value, 17.0, true, p.accent, .Center) }
+    button(c, s, mut hits, box(x + 492.0, y, 34.0, 32.0), "+", .Tune(inc), false)
+}
+
+priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    fill(c.cr, box(0.0, 0.0, v.w, v.h), 0.0, INK, 0.54)
+    let p = palette(s)
+    let h = if s.page is .Settings { 424.0 }
+            else if s.page is .Permissions && s.held is .Some(job) && !job.change.folders.is_empty() { 438.0 }
+            else if s.page is .Permissions { 338.0 } else { 260.0 }
+    let r = box(v.w*0.5 - 285.0, (v.h - h)*0.5, 570.0, h)
+    fill(c.cr, box(r.x + 4.0, r.y + 6.0, r.w, r.h), 6.0, INK, 0.4)
+    fill(c.cr, r, 5.0, p.window, 1.0)
+    outline(c.cr, r, 5.0, p.border, 1.0)
+    let x = r.x + 22.0
+    let y = r.y + r.h - 56.0
+    let name = match s.page {
+        .Delete => "Delete permanently?", .Permissions => "Change permissions",
+        .None => if s.naming is .Create { "Create directory" } else if s.naming is .Rename { "Rename" } else { "Target already exists" },
+        .About => "About MiFTP", .Settings => "Transfer settings", .Search => "Find in this directory", .Shortcuts => "Keyboard shortcuts",
+    }
+    label(c, name, box(x, r.y + 10.0, 460.0, 34.0), 21.0, true, p.text, .Left)
+    segment(c.cr, x, r.y + 49.0, x + 526.0, r.y + 49.0, p.border, 1.0)
+    monarch(c, r.x + r.w - 40.0, r.y + 24.0, 39.0, true, -1.0)
+    if s.page is .Delete | .Permissions && s.held is .Some(job) {
+        draw_file_dialog(c, s, mut hits, r, job)
+    } else if !(s.naming is .Idle) || s.page is .Search {
+        let search = s.page is .Search
+        let field = if search { Field.Search } else { Field.ItemName }
+        text_field(c, s, mut hits, box(x, r.y + 102.0, 526.0, 36.0), field, if search { "Filename contains" } else { "Name" })
+        ui_text(c, s.naming_error, box(x, r.y + 143.0, 526.0, 34.0), p.error, .Left)
+        button(c, s, mut hits, box(x + 257.0, y, 118.0, 34.0), "Cancel", .Cancel, false)
+        let command = if search { "Find next" } else if s.naming is .Create { "Create" } else { "Rename" }
+        button(c, s, mut hits, box(x + 388.0, y, 138.0, 34.0), command, if search { Action.FindNext } else { Action.ApplyName }, true)
+    } else if !(s.confirm is .Idle) {
+        let count = s.conflicts.len()
+        let file = if count > 0 { s.conflicts[0].clone() } else { "" }
+        let summary = if count > 1 { "$file and ${count - 1} more" } else { file }
+        label(c, summary, box(x, r.y + 62.0, 526.0, 30.0), 18.0, true, p.text, .Left)
+        ui_text(c, s.destination, box(x, r.y + 99.0, 526.0, 26.0), p.accent, .Path)
+        ui_text(c, "Replace matching files or skip the existing items?", box(x, r.y + 136.0, 526.0, 28.0), p.text, .Left)
+        button(c, s, mut hits, box(x + 97.0, y, 111.0, 34.0), "Cancel", .Cancel, false)
+        button(c, s, mut hits, box(x + 220.0, y, 158.0, 34.0), "Skip existing", .Skip, false)
+        button(c, s, mut hits, box(x + 390.0, y, 136.0, 34.0), "Replace", .Confirm, true)
+    } else {
+        if s.page is .Settings {
+            setting_count(c, s, mut hits, x, r.y + 64.0, "Maximum simultaneous transfers", s.opts.max_workers, .WorkersDec, .WorkersInc)
+            ui_text(c, "1–128 files across uploads and downloads. The limit is saved.", box(x, r.y + 99.0, 526.0, 23.0), p.muted, .Left)
+            segment(c.cr, x, r.y + 136.0, x + 526.0, r.y + 136.0, p.border, 1.0)
+            ui_text(c, "Turbo FTP", box(x, r.y + 150.0, 355.0, 32.0), p.text, .Left)
+            setting_count(c, s, mut hits, x, r.y + 195.0, "Maximum streams per Turbo file", s.opts.streams_per_file, .StreamsDec, .StreamsInc)
+            ui_text(c, "Verify SHA-256", box(x, r.y + 240.0, 355.0, 32.0), p.text, .Left)
+            let turbo = s.opts.prefer_turbo
+            let verify = s.opts.verify_sha256
+            button(c, s, mut hits, box(x + 444.0, r.y + 150.0, 82.0, 32.0), if turbo { "On" } else { "Off" }, .Tune(.ToggleTurbo), turbo)
+            button(c, s, mut hits, box(x + 444.0, r.y + 240.0, 82.0, 32.0), if verify { "On" } else { "Off" }, .Tune(.ToggleVerify), verify)
+            let note = if s.connected && verify && !s.feat.xsha256 { "This server does not support SHA-256 verification." }
+                       else { "Active files finish if you lower the limit." }
+            ui_text(c, note, box(x, r.y + 278.0, 526.0, 24.0), p.muted, .Left)
+            segment(c.cr, x, r.y + 311.0, x + 526.0, r.y + 311.0, p.border, 1.0)
+            let hint = if !s.tuning_note.is_empty() { s.tuning_note.clone() }
+                       else if !s.connected { "Use a local estimate, or connect to test your server." }
+                       else if !(s.busy is .Idle) { "Server tests are available when your transfers finish." }
+                       else { "Read-only test using up to 16 MiB from the remote folder." }
+            ui_text(c, hint, box(x, r.y + 321.0, 526.0, 32.0), if s.tuning_note.is_empty() { p.muted } else { p.accent }, .Left)
+            button(c, s, mut hits, box(x, y, 234.0, 34.0), if s.measuring { "Stop test" } else { "Find optimized settings" }, .Optimize, false)
+        } else if s.page is .About {
+            title(c, "MiFTP", box(x, r.y + 60.0, 180.0, 64.0), 52.0, p.accent, .Left)
+            ui_text(c, "MiFTP 1.0.0   ·   Blood FTP client   ·   Sol Butterfly", box(x, r.y + 126.0, 526.0, 28.0), p.text, .Left)
+            ui_text(c, "© 2026 Mihawk   ·   GPL-3.0-only", box(x, r.y + 157.0, 526.0, 28.0), p.muted, .Left)
+        } else {
+            let rows = ["Ctrl+click   Toggle items     ·     Shift+click   Select a range",
+                        "Ctrl+A   Select all    ·    Ctrl+C   Copy paths    ·    Ctrl+F   Find",
+                        "Enter   Open or transfer     ·     Backspace   Parent directory",
+                        "Type a name to select    ·    Repeat a letter to cycle",
+                        "Ctrl+L   Edit path   ·   Del   Delete   ·   Esc   Cancel   ·   F5   Refresh",
+                        "Ctrl+Shift+N   New directory    ·    F2   Rename    ·    Ctrl+Q   Exit"]
+            for i in 0..rows.len() {
+                ui_text(c, rows[i], box(x, r.y + 57.0 + i.to_f64()*23.0, 526.0, 23.0), p.text, .Left)
+            }
+        }
+        if !s.measuring { button(c, s, mut hits, box(x + 408.0, y, 118.0, 34.0), "Close", .Cancel, true) }
+    }
+}

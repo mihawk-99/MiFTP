@@ -1,0 +1,298 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Each drop has its own preflight, meter, target and result. A single set
+// of file slots spans them all. Only the event thread touches SolState.
+priv struct BatchWork {
+    id: u64
+    job: SolJob
+    meter: std.sync.Shared<TransferMeter>
+}
+
+priv struct LiveBatch {
+    id: u64
+    first: u64
+    count: u64
+    meter: std.sync.Shared<TransferMeter>
+}
+
+priv struct BatchResult {
+    id: u64
+    job: SolJob
+    reply: SolReply
+}
+
+priv fn run_batch(inbox: std.sync.Channel<BatchWork>, replies: std.sync.Channel<BatchResult>, slots: TransferSlots)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
+{
+    let .Ok(work) = move (try inbox.recv()) else { return }
+    let BatchWork { id, job, meter } = move work
+    let reply = meter.with { counter => execute_job(job, counter, slots) }
+    std.sync.Shared.release(move meter)
+    let _ = replies.try_send(BatchResult { id, job: move job, reply: move reply })
+}
+
+priv fn drop_batch(move work: BatchWork) {
+    let BatchWork { meter, .. } = move work
+    std.sync.Shared.release(move meter)
+}
+
+priv fn release_monitor(move batch: LiveBatch) {
+    let LiveBatch { meter, .. } = move batch
+    std.sync.Shared.release(move meter)
+}
+
+priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.Channel<BatchWork>,
+                     move job: SolJob, id: u64) {
+    let first = if id == 0 { 0u64 } else { s.running.len() }
+    if id != 0 {
+        for row in move transfer_rows(job) { s.running.push(move row) }
+        sync_queue_rows(mut s)
+    }
+    let meter = TransferMeter {}
+    watch_rows(mut meter, s.running, first)
+    let handle = std.sync.Shared.new(move meter)
+    live.push_linear(LiveBatch { id, first, count: job.paths.len(), meter: handle.share() })
+    let work = BatchWork { id, job: move job, meter: move handle }
+    match move inbox.try_send(move work) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => { drop_batch(move item); s.cancel = true },
+        .Err(.Closed { item }) => { drop_batch(move item); s.cancel = true },
+    }
+}
+
+// A second drop must never overwrite a file while another transfer is
+// reading or writing it. A selected directory also owns its descendants.
+priv fn overlapping_path(a: str, b: str) -> bool {
+    if a.len() == b.len() { return a == b }
+    if a.len() > b.len() { return a.starts_with(b) && (b == "/" || a.byte(b.len()) == '/') }
+    b.starts_with(a) && (a == "/" || b.byte(a.len()) == '/')
+}
+
+// Indexing the active paths once keeps overlap checks linear for large
+// selections. An occupied folder also protects its descendants.
+priv struct PathIndex {
+    paths: std.Set<str> = std.Set.new<str>()
+    parents: std.Set<str> = std.Set.new<str>()
+}
+
+priv fn index_path(mut index: PathIndex, path: str) {
+    let _ = index.paths.insert(path.clone())
+    let parent = parent_remote_dir(path)
+    while parent != "/" && index.parents.insert(parent.clone()) { parent = parent_remote_dir(parent) }
+}
+
+priv fn intersects(index: PathIndex, path: str) -> bool {
+    if path == "/" { return !index.paths.is_empty() }
+    if index.parents.contains_str(path) { return true }
+    let current = path.clone()
+    while current != "/" {
+        if index.paths.contains_str(current) { return true }
+        current = parent_remote_dir(current)
+    }
+    false
+}
+
+priv fn path_collision(rows: Vec<TransferRow>, job: SolJob, remote: bool) -> bool {
+    let index = PathIndex {}
+    for row in rows {
+        if row.archived { continue }
+        if remote && (row.op is .Upload || job.op is .Upload) { index_path(mut index, row.remote) }
+        if !remote && (row.op is .Download || job.op is .Download) { index_path(mut index, row.local) }
+    }
+    if index.paths.is_empty() { return false }
+    for source in job.paths {
+        let path = if remote == (job.op is .Upload) { std.path.join(job.destination, basename_of(source)) }
+                   else { source.clone() }
+        if intersects(index, path) { return true }
+    }
+    false
+}
+
+priv fn collides(rows: Vec<TransferRow>, job: SolJob) -> bool {
+    if rows.len() == 1 || job.paths.len() == 1 {
+        for i in 0..job.paths.len() {
+            let next = transfer_row(job, i)
+            for row in rows {
+                if row.archived { continue }
+                if (next.op is .Upload || row.op is .Upload) && overlapping_path(row.remote, next.remote) { return true }
+                if (next.op is .Download || row.op is .Download) && overlapping_path(row.local, next.local) { return true }
+            }
+        }
+        return false
+    }
+    path_collision(rows, job, true) || path_collision(rows, job, false)
+}
+
+priv fn refresh_batch(mut rows: Vec<TransferRow>, batch: LiveBatch, now: u64, complete: bool) -> FileReading {
+    batch.meter.with { meter => update_rows(mut rows, batch.first, meter, now, complete) }
+}
+
+@derive(Copy)
+priv struct TransferTotals {
+    total: u64 = 0
+    done: u64 = 0
+    existing: u64 = 0
+}
+
+priv fn add_reading(mut totals: TransferTotals, reading: FileReading) {
+    totals.total += reading.total
+    totals.done += reading.done
+    totals.existing += reading.existing
+}
+
+priv fn report_batches(mut s: SolState, live: Vec<LiveBatch>, slots: TransferSlots, finished: TransferTotals, start: u64, now: u64) {
+    let totals = finished
+    for i in 0..live.len() {
+        add_reading(mut totals, refresh_batch(mut s.running, live[i], now, false))
+    }
+    sync_queue_rows(mut s)
+    let TransferTotals { total, done, existing } = totals
+    s.elapsed = (now - start)/1000000000
+    s.progress = if total > 0 { std.f64.min(0.999, (done + existing).to_f64()/total.to_f64()) } else { 0.0 }
+    if now > start { s.speed = short_speed(done, now - start) }
+    let n = slots.active.load(.Acquire)
+    let state = if s.paused { "Queue paused" }
+                else if slots.waiting_for_port.load(.Relaxed) > 0 { "Waiting for available FTP ports" }
+                else if n == 0 { "Preparing transfers" } else { "Transferring" }
+    s.status = "$state   ·   $n of ${s.opts.max_workers} simultaneous transfers active"
+}
+
+priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, move result: BatchResult) -> bool {
+    let index = 0u64
+    while index < live.len() && live[index].id != result.id { index += 1 }
+    let .Ok(batch) = move (try live.swap_remove(index)) else { return false }
+    add_reading(mut finished, refresh_batch(mut s.running, batch, std.perf.now_ns(), result.reply.summary is .Some(_)))
+    let LiveBatch { first, count, meter, .. } = move batch
+    std.sync.Shared.release(move meter)
+    let others: Vec<TransferRow> = []
+    if !live.is_empty() {
+        let rows = std.mem.replace(mut s.running, [])
+        let i = 0u64
+        for row in move rows {
+            if i >= first && i < first + count { s.running.push(move row) }
+            else { others.push(move row) }
+            i += 1
+        }
+        for j in 0..live.len() {
+            if live[j].first > first { live[j].first -= count }
+        }
+    }
+    let conflict = !result.reply.conflicts.is_empty()
+    if conflict && !live.is_empty() {
+        // Defer this prompt until the other drops finish. Recheck against
+        // the final directory listing before asking about replacements.
+        s.queue.push_front(move result.job)
+    } else {
+        s.busy = result.job.op
+        s.destination = result.job.destination.clone()
+        finish_job(mut s, move result.reply)
+        if conflict {
+            s.held = .Some(move result.job)
+            s.drag = .None
+            s.menu = .None
+            blur(mut s)
+        }
+    }
+    if !live.is_empty() {
+        s.running = move others
+        sync_queue_rows(mut s)
+        s.busy = s.running[0].op
+        s.error = false
+    }
+    conflict
+}
+
+priv fn browse_while_copying(mut d: Desktop, mut s: SolState)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    let .Some(job) = std.mem.replace(mut s.pending, .None) else { return }
+    let status = s.status.clone()
+    let speed = s.speed.clone()
+    let progress = s.progress
+    let elapsed = s.elapsed
+    let op = s.busy
+    begin_job(mut s, move job)
+    if std.mem.replace(mut s.pending, .None) is .Some(nav) { process_job(mut d, mut s, move nav) }
+    if s.error { s.last_result = s.status.clone() }
+    s.error = false
+    s.busy = op
+    s.status = status
+    s.speed = speed
+    s.progress = progress
+    s.elapsed = elapsed
+    d.dirty = true
+}
+
+priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    let slots = transfer_slots(s.opts.max_workers)
+    let inbox = std.sync.Channel.unbounded<BatchWork>()
+    let replies = std.sync.Channel.unbounded<BatchResult>()
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    submit_batch(mut s, mut live, inbox, move initial, 0)
+    let start = std.perf.now_ns()
+    let finished = TransferTotals {}
+    let last = start
+    let hold = false
+    let blocked = false
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let first = fork { run_batch(inbox, replies, slots) }
+        tasks.push_linear(move first)
+        while !live.is_empty() && !s.quit && !s.cancel {
+            slots.limit.store(if s.paused { 0 } else { s.opts.max_workers }, .Release)
+            while replies.try_recv() is .Ok(result) {
+                if complete_batch(mut s, mut live, mut finished, move result) { hold = true }
+                blocked = false
+                last = 0
+                d.dirty = true
+            }
+            if live.is_empty() { break }
+            if !s.paused && !hold && !blocked && !s.queue.is_empty() && live.len() < s.opts.max_workers &&
+                slots.active.load(.Acquire) < s.opts.max_workers {
+                if s.queue.pop_front() is .Some(job) {
+                    if collides(s.running, job) {
+                        s.queue.push_front(move job)
+                        blocked = true
+                    } else {
+                        job.opts = s.opts
+                        submit_batch(mut s, mut live, inbox, move job, tasks.len())
+                        let task = fork { run_batch(inbox, replies, slots) }
+                        tasks.push_linear(move task)
+                        d.dirty = true
+                    }
+                }
+            }
+            let now = std.perf.now_ns()
+            if last == 0 || now - last >= 125000000 {
+                report_batches(mut s, live, slots, finished, start, now)
+                d.dirty = true
+                last = now
+            }
+            pump(mut d, mut s)
+            if s.pending is .Some(_) && !s.quit && !s.cancel { browse_while_copying(mut d, mut s) }
+        }
+        std.sync.Channel.close(inbox)
+        for task in move tasks {
+            if s.cancel || s.quit { std.tasks.Task.cancel(move task) }
+            else { std.tasks.Task.join_ok(move task) }
+        }
+    }
+    for batch in move live {
+        let _ = refresh_batch(mut s.running, batch, std.perf.now_ns(), false)
+        release_monitor(move batch)
+    }
+    std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
+    std.sync.Channel.release(move replies)
+    if s.cancel || s.quit {
+        s.busy = .Idle
+        archive_transfer(mut s, true, "Cancelled")
+        problem(mut s, "Cancelled. Partial files may remain.")
+        s.cancel = false
+    }
+    d.dirty = true
+}

@@ -1,0 +1,453 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Both interactive front ends use the same directory entries and grouping.
+priv fn sort_items(mut items: Vec<RemoteEntry>) {
+    items.sort_by { a, b =>
+        if a.is_dir == b.is_dir {
+            std.text.cmp(a.name, b.name)
+        } else if a.is_dir { .Less } else { .Greater }
+    }
+}
+
+priv fn read_local_items(path: str, hidden: bool) -> Vec<RemoteEntry>
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let entries = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        e => fail FtpError { msg: "Cannot open $path ($e)" }
+    }
+    let items: Vec<RemoteEntry> = []
+    for e in entries {
+        if !hidden && e.name.starts_with(".") { continue }
+        let dir = e.kind is .Dir
+        let item = RemoteEntry { name: e.name.clone(), is_dir: dir, is_symlink: e.kind is .Symlink }
+        if (try std.sys.Fs.stat(std.path.join(path, e.name))).ok() is .Some(st) {
+            if !dir { item.size = st.len }
+            item.mode = mode_text(st.mode.to_u32())
+            // Use the same UTC sort key as MLSD. A disappearing entry has
+            // no timestamp, so a failed stat never looks like Jan 1, 1970.
+            item.modify = epoch_to_mfmt_utc(st.modified.ns / 1_000_000_000)
+        }
+        items.push(move item)
+    }
+    sort_items(mut items)
+    items
+}
+
+@derive(Copy, Eq)
+priv enum Column { Name, Size, Type, Modified, Mode }
+
+priv struct Browser {
+    path: str = "/"
+    folder_mode: str = ""
+    items: Vec<RemoteEntry> = []
+    // Keep focus and the Shift anchor separate from the set of selected names.
+    selected: u64 = 0
+    anchor: u64 = 0
+    marked: std.Set<str> = std.Set.new<str>()
+    bytes: u64 = 0
+    top: u64 = 0
+    column: Column = .Name
+    reverse: bool = false
+    free: u64 = 0
+    total: u64 = 0
+    file_count: u64 = 0
+    dir_count: u64 = 0
+    total_bytes: u64 = 0
+}
+
+priv fn reveal(mut pane: Browser, index: u64, rows: u64) {
+    if pane.items.is_empty() {
+        pane.selected = 0
+        pane.top = 0
+        return
+    }
+    pane.selected = std.num.min(index, pane.items.len() - 1)
+    if pane.selected < pane.top { pane.top = pane.selected }
+    if pane.selected >= pane.top + rows { pane.top = pane.selected + 1 - rows }
+    pane.top = if pane.items.len() <= rows { 0 } else { std.num.min(pane.top, pane.items.len() - rows) }
+}
+
+priv fn clear_marks(mut pane: Browser) {
+    pane.marked.clear()
+    pane.bytes = 0
+}
+
+priv fn mark(mut pane: Browser, i: u64) {
+    if pane.marked.insert(pane.items[i].name.clone()) {
+        pane.bytes += pane.items[i].size
+    }
+}
+
+priv fn select_all(mut pane: Browser) {
+    for i in 0..pane.items.len() { mark(mut pane, i) }
+}
+
+priv fn choose(mut pane: Browser, index: u64, rows: u64, ctrl: bool, shift: bool) {
+    reveal(mut pane, index, rows)
+    if !ctrl { clear_marks(mut pane) }
+    if pane.items.is_empty() { return }
+    let i = pane.selected
+    if shift {
+        let first = std.num.min(pane.anchor, i)
+        let end = std.num.max(pane.anchor, i) + 1
+        for j in first..end { mark(mut pane, j) }
+    } else {
+        pane.anchor = i
+        if ctrl && pane.marked.remove(pane.items[i].name) { pane.bytes -= pane.items[i].size }
+        else { mark(mut pane, i) }
+    }
+}
+
+priv fn select_row(mut pane: Browser, index: u64, rows: u64) {
+    choose(mut pane, index, rows, false, false)
+}
+
+// New searches start at the top in display order. Only a repeated
+// initial advances from the current row.
+priv struct TypeAhead {
+    prefix: str = ""
+    last: u64 = 0
+}
+
+priv fn name_starts_with(name: str, prefix: str) -> bool {
+    let chars = name.chars()
+    for want in prefix.chars() {
+        let .Some(c) = chars.next() else { return false }
+        if std.text.fold_char(c) != std.text.fold_char(want) { return false }
+    }
+    true
+}
+
+priv fn find_prefix(items: Vec<RemoteEntry>, start: u64, prefix: str) -> Option<u64> {
+    for offset in 0..items.len() {
+        let i = (start + offset)%items.len()
+        if name_starts_with(items[i].name, prefix) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn type_to_find(mut find: TypeAhead, items: Vec<RemoteEntry>, focus: Option<u64>, key: u32, now: u64) -> Option<u64> {
+    if key > 0x10ffff || (key >= 0xd800 && key <= 0xdfff) || items.is_empty() { return .None }
+    let letter = std.text.from_scalar(key)
+    let recent = !find.prefix.is_empty() && now >= find.last && now - find.last < 850000000
+    let cycle = recent && std.text.eq_fold(find.prefix, letter)
+    if recent && !cycle {
+        let longer = "${find.prefix}$letter"
+        if find_prefix(items, 0, longer) is .Some(i) {
+            find = TypeAhead { prefix: move longer, last: now }
+            return .Some(i)
+        }
+    }
+    find = TypeAhead {}
+    if !std.text.is_alphanumeric(std.text.Char(key)) { return .None }
+    let start = if cycle && focus is .Some(index) { index + 1 } else { 0u64 }
+    let next = find_prefix(items, start, letter)
+    if next is .Some(_) { find = TypeAhead { prefix: move letter, last: now } }
+    next
+}
+
+priv fn jump_to_name(mut pane: Browser, mut find: TypeAhead, key: u32, rows: u64) {
+    let focus: Option<u64> = if pane.marked.is_empty() { .None } else { .Some(pane.selected) }
+    if type_to_find(mut find, pane.items, focus, key, std.perf.now_ns()) is .Some(i) {
+        select_row(mut pane, i, rows)
+    }
+}
+
+priv fn selected_link(pane: Browser) -> bool {
+    for e in pane.items { if e.is_symlink && pane.marked.contains_str(e.name) { return true } }
+    false
+}
+
+priv fn selected_paths(pane: Browser) -> Vec<str> {
+    let paths: Vec<str> = []
+    for e in pane.items {
+        if pane.marked.contains_str(e.name) { paths.push(std.path.join(pane.path, e.name)) }
+    }
+    paths
+}
+
+priv fn file_type(e: RemoteEntry) -> str {
+    if e.is_symlink { return "Link" }
+    if e.is_dir { return "Folder" }
+    let ext = (try std.path.extension(e.name)).ok() ?? ""
+    if ext.is_empty() { "File" } else { to_upper_ascii(ext) }
+}
+
+priv fn order_items(mut pane: Browser) {
+    let column = pane.column
+    let reverse = pane.reverse
+    pane.items.sort_by { a, b =>
+        if a.is_dir != b.is_dir {
+            if a.is_dir { .Less } else { .Greater }
+        } else {
+            let order = if column is .Size && a.size != b.size {
+                if a.size < b.size { std.Ordering.Less } else { std.Ordering.Greater }
+            } else if column is .Modified {
+                std.text.cmp(a.modify, b.modify)
+            } else if column is .Mode {
+                std.text.cmp(a.mode, b.mode)
+            } else if column is .Type {
+                std.text.cmp(file_type(a), file_type(b))
+            } else { std.Ordering.Equal }
+            if order is .Equal { order = std.text.cmp(a.name, b.name) }
+            if !reverse || order is .Equal { order }
+            else if order is .Less { .Greater } else { .Less }
+        }
+    }
+}
+
+priv fn locate(pane: Browser, name: str, fallback: u64) -> u64 {
+    for i in 0..pane.items.len() { if pane.items[i].name == name { return i } }
+    if pane.items.is_empty() { 0 } else { std.num.min(fallback, pane.items.len() - 1) }
+}
+
+priv fn sort_column(mut pane: Browser, column: Column, rows: u64) {
+    pane.reverse = pane.column == column && !pane.reverse
+    pane.column = column
+    if pane.items.is_empty() { return }
+    let focused = pane.items[pane.selected].name.clone()
+    let anchor = pane.items[pane.anchor].name.clone()
+    order_items(mut pane)
+    pane.anchor = locate(pane, anchor, 0)
+    let i = locate(pane, focused, 0)
+    reveal(mut pane, i, rows)
+}
+
+// Keep the selection by name on refresh, including after sorting. When moving
+// up, take the user back to the folder they just left.
+priv fn replace_listing(mut pane: Browser, move next: Browser, rows: u64) {
+    count_items(mut next)
+    if next.folder_mode.is_empty() && parent_remote_dir(next.path) == pane.path && next.path != pane.path {
+        let leaf = basename_of(next.path)
+        for e in pane.items {
+            if e.is_dir && e.name == leaf { next.folder_mode = e.mode.clone(); break }
+        }
+    }
+    next.column = pane.column
+    next.reverse = pane.reverse
+    if next.reverse || !(next.column is .Name) { order_items(mut next) }
+    if next.path == pane.path && !pane.items.is_empty() {
+        next.top = pane.top
+        let i = locate(next, pane.items[pane.selected].name, pane.selected)
+        next.anchor = locate(next, pane.items[pane.anchor].name, i)
+        for j in 0..next.items.len() {
+            if pane.marked.contains_str(next.items[j].name) { mark(mut next, j) }
+        }
+        // Do not silently select an unrelated row when a marked file disappears.
+        reveal(mut next, i, rows)
+    } else {
+        let name = if next.path == parent_remote_dir(pane.path) { basename_of(pane.path) } else { "" }
+        let i = locate(next, name, 0)
+        if !name.is_empty() && i < next.items.len() && next.items[i].name == name {
+            select_row(mut next, i, rows)
+        }
+    }
+    pane = move next
+}
+
+@derive(Copy, Eq)
+priv enum Operation { Idle, Connect, Local, Remote, Refresh, Upload, Download, Create, Rename, Move, Delete, Permissions, ExpandLocal, ExpandRemote }
+
+priv fn copying(op: Operation) -> bool { op is .Upload | .Download }
+
+priv struct SolJob {
+    op: Operation
+    cfg: ServerConfig
+    opts: EngineOptions
+    feat: ServerFeatures
+    local: str
+    remote: str
+    hidden: bool = false
+    paths: Vec<str> = []
+    sizes: Vec<u64> = []
+    destination: str = ""
+    approved: bool = false
+    side: ActivePane = .Local
+    change: FileChange = FileChange {}
+}
+
+priv struct SolReply {
+    moved: u64 = 0
+    changed: u64 = 0
+    skipped_links: u64 = 0
+    local: Option<Browser> = .None
+    remote: Option<Browser> = .None
+    feat: ServerFeatures = ServerFeatures {}
+    summary: Option<TransferSummary> = .None
+    conflicts: Vec<str> = []
+    error: str = ""
+}
+
+priv fn fetch_remote(job: SolJob, mut reply: SolReply)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+{
+    let cli = FtpClient.connect(job.cfg, job.feat)?
+    defer FtpClient.close(move cli)
+    let folder_mode = ""
+    let items = list_with_mode(mut cli, job.remote, mut folder_mode)?
+    sort_items(mut items)
+    let (free, total) = cli.available_space(job.remote)
+    reply.feat = cli.feat
+    reply.remote = .Some(Browser { path: job.remote.clone(), items, free, total, folder_mode })
+}
+
+// Use a fresh listing at execution time. A queued batch or an upload into
+// a subfolder may have a different destination than either visible pane.
+priv fn preflight(job: SolJob, mut reply: SolReply)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio } fails { FtpError }
+{
+    let seen = std.Set.new<str>()
+    let existing = std.Set.new<str>()
+    let links = std.Set.new<str>()
+    if job.op is .Upload {
+        let cli = FtpClient.connect(job.cfg, job.feat)?
+        defer FtpClient.close(move cli)
+        let listing = cli.list_dir(job.destination)?
+        for e in listing {
+            if e.is_symlink { let _ = links.insert(e.name.clone()) }
+            let _ = existing.insert(e.name.clone())
+        }
+    }
+    for path in job.paths {
+        let name = basename_of(path)
+        if !listing_name(name) || path.contains("\n") || path.contains("\r") {
+            fail FtpError { msg: "Unsupported name: $name" }
+        }
+        if !seen.insert(name.clone()) {
+            fail FtpError { msg: "Two items use the same name: $name" }
+        }
+        if links.contains_str(name) { fail FtpError { msg: "Destination is a link: $name" } }
+        let found = existing.contains_str(name)
+        if job.op is .Download {
+            let dest = std.path.join(job.destination, name)
+            if (try std.sys.Fs.stat(dest)).ok() is .Some(info) {
+                if info.kind is .Symlink { fail FtpError { msg: "Destination is a link: $name" } }
+                found = true
+            }
+        }
+        if found && !job.approved && job.opts.conflict is .Overwrite {
+            reply.conflicts.push(name)
+        }
+    }
+}
+
+priv fn change_name(job: SolJob) needs { LocalFiles, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
+    let name = basename_of(job.destination)
+    if !listing_name(name) { fail FtpError { msg: "Invalid name" } }
+    if job.side is .Local {
+        if (try std.sys.Fs.exists(job.destination)).ok() == .Some(true) {
+            fail FtpError { msg: "Already exists: $name" }
+        }
+        if job.op is .Create {
+            try { std.sys.Fs.make_dir_all(job.destination)? }
+            catch { e => fail FtpError { msg: "Cannot create $name ($e)" } }
+        } else { move_local(job.paths[0], job.destination)? }
+    } else {
+        let cli = FtpClient.connect(job.cfg, job.feat)?
+        defer FtpClient.close(move cli)
+        for e in cli.list_dir(job.remote)? {
+            if e.name == name { fail FtpError { msg: "Already exists: $name" } }
+        }
+        if job.op is .Create {
+            let r = cli.send_command("MKD ${job.destination}")?
+            if r.code != 257 && r.code != 250 { fail FtpError { msg: r.text } }
+        } else {
+            move_remote(mut cli, job.paths[0], job.destination)?
+        }
+    }
+}
+
+// One fresh listing provides the sizes for a bulk download. Repeating
+// PWD, CWD and SIZE for every selected file serializes the whole selection
+// before the first worker can start, especially on higher-latency links.
+priv fn collect_downloads(mut ctrl: FtpClient, job: SolJob, mut jobs: Vec<FileJob>)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError }
+{
+    let files = std.Map.new<str, u64>()
+    let links = std.Set.new<str>()
+    if job.paths.len() > 1 {
+        let listing = (try ctrl.list_dir(job.remote)).ok() ?? []
+        for entry in listing {
+            if entry.is_symlink { let _ = links.insert(entry.name.clone()) }
+            else if !entry.is_dir { files.insert_str_view(entry.name, entry.size) }
+        }
+    }
+    for path in job.paths {
+        if parent_remote_dir(path) == job.remote {
+            let leaf = basename_of(path)
+            if links.contains_str(leaf) { fail FtpError { msg: "Cannot transfer a symbolic link: $leaf" } }
+            if files.get_cloned_str(leaf) is .Some(size) {
+                jobs.push(FileJob { local_path: std.path.join(job.destination, leaf), remote_path: path.clone(), size })
+                continue
+            }
+        }
+        scan_remote_download(mut ctrl, path, job.destination, mut jobs)?
+    }
+}
+
+priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots) -> SolReply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
+{
+    let reply = SolReply {}
+    // A batch can be partially successful. Always reload the source
+    // listing and preserve the original failure.
+    let changing = job.op is .Delete | .Permissions
+    if changing {
+        try { change_files(job, mut reply)? } catch {
+            FtpError { msg } => {
+                reply.error = if reply.changed == 0 { msg } else { "${change_summary(job.op, reply.changed, reply.skipped_links)}. $msg" }
+            }
+        }
+    }
+    if job.op is .Move {
+        try { move_selection(job, mut reply)? } catch {
+            FtpError { msg } => {
+                reply.error = if reply.moved == 0 { msg }
+                              else { "Moved ${reply.moved} of ${job.paths.len()} items. $msg" }
+            }
+        }
+    }
+    let result = try {
+        if copying(job.op) { preflight(job, mut reply)? }
+        if !reply.conflicts.is_empty() { return reply }
+        if job.op is .Upload {
+            let jobs: Vec<FileJob> = []
+            let dirs: Vec<str> = []
+            for path in job.paths { scan_local_upload(path, job.destination, mut jobs, mut dirs)? }
+            reply.summary = .Some(tracked_upload(slots, meter, job.cfg, job.feat, job.opts, move jobs, move dirs)?)
+        } else if job.op is .Download {
+            let jobs: Vec<FileJob> = []
+            {
+                let ctrl = FtpClient.connect(job.cfg, job.feat)?
+                defer FtpClient.close(move ctrl)
+                collect_downloads(mut ctrl, job, mut jobs)?
+            }
+            reply.summary = .Some(run_file_pool(slots, meter, job.cfg, job.feat, job.opts, move jobs, false, std.perf.now_ns()))
+        }
+        let change = changing || job.op is .Create | .Rename | .Move
+        if job.op is .Create | .Rename { change_name(job)? }
+        if job.op is .Local | .ExpandLocal | .Refresh | .Download || (change && job.side is .Local) {
+            let items = read_local_items(job.local, job.hidden)?
+            let folder = Browser { path: job.local.clone(), items }
+            if (try std.sys.Fs.lstat(job.local)).ok() is .Some(st) { folder.folder_mode = mode_text(st.mode.to_u32()) }
+            reply.local = .Some(move folder)
+        }
+        if job.op is .Connect | .Remote | .ExpandRemote | .Refresh | .Upload || (change && job.side is .Remote) {
+            fetch_remote(job, mut reply)?
+        }
+        ""
+    } catch {
+        FtpError { msg } => msg,
+    }
+    if reply.error.is_empty() {
+        reply.error = if job.op is .Move && !result.is_empty() { "Moved ${reply.moved} items. Refresh failed. $result" }
+                      else if changing && !result.is_empty() { "${change_summary(job.op, reply.changed, reply.skipped_links)}. Refresh failed. $result" }
+                      else { result }
+    }
+    reply
+}

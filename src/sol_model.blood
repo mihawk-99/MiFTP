@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv struct LogLine {
+    text: str
+    error: bool
+}
+
+priv fn log_line(mut s: SolState, error: bool, text: str) {
+    for line in text.split("\n") {
+        if !line.is_empty() {
+            s.log.push(LogLine { text: line.trim(), error })
+        }
+    }
+    if s.log.len() > 400 {
+        let first = s.log.len() - 400
+        let tail: Vec<LogLine> = []
+        for i in first..s.log.len() { tail.push(s.log[i].clone()) }
+        s.log = move tail
+    }
+    s.log_offset = 0
+}
+
+@derive(std.Json)
+priv struct Site {
+    host: str
+    port: str
+    user: str
+    local: str
+    remote: str
+}
+
+priv struct TransferRow {
+    op: Operation
+    local: str
+    remote: str
+    host: str
+    port: u16
+    status: str = ""
+    outcome: u8 = 0
+    archived: bool = false
+    started: bool = false
+    progress: f64 = 0.0
+    speed: str = ""
+    transferred: u64 = 0
+    size: u64 = 0
+}
+
+priv fn transfer_row(job: SolJob, i: u64) -> TransferRow {
+    let upload = job.op is .Upload
+    let path = job.paths[i]
+    let destination = std.path.join(job.destination, basename_of(path))
+    TransferRow {
+        op: job.op, host: job.cfg.host.clone(), port: job.cfg.port,
+        local: if upload { path.clone() } else { destination.clone() },
+        remote: if upload { destination.clone() } else { path.clone() },
+        size: if i < job.sizes.len() { job.sizes[i] } else { 0 },
+    }
+}
+
+priv fn transfer_rows(job: SolJob) -> Vec<TransferRow> {
+    let rows: Vec<TransferRow> = []
+    for i in 0..job.paths.len() { rows.push(transfer_row(job, i)) }
+    rows
+}
+
+priv fn watch_rows(mut meter: TransferMeter, rows: Vec<TransferRow>, first: u64) {
+    for i in first..rows.len() {
+        meter.indices.insert_str_view(rows[i].remote, i - first)
+        meter.rows.push(FileMeter {})
+    }
+}
+
+priv fn apply_reading(mut row: TransferRow, part: FileReading, now: u64, complete: bool) {
+    row.outcome = if complete && part.outcome == 0 { FILE_OK } else { part.outcome }
+    row.started = part.started != 0
+    if part.total > 0 { row.size = part.total }
+    row.transferred = part.done
+    if row.outcome == FILE_OK || row.outcome == FILE_SKIPPED { row.progress = 1.0 }
+    else if row.size > 0 {
+        let handled = part.done + part.existing
+        row.progress = std.f64.min(1.0, handled.to_f64()/row.size.to_f64())
+    }
+    if row.outcome == 0 && part.done > 0 && row.started && now > part.started {
+        row.speed = short_speed(part.done, now - part.started)
+    }
+}
+
+priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter, now: u64, complete: bool) -> FileReading {
+    let sum = read_meter(meter.batch)
+    for i in 0..meter.rows.len() {
+        let index = first + i
+        let part = read_meter(meter.rows[i])
+        sum.done += part.done
+        sum.existing += part.existing
+        if rows[index].outcome == 0 && (complete || part.started != 0 || part.outcome != 0 || part.total != 0) {
+            apply_reading(mut rows[index], part, now, complete)
+        }
+    }
+    sum
+}
+
+priv fn archive_row(mut s: SolState, move row: TransferRow, failed: bool, status: str) {
+    if row.archived { return }
+    if row.outcome == FILE_FAILED || (failed && row.outcome == 0) {
+        row.status = status.clone()
+        s.failed.push(move row)
+    } else {
+        row.status = if row.outcome == FILE_SKIPPED { "Skipped" } else { "Successful" }
+        s.succeeded.push(move row)
+    }
+}
+
+// Meters use stable offsets until their whole batch finishes. Move finished
+// paths to history immediately and index just the rows still in the queue.
+priv fn sync_queue_rows(mut s: SolState) {
+    s.pending_rows.clear()
+    for i in 0..s.running.len() {
+        if s.running[i].archived { continue }
+        if s.running[i].outcome == 0 { s.pending_rows.push(i); continue }
+        let empty = TransferRow {
+            op: s.running[i].op, outcome: s.running[i].outcome, archived: true,
+            host: "", port: 0, local: "", remote: "",
+        }
+        let row = std.mem.replace(mut s.running[i], move empty)
+        archive_row(mut s, move row, false, "Failed")
+    }
+}
+
+priv fn archive_transfer(mut s: SolState, failed: bool, status: str) {
+    let rows = std.mem.replace(mut s.running, [])
+    for row in move rows { archive_row(mut s, move row, failed, status) }
+    s.pending_rows.clear()
+    s.queue_top = 0
+}
+
+priv fn waiting_count(s: SolState) -> u64 {
+    let n = s.pending_rows.len()
+    for i in 0..s.queue.len() {
+        if s.queue.get(i) is .Some(job) { n += job.paths.len() }
+    }
+    n
+}
+
+priv fn tab_count(s: SolState, tab: TransferTab) -> u64 {
+    match tab {
+        .Waiting => waiting_count(s),
+        .Successful => s.succeeded.len(),
+        .Failed => s.failed.len(),
+    }
+}
+
+priv fn count_items(mut pane: Browser) {
+    pane.file_count = 0
+    pane.dir_count = 0
+    pane.total_bytes = 0
+    for item in pane.items {
+        if item.is_dir { pane.dir_count += 1 }
+        else { pane.file_count += 1; pane.total_bytes += item.size }
+    }
+}
+
+priv fn grouped(value: u64) -> str {
+    let digits = "$value"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i != 0 && (digits.len() - i)%3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv struct Branch {
+    path: str
+    depth: u64
+    open: bool = false
+    leaf: bool = false
+}
+
+priv struct FolderTree {
+    nodes: Vec<Branch> = []
+    top: u64 = 0
+    history: Vec<str> = []
+}
+
+priv fn branch_index(tree: FolderTree, path: str) -> Option<u64> {
+    for i in 0..tree.nodes.len() { if tree.nodes[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn collapse_tree(mut tree: FolderTree, index: u64) {
+    if index >= tree.nodes.len() { return }
+    tree.nodes[index].open = false
+    let depth = tree.nodes[index].depth
+    let end = index + 1
+    while end < tree.nodes.len() && tree.nodes[end].depth > depth { end += 1 }
+    let i = 0u64
+    tree.nodes.retain { _ =>
+        let keep = i <= index || i >= end
+        i += 1
+        keep
+    }
+    tree.top = std.num.min(tree.top, index)
+}
+
+priv fn populate_tree(mut tree: FolderTree, pane: Browser, visit: bool) {
+    if visit {
+        tree.history.retain { name => name != pane.path }
+        tree.history.push(pane.path.clone())
+        if tree.history.len() > 25 { assert (try tree.history.remove(0)).is_ok() }
+    }
+    if branch_index(tree, pane.path) is .None {
+        tree.nodes = [Branch { path: "/", depth: 0 }]
+        let path = "/"
+        for part in pane.path.split("/") {
+            if part.is_empty() { continue }
+            path = std.path.join(path, part)
+            let i = tree.nodes.len()
+            tree.nodes[i - 1].open = true
+            tree.nodes.push(Branch { path: path.clone(), depth: i })
+        }
+    }
+    let index = branch_index(tree, pane.path) ?? 0
+    collapse_tree(mut tree, index)
+    let depth = tree.nodes[index].depth + 1
+    let children: Vec<Branch> = []
+    for e in pane.items {
+        if e.is_dir && !e.is_symlink {
+            children.push(Branch { path: std.path.join(pane.path, e.name), depth })
+        }
+    }
+    tree.nodes[index].leaf = children.is_empty()
+    tree.nodes[index].open = !children.is_empty()
+    if !children.is_empty() {
+        let old = std.mem.replace(mut tree.nodes, [])
+        let i = 0u64
+        for node in move old {
+            tree.nodes.push(move node)
+            if index == i { tree.nodes.append_cloned(children) }
+            i += 1
+        }
+    }
+    if visit { tree.top = if index > 0 { index - 1 } else { 0 } }
+}
+
+priv fn tree_action(mut s: SolState, side: ActivePane, index: u64, expand: bool) {
+    let local = side is .Local
+    let len = if local { s.local_tree.nodes.len() } else { s.remote_tree.nodes.len() }
+    if index >= len { return }
+    let node = if local { s.local_tree.nodes[index].clone() } else { s.remote_tree.nodes[index].clone() }
+    if !expand { navigate(mut s, side, node.path); return }
+    if node.open {
+        if local { collapse_tree(mut s.local_tree, index) }
+        else { collapse_tree(mut s.remote_tree, index) }
+    } else if !node.leaf {
+        request(mut s, if local { .ExpandLocal } else { .ExpandRemote }, node.path)
+    }
+}
+
+priv fn scroll_tree(mut tree: FolderTree, rows: u64, amount: f64) {
+    let last = tree.nodes.len() - std.num.min(rows, tree.nodes.len())
+    tree.top = std.f64.clamp(tree.top.to_f64() + amount, 0.0, last.to_f64()).to_u64()
+}
+
+priv fn remove_waiting(mut s: SolState, row: u64) {
+    let offset = 0u64
+    let n = s.queue.len()
+    for _ in 0..n {
+        let .Some(job) = s.queue.pop_front() else { break }
+        let end = offset + job.paths.len()
+        if row >= offset && row < end {
+            let index = row - offset
+            assert (try job.paths.remove(index)).is_ok()
+            if index < job.sizes.len() { assert (try job.sizes.remove(index)).is_ok() }
+        }
+        if !job.paths.is_empty() { s.queue.push_back(move job) }
+        offset = end
+    }
+    if s.queue_top > 0 { s.queue_top -= 1 }
+}

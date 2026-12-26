@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv struct MenuEntry {
+    caption: str
+    key: str
+    action: Action
+}
+
+priv fn menu_item(mut items: Vec<MenuEntry>, caption: str, key: str, action: Action) {
+    items.push(MenuEntry { caption: caption.clone(), key: key.clone(), action })
+}
+
+priv fn checked(mut items: Vec<MenuEntry>, name: str, state: bool, a: Action) {
+    menu_item(mut items, name, if state { "✓" } else { "" }, a)
+}
+
+priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
+    let items: Vec<MenuEntry> = []
+    let n = selected_count(s, s.active)
+    let local = s.active is .Local
+    let source = local || s.connected
+    let copy = s.connected && n > 0
+    let idle = s.busy is .Idle
+    let p = s.prefs
+    match menu {
+        .Context | .Edit => {
+            if n > 0 && menu is .Context {
+                if copy {
+                    let suffix = if n > 1 { " ($n)" } else { "" }
+                    if local { menu_item(mut items, "Upload$suffix", "", .Transfer(.Upload)) }
+                    else { menu_item(mut items, "Download$suffix", "", .Transfer(.Download)) }
+                }
+                let dir = if local { s.local.items[s.local.selected].is_dir } else { s.remote.items[s.remote.selected].is_dir }
+                if n == 1 && dir { menu_item(mut items, "Open directory", "Enter", .Open) }
+            }
+            if source {
+                if idle { menu_item(mut items, "Create directory…", "Ctrl+Shift+N", .Create) }
+                if n == 1 && idle { menu_item(mut items, "Rename…", "F2", .Rename) }
+                if n > 0 {
+                    menu_item(mut items, "Delete…", "Delete", .Page(.Delete))
+                    menu_item(mut items, "Change permissions…", "", .Page(.Permissions))
+                }
+                if n == 0 || menu is .Edit {
+                    menu_item(mut items, "Current folder permissions…", "", .CurrentPermissions)
+                }
+                menu_item(mut items, if n > 1 { "Copy paths" } else { "Copy path" }, "Ctrl+C", .CopyPath)
+                menu_item(mut items, "Select all", "Ctrl+A", .SelectAll)
+                menu_item(mut items, "Find files…", "Ctrl+F", .Page(.Search))
+                if menu is .Context { menu_item(mut items, "Refresh", "F5", .RefreshAll) }
+            }
+            if menu is .Edit { menu_item(mut items, "Settings…", "", .Page(.Settings)) }
+        },
+        .File | .Sites => {
+            if !s.connected { menu_item(mut items, "New connection", "Ctrl+N", .FocusConnection) }
+            if !s.cfg.host.is_empty() { menu_item(mut items, "Save current site", "", .SaveSite) }
+            if !s.connected {
+                for i in 0..s.sites.len() {
+                    let site = s.sites[i]
+                    menu_item(mut items, "${site.user}@${site.host}", site.port, .History(i))
+                }
+            } else if idle && s.queue.is_empty() { menu_item(mut items, "Disconnect", "Ctrl+D", .Disconnect) }
+            if menu is .File { menu_item(mut items, "Exit", "Ctrl+Q", .Quit) }
+        },
+        .View => {
+            checked(mut items, "Toolbar", p.toolbar, .Toggle(.Toolbar))
+            checked(mut items, "Quickconnect bar", p.quick, .Toggle(.Quick))
+            checked(mut items, "Message log", p.log, .Toggle(.Log))
+            checked(mut items, "Local directory tree", p.local_tree, .Toggle(.LocalTree))
+            checked(mut items, "Remote directory tree", p.remote_tree, .Toggle(.RemoteTree))
+            checked(mut items, "Transfer queue", p.queue, .Toggle(.Queue))
+            checked(mut items, "Show hidden files", s.hidden, .Hidden)
+            checked(mut items, "Classic light", p.light, .Toggle(.Classic))
+            checked(mut items, "Reduce motion", s.still, .Toggle(.Motion))
+            menu_item(mut items, "Reset layout", "", .Toggle(.Reset))
+            menu_item(mut items, "Refresh", "F5", .RefreshAll)
+        },
+        .Transfer | .Queue => {
+            if menu is .Transfer && s.connected {
+                if !s.local.marked.is_empty() { menu_item(mut items, "Upload selected", "", .Transfer(.Upload)) }
+                if !s.remote.marked.is_empty() { menu_item(mut items, "Download selected", "", .Transfer(.Download)) }
+            }
+            checked(mut items, "Process queue", !s.paused, .Pause)
+            if copying(s.busy) { menu_item(mut items, "Cancel active transfer", "Esc", .Cancel) }
+            if !s.queue.is_empty() { menu_item(mut items, "Clear waiting transfers", "", .ClearQueue) }
+            if !(s.chosen_tab is .Waiting) { menu_item(mut items, "Clear this history", "", .ClearHistory) }
+            menu_item(mut items, "Transfer settings…", "", .Page(.Settings))
+        },
+        .Server => {
+            if s.connected {
+                if idle && s.queue.is_empty() { menu_item(mut items, "Disconnect", "Ctrl+D", .Disconnect) }
+                checked(mut items, "Directory comparison", s.compare, .Compare)
+                checked(mut items, "Synchronized browsing", s.synced, .Sync)
+            } else {
+                menu_item(mut items, "Quickconnect", "", .Connect)
+            }
+            menu_item(mut items, "Clear message log", "", .ClearLog)
+        },
+        .Bookmarks => {
+            menu_item(mut items, "Add bookmark", "", .Bookmark)
+            for i in 0..s.bookmarks.len() {
+                let mark = s.bookmarks[i]
+                let path = if mark.host.is_empty() { mark.local.clone() } else { mark.remote.clone() }
+                menu_item(mut items, path, mark.host, .History(i))
+            }
+        },
+        .Help => {
+            menu_item(mut items, "Keyboard shortcuts", "F1", .Page(.Shortcuts))
+            menu_item(mut items, "About MiFTP", "", .Page(.About))
+        },
+        .LocalPath | .RemotePath => {
+            let history = if menu is .LocalPath { s.local_tree.history.clone() } else { s.remote_tree.history.clone() }
+            for i in 0..history.len() {
+                let index = history.len() - i - 1
+                menu_item(mut items, history[index], "", .History(index))
+            }
+            if history.is_empty() { menu_item(mut items, "Edit path…", "", .Edit(.Directory)) }
+        },
+    }
+    items
+}
+
+priv fn draw_menu(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, origin: Popup) needs { Sol } {
+    let items = menu_entries(s, origin.menu)
+    if items.is_empty() { return }
+    let p = palette(s)
+    let w = if origin.menu is .RemotePath | .LocalPath { 415.0 } else { 289.0 }
+    let row_h = 27.5
+    let h = items.len().to_f64()*row_h + 9.0
+    let x = std.f64.clamp(origin.x, 1.0, v.w - w - 4.0)
+    let y = std.f64.clamp(origin.y, 1.0, std.f64.max(1.0, v.h - h - 6.0))
+    fill(c.cr, box(x + 3.0, y + 4.0, w, h), 4.0, INK, 0.32)
+    let r = box(x, y, w, h)
+    fill(c.cr, r, 3.0, p.header, 1.0)
+    outline(c.cr, inset(r, 0.5), 3.0, p.border, 1.0)
+    for i in 0..items.len() {
+        let item = items[i]
+        let over = s.hover == item.action
+        let row = box(x + 4.0, y + 4.0 + i.to_f64()*row_h, w - 8.0, row_h)
+        if over { fill(c.cr, row, 2.0, p.hovered, 1.0) }
+        let keys = if item.key.is_empty() { 0.0 } else { 103.0 }
+        ui_text(c, item.caption, box(row.x + 10.0, row.y, row.w - 18.0 - keys, row.h), p.text, .Left)
+        if keys > 0.0 {
+            ui_text(c, item.key, box(row.x + row.w - keys - 9.0, row.y, keys, row.h), p.muted, .Right)
+        }
+        target(mut hits, row, item.action)
+    }
+}
+
+priv fn view_action(mut s: SolState, part: ViewPart) {
+    let p = s.prefs
+    match part {
+        .Log => p.log = !p.log,
+        .Toolbar => p.toolbar = !p.toolbar,
+        .Quick => p.quick = !p.quick,
+        .LocalTree => p.local_tree = !p.local_tree,
+        .RemoteTree => p.remote_tree = !p.remote_tree,
+        .Queue => p.queue = !p.queue,
+        .Classic => p.light = !p.light,
+        .Motion => { s.still = !s.still; p.reduced_motion = s.still },
+        .Reset => p = Preferences {
+            light: p.light, reduced_motion: p.reduced_motion, max_transfers: p.max_transfers,
+            streams: p.streams, turbo: p.turbo, verify: p.verify,
+        },
+    }
+    s.prefs = p
+}
+
+priv fn remember(mut s: SolState, bookmark: bool) {
+    let local_only = bookmark && !s.connected
+    let defaults = ServerConfig {}
+    let site = Site {
+        host: if local_only { "" } else { s.cfg.host.clone() },
+        port: if local_only || s.port.is_empty() { "${defaults.port}" } else { s.port.clone() },
+        user: if local_only { "" } else if s.cfg.user.is_empty() { defaults.user } else { s.cfg.user.clone() },
+        local: s.local.path.clone(),
+        remote: if local_only { "/" } else { initial_folder(s.remote.path) },
+    }
+    if !valid_site(site) || (!bookmark && site.host.is_empty()) {
+        problem(mut s, "Check the host, port and directory before saving.")
+        return
+    }
+    if bookmark {
+        s.bookmarks.retain { e => e.local != site.local || e.remote != site.remote || e.host != site.host }
+        if s.bookmarks.len() >= 18 { assert (try s.bookmarks.remove(0)).is_ok() }
+        s.bookmarks.push(move site)
+        s.status = "Bookmark added"
+    } else {
+        s.sites.retain { e => e.user != site.user || e.host != site.host || e.port != site.port }
+        if s.sites.len() >= 18 { assert (try s.sites.remove(0)).is_ok() }
+        s.sites.push(move site)
+        s.status = "Site saved without password"
+    }
+    s.sites_changed = true
+    log_line(mut s, false, s.status.clone())
+}
+
+priv fn visit_history(mut s: SolState, menu: Menu, i: u64) {
+    if menu is .LocalPath && i < s.local_tree.history.len() {
+        let path = s.local_tree.history[i].clone()
+        navigate(mut s, .Local, path)
+    } else if menu is .RemotePath && i < s.remote_tree.history.len() {
+        let path = s.remote_tree.history[i].clone()
+        navigate(mut s, .Remote, path)
+    } else if menu is .Bookmarks && i < s.bookmarks.len() {
+        let item = s.bookmarks[i].clone()
+        if item.host.is_empty() { navigate(mut s, .Local, item.local) }
+        else if s.connected && s.cfg.host == item.host && s.port == item.port { navigate(mut s, .Remote, item.remote) }
+        else { problem(mut s, "Connect to ${item.host}:${item.port} first.") }
+    } else if menu is .File | .Sites && i < s.sites.len() && !s.connected {
+        let site = s.sites[i].clone()
+        s.cfg.host = site.host
+        s.cfg.user = site.user
+        s.port = site.port
+        s.remote.path = site.remote
+        s.cfg.pass = ""
+        s.prefs.quick = true
+        edit(mut s, .Password)
+    }
+}
+
+priv fn search_folder(mut pane: Browser, term: str, rows: u64) -> bool {
+    if term.is_empty() { return false }
+    for offset in 0..pane.items.len() {
+        let i = (pane.selected + offset + 1)%pane.items.len()
+        if std.text.lower(pane.items[i].name).contains(term) {
+            select_row(mut pane, i, rows)
+            return true
+        }
+    }
+    false
+}
+
+priv fn search_next(mut s: SolState) {
+    let term = std.text.lower(s.input)
+    let ok = if s.active is .Local { search_folder(mut s.local, term, s.local_rows) }
+             else { search_folder(mut s.remote, term, s.remote_rows) }
+    if ok { s.page = .None; blur(mut s) }
+    else { s.naming_error = "No matching files in this directory." }
+}
+
+priv fn retry_row(mut s: SolState, i: u64) {
+    if i >= s.failed.len() { return }
+    let row = s.failed[i].clone()
+    if !s.connected || row.host != s.cfg.host || row.port != s.cfg.port {
+        problem(mut s, "Reconnect to ${row.host}:${row.port} to retry.")
+        return
+    }
+    let path = if row.op is .Upload { row.local.clone() } else { row.remote.clone() }
+    let dest = if row.op is .Upload { parent_remote_dir(row.remote) } else { parent_remote_dir(row.local) }
+    enqueue(mut s, row.op, [path], dest)
+    assert (try s.failed.remove(i)).is_ok()
+}

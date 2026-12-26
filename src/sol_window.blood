@@ -1,0 +1,504 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn has_display() -> bool needs { std.sys.Env } {
+    for key in ["WAYLAND_DISPLAY", "DISPLAY", "SDL_VIDEODRIVER", "SDL_VIDEO_DRIVER"] {
+        if std.sys.Env.var(key) is .Some(value) && !value.is_empty() { return true }
+    }
+    false
+}
+
+priv struct Desktop {
+    window: u64
+    renderer: u64
+    art: SolArt
+    hand: u64
+    beam: u64
+    start: u64
+    width: i32 = 0
+    height: i32 = 0
+    pixels_w: i32 = 0
+    pixels_h: i32 = 0
+    base: u64 = 0
+    front: u64 = 0
+    texture: u64 = 0
+    dirty: bool = true
+    typing: bool = false
+    dragging: Option<ActivePane> = .None
+    grab: f64 = 0.0
+    drops: Vec<str> = []
+    scroll_time: u64 = 0
+    divider: Option<Divider> = .None
+    column: Option<ColumnGrip> = .None
+    ew: u64 = 0
+    ns: u64 = 0
+    hits: Vec<Target> = []
+    connection_file: str = ""
+    layout: Layout = layout_for(1280, 760)
+}
+
+priv fn destroy_layers(d: Desktop) needs { Sol } {
+    if d.base != 0 { Sol.drop_surface(d.base) }
+    if d.front != 0 { Sol.drop_surface(d.front) }
+    if d.texture != 0 { Sol.destroy_texture(d.texture) }
+}
+
+priv fn resize(mut d: Desktop, mut s: SolState) -> bool needs { Sol } {
+    let w = 0i32
+    let h = 0i32
+    let old_w = d.width
+    let old_h = d.height
+    if !Sol.window_size(d.window, mut d.width, mut d.height) || !Sol.pixel_size(d.window, mut w, mut h) { return false }
+    if w <= 0 || h <= 0 || d.width <= 0 || d.height <= 0 { return true }
+    if w == d.pixels_w && h == d.pixels_h && old_w == d.width && old_h == d.height { return true }
+    d.dragging = .None
+    d.divider = .None
+    d.column = .None
+    s.drag = .None
+    s.menu = .None
+    destroy_layers(d)
+    d.pixels_w = w
+    d.pixels_h = h
+    d.layout = layout_custom(d.width, d.height, s.prefs)
+    d.base = Sol.surface(0, w, h)
+    d.front = Sol.surface(0, w, h)
+    // CAIRO_FORMAT_ARGB32 and SDL_PIXELFORMAT_ARGB8888 have matching native order.
+    d.texture = Sol.texture(d.renderer, 0x16362004, 1, w, h)
+    sync_rows(mut s, d.layout)
+    d.dirty = true
+    d.texture != 0 && Sol.status(d.base) == 0 && Sol.status(d.front) == 0
+}
+
+// Cache the file lists and controls while only the log butterflies animate.
+priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
+    if d.width <= 0 || d.height <= 0 || d.texture == 0 { return true }
+    let v = d.layout
+    let scale = d.pixels_w.to_f64()/v.w
+    if d.dirty {
+        let base = canvas(d.base, d.art, scale)
+        defer drop_canvas(base)
+        draw_dashboard(base, v, s, mut d.hits)
+        d.dirty = false
+    }
+    let frame = canvas(d.front, d.art, 1.0)
+    defer drop_canvas(frame)
+    Sol.source(frame.cr, d.base, 0.0, 0.0)
+    Sol.paint(frame.cr)
+    Sol.scale(frame.cr, scale, scale)
+    let now = std.perf.now_ns()
+    draw_motion(frame, v, s, (now - d.start).to_f64()/1000000000.0)
+    Sol.flush(d.front)
+    Sol.update(d.texture, 0, Sol.pixels(d.front), Sol.stride(d.front)) &&
+        Sol.blit(d.renderer, d.texture, 0, 0) && Sol.present(d.renderer)
+}
+
+priv fn scroll_pane(mut pane: Browser, rows: u64, amount: f64) {
+    if pane.items.len() <= rows { return }
+    let max_top = pane.items.len() - rows
+    pane.top = std.f64.clamp(pane.top.to_f64() + amount, 0.0, max_top.to_f64()).to_u64()
+}
+
+priv fn drag_scroll(mut pane: Browser, r: Rect, y: f64, mut grab: f64, start: bool) {
+    if pane.items.len() <= list_rows(r) { return }
+    let (rail, thumb) = scrollbar(r, pane)
+    if start {
+        grab = if y >= thumb.y && y < thumb.y + thumb.h { y - thumb.y } else { thumb.h*0.5 }
+    }
+    let fraction = std.f64.clamp((y - grab - rail.y)/(rail.h - thumb.h), 0.0, 1.0)
+    let top = std.f64.round(fraction*(pane.items.len() - list_rows(r)).to_f64())
+    let delta = top - pane.top.to_f64()
+    scroll_pane(mut pane, list_rows(r), delta)
+}
+
+priv fn scroll_to(mut d: Desktop, mut s: SolState, side: ActivePane, y: f64, start: bool) {
+    if start { blur(mut s); d.dragging = .Some(side) }
+    s.active = side
+    if side is .Local {
+        drag_scroll(mut s.local, d.layout.local, y, mut d.grab, start)
+    } else {
+        drag_scroll(mut s.remote, d.layout.remote, y, mut d.grab, start)
+    }
+}
+
+priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
+    if ev.kind == 0x401 { s.typeahead = TypeAhead {} }
+    let v = d.layout
+    let x = std.f32.from_bits(ev.b).to_f64()/v.scale
+    let y = std.f32.from_bits(ev.c).to_f64()/v.scale
+    let button = ev.a & 255
+    if ev.kind == 0x402 {
+        if button == 1 {
+            d.dragging = .None
+            d.divider = .None
+            d.column = .None
+            if s.drag is .Some(drag) && !drag.external {
+                update_drag(mut s, v, x, y)
+                finish_drag(mut s)
+                d.dirty = true
+            }
+        }
+        return
+    }
+    if ev.kind == 0x400 && d.column is .Some(grip) {
+        resize_column(mut s.prefs, v, grip, x, false)
+        d.dirty = true
+        return
+    }
+    if ev.kind == 0x400 && d.divider is .Some(divider) {
+        move_divider(mut s.prefs, v, divider, x, y)
+        d.dirty = true
+        return
+    }
+    if ev.kind == 0x400 && s.drag is .Some(drag) && !drag.external {
+        update_drag(mut s, v, x, y)
+        d.dirty = true
+        return
+    }
+    if ev.kind == 0x400 && d.dragging is .Some(side) && interactive(s) {
+        scroll_to(mut d, mut s, side, y, false)
+        d.dirty = true
+        return
+    }
+    let target = hit(d.hits, x, y)
+    let a = target.action
+    if a != s.hover {
+        s.hover = a
+        d.dirty = true
+        let cursor = match a {
+            .Edit(_) => d.beam,
+            .Split(.Sites) | .ResizeColumn(_) => d.ew,
+            .Split(_) => d.ns,
+            .None | .Pane(_) => Sol.arrow_cursor(),
+            _ => d.hand,
+        }
+        let _ = Sol.set_cursor(cursor)
+    }
+    if ev.kind == 0x400 && s.menu is .Some(m) && a is .MenuBar(menu) && y < 26.0 && m.menu != menu {
+        s.menu = .Some(Popup { menu, x: target.bounds.x, y: 26.0 })
+        d.dirty = true
+    }
+    if ev.kind == 0x401 && button == 3 {
+        if interactive(s) && inside(v.queue, x, y) {
+            s.menu = .Some(Popup { x, y, menu: .Queue })
+        } else { context_menu(mut s, a, x, y) }
+        d.dirty = true
+    }
+    if ev.kind == 0x401 && button == 1 {
+        d.dirty = true
+        let double = ((ev.a >> 16) & 255) == 2
+        if a is .MenuBar(menu) && interactive(s) {
+            blur(mut s)
+            if s.menu is .Some(old) && old.menu == menu { s.menu = .None }
+            else {
+                let r = target.bounds
+                let left = if menu is .LocalPath | .RemotePath { std.f64.max(0.0, r.x + r.w - 415.0) } else { r.x }
+                s.menu = .Some(Popup { menu, x: left, y: r.y + r.h })
+            }
+        } else if s.menu is .Some(_) {
+            activate(mut s, a, false)
+        } else if a is .ResizeColumn(grip) && interactive(s) {
+            if double { resize_column(mut s.prefs, v, grip, x, true) }
+            else { d.column = .Some(grip) }
+            blur(mut s)
+        } else if a is .Split(divider) && interactive(s) {
+            d.divider = .Some(divider)
+            blur(mut s)
+        } else if a is .Row { pane, index } && interactive(s) {
+            let mods = Sol.modifiers()
+            if double && (mods & 0xc3) == 0 { activate(mut s, a, true) }
+            else { begin_drag(mut s, pane, index, x, y, mods) }
+        } else if a is .Scroll(side) && interactive(s) {
+            scroll_to(mut d, mut s, side, y, true)
+        } else if a is .Edit(field) && field == s.field {
+            if double { s.all_selected = true; return }
+            let c = canvas(d.base, d.art, d.pixels_w.to_f64()/v.w)
+            defer drop_canvas(c)
+            place_cursor(c, mut s, field_bounds(target.bounds), x)
+        } else { activate(mut s, a, double) }
+    }
+}
+
+priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sys.Fs } {
+    match ev.kind {
+        0x100 | 0x210 => s.quit = true,
+        0x206 | 0x207 | 0x214 => {
+            if !resize(mut d, mut s) { s.quit = true }
+        },
+        0x204 | 0x20b | 0x20e => d.dirty = true,
+        0x20d => { s.hover = .None; d.dirty = true },
+        0x20f => {
+            s.typeahead = TypeAhead {}
+            s.hover = .None
+            d.dragging = .None
+            d.divider = .None
+            d.column = .None
+            s.drag = .None
+            s.menu = .None
+            d.dirty = true
+        },
+        0x300 => {
+            handle_key(mut s, ev.b, ev.c & 65535, (ev.d & 0xff00) != 0)
+            d.dirty = true
+        },
+        0x303 => {
+            if !(s.field is .None) {
+                // SDL owns this UTF-8 string until the next event is polled.
+                insert_text(mut s, native_string(ev.a.to_u64() | (ev.b.to_u64() << 32)))
+                d.dirty = true
+            }
+        },
+        0x400 | 0x401 | 0x402 => pointer(mut d, mut s, ev),
+        0x1000 | 0x1002 | 0x1003 | 0x1004 => file_drop(mut d, mut s, ev),
+        0x403 => {
+            if !interactive(s) || s.menu is .Some(_) { return }
+            let x = std.f32.from_bits(ev.d).to_f64()/d.layout.scale
+            let y = std.f32.from_bits(ev.e).to_f64()/d.layout.scale
+            let delta = std.f32.from_bits(ev.b).to_f64()
+            let step = if ev.c == 1 { delta*3.0 } else { -delta*3.0 }
+            if inside(d.layout.log, x, y) {
+                let n = std.f64.floor(d.layout.log.h/20.5).to_u64()
+                let max = s.log.len() - std.num.min(n, s.log.len())
+                s.log_offset = std.f64.clamp(s.log_offset.to_f64() - step, 0.0, max.to_f64()).to_u64()
+                d.dirty = true
+            } else if inside(d.layout.local_tree, x, y) || inside(d.layout.remote_tree, x, y) {
+                let n = std.f64.floor(std.f64.max(d.layout.local_tree.h, d.layout.remote_tree.h)/TREE_LINE).to_u64()
+                if x < d.layout.local.w { scroll_tree(mut s.local_tree, n, step) }
+                else { scroll_tree(mut s.remote_tree, n, step) }
+                d.dirty = true
+            } else if s.prefs.queue && inside(d.layout.queue, x, y) && tab_count(s, s.chosen_tab) > 0 {
+                let count = tab_count(s, s.chosen_tab)
+                let slots = std.f64.floor((d.layout.queue.h - TAB_H - 32.0)/LINE_H).to_u64()
+                let limit = count - std.num.min(count, slots)
+                s.queue_top = std.f64.clamp(s.queue_top.to_f64() + step/3.0, 0.0, limit.to_f64()).to_u64()
+                d.dirty = true
+            } else if inside(d.layout.local, x, y) {
+                scroll_pane(mut s.local, s.local_rows, step)
+                d.dirty = true
+            } else if s.connected && inside(d.layout.remote, x, y) {
+                scroll_pane(mut s.remote, s.remote_rows, step)
+                d.dirty = true
+            }
+        },
+        _ => {},
+    }
+    if s.prefs != d.layout.prefs && d.width > 0 && d.height > 0 {
+        d.layout = layout_custom(d.width, d.height, s.prefs)
+        sync_rows(mut s, d.layout)
+        d.dirty = true
+    }
+    if d.typing == (s.field is .None) {
+        d.typing = !(s.field is .None)
+        if d.typing { let _ = Sol.start_text(d.window) }
+        else { let _ = Sol.stop_text(d.window) }
+    }
+}
+
+priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio } {
+    if s.drag is .Some(drag) && drag.moving && !drag.external {
+        let now = std.perf.now_ns()
+        // Scroll past ordinary files even though they cannot receive a move.
+        let side = drag.target ?? drag.source
+        let r = if side is .Local { d.layout.local } else { d.layout.remote }
+        if now - d.scroll_time > 90000000 && inside(r, drag.x, drag.y) {
+            let y = drag.y - r.y - LIST_TOP
+            let height = list_rows(r).to_f64()*d.layout.row_h
+            let delta: f64 = if y >= 0.0 && y < 16.0 { -1.0 }
+                        else if y >= height - 16.0 && y < height { 1.0 } else { 0.0 }
+            if delta != 0.0 {
+                if side is .Local { scroll_pane(mut s.local, s.local_rows, delta) }
+                else { scroll_pane(mut s.remote, s.remote_rows, delta) }
+                update_drag(mut s, d.layout, drag.x, drag.y)
+                d.scroll_time = now
+                d.dirty = true
+            }
+        }
+    }
+    let flags = Sol.flags(d.window)
+    let animate = !s.still && !s.prefs.light && s.prefs.log && (flags & 0x200) != 0 && (flags & 0x40) == 0
+    if d.dirty || animate {
+        if !present(mut d, s) {
+            std.sys.Stdio.eprintln("Cannot draw MiFTP: ${native_string(Sol.error())}")
+            s.quit = true
+            return
+        }
+    }
+    let ev: SdlEvent = std.Default.default()
+    let wait_ms = if animate || s.drag is .Some(_) || s.measuring { 33i32 } else if s.busy is .Idle { 300i32 } else { 50i32 }
+    if Sol.wait(mut ev, wait_ms) {
+        loop {
+            event(mut d, mut s, ev)
+            if s.quit || s.cancel || s.stop_test || s.optimize || s.pending is .Some(_) || !Sol.poll(mut ev) { break }
+        }
+    }
+}
+
+
+// Listing and directory operations keep the event loop responsive too.
+priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    if copying(job.op) { process_transfers(mut d, mut s, move job); return }
+    let slots = transfer_slots(s.opts.max_workers)
+    let meter = TransferMeter {}
+    let connection_file = d.connection_file.clone()
+    let keyring = job.op is .Connect && use_keyring(s.last_connection, job.cfg)
+    let ready = std.sync.Atomic.new<bool>(false)
+    let start = std.perf.now_ns()
+    scope {
+        let task = fork {
+            let result = if job.op is .Connect { open_connection(job, connection_file, keyring) }
+                         else { ConnectionResult { reply: execute_job(job, meter, slots) } }
+            ready.store(true, .Release)
+            result
+        }
+        while !ready.load(.Acquire) && !s.quit && !s.cancel {
+            s.elapsed = (std.perf.now_ns() - start)/1000000000
+            if s.elapsed >= 15 && job.op is .Connect | .Remote | .Refresh { s.cancel = true; break }
+            pump(mut d, mut s)
+        }
+        if ready.load(.Acquire) {
+            let result = std.tasks.Task.join_ok(move task)
+            if move result.last is .Some(last) {
+                s.last_connection = .Some(move last)
+                s.cfg.pass = move result.secret
+            }
+            finish_job(mut s, move result.reply)
+            if !result.warning.is_empty() { log_line(mut s, true, result.warning) }
+            if keyring && s.error && s.prefs.quick { edit(mut s, .Password) }
+        } else {
+            std.tasks.Task.cancel(move task)
+            s.busy = .Idle
+            if job.op is .Move | .Delete | .Permissions && !s.quit {
+                // Changes that finished before cancellation stay in effect.
+                log_line(mut s, true, "Cancelled. Refreshing the source folder.")
+                if job.side is .Local { request(mut s, .Local, job.local) }
+                else { request(mut s, .Remote, job.remote) }
+            } else if s.elapsed >= 15 { problem(mut s, "Connection timed out.") }
+            else { problem(mut s, "Cancelled") }
+        }
+    }
+    s.cancel = false
+    d.dirty = true
+}
+
+priv fn desktop_failure() -> u8 needs { Sol, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("MiFTP could not open a window: ${native_string(Sol.error())}. Try miftp tui.")
+    2
+}
+
+// Supply square icon buffers directly to the window manager as well as
+// installing the .desktop icon. Small titlebar sizes use the plain butterfly.
+priv fn install_window_icon(window: u64, art: SolArt) -> bool needs { Sol } {
+    let buffers: Vec<u64> = []
+    let icon = 0u64
+    for size in [24i32, 16i32, 20i32, 22i32, 32i32, 48i32, 64i32, 96i32, 128i32, 256i32] {
+        let src = if size <= 32 || Sol.status(art.app_icon) != 0 { art.atlas } else { art.app_icon }
+        let surface = Sol.surface(0, size, size)
+        buffers.push(surface)
+        if Sol.status(surface) != 0 { continue }
+        let cr = Sol.context(surface)
+        let bounds = image_bounds(src)
+        let w = size.to_f64()
+        let h = w*bounds.h/bounds.w
+        sprite(cr, src, bounds, box(0.0, (w - h)*0.5, w, h), false)
+        Sol.drop_context(cr)
+        Sol.flush(surface)
+        let image = Sol.wrap_pixels(size, size, 0x16362004, Sol.pixels(surface), Sol.stride(surface))
+        if image == 0 { continue }
+        if icon == 0 { icon = image }
+        else {
+            let _ = Sol.add_image(icon, image)
+            Sol.free_image(image)
+        }
+    }
+    let applied = icon != 0 && Sol.window_icon(window, icon)
+    if icon != 0 { Sol.free_image(icon) }
+    for buf in move buffers { Sol.drop_surface(buf) }
+    applied
+}
+
+priv fn run_sol(launch: Launch, remote: str) -> u8
+    needs { Sol, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    let cfg = launch.cfg
+    let opts = launch.opts
+    let auto_connect = launch.host_given
+    let _ = Sol.metadata(c"MiFTP", c"1.0.0", c"io.github.mihawk99.MiFTP")
+    if !Sol.init(0x20) { return desktop_failure() }
+    defer Sol.quit()
+    let window = Sol.window(c"MiFTP", 1360, 810, 0x2020)
+    if window == 0 { return desktop_failure() }
+    defer Sol.destroy_window(window)
+    let _ = Sol.min_size(window, 920, 560)
+    let renderer = Sol.renderer(window, 0)
+    if renderer == 0 { return desktop_failure() }
+    defer Sol.destroy_renderer(renderer)
+    let art = load_art()
+    defer drop_art(art)
+    if Sol.status(art.sky) != 0 || Sol.status(art.atlas) != 0 {
+        std.sys.Stdio.eprintln("Missing MiFTP artwork. Keep assets/sol next to the executable.")
+    } else {
+        let _ = install_window_icon(window, art)
+    }
+    let ew = Sol.cursor(7)
+    let ns = Sol.cursor(8)
+    defer { if ew != 0 { Sol.destroy_cursor(ew) } }
+    defer { if ns != 0 { Sol.destroy_cursor(ns) } }
+    let hand = Sol.cursor(11)
+    let beam = Sol.cursor(1)
+    defer { if hand != 0 { Sol.destroy_cursor(hand) } }
+    defer { if beam != 0 { Sol.destroy_cursor(beam) } }
+    let d = Desktop { window, renderer, art, hand, beam, ew, ns, start: std.perf.now_ns() }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let s = SolState {
+        cfg: cfg.clone(), port: "${cfg.port}", opts: EngineOptions { show_progress: false, ..opts },
+        local: Browser { path: home },
+        remote: Browser { path: remote.clone() },
+    }
+    let config = config_file("desktop.json")
+    d.connection_file = config_file("quickconnect.json")
+    load_settings(mut s, config)
+    if launch.workers_given { s.opts.max_workers = opts.max_workers }
+    if launch.streams_given { s.opts.streams_per_file = opts.streams_per_file }
+    if !opts.prefer_turbo { s.opts.prefer_turbo = false }
+    if opts.verify_sha256 { s.opts.verify_sha256 = true }
+    let initial = s.prefs
+    if std.sys.Env.var("MIFTP_REDUCED_MOTION") == .Some("1") { s.still = true }
+    if !resize(mut d, mut s) { destroy_layers(d); return desktop_failure() }
+    if !auto_connect {
+        quick_form(mut s)
+        if !launch.login_given {
+            load_connection(mut s, d.connection_file, launch.pos.len() > 1)
+        }
+        if !(s.field is .None) { d.typing = Sol.start_text(d.window) }
+    }
+    request(mut s, .Local, s.local.path.clone())
+    let connect = auto_connect
+    while !s.quit {
+        if s.optimize { optimize_transfers(mut d, mut s) }
+        else if s.pending is .Some(_) {
+            let pending = std.mem.replace(mut s.pending, .None)
+            if move pending is .Some(job) {
+                process_job(mut d, mut s, move job)
+            }
+        } else if !s.paused && !s.queue.is_empty() && s.confirm is .Idle && s.naming is .Idle && s.page is .None {
+            if s.queue.pop_front() is .Some(next) {
+                next.opts = s.opts
+                begin_job(mut s, move next)
+                d.dirty = true
+            }
+        } else if connect {
+            connect = false
+            connect_server(mut s)
+        } else {
+            pump(mut d, mut s)
+        }
+    }
+    destroy_layers(d)
+    if (s.prefs != initial || s.sites_changed) && !store_settings(s, config) {
+        std.sys.Stdio.eprintln("Could not save MiFTP desktop settings to $config")
+    }
+    0
+}

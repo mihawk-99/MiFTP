@@ -1,0 +1,293 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// The desktop shares this budget across selections, drops and both directions.
+// A file owns one slot for its whole lifetime, including retries and verification.
+// A lower limit lets already active files finish. Zero pauses new starts.
+priv struct TransferSlots {
+    limit: std.sync.Atomic<u64>
+    active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    streams: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    waiting_for_port: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+priv fn transfer_slots(limit: u64) -> TransferSlots {
+    TransferSlots { limit: std.sync.Atomic.new<u64>(std.num.clamp(limit, 1, 128)) }
+}
+
+// Every active file needs a primary stream. Additional Turbo streams
+// share spare capacity across all drops, including mixed directions.
+priv fn reserve_streams(slots: TransferSlots, wanted: u64, cap: u64) -> u64 {
+    if wanted == 0 { return 0 }
+    loop {
+        let used = slots.streams.load(.Acquire)
+        if used >= cap { return 0 }
+        let n = std.num.min(cap - used, wanted)
+        let (_, ok) = slots.streams.compare_exchange(used, used + n, .AcqRel, .Relaxed)
+        if ok { return n }
+    }
+}
+
+priv fn take_slot(slots: TransferSlots) -> bool {
+    loop {
+        let active = slots.active.load(.Acquire)
+        if active >= slots.limit.load(.Acquire) { return false }
+        let (_, ok) = slots.active.compare_exchange(active, active + 1, .AcqRel, .Relaxed)
+        if !ok { continue }
+        // A new drop may start while an earlier file owns several streams.
+        // Give it priority without exceeding the engine's hard ceiling.
+        if reserve_streams(slots, 1, 128) == 1 { return true }
+        let _ = slots.active.fetch_sub(1, .Release)
+        return false
+    }
+}
+
+priv fn release_slot(slots: TransferSlots) {
+    let _ = slots.streams.fetch_sub(1, .Release)
+    let _ = slots.active.fetch_sub(1, .Release)
+}
+
+priv struct FilePool {
+    upload: bool
+    next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    completed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    skipped: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+// Share streams between files in a bulk selection. Saturate the worker
+// budget with files first, then use spare capacity for extra Turbo slices.
+priv fn file_streams(opts: EngineOptions, feat: ServerFeatures, upload: bool, size: u64, count: u64, limit: u64) -> u64 {
+    let supported = if upload { feat.pstor && feat.alloc } else { feat.pretr }
+    if !opts.prefer_turbo || !supported || !(opts.conflict is .Overwrite) || size < opts.chunk_threshold { return 1 }
+    let budget = std.num.clamp(limit, 1, 128)
+    std.num.max(1, std.num.min(opts.streams_per_file, budget / std.num.max(1, count)))
+}
+
+priv fn standard_file(
+    mut cli: FtpClient, job: FileJob, slot: FileMeter, upload: bool, opts: EngineOptions,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
+    let offset = 0u64
+    if !(opts.conflict is .Overwrite) {
+        let existing: Option<u64> = .None
+        if upload { existing = (try cli.file_size(job.remote_path)).ok() }
+        else if (try std.sys.Fs.stat(job.local_path)).ok() is .Some(st) { existing = .Some(st.len) }
+        if existing is .Some(bytes) {
+            if bytes == job.size && (upload || job.size > 0) {
+                credit_existing(slot, job.size)
+                return true
+            }
+            if opts.conflict is .Resume && bytes < job.size { offset = bytes }
+        }
+    }
+    credit_existing(slot, offset)
+    errdefer { let _ = slot.existing.fetch_sub(offset, .Relaxed) }
+    if upload {
+        cli.upload_file_standard(job.local_path, job.remote_path, offset, job.size, slot.done)?
+    } else {
+        cli.download_file_standard(job.remote_path, job.local_path, offset, slot.done)?
+    }
+    if opts.verify_sha256 && cli.feat.xsha256 {
+        let local_hash = compute_local_sha256(job.local_path)?
+        let remote_hash = cli.remote_sha256(job.remote_path)?
+        if local_hash != remote_hash {
+            fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
+        }
+    }
+    if upload && opts.preserve_mtime && cli.feat.mfmt && job.mtime_sec > 0 {
+        cli.set_mtime(job.remote_path, job.mtime_sec)
+    }
+    false
+}
+
+// A busy server can use up its passive port range before TIME_WAIT
+// expires. Spending retries immediately would fail the rest of a large
+// folder. Keep the control connection and wait, with cancellable backoff.
+priv fn port_pressure(message: str) -> bool {
+    (message.starts_with("PASV failed:") || message.starts_with("TCP connect failed")) &&
+        (message.contains("Address already in use") || message.contains("Cannot assign requested address") ||
+         message.contains("EADDRINUSE") || message.contains("EADDRNOTAVAIL"))
+}
+
+priv fn wait_for_port(slots: TransferSlots, mut since: u64) -> bool needs { std.tasks.Tasks } {
+    let now = std.perf.now_ns()
+    if since == 0 { since = now }
+    let elapsed = now - since
+    if elapsed >= 75000000000 { return false }
+    let _ = slots.waiting_for_port.fetch_add(1, .Relaxed)
+    defer { let _ = slots.waiting_for_port.fetch_sub(1, .Relaxed) }
+    let delay = if elapsed < 1000000000 { 200u64 } else if elapsed < 5000000000 { 500u64 } else { 1500u64 }
+    (try std.tasks.sleep(std.time.millis(delay.to_i64()))).is_ok()
+}
+
+// Claim the next index only after obtaining a slot. The vector stays immutable
+// and a large folder needs neither a second job list nor one task per file.
+priv fn file_worker(
+    token: std.tasks.CancelToken, slots: TransferSlots, pool: FilePool, meter: TransferMeter, cfg: ServerConfig,
+    feat: ServerFeatures, opts: EngineOptions, jobs: Vec<FileJob>, errors: std.sync.Mutex<Vec<str>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let session: Option<FtpClient> = .None
+    while !token.is_cancelled() && pool.next.load(.Relaxed) < jobs.len() {
+        if !take_slot(slots) {
+            if move session is .Some(cli) { FtpClient.close(move cli) }
+            session = .None
+            if (try std.tasks.sleep(std.time.millis(12))).is_err() { break }
+            continue
+        }
+        defer release_slot(slots)
+        let index = pool.next.fetch_add(1, .Relaxed)
+        if index >= jobs.len() { break }
+        let job = jobs[index]
+        let slot = file_meter(meter, job.remote_path)
+        if !meter.rows.is_empty() { start_file(slot, std.perf.now_ns()) }
+        let limit = slots.limit.load(.Acquire)
+        let wanted = file_streams(opts, feat, pool.upload, job.size, jobs.len(), limit)
+        let extra = reserve_streams(slots, wanted - 1, limit)
+        let ok = false
+        let skipped = false
+        let error = ""
+        if extra > 0 {
+            defer { let _ = slots.streams.fetch_sub(extra, .Release) }
+            let streams = 1 + extra
+            if move session is .Some(cli) { FtpClient.close(move cli) }
+            session = .None
+            let turbo = EngineOptions { streams_per_file: streams, max_workers: streams, ..opts }
+            ok = try {
+                if pool.upload { upload_single_turbo(cfg, feat, turbo, job, slot.done)? }
+                else { download_single_turbo(cfg, feat, turbo, job, slot.done)? }
+                true
+            } catch {
+                FtpError { msg } => { error = msg; false }
+            }
+        } else {
+            let since = 0u64
+            let attempts = 0u64
+            while attempts <= opts.max_retries && !token.is_cancelled() {
+                let cli = match move session {
+                    .Some(c) => move c,
+                    .None => match (try FtpClient.connect(cfg, feat)) {
+                        .Ok(c) => move c,
+                        .Err(FtpError { msg }) => {
+                            session = .None
+                            error = msg
+                            if port_pressure(error) {
+                                if !wait_for_port(slots, mut since) { break }
+                            } else { attempts += 1 }
+                            continue
+                        }
+                    },
+                }
+                match (try standard_file(mut cli, job, slot, pool.upload, opts)) {
+                    .Ok(skip) => {
+                        session = .Some(move cli)
+                        skipped = skip
+                        ok = true
+                        break
+                    },
+                    .Err(FtpError { msg }) => {
+                        error = msg
+                        if port_pressure(error) {
+                            session = .Some(move cli)
+                            if !wait_for_port(slots, mut since) { break }
+                        } else {
+                            FtpClient.close(move cli)
+                            session = .None
+                            attempts += 1
+                        }
+                    },
+                }
+            }
+        }
+        if !meter.rows.is_empty() { finish_file(slot, ok, skipped) }
+        if ok {
+            let _ = pool.completed.fetch_add(1, .Relaxed)
+            if skipped { let _ = pool.skipped.fetch_add(1, .Relaxed) }
+        } else {
+            let _ = pool.failed.fetch_add(1, .Relaxed)
+            errors.with { mut v => v.push("${job.remote_path}: $error") }
+        }
+    }
+    if move session is .Some(cli) { FtpClient.close(move cli) }
+}
+
+priv fn run_file_pool(
+    slots: TransferSlots, meter: TransferMeter, cfg: ServerConfig, feat: ServerFeatures,
+    opts: EngineOptions, move jobs: Vec<FileJob>, upload: bool, started: u64,
+) -> TransferSummary needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let total = measure_batch(meter, jobs)
+    let pool = FilePool { upload }
+    let errors = std.sync.Mutex.new<Vec<str>>([])
+    let count = jobs.len()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let token = std.tasks.scope_token()
+        let last = started
+        while !token.is_cancelled() {
+            let wanted = std.num.min(count, std.num.min(128, slots.limit.load(.Acquire)))
+            while tasks.len() < wanted {
+                let worker = fork {
+                    scope { file_worker(std.tasks.scope_token(), slots, pool, meter, cfg, feat, opts, jobs, errors) }
+                }
+                tasks.push_linear(move worker)
+            }
+            let complete = pool.completed.load(.Acquire)
+            if complete + pool.failed.load(.Acquire) >= count { break }
+            // With no more slots to add, join directly. Otherwise listen for
+            // live changes to the limit without delaying individual files.
+            if !opts.show_progress && (tasks.len() >= count || pool.next.load(.Relaxed) >= count || tasks.len() >= 128) { break }
+            let now = std.perf.now_ns()
+            if opts.show_progress && now - last >= 150000000 {
+                print_progress(meter, started, slots.active.load(.Relaxed), complete, count)
+                last = now
+            }
+            if (try std.tasks.sleep(std.time.millis(25))).is_err() { break }
+        }
+        for task in move tasks { std.tasks.Task.join_ok(move task) }
+    }
+    let completed = pool.completed.load(.Relaxed)
+    if opts.show_progress {
+        print_progress(meter, started, 0, completed, count)
+        let _ = try std.sys.Stdio.write_err_bytes("\n")
+    }
+    TransferSummary {
+        total_files: count,
+        completed_files: completed,
+        skipped_files: pool.skipped.load(.Relaxed),
+        failed_files: pool.failed.load(.Relaxed),
+        total_bytes: total,
+        transferred_bytes: batch_reading(meter).done,
+        elapsed_ns: std.perf.now_ns() - started,
+        errors: std.sync.Mutex.into_inner(move errors),
+    }
+}
+
+priv fn tracked_upload(
+    slots: TransferSlots, meter: TransferMeter, cfg: ServerConfig, feat: ServerFeatures,
+    opts: EngineOptions, move jobs: Vec<FileJob>, move dirs: Vec<str>,
+) -> TransferSummary needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let started = std.perf.now_ns()
+    if !dirs.is_empty() {
+        let cli = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move cli)
+        for dir in dirs { cli.mkdir_recursive(dir)? }
+    }
+    run_file_pool(slots, meter, cfg, feat, opts, move jobs, true, started)
+}
+
+pub fn run_upload_batch(
+    cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions, move jobs: Vec<FileJob>, move dirs: Vec<str>,
+) -> TransferSummary needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let slots = transfer_slots(opts.max_workers)
+    let meter = TransferMeter {}
+    tracked_upload(slots, meter, cfg, feat, opts, move jobs, move dirs)?
+}
+
+pub fn run_download_batch(
+    cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions, move jobs: Vec<FileJob>,
+) -> TransferSummary needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let slots = transfer_slots(opts.max_workers)
+    let meter = TransferMeter {}
+    run_file_pool(slots, meter, cfg, feat, opts, move jobs, false, std.perf.now_ns())
+}

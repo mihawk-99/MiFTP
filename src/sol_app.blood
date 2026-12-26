@@ -1,0 +1,588 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum Field { None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode }
+
+@derive(Copy, Eq)
+priv enum Menu { Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
+
+@derive(Copy, Eq)
+priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, Reset }
+
+@derive(Copy, Eq)
+priv enum Page { None, Settings, Shortcuts, About, Search, Delete, Permissions }
+
+@derive(Copy, Eq)
+priv enum TransferTab { Waiting, Failed, Successful }
+
+
+@derive(Copy, Eq)
+priv enum Action {
+    None
+    Pane { pane: ActivePane }
+    Row { pane: ActivePane, index: u64 }
+    Scroll { pane: ActivePane }
+    Sort { pane: ActivePane, column: Column }
+    Open
+    SelectAll
+    CopyPath
+    Create
+    Rename
+    CurrentPermissions
+    PermissionBit { bit: u32 }
+    ApplyTo { target: PermissionScope }
+    ClearQueue
+    MenuBar { menu: Menu }
+    Split { divider: Divider }
+    ResizeColumn { grip: ColumnGrip }
+    Toggle { part: ViewPart }
+    Page { page: Page }
+    Tree { pane: ActivePane, index: u64, expand: bool }
+    History { index: u64 }
+    QueueTab { tab: TransferTab }
+    Pause
+    RefreshAll
+    ClearLog
+    Bookmark
+    SaveSite
+    Compare
+    Sync
+    FindNext
+    Retry { index: u64 }
+    ClearHistory
+    Unqueue { index: u64 }
+    Skip
+    ApplyName
+    Edit { field: Field }
+    Parent { pane: ActivePane }
+    Refresh { pane: ActivePane }
+    Hidden
+    FocusConnection
+    Connect
+    Disconnect
+    Transfer { op: Operation }
+    Tune { msg: TuiMsg }
+    Optimize
+    Confirm
+    Cancel
+    Quit
+}
+
+@derive(Copy)
+priv struct Popup {
+    menu: Menu = .Context
+    x: f64
+    y: f64
+}
+
+priv struct Drag {
+    source: ActivePane
+    index: u64
+    start_x: f64
+    start_y: f64
+    x: f64
+    y: f64
+    moving: bool = false
+    collapse: bool = false
+    external: bool = false
+    target: Option<ActivePane> = .None
+    folder: Option<u64> = .None
+    tree: Option<u64> = .None
+    parent: bool = false
+}
+
+priv struct SolState {
+    cfg: ServerConfig = ServerConfig {}
+    port: str = "2121"
+    opts: EngineOptions = EngineOptions { show_progress: false }
+    feat: ServerFeatures = ServerFeatures {}
+    local: Browser = Browser {}
+    remote: Browser = Browser { path: "/data" }
+    active: ActivePane = .Local
+    typeahead: TypeAhead = TypeAhead {}
+    connected: bool = false
+    hidden: bool = false
+    hover: Action = .None
+    field: Field = .None
+    input: str = ""
+    cursor: u64 = 0
+    all_selected: bool = false
+    pending: Option<SolJob> = .None
+    busy: Operation = .Idle
+    queue: std.VecDeque<SolJob> = std.VecDeque.new<SolJob>()
+    held: Option<SolJob> = .None
+    conflicts: Vec<str> = []
+    menu: Option<Popup> = .None
+    drag: Option<Drag> = .None
+    naming: Operation = .Idle
+    naming_error: str = ""
+    last_result: str = ""
+    prefs: Preferences = Preferences {}
+    page: Page = .None
+    optimize: bool = false
+    measuring: bool = false
+    stop_test: bool = false
+    tuning_note: str = ""
+    log: Vec<LogLine> = []
+    log_offset: u64 = 0
+    local_tree: FolderTree = FolderTree {}
+    remote_tree: FolderTree = FolderTree {}
+    chosen_tab: TransferTab = .Waiting
+    running: Vec<TransferRow> = []
+    pending_rows: Vec<u64> = []
+    failed: Vec<TransferRow> = []
+    succeeded: Vec<TransferRow> = []
+    paused: bool = false
+    compare: bool = false
+    synced: bool = false
+    last_connection: Option<LastConnection> = .None
+    sites: Vec<Site> = []
+    bookmarks: Vec<Site> = []
+    sites_changed: bool = false
+    queue_top: u64 = 0
+    destination: str = ""
+    reveal_paths: Vec<str> = []
+    confirm: Operation = .Idle
+    cancel: bool = false
+    quit: bool = false
+    status: str = "Ready to connect"
+    error: bool = false
+    speed: str = ""
+    progress: f64 = 0.0
+    elapsed: u64 = 0
+    local_rows: u64 = 8
+    remote_rows: u64 = 8
+    still: bool = false
+}
+
+priv fn field_value(s: SolState, field: Field) -> str {
+    if field == s.field { return s.input.clone() }
+    match field {
+        .Host => s.cfg.host.clone(),
+        .Port => s.port.clone(),
+        .User => s.cfg.user.clone(),
+        .Password => s.cfg.pass.clone(),
+        .Directory | .RemotePath => s.remote.path.clone(),
+        .LocalPath => s.local.path.clone(),
+        .MaxTransfers => "${s.opts.max_workers}",
+        .None | .ItemName | .Search | .Mode => "",
+    }
+}
+
+priv fn blur(mut s: SolState) {
+    match s.field {
+        .Host => s.cfg.host = s.input.trim(),
+        .Port => s.port = s.input.trim(),
+        .User => s.cfg.user = s.input.clone(),
+        .Password => s.cfg.pass = s.input.clone(),
+        .Directory => s.remote.path = s.input.trim(),
+        .MaxTransfers => {
+            if (try std.num.parse_u64(s.input)).ok() is .Some(n) { set_transfer_limit(mut s, n) }
+        },
+        _ => {},
+    }
+    s.field = .None
+    s.input = ""
+    s.cursor = 0
+    s.all_selected = false
+}
+
+priv fn edit(mut s: SolState, field: Field) {
+    blur(mut s)
+    let value = field_value(s, field)
+    s.input = value
+    s.field = field
+    s.cursor = s.input.len()
+    s.all_selected = !s.input.is_empty()
+    if !(field is .MaxTransfers) { s.active = if field is .LocalPath { .Local } else { .Remote } }
+}
+
+priv fn insert_text(mut s: SolState, text: str) {
+    if s.field is .None || text.contains("\n") || text.contains("\r") || text.contains("\t") { return }
+    if s.field is .Port | .MaxTransfers {
+        let bytes: [u8] = text
+        for b in bytes { if b < '0' || b > '9' { return } }
+    }
+    let limit: u64 = if s.field is .Port { 5 } else if s.field is .MaxTransfers { 3 }
+                     else if s.field is .Mode { 4 } else { 4096 }
+    if s.all_selected {
+        if text.len() > limit { return }
+        s.input = text.clone()
+        s.cursor = text.len()
+        s.all_selected = false
+    } else if s.input.len() + text.len() <= limit {
+        let i = s.cursor
+        s.input = "${s.input[0..i]}$text${s.input[i..]}"
+        s.cursor += text.len()
+    }
+}
+
+priv fn step_field(mut s: SolState, backwards: bool) {
+    if s.connected {
+        blur(mut s)
+        s.active = if s.active is .Local { .Remote } else { .Local }
+        return
+    }
+    let fields: [Field; 5] = [.Host, .User, .Password, .Port, .Directory]
+    for i in 0..5 {
+        if s.field == fields[i] {
+            if backwards && i > 0 {
+                edit(mut s, fields[i - 1])
+            } else if !backwards && i < 4 {
+                edit(mut s, fields[i + 1])
+            } else {
+                blur(mut s)
+                s.active = .Local
+            }
+            return
+        }
+    }
+    edit(mut s, if backwards { .Directory } else { .Host })
+}
+
+priv fn problem(mut s: SolState, message: str) {
+    log_line(mut s, true, message)
+    s.status = message.clone()
+    s.error = true
+    s.speed = ""
+    s.progress = 0.0
+}
+
+priv fn new_job(s: SolState, op: Operation) -> SolJob {
+    SolJob {
+        op, cfg: s.cfg.clone(), feat: s.feat, opts: s.opts,
+        local: s.local.path.clone(), remote: s.remote.path.clone(),
+        hidden: s.hidden, side: s.active,
+    }
+}
+
+priv fn batch_label(job: SolJob) -> str {
+    if job.paths.len() == 1 { basename_of(job.paths[0]) }
+    else { "${job.paths.len()} items" }
+}
+
+priv fn begin_job(mut s: SolState, move job: SolJob) {
+    s.typeahead = TypeAhead {}
+    if copying(job.op) {
+        s.chosen_tab = .Waiting
+        s.running = transfer_rows(job)
+        sync_queue_rows(mut s)
+        s.queue_top = 0
+        s.destination = job.destination.clone()
+    }
+    if job.op is .Move { s.destination = job.destination.clone() }
+    s.busy = job.op
+    s.cancel = false
+    s.hover = .None
+    s.drag = .None
+    s.menu = .None
+    s.status = match job.op {
+        .Connect => "Connecting to ${s.cfg.host}:${s.cfg.port}…",
+        .Remote | .Refresh | .ExpandRemote => "Retrieving directory listing of ${job.remote}…",
+        .Upload => "Uploading ${batch_label(job)}",
+        .Download => "Downloading ${batch_label(job)}",
+        .Create => "Creating folder…",
+        .Rename => "Renaming item…",
+        .Move => "Moving ${batch_label(job)} to ${job.destination}…",
+        .Delete => "Deleting ${batch_label(job)}…",
+        .Permissions => "Changing permissions on ${batch_label(job)}…",
+        _ => "Reading folder…",
+    }
+    s.error = false
+    s.speed = ""
+    s.elapsed = 0
+    s.progress = 0.0
+    if !(job.op is .Local | .ExpandLocal) { log_line(mut s, false, s.status.clone()) }
+    s.pending = .Some(move job)
+}
+
+priv fn request(mut s: SolState, op: Operation, path: str) {
+    let job = new_job(s, op)
+    if op is .Local | .ExpandLocal { job.local = path.clone() }
+    if op is .Remote | .ExpandRemote { job.remote = path.clone() }
+    if copying(s.busy) { s.pending = .Some(move job) }
+    else { begin_job(mut s, move job) }
+}
+
+// A fresh Quickconnect bar starts empty, with MiFTP's PS5 defaults
+// applied when the user submits the form. Preserve explicit CLI values.
+priv fn quick_form(mut s: SolState) {
+    blur(mut s)
+    let defaults = ServerConfig {}
+    s.cfg.host = ""
+    if s.cfg.user == defaults.user { s.cfg.user = "" }
+    if s.cfg.pass == defaults.pass { s.cfg.pass = "" }
+    if s.cfg.port == defaults.port { s.port = "" }
+    if s.remote.path == "/data" { s.remote.path = "" }
+    if s.prefs.quick { edit(mut s, .Host) }
+}
+
+priv fn initial_folder(path: str) -> str {
+    if path.is_empty() { "/data" } else { std.path.normalize(join_remote_path("/", path)) }
+}
+
+priv fn connect_server(mut s: SolState) {
+    blur(mut s)
+    let defaults = ServerConfig {}
+    if s.port.is_empty() { s.port = "${defaults.port}" }
+    let port = (try std.num.parse_u64(s.port)).ok() ?? 0
+    if s.cfg.host.is_empty() {
+        problem(mut s, "Enter a host name or IPv4 address.")
+        edit(mut s, .Host)
+    } else if port < 1 || port > 65535 {
+        problem(mut s, "Port must be between 1 and 65535.")
+        edit(mut s, .Port)
+    } else {
+        if s.cfg.user.is_empty() { s.cfg.user = defaults.user.clone() }
+        s.cfg.port = port.to_u16()
+        if s.cfg.user == defaults.user && s.cfg.pass.is_empty() && !use_keyring(s.last_connection, s.cfg) {
+            s.cfg.pass = defaults.pass
+        }
+        s.remote.path = initial_folder(s.remote.path)
+        s.feat = ServerFeatures {}
+        request(mut s, .Connect, "")
+    }
+}
+
+priv fn navigate(mut s: SolState, pane: ActivePane, path: str) {
+    if pane is .Remote && !s.connected { return }
+    s.active = pane
+    let local = pane is .Local
+    let from = if local { s.local.path.clone() } else { s.remote.path.clone() }
+    let dest = std.path.normalize(join_remote_path(from, path))
+    if !s.synced || !s.connected || dest == from {
+        request(mut s, if local { .Local } else { .Remote }, dest)
+        return
+    }
+    // The two panes may have different roots. Apply the same relative
+    // change to the other side and commit the two listings together.
+    let relative = std.path.relative(from, dest)
+    let peer = if local { s.remote.path.clone() } else { s.local.path.clone() }
+    let other = std.path.normalize(std.path.join(peer, relative))
+    if std.path.relative(peer, other) != relative {
+        problem(mut s, "Cannot follow this path. Turn off synchronized browsing to move one side.")
+        return
+    }
+    let job = new_job(s, .Refresh)
+    job.local = if local { dest.clone() } else { other.clone() }
+    job.remote = if local { other } else { dest }
+    if copying(s.busy) { s.pending = .Some(move job) }
+    else { begin_job(mut s, move job) }
+}
+
+priv fn selected_count(s: SolState, side: ActivePane) -> u64 {
+    if side is .Local { s.local.marked.len() } else { s.remote.marked.len() }
+}
+
+priv fn active_paths(s: SolState) -> Vec<str> {
+    if s.active is .Local { selected_paths(s.local) } else { selected_paths(s.remote) }
+}
+
+priv fn open_item(mut s: SolState) {
+    let local = s.active is .Local
+    let index = if local { s.local.selected } else { s.remote.selected }
+    let count = selected_count(s, s.active)
+    if count == 0 { return }
+    if count == 1 {
+        if local && index < s.local.items.len() && s.local.items[index].is_dir && s.local.marked.contains_str(s.local.items[index].name) {
+            let name = s.local.items[index].name.clone()
+            navigate(mut s, .Local, name)
+            return
+        }
+        if !local && index < s.remote.items.len() && s.remote.items[index].is_dir && s.remote.marked.contains_str(s.remote.items[index].name) {
+            let name = s.remote.items[index].name.clone()
+            navigate(mut s, .Remote, name)
+            return
+        }
+    }
+    transfer(mut s, if local { .Upload } else { .Download })
+}
+
+priv fn enqueue(mut s: SolState, op: Operation, move paths: Vec<str>, destination: str) {
+    if !s.connected || paths.is_empty() { return }
+    let job = new_job(s, op)
+    job.paths = move paths
+    job.destination = destination.clone()
+    let lengths = std.Map.new<str, u64>()
+    if op is .Upload {
+        for entry in s.local.items { lengths.insert_str_view(entry.name, entry.size) }
+    } else {
+        for entry in s.remote.items { lengths.insert_str_view(entry.name, entry.size) }
+    }
+    for path in job.paths { job.sizes.push(lengths.get_cloned_str(basename_of(path)) ?? 0) }
+    if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }
+    else { begin_job(mut s, move job) }
+}
+
+priv fn send_selection(mut s: SolState, op: Operation, destination: str) {
+    let local = op is .Upload
+    if (local && selected_link(s.local)) || (!local && selected_link(s.remote)) {
+        problem(mut s, "Remove symbolic links from the selection.")
+        return
+    }
+    let paths = if local { selected_paths(s.local) } else { selected_paths(s.remote) }
+    if paths.is_empty() || !s.connected { return }
+    s.active = if local { .Local } else { .Remote }
+    enqueue(mut s, op, move paths, destination)
+}
+
+priv fn transfer(mut s: SolState, op: Operation) {
+    let destination = if op is .Upload { s.remote.path.clone() } else { s.local.path.clone() }
+    send_selection(mut s, op, destination)
+}
+
+priv fn resolve_conflict(mut s: SolState, action: Action) {
+    s.confirm = .Idle
+    s.hover = .None
+    let pending = std.mem.replace(mut s.held, .None)
+    let clashes = std.mem.replace(mut s.conflicts, [])
+    let .Some(job) = move pending else { return }
+    s.running.clear()
+    s.pending_rows.clear()
+    if action is .Cancel { s.status = "Transfer cancelled"; return }
+    if action is .Skip {
+        let skip = std.Set.new<str>()
+        for item in move clashes { let _ = skip.insert(move item) }
+        let kept: Vec<str> = []
+        let sizes: Vec<u64> = []
+        for i in 0..job.paths.len() {
+            if !skip.contains_str(basename_of(job.paths[i])) {
+                kept.push(job.paths[i].clone())
+                if i < job.sizes.len() { sizes.push(job.sizes[i]) }
+            }
+        }
+        job.paths = move kept
+        job.sizes = move sizes
+        if job.paths.is_empty() { s.status = "Skipped existing items"; return }
+    }
+    job.approved = true
+    begin_job(mut s, move job)
+}
+
+priv fn prompt_name(mut s: SolState, op: Operation) {
+    if !(s.busy is .Idle) || (s.active is .Remote && !s.connected) { return }
+    let name = "New folder"
+    if op is .Rename {
+        let paths = active_paths(s)
+        if paths.len() != 1 { return }
+        name = basename_of(paths[0])
+    }
+    s.naming = op
+    s.naming_error = ""
+    s.field = .ItemName
+    s.input = name
+    s.cursor = s.input.len()
+    s.all_selected = true
+}
+
+priv fn apply_name(mut s: SolState) {
+    if !listing_name(s.input) {
+        s.naming_error = "Use a single file or folder name."
+        return
+    }
+    let job = new_job(s, s.naming)
+    let folder = if s.active is .Local { s.local.path.clone() } else { s.remote.path.clone() }
+    job.destination = std.path.join(folder, s.input)
+    if s.naming is .Rename { job.paths = active_paths(s) }
+    blur(mut s)
+    s.naming = .Idle
+    begin_job(mut s, move job)
+}
+
+priv fn finish_job(mut s: SolState, move reply: SolReply) {
+    let op = s.busy
+    s.busy = .Idle
+    s.hover = .None
+    s.speed = ""
+    s.error = false
+    if s.synced && op is .Refresh && !reply.error.is_empty() {
+        problem(mut s, "Synchronized browsing failed. ${reply.error}")
+        return
+    }
+    if !reply.conflicts.is_empty() {
+        s.page = .None
+        s.conflicts = move reply.conflicts
+        s.confirm = op
+        s.status = "Waiting for your choice"
+        return
+    }
+    if op is .ExpandLocal | .ExpandRemote {
+        if move reply.local is .Some(pane) { populate_tree(mut s.local_tree, pane, false) }
+        if move reply.remote is .Some(pane) { populate_tree(mut s.remote_tree, pane, false) }
+        if !reply.error.is_empty() { problem(mut s, reply.error) }
+        else { s.status = "Ready" }
+        return
+    }
+    if move reply.local is .Some(pane) && (!copying(op) || pane.path == s.local.path) {
+        replace_listing(mut s.local, move pane, s.local_rows)
+        populate_tree(mut s.local_tree, s.local, true)
+        if op is .Local | .Refresh && !s.reveal_paths.is_empty() {
+            let paths = std.Set.new<str>()
+            for p in s.reveal_paths { let _ = paths.insert(p.clone()) }
+            clear_marks(mut s.local)
+            for i in 0..s.local.items.len() {
+                if paths.contains_str(std.path.join(s.local.path, s.local.items[i].name)) {
+                    if s.local.marked.is_empty() { reveal(mut s.local, i, s.local_rows); s.local.anchor = i }
+                    mark(mut s.local, i)
+                }
+            }
+        }
+    }
+    if op is .Local | .Refresh { s.reveal_paths.clear() }
+    if move reply.remote is .Some(pane) && (!copying(op) || pane.path == s.remote.path) {
+        s.feat = reply.feat
+        s.connected = true
+        replace_listing(mut s.remote, move pane, s.remote_rows)
+        populate_tree(mut s.remote_tree, s.remote, true)
+    }
+    if move reply.summary is .Some(summary) {
+        let verb = if op is .Upload { "Uploaded" } else { "Downloaded" }
+        let count = summary.completed_files - summary.skipped_files
+        let unit = if count == 1 { "file" } else { "files" }
+        s.status = "$verb $count $unit  ·  ${fmt_bytes(summary.transferred_bytes)}"
+        if summary.skipped_files > 0 { s.status.push("  ·  ${summary.skipped_files} skipped") }
+        if summary.transferred_bytes > 0 { s.speed = short_speed(summary.transferred_bytes, summary.elapsed_ns) }
+        if summary.failed_files > 0 {
+            let reason = if summary.errors.is_empty() { "Transfer failed" } else { summary.errors[0].clone() }
+            problem(mut s, "${summary.failed_files} failed  ·  $reason")
+        } else { s.progress = 1.0 }
+        s.last_result = s.status.clone()
+    } else if op is .Delete | .Permissions {
+        s.status = change_summary(op, reply.changed, reply.skipped_links)
+        if reply.error.is_empty() { s.last_result = s.status.clone() }
+    } else if op is .Move {
+        let unit = if reply.moved == 1 { "item" } else { "items" }
+        s.status = "Moved ${reply.moved} $unit to ${s.destination}"
+        if reply.error.is_empty() { s.last_result = s.status.clone() }
+    } else {
+        s.status = if op is .Connect { "Connected to ${s.cfg.host}:${s.cfg.port}" }
+                   else if op is .Rename { "Renamed successfully" } else if op is .Create { "Folder created" }
+                   else if s.connected { "Ready to transfer" } else { "Ready to connect" }
+    }
+    if !reply.error.is_empty() && !s.error {
+        if op is .Connect { s.active = .Remote }
+        if s.progress == 1.0 && op is .Upload | .Download {
+            s.status.push("  ·  Refresh failed")
+            s.error = true
+        } else { problem(mut s, reply.error) }
+    }
+    if !s.error && !(op is .Local) {
+        let message = if op is .Remote | .Refresh { "Directory listing of ${s.remote.path} successful" } else { s.status.clone() }
+        log_line(mut s, false, message)
+        if op is .Connect { log_line(mut s, false, "Directory listing of ${s.remote.path} successful") }
+    }
+    if copying(op) {
+        let result = if s.error { s.status.clone() } else { "Successful" }
+        let failed = s.error && s.progress != 1.0
+        archive_transfer(mut s, failed, result)
+    }
+}
+
+priv fn short_speed(bytes: u64, ns: u64) -> str {
+    let full = fmt_speed(bytes, ns)
+    if (try full.split_once(" (")).ok() is .Some(parts) { return parts.before }
+    full
+}

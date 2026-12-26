@@ -58,6 +58,123 @@ def run_miftp(port: int, *args: str) -> subprocess.CompletedProcess:
     return res
 
 
+def run_desktop_roundtrip(work: Path, port: int) -> None:
+    """Use SDL's dummy driver with the same window, hit targets and worker as the desktop."""
+    root = work / "desktop"
+    for directory in ("local", "remote", "download", "multi", "inbox/received"):
+        (root / directory).mkdir(parents=True)
+    for side in ("local", "remote"):
+        tree = root / f"actions-{side}"
+        guard = root / f"guard-{side}"
+        guard.mkdir(mode=0o700)
+        (guard / "sentinel").write_bytes(b"untouched")
+        (guard / "sentinel").chmod(0o600)
+        for name in ("Keep dir", "Trash"):
+            folder = tree / name
+            (folder / "Nested").mkdir(parents=True)
+            folder.chmod(0o750)
+            (folder / "Nested").chmod(0o711)
+            for leaf in ("direct.txt", ".hidden", "Nested/child 水.txt"):
+                (folder / leaf).write_bytes(b"contents")
+                (folder / leaf).chmod(0o600)
+            (folder / "link").symlink_to(guard, target_is_directory=True)
+        (tree / "a.tmp").write_bytes(b"delete this too")
+        (tree / "survivor").write_bytes(b"keep this one")
+    moved = {}
+    for name in ("move-local", "move-remote"):
+        parent = root / name
+        folder = parent / "start"
+        (folder / "Child").mkdir(parents=True)
+        (folder / "Target").mkdir()
+        (parent / "taken.bin").write_bytes(b"original destination")
+        for source, target in [
+            ("Child/nested file.bin", "Child/nested file.bin"),
+            ("Daffodil blue 水.bin", "Daffodil blue 水.bin"),
+            ("Delta.bin", "Delta.bin"),
+            ("held.bin", "start/Target/held.bin"),
+            ("taken.bin", "start/taken.bin"),
+        ]:
+            path = folder / source
+            path.write_bytes(os.urandom(145))
+            moved[parent / target] = (path.stat().st_ino, sha256_file(path))
+    for i, filename in enumerate(("a.bin", "b.bin", "c.bin", "d.bin")):
+        (root / "multi" / filename).write_bytes(bytes([i + 1]) * (2048 + i))
+    external = root / "from desktop.txt"
+    external.write_text("File manager drop · 水\n", encoding="utf-8")
+    filename = "MiFTP test.bin"
+    source = root / "local" / filename
+    source.write_bytes(bytes(range(256)) * 40960)
+    # A second endpoint accepts TCP but sends no greeting. Escape must cancel
+    # a connection, a settings probe and a move without losing the site.
+    ready = root / "ready"
+    os.mkfifo(ready)
+    with socket.socket() as stall, ready.open("r+b", buffering=0) as signal:
+        stall.bind(("127.0.0.1", 0))
+        stall.listen()
+        stall.settimeout(60)
+        test = subprocess.Popen(
+            ["blood", "test", "-k", "Sol desktop window"],
+            cwd=MIFTP_BIN.parent,
+            env={
+                **os.environ,
+                "BLOOD_NO_VERDICT_CACHE": "1",
+                "MIFTP_TEST_ROOT": str(root),
+                "MIFTP_TEST_PORT": str(port),
+                "MIFTP_TEST_STALL": str(stall.getsockname()[1]),
+            },
+        )
+        try:
+            for operation in ("connection", "optimizer", "move"):
+                client, _ = stall.accept()
+                with client:
+                    signal.write(b"1")
+                    client.settimeout(3)
+                    assert client.recv(1) == b"", f"The cancelled {operation} socket is still open"
+            assert test.wait(timeout=90) == 0, "Desktop action test failed"
+        finally:
+            if test.poll() is None:
+                test.kill()
+                test.wait()
+    for directory in ("remote", "download"):
+        assert sha256_file(root / directory / filename) == sha256_file(source)
+    for side in ("local", "remote"):
+        tree = root / f"actions-{side}"
+        guard = root / f"guard-{side}"
+        keep = tree / "Keep dir"
+        assert {p.name for p in tree.iterdir()} == {"Keep dir", "survivor"}
+        assert (tree / "survivor").read_bytes() == b"keep this one"
+        assert keep.stat().st_mode & 0o7777 == 0o750
+        assert (keep / "Nested").stat().st_mode & 0o7777 == 0o755
+        for leaf in ("direct.txt", ".hidden", "Nested/child 水.txt"):
+            assert (keep / leaf).stat().st_mode & 0o7777 == 0o640
+            assert (keep / leaf).read_bytes() == b"contents"
+        assert (keep / "link").is_symlink() and (keep / "link").resolve() == guard
+        assert guard.stat().st_mode & 0o7777 == 0o700
+        assert (guard / "sentinel").stat().st_mode & 0o7777 == 0o600
+        assert (guard / "sentinel").read_bytes() == b"untouched"
+    print("PASS desktop: confirmed deletion, current folder and recursive file/folder modes, hidden files and link safety on both sides")
+    for path, original in moved.items():
+        assert (path.stat().st_ino, sha256_file(path)) == original, path
+    for name in ("move-local", "move-remote"):
+        parent = root / name
+        assert (parent / "taken.bin").read_bytes() == b"original destination"
+        assert {p.name for p in (parent / "start").iterdir()} == {"Target", "taken.bin"}
+    print("PASS desktop: D cycles, parent and child drops, Unicode, folder and multi-file moves, cancellation and collisions on both sides")
+    expected = {f.name: sha256_file(f) for f in (root / "multi").iterdir()}
+    expected["renamed.bin"] = expected.pop("d.bin")
+    expected[external.name] = sha256_file(external)
+    for directory in ("remote/Drop target", "inbox/received"):
+        actual = {f.name: sha256_file(f) for f in (root / directory).iterdir()}
+        assert actual == expected, actual
+    for filename in ("a.bin", "b.bin", "c.bin"):
+        assert sha256_file(root / "multi" / filename) == sha256_file(root / "remote" / filename)
+    assert sha256_file(root / "inbox" / "MiFTP test.bin") == sha256_file(source)
+    print("PASS desktop: offline, cancelled, empty-folder and read-only optimizer tests")
+    print("PASS desktop: restore Quickconnect, mixed upload/download drops and byte verification")
+    print("PASS desktop: cancel stalled connection, connect, upload, cancel overwrite, download, skip and disconnect")
+    print("PASS desktop: Shift/Ctrl selection, drag both ways, native file drop, skip conflicts, mkdir, rename and verify")
+
+
 def main() -> int:
     if not MIFTP_BIN.exists():
         print(f"Missing MiFTP binary: {MIFTP_BIN}", file=sys.stderr)
@@ -90,6 +207,9 @@ def main() -> int:
             if srv_proc.poll() is not None and srv_proc.stderr:
                 err = srv_proc.stderr.read()
             raise RuntimeError(f"Server did not open port {port} (rc={srv_proc.poll()}): {err}")
+
+        if "--desktop" in sys.argv:
+            run_desktop_roundtrip(work, port)
 
         # 1. mkdir + ls
         remote_base = str(srv_root / "e2e")
@@ -138,7 +258,8 @@ def main() -> int:
         dl_resume.mkdir()
         partial = dl_resume / "std_12m.bin"
         partial.write_bytes(std_src.read_bytes()[: 5 * 1024 * 1024])
-        run_miftp(port, "--no-turbo", "--resume", "download", str(remote_std), str(dl_resume))
+        resumed = run_miftp(port, "--no-turbo", "--resume", "download", str(remote_std), str(dl_resume))
+        assert "7.00 MiB " in resumed.stdout, resumed.stdout
         assert sha256_file(partial) == std_sha
         print("PASS 2/5: Standard --no-turbo + --skip + --resume")
 

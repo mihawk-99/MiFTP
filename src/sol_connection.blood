@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Only a successfully opened site replaces the last connection. Store it
+// separately so a later exit from an older window cannot overwrite it.
+@derive(std.Json)
+priv struct LastConnection {
+    host: str
+    port: u16
+    user: str
+    remote: str
+    keyring: bool
+}
+
+priv struct ConnectionResult {
+    reply: SolReply
+    last: Option<LastConnection> = .None
+    secret: str = ""
+    warning: str = ""
+}
+
+priv fn valid_connection(last: LastConnection) -> bool {
+    !last.host.is_empty() && !last.host.contains("@") && !last.host.contains("/") &&
+        last.port > 0 && !last.user.is_empty() && last.remote.starts_with("/") &&
+        valid_setting(last.host) && valid_setting(last.user) && valid_setting(last.remote)
+}
+
+priv fn load_connection(mut s: SolState, path: str, explicit_folder: bool) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let .Some(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 65536)).ok() else { return }
+    let .Some(text) = (try bytes.to_str()).ok() else { return }
+    let .Some(last) = (try std.json.decode<LastConnection>(text)).ok() else { return }
+    if !valid_connection(last) { return }
+    blur(mut s)
+    s.cfg.host = last.host.clone()
+    s.cfg.user = last.user.clone()
+    s.cfg.pass = ""
+    s.cfg.port = last.port
+    s.port = "${last.port}"
+    if !explicit_folder { s.remote.path = last.remote.clone() }
+    s.last_connection = .Some(move last)
+    if s.prefs.quick { edit(mut s, .Host) }
+}
+
+priv fn save_connection(path: str, last: LastConnection) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || !valid_connection(last) { return false }
+    if !(try std.sys.Fs.make_dir_all(parent_remote_dir(path))).is_ok() { return false }
+    (try std.sys.Fs.write_atomic(path, std.json.encode(last))).is_ok()
+}
+
+priv fn use_keyring(last: Option<LastConnection>, cfg: ServerConfig) -> bool {
+    if last is .Some(c) {
+        return c.keyring && cfg.pass.is_empty() && c.host == cfg.host && c.port == cfg.port && c.user == cfg.user
+    }
+    false
+}
+
+// secret-tool talks to the desktop Secret Service. Use a fixed executable
+// and an argument vector. The secret only travels through a private pipe.
+priv fn keyring_command(cfg: ServerConfig, store: bool) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/secret-tool")
+    cmd.timeout_ns = 8000000000
+    cmd.stderr = .Null
+    if store { cmd.args = ["store", "--label=MiFTP Quickconnect (${cfg.host}:${cfg.port})"] }
+    else { cmd.args = ["lookup"] }
+    for arg in ["--", "application", "io.github.mihawk99.MiFTP", "host", cfg.host.clone(),
+                "port", "${cfg.port}", "user", cfg.user.clone()] {
+        cmd.args.push(arg.clone())
+    }
+    cmd
+}
+
+priv fn store_secret(cfg: ServerConfig) -> bool needs { std.sys.Process } {
+    let cmd = keyring_command(cfg, true)
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let .Ok(child) = move (try std.sys.spawn_io(cmd, opts)) else { return false }
+    if (try child.write_all(cfg.pass)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return false
+    }
+    child.close_stdin()
+    (try std.sys.IoChild.wait(move child)).ok() == .Some(.Code(0))
+}
+
+priv fn lookup_secret(cfg: ServerConfig) -> Option<str> needs { std.sys.Process } {
+    let cmd = keyring_command(cfg, false)
+    let .Ok(output) = try std.sys.Process.run_status(cmd) else { return .None }
+    if output.status != .Code(0) || output.stdout.is_empty() || !valid_setting(output.stdout) { return .None }
+    .Some(move output.stdout)
+}
+
+priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process }
+{
+    let request = job.clone()
+    if keyring {
+        let .Some(secret) = lookup_secret(job.cfg) else {
+            return ConnectionResult { reply: SolReply { error: "Keyring unavailable. Enter the password to connect." } }
+        }
+        request.cfg.pass = move secret
+    }
+    let reply = SolReply {}
+    let opened = try { fetch_remote(request, mut reply)?; true } catch {
+        FtpError { msg } => { reply.error = msg; false }
+    }
+    if !opened { return ConnectionResult { reply: move reply } }
+    let cfg = request.cfg
+    let defaults = ServerConfig {}
+    let custom = !cfg.pass.is_empty() && !(cfg.user == defaults.user && cfg.pass == defaults.pass)
+    let last = LastConnection {
+        host: cfg.host.clone(), user: cfg.user.clone(), port: cfg.port, remote: request.remote.clone(), keyring,
+    }
+    let warning = ""
+    if !path.is_empty() && valid_connection(last) {
+        if custom && !keyring {
+            last.keyring = store_secret(cfg)
+            if !last.keyring { warning = "Keyring unavailable. Quickconnect will need your password next time." }
+        }
+        if !save_connection(path, last) { warning = "Could not save the last Quickconnect site." }
+    }
+    ConnectionResult { reply: move reply, last: .Some(move last), secret: cfg.pass.clone(), warning }
+}

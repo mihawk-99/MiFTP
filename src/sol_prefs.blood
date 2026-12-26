@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Layout and explicit sites are independent of Quickconnect. Neither
+// settings file ever serializes the live ServerConfig or its password.
+@derive(std.Json)
+priv struct DesktopConfig {
+    layout: Preferences
+    sites: Vec<Site>
+    bookmarks: Vec<Site>
+}
+
+priv fn config_file(name: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(base) && base.starts_with("/") {
+        return std.path.join(base, "miftp/$name")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return std.path.join(home, ".config/miftp/$name")
+    }
+    ""
+}
+
+priv fn settings_text(s: SolState) -> str {
+    std.json.encode(DesktopConfig {
+        layout: s.prefs, sites: s.sites.clone(), bookmarks: s.bookmarks.clone(),
+    })
+}
+
+priv fn valid_setting(value: str) -> bool {
+    value.len() <= 4096 && !value.contains("\0") && !value.contains("\r") && !value.contains("\n")
+}
+
+priv fn valid_site(site: Site) -> bool {
+    if !site.local.starts_with("/") || !site.remote.starts_with("/") { return false }
+    let port = (try std.num.parse_u64(site.port)).ok() ?? 0
+    if port == 0 || port > 65535 { return false }
+    !site.host.contains("@") && !site.host.contains("/") && valid_setting(site.host) &&
+        valid_setting(site.user) && valid_setting(site.local) && valid_setting(site.remote)
+}
+
+priv fn restore_settings(mut s: SolState, text: str) -> bool {
+    let .Some(cfg) = (try std.json.decode<DesktopConfig>(text)).ok() else { return false }
+    if cfg.sites.len() > 18 || cfg.bookmarks.len() > 18 { return false }
+    let p = cfg.layout
+    if p.left > 1000 || p.log_height > 1000 || p.tree_height > 1000 || p.queue_height > 1000 { return false }
+    for site in cfg.sites { if !valid_site(site) || site.host.is_empty() { return false } }
+    for site in cfg.bookmarks { if !valid_site(site) { return false } }
+    if p.max_transfers < 1 || p.max_transfers > 128 || p.streams < 1 || p.streams > 32 { return false }
+    s.prefs = p
+    s.opts.max_workers = p.max_transfers
+    s.opts.streams_per_file = p.streams
+    s.opts.prefer_turbo = p.turbo
+    s.opts.verify_sha256 = p.verify
+    s.still = p.reduced_motion
+    s.sites = move cfg.sites
+    s.bookmarks = move cfg.bookmarks
+    true
+}
+
+priv fn load_settings(mut s: SolState, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let .Some(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 1048576)).ok() else { return }
+    let text = (try bytes.to_str()).ok() ?? ""
+    if !restore_settings(mut s, text) {
+        log_line(mut s, true, "Could not load desktop settings. Using the default layout.")
+    }
+}
+
+priv fn store_settings(s: SolState, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if !(try std.sys.Fs.make_dir_all(parent_remote_dir(path))).is_ok() { return false }
+    (try std.sys.Fs.write_atomic(path, settings_text(s))).is_ok()
+}
