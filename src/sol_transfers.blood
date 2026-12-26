@@ -187,6 +187,15 @@ priv fn add_reading(mut totals: TransferTotals, reading: FileReading) {
     totals.existing += reading.existing
 }
 
+priv fn file_rate_text(finished: u64, elapsed: u64) -> str {
+    if finished == 0 || elapsed == 0 { return "" }
+    let rate = finished.to_f64()*1000000000.0/elapsed.to_f64()
+    let value = if rate < 0.01 { "<0.01" }
+                else if rate < 10.0 { fmt_fixed2(std.f64.round(rate*100.0).to_u64(), 100) }
+                else { "${rate.to_u64()}" }
+    "  ·  $value files/s"
+}
+
 priv fn report_batches(mut s: SolState, live: Vec<LiveBatch>, slots: TransferSlots, finished: TransferTotals, start: u64, now: u64) {
     let totals = finished
     for i in 0..live.len() {
@@ -201,11 +210,11 @@ priv fn report_batches(mut s: SolState, live: Vec<LiveBatch>, slots: TransferSlo
     let state = if s.paused { "Queue paused" }
                 else if slots.waiting_for_port.load(.Relaxed) > 0 { "Waiting for available FTP ports" }
                 else if n == 0 { "Preparing transfers" } else { "Transferring" }
-    let rate = (totals.finished.to_f64()*1000000000.0/std.num.max(1, now - start).to_f64()).to_u64()
+    let rate = file_rate_text(totals.finished, now - start)
     let left = total - std.num.min(total, done + existing)
     let eta = if totals.scanning { "Scanning…" } else if done == 0 || s.paused { "" }
               else { eta_text(left, done, now - start) }
-    s.status = "$state  ·  $n/${s.opts.max_workers} active  ·  ${totals.finished}/${totals.files} files  ·  $rate files/s  ·  ${fmt_bytes(left)} left  $eta"
+    s.status = "$state  ·  $n/${s.opts.max_workers} active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta"
 }
 
 priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, move result: BatchResult) -> bool {

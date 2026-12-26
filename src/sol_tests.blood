@@ -1192,7 +1192,6 @@ test "Sol shows independent file progress when the whole queue reaches 26 percen
         assert s.pending_rows[0] == 2 && s.succeeded[0].transferred == 100*mib
         let art = load_art()
         defer drop_art(art)
-        let _ = sample_frame(art, 1620, 1000, s, "progress")
         // Concurrent standard transfers can each be partway through.
         let fourth = file_meter(meter, jobs[3].remote_path)
         start_file(fourth, 4500000000)
@@ -1206,7 +1205,22 @@ test "Sol shows independent file progress when the whole queue reaches 26 percen
         let _ = update_rows(mut s.running, 0, meter, 5500000000, false)
         assert row_status(s.running[3]) == "40%    60.00 MiB/s"
         assert row_status(s.running[4]) == "Queued"
-        sync_queue_rows(mut s)
+        let fifth = file_meter(meter, jobs[4].remote_path)
+        start_file(fifth, 5000000000)
+        test_bytes(fifth, 25*mib)
+        test_bytes(third, 15*mib)
+        let reading = update_rows(mut s.running, 0, meter, 5500000000, false)
+        assert row_status(s.running[2]) == "35%    70.00 MiB/s"
+        assert row_status(s.running[3]) == "40%    60.00 MiB/s"
+        assert row_status(s.running[4]) == "5%    50.00 MiB/s"
+        let totals = TransferTotals { files: 5, finished: 2, done: reading.done, existing: reading.existing, total: reading.total }
+        let slots = transfer_slots(s.opts.max_workers)
+        slots.active.store(3, .Release)
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        report_batches(mut s, live, slots, totals, 0, 5500000000)
+        for batch in move live { release_monitor(move batch) }
+        assert s.status.contains("0.36 files/s") && (s.progress*100.0).to_u64() == 39
+        let _ = sample_frame(art, 1620, 1000, s, "progress")
         archive_transfer(mut s, true, "Cancelled")
         assert s.succeeded.len() == 2 && s.failed.len() == 3 && waiting_count(s) == 0
     }
@@ -1672,6 +1686,9 @@ test "Worker feed honors live priority changes and suspended rows" {
     assert claim_file(queue, meter) is .Some(c) && c.row == 0
     let _ = std.sync.Mutex.into_inner(move queue)
     assert eta_text(600, 100, 10000000000) == "ETA 1m 0s"
+    assert file_rate_text(0, 10000000000).is_empty()
+    assert file_rate_text(1, 3600000000000).contains("<0.01 files/s")
+    assert file_rate_text(15000, 3000000000).contains("5000 files/s")
 }
 
 priv fn desktop_folder_retry(mut d: Desktop, mut s: SolState, root: str)
