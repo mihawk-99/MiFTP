@@ -207,6 +207,18 @@ pub fn scan_local_upload(
     }
 }
 
+priv fn ensure_download_dir(path: str) needs { std.sys.Fs } fails { FtpError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        if !(std.sys.Fs.lstat(path)?.kind is .Dir) {
+            fail FtpError { msg: "Not a regular directory: $path" }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail FtpError { msg: "Cannot create $path ($kind)" },
+        FtpError { msg } => fail FtpError { msg },
+    }
+}
+
 /// Recursively collect remote files via MLSD/LIST.
 pub fn scan_remote_download(
     mut ctrl: FtpClient,
@@ -220,7 +232,7 @@ pub fn scan_remote_download(
     if is_dir {
         if (try ctrl.cwd(prev_cwd)).is_err() {}
     } else {
-        let sz = (try ctrl.file_size(remote_path)).ok() ?? 0
+        let sz = ctrl.file_size(remote_path)?
         let leaf = basename_of(remote_path)
         let lpath = std.path.join(local_dir, leaf)
         jobs.push(FileJob {
@@ -233,7 +245,7 @@ pub fn scan_remote_download(
 
     let root_leaf = basename_of(remote_path)
     let base_local = std.path.join(local_dir, if root_leaf.is_empty() { "download" } else { root_leaf })
-    let _ = try std.sys.Fs.make_dir_all(base_local)
+    ensure_download_dir(base_local)?
 
     let stack_remote: Vec<str> = [remote_path.clone()]
     let stack_local: Vec<str> = [base_local]
@@ -247,7 +259,7 @@ pub fn scan_remote_download(
             let rchild = join_remote_path(rdir, ent.name)
             let lchild = std.path.join(ldir, ent.name)
             if ent.is_dir {
-                let _ = try std.sys.Fs.make_dir_all(lchild)
+                ensure_download_dir(lchild)?
                 stack_remote.push(rchild)
                 stack_local.push(lchild)
             } else {
@@ -399,7 +411,7 @@ priv fn upload_single_turbo(
     let _ = std.sync.Mutex.into_inner(move first_err)
 
     // Post-transfer parallel local + remote SHA-256 verification + mtime preservation
-    if opts.verify_sha256 && feat.xsha256 {
+    if opts.verify_sha256 {
         verify_sha256_parallel(
             cfg, feat, job.local_path, job.remote_path, opts.preserve_mtime, job.mtime_sec
         )?
@@ -424,7 +436,7 @@ priv fn download_single_turbo(
     let slices = plan_slices(job.size, streams, opts.chunk_threshold)
 
     let local_fd = try {
-        let f = std.sys.Fs.open(job.local_path, .ReadWriteCreateTrunc)?
+        let f = std.sys.Fs.open(job.local_path, .ReadWriteCreateNew)?
         let tr = try std.sys.Fs.truncate(f, job.size)
         if tr is .Err(te) {
             let _ = try std.sys.Fs.close(move f)
@@ -493,7 +505,7 @@ priv fn download_single_turbo(
     }
     let _ = std.sync.Mutex.into_inner(move first_err)
 
-    if opts.verify_sha256 && feat.xsha256 {
+    if opts.verify_sha256 {
         verify_sha256_parallel(cfg, feat, job.local_path, job.remote_path, false, 0)?
     }
 }

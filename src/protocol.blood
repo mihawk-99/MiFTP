@@ -44,7 +44,7 @@ priv fn dial_tcp(ip: std.sys.Ipv4Addr, port: u16) -> std.os.Fd
 {
     let addr = std.sys.SocketAddr.v4(ip, port)
     try {
-        std.sys.Net.connect(addr, .None)?
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 15, nsec: 0 }))?
     } catch {
         e => fail FtpError { msg: "TCP connect failed (${ip.text()}:$port): $e" }
     }
@@ -426,7 +426,29 @@ pub fn FtpClient.remote_sha256(mut cli: FtpClient, path: str) -> str
     fails { FtpError }
 {
     if !cli.feat.xsha256 {
-        fail FtpError { msg: "Server does not advertise XSHA256" }
+        // A server without XSHA256 can still verify by reading back the
+        // object. Stream into the hash instead of storing a second copy.
+        let data = cli.open_data_socket()?
+        let hash = std.crypto.Sha256.new()
+        {
+            defer std.sys.Net.close_quiet(move data)
+            let start = cli.send_command("RETR $path")?
+            if start.code != 150 && start.code != 125 {
+                fail FtpError { msg: "Verification read rejected: ${start.text}" }
+            }
+            loop {
+                cli.io_buf.clear()
+                let got = try { std.sys.Net.recv_upto(data, mut cli.io_buf, DATA_CHUNK_BYTES)? }
+                          catch { e => fail FtpError { msg: "Verification read failed: $e" } }
+                if got == 0 { break }
+                hash.update(cli.io_buf.view_of())
+            }
+        }
+        let finish = cli.read_reply()?
+        if finish.code != 226 && finish.code != 250 {
+            fail FtpError { msg: "Verification failed: ${finish.text}" }
+        }
+        return hex_of_digest(hash.finish())
     }
     let r = cli.send_command("XSHA256 $path")?
     if r.code != 213 {
@@ -532,7 +554,7 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
     }
 
     let fin = cli.read_reply()?
-    if !fin.ok() {
+    if fin.code != 226 && fin.code != 250 {
         fail FtpError { msg: "List completion error: ${fin.text}" }
     }
 
@@ -629,7 +651,7 @@ pub fn FtpClient.upload_file_standard(
         fail FtpError { msg: send_err }
     }
     let fin = cli.read_reply()?
-    if !fin.ok() {
+    if fin.code != 226 && fin.code != 250 {
         fail FtpError { msg: "STOR final reply: ${fin.text}" }
     }
 }
@@ -640,6 +662,7 @@ pub fn FtpClient.download_file_standard(
     remote_path: str,
     local_path: str,
     start_off: u64,
+    expected: u64,
     done_counter: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
     if start_off > 0 {
@@ -665,7 +688,7 @@ pub fn FtpClient.download_file_standard(
 
     // Do not truncate an existing local file while the passive port or
     // RETR request can still be rejected.
-    let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateTrunc } else { std.sys.OpenHow.ReadWriteCreate }
+    let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
     let fd = try {
         std.sys.Fs.open(local_path, how)?
     } catch {
@@ -693,6 +716,10 @@ pub fn FtpClient.download_file_standard(
         }
         if !rx_err.is_empty() { break }
         if got > 0 {
+            if got > expected - start_off - received {
+                rx_err = "Download exceeded the expected file size"
+                break
+            }
             received += got
             let _ = done_counter.fetch_add(got, std.sync.Ordering.Relaxed)
         }
@@ -722,8 +749,11 @@ pub fn FtpClient.download_file_standard(
         fail FtpError { msg: rx_err }
     }
     let fin = cli.read_reply()?
-    if !fin.ok() {
+    if fin.code != 226 && fin.code != 250 {
         fail FtpError { msg: "RETR final reply: ${fin.text}" }
+    }
+    if start_off + received != expected {
+        fail FtpError { msg: "Incomplete download of $remote_path ($received new bytes)" }
     }
 }
 
@@ -791,7 +821,7 @@ pub fn FtpClient.upload_slice_pstor(
         fail FtpError { msg: send_err }
     }
     let fin = cli.read_reply()?
-    if !fin.ok() {
+    if fin.code != 226 && fin.code != 250 {
         fail FtpError { msg: "PSTOR completion failed: ${fin.text}" }
     }
 }
@@ -867,7 +897,7 @@ pub fn FtpClient.download_slice_pretr(
         fail FtpError { msg: rx_err }
     }
     let fin = cli.read_reply()?
-    if !fin.ok() {
+    if fin.code != 226 && fin.code != 250 {
         fail FtpError { msg: "PRETR completion failed: ${fin.text}" }
     }
 }

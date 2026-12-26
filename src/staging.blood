@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A transfer writes a private sibling first. Only a complete file is
+// renamed over the destination. In particular, a preallocated Turbo file
+// must never be mistaken for a completed file by a later resume.
+priv fn scratch_leaf(path: str) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    ".miftp-$pid-$nonce.part"
+}
+
+priv fn stage_job(job: FileJob, upload: bool) -> FileJob needs { std.sys.Fs } {
+    let stage = job.clone()
+    if upload {
+        stage.remote_path = join_remote_path(parent_remote_dir(job.remote_path), scratch_leaf(job.remote_path))
+    } else {
+        let dir = (try std.path.parent(job.local_path)).ok() ?? "."
+        stage.local_path = std.path.join(dir, scratch_leaf(job.local_path))
+    }
+    stage
+}
+
+priv fn publish_download(stage: FileJob, job: FileJob)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    try {
+        let st = std.sys.Fs.lstat(stage.local_path)?
+        if !(st.kind is .File) || st.len != job.size {
+            fail FtpError { msg: "Incomplete download of ${job.remote_path}" }
+        }
+        std.sys.Fs.rename(stage.local_path, job.local_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail FtpError { msg: "Cannot publish ${job.local_path} ($kind)" },
+        FtpError { msg } => fail FtpError { msg },
+    }
+}
+
+priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob)
+    needs { std.sys.Net, std.sys.Stdio } fails { FtpError }
+{
+    if cli.feat.size && cli.file_size(stage.remote_path)? != job.size {
+        fail FtpError { msg: "Incomplete upload of ${job.remote_path}" }
+    }
+    move_remote(mut cli, stage.remote_path, job.remote_path)?
+}
+
+// Some servers (including the PS5 server) run CPTO in the background.
+// On the same control connection CPFR returns 450 until that copy ends.
+priv fn copy_remote(mut cli: FtpClient, source: str, target: str)
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if !cli.feat.site_copy { fail FtpError { msg: "Server does not support SITE CPFR/CPTO" } }
+    let from = cli.send_command("SITE CPFR $source")?
+    if from.code != 350 { fail FtpError { msg: "Cannot copy $source (${from.text})" } }
+    let to = cli.send_command("SITE CPTO $target")?
+    if to.code != 250 && to.code != 200 { fail FtpError { msg: "Cannot copy to $target (${to.text})" } }
+    if !to.text.contains("background") { return }
+    loop {
+        let ready = cli.send_command("SITE CPFR $source")?
+        if ready.code == 350 { break }
+        if ready.code != 450 { fail FtpError { msg: "Cannot confirm server copy: ${ready.text}" } }
+        if (try std.tasks.sleep(std.time.millis(80))).is_err() { fail FtpError { msg: "Copy cancelled" } }
+    }
+}
+
+priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, size: u64)
+    -> u64 needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    if size == 0 || size >= job.size || !cli.feat.rest_stream { return 0 }
+    if upload {
+        if !cli.feat.site_copy { return 0 }
+        copy_remote(mut cli, job.remote_path, stage.remote_path)?
+        if cli.file_size(stage.remote_path)? != size {
+            fail FtpError { msg: "Cannot resume from incomplete remote copy" }
+        }
+    } else {
+        let copied = try {
+            std.sys.Fs.copy_file_with(job.local_path, stage.local_path, std.sys.CopyOptions { overwrite: .FailIfExists })?
+        } catch { e => fail FtpError { msg: "Cannot stage partial download: $e" } }
+        if copied != size { fail FtpError { msg: "Partial download changed while resuming" } }
+    }
+    size
+}
+
+priv fn remove_staged_upload(cfg: ServerConfig, feat: ServerFeatures, path: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio }
+{
+    if (try FtpClient.connect(cfg, feat)) is .Ok(cleanup) {
+        let _ = try cleanup.remove_file(path)
+        FtpClient.close(move cleanup)
+    }
+}
+
+// A verified skip and every resume require byte equality. A damaged prefix
+// fails verification and the worker's next attempt restarts at offset zero.
+priv fn standard_file(
+    mut cli: FtpClient, job: FileJob, slot: FileMeter, upload: bool, opts: EngineOptions,
+) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let stage = stage_job(job, upload)
+    let offset = 0u64
+    let writing = false
+    errdefer {
+        if writing {
+            if upload {
+                if (try cli.remove_file(stage.remote_path)).is_err() {
+                    remove_staged_upload(cli.cfg, cli.feat, stage.remote_path)
+                }
+            }
+            else { let _ = try std.sys.Fs.remove(stage.local_path) }
+        }
+    }
+    if !(opts.conflict is .Overwrite) {
+        let existing: Option<u64> = .None
+        if upload { existing = (try cli.file_size(job.remote_path)).ok() }
+        else if (try std.sys.Fs.lstat(job.local_path)).ok() is .Some(st) && st.kind is .File {
+            existing = .Some(st.len)
+        }
+        if existing is .Some(bytes) {
+            if bytes == job.size {
+                if (opts.conflict is .SkipSameSize && !opts.verify_sha256) ||
+                   compute_local_sha256(job.local_path)? == cli.remote_sha256(job.remote_path)? {
+                    credit_existing(slot, job.size)
+                    return true
+                }
+            } else if opts.conflict is .Resume && bytes > 0 && bytes < job.size {
+                writing = true
+                offset = seed_resume(mut cli, job, stage, upload, bytes)?
+            }
+        }
+    }
+    credit_existing(slot, offset)
+    errdefer { let _ = slot.existing.fetch_sub(offset, .Relaxed) }
+    writing = true
+    if upload {
+        cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot.done)?
+    } else {
+        cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, slot.done)?
+    }
+    errdefer { let _ = slot.done.fetch_sub(job.size - offset, .Relaxed) }
+    if opts.verify_sha256 || offset > 0 {
+        if compute_local_sha256(stage.local_path)? != cli.remote_sha256(stage.remote_path)? {
+            fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
+        }
+    }
+    if upload {
+        if opts.preserve_mtime && cli.feat.mfmt && job.mtime_sec > 0 {
+            cli.set_mtime(stage.remote_path, job.mtime_sec)
+        }
+        publish_upload(mut cli, stage, job)?
+    } else { publish_download(stage, job)? }
+    false
+}
+
+priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: FileMeter,
+                   upload: bool, opts: EngineOptions)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let stage = stage_job(job, upload)
+    if upload {
+        errdefer { remove_staged_upload(cfg, feat, stage.remote_path) }
+        upload_single_turbo(cfg, feat, opts, stage, slot.done)?
+        let cli = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move cli)
+        publish_upload(mut cli, stage, job)?
+    } else {
+        errdefer { let _ = try std.sys.Fs.remove(stage.local_path) }
+        download_single_turbo(cfg, feat, opts, stage, slot.done)?
+        publish_download(stage, job)?
+    }
+}

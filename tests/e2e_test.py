@@ -58,6 +58,40 @@ def run_miftp(port: int, *args: str) -> subprocess.CompletedProcess:
     return res
 
 
+def verify_resume(port: int, root: Path) -> None:
+    source = root / "resume-source" / "payload.bin"
+    target = root / "resume-target" / source.name
+    source.parent.mkdir()
+    target.parent.mkdir()
+    content = bytes(range(256)) * 8192
+    source.write_bytes(content)
+    for direction in ("upload", "download"):
+        for previous, skipped, transferred in [
+            (content, 1, None),
+            (content[:1048576], 0, "1.00 MiB"),
+            (bytes(len(content)), 0, "2.00 MiB"),
+            (bytes(1048576), 0, "2.00 MiB"),
+        ]:
+            target.write_bytes(previous)
+            # A second name for the old inode proves that replacement happened
+            # only after the staged transfer passed verification.
+            original = root / "old-destination"
+            original.hardlink_to(target)
+            result = run_miftp(port, "--no-turbo", "--resume", "--verify",
+                               direction, str(source), str(target.parent))
+            assert f"skipped={skipped}" in result.stdout, result.stdout
+            if transferred:
+                assert transferred in result.stdout, result.stdout
+            assert target.read_bytes() == content, result.stdout
+            assert original.read_bytes() == previous, direction
+            original.unlink()
+            assert list(target.parent.iterdir()) == [target]
+        target.write_bytes(bytes(len(content)))
+        run_miftp(port, "--skip", "--verify", direction, str(source), str(target.parent))
+        assert target.read_bytes() == content
+    print("PASS verified resume and atomic replacement in both directions, including damaged prefixes")
+
+
 def run_desktop_roundtrip(work: Path, port: int) -> None:
     """Use SDL's dummy driver with the same window, hit targets and worker as the desktop."""
     root = work / "desktop"
@@ -262,6 +296,8 @@ def main() -> int:
         assert "7.00 MiB " in resumed.stdout, resumed.stdout
         assert sha256_file(partial) == std_sha
         print("PASS 2/5: Standard --no-turbo + --skip + --resume")
+
+        verify_resume(port, work)
 
         # 4. 200-file nested tree with 32 persistent workers + MKDP
         tree_src = src_dir / "tree200"

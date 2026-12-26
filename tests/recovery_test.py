@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Fault-injection tests. The in-memory FTP fixture binds exclusively to loopback."""
+
+import socket
+import socketserver
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+BINARY = Path(__file__).resolve().parents[1] / "miftp"
+ORIGINAL = b"previous version"
+PAYLOAD = bytes(range(256)) * 512
+
+
+class FTP(socketserver.StreamRequestHandler):
+    def handle(self):
+        s = self.server
+        data = None
+        self.connection.settimeout(10)
+        self.wfile.write(b"220 test\r\n")
+        try:
+            for line in self.rfile:
+                cmd, _, arg = line.decode().rstrip("\r\n").partition(" ")
+                reply = "200 OK"
+                if cmd == "USER":
+                    reply = "230 Ready"
+                elif cmd == "FEAT":
+                    # Deliberately omit XSHA256. --verify must read back the file.
+                    reply = "211-Features\r\n SIZE\r\n211 End"
+                elif cmd == "PWD":
+                    reply = '257 "/"'
+                elif cmd == "CWD":
+                    reply = "550 Not a directory"
+                elif cmd == "SIZE":
+                    reply = f"213 {len(s.files[arg])}" if arg in s.files else "550 Missing"
+                elif cmd == "PASV":
+                    data = socket.create_server(("127.0.0.1", 0))
+                    data.settimeout(5)
+                    port = data.getsockname()[1]
+                    reply = f"227 Passive (127,0,0,1,{port // 256},{port % 256})"
+                elif cmd in ("RETR", "STOR"):
+                    self.wfile.write(b"150 Opening\r\n")
+                    conn, _ = data.accept()
+                    data.close()
+                    with conn:
+                        if cmd == "RETR":
+                            payload = s.files[arg]
+                            if s.fault == "short":
+                                payload = payload[:3]
+                            conn.sendall(payload)
+                        else:
+                            assert arg != "/target", "STOR touched the live destination"
+                            s.writes += 1
+                            s.files[arg] = conn.makefile("rb").read()
+                            if s.fault == "corrupt":
+                                s.files[arg] = bytes(len(s.files[arg]))
+                            if s.fault == "reset" and s.writes == 1:
+                                # Lose the connection after accepting all bytes.
+                                return
+                    reply = "226 Transfer complete"
+                elif cmd == "RNFR":
+                    source = arg
+                    reply = "350 Pending"
+                elif cmd == "RNTO":
+                    reply = "550 Read only"
+                    if s.fault != "rename":
+                        s.files[arg] = s.files.pop(source)
+                        reply = "250 Renamed"
+                elif cmd == "DELE":
+                    assert arg != "/target"
+                    s.files.pop(arg, None)
+                    reply = "250 Removed"
+                self.wfile.write((reply + "\r\n").encode())
+        finally:
+            if data is not None:
+                data.close()
+
+
+def run(server, root, fault, direction="upload", *options):
+    target = root / "target"
+    uploading = direction == "upload"
+    target.write_bytes(PAYLOAD if uploading else ORIGINAL)
+    server.files = {"/target": ORIGINAL if uploading else PAYLOAD}
+    server.fault = fault
+    server.writes = 0
+    paths = [str(target), "/"] if uploading else ["/target", str(root)]
+    cmd = [str(BINARY), "-q", "-H", "127.0.0.1", "-P", str(server.server_address[1]),
+           "--verify", *options, direction, *paths]
+    start = time.monotonic()
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+    elapsed = time.monotonic() - start
+    success = fault in ("reset", "none")
+    assert result.returncode == (0 if success else 1), (result.stdout, result.stderr)
+    assert list(root.iterdir()) == [target]
+    assert list(server.files) == ["/target"], server.files.keys()
+    assert server.files["/target"] == (PAYLOAD if success or not uploading else ORIGINAL)
+    assert target.read_bytes() == (PAYLOAD if success or uploading else ORIGINAL)
+    if fault == "reset":
+        assert server.writes == 2
+    print(f"PASS {direction} / {fault}")
+    return elapsed
+
+
+def main():
+    import threading
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), FTP) as server, \
+            tempfile.TemporaryDirectory(prefix="miftp-recovery-") as tmp:
+        root = Path(tmp)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            run(server, root, "short", "download")
+            run(server, root, "corrupt")
+            run(server, root, "rename")
+            run(server, root, "reset")
+            run(server, root, "none", "download")
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main()

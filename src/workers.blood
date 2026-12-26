@@ -66,42 +66,6 @@ priv fn file_streams(opts: EngineOptions, feat: ServerFeatures, upload: bool, si
     std.num.max(1, std.num.min(opts.streams_per_file, budget / std.num.max(1, count)))
 }
 
-priv fn standard_file(
-    mut cli: FtpClient, job: FileJob, slot: FileMeter, upload: bool, opts: EngineOptions,
-) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
-    let offset = 0u64
-    if !(opts.conflict is .Overwrite) {
-        let existing: Option<u64> = .None
-        if upload { existing = (try cli.file_size(job.remote_path)).ok() }
-        else if (try std.sys.Fs.stat(job.local_path)).ok() is .Some(st) { existing = .Some(st.len) }
-        if existing is .Some(bytes) {
-            if bytes == job.size && (upload || job.size > 0) {
-                credit_existing(slot, job.size)
-                return true
-            }
-            if opts.conflict is .Resume && bytes < job.size { offset = bytes }
-        }
-    }
-    credit_existing(slot, offset)
-    errdefer { let _ = slot.existing.fetch_sub(offset, .Relaxed) }
-    if upload {
-        cli.upload_file_standard(job.local_path, job.remote_path, offset, job.size, slot.done)?
-    } else {
-        cli.download_file_standard(job.remote_path, job.local_path, offset, slot.done)?
-    }
-    if opts.verify_sha256 && cli.feat.xsha256 {
-        let local_hash = compute_local_sha256(job.local_path)?
-        let remote_hash = cli.remote_sha256(job.remote_path)?
-        if local_hash != remote_hash {
-            fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
-        }
-    }
-    if upload && opts.preserve_mtime && cli.feat.mfmt && job.mtime_sec > 0 {
-        cli.set_mtime(job.remote_path, job.mtime_sec)
-    }
-    false
-}
-
 // A busy server can use up its passive port range before TIME_WAIT
 // expires. Spending retries immediately would fail the rest of a large
 // folder. Keep the control connection and wait, with cancellable backoff.
@@ -155,8 +119,7 @@ priv fn file_worker(
             session = .None
             let turbo = EngineOptions { streams_per_file: streams, max_workers: streams, ..opts }
             ok = try {
-                if pool.upload { upload_single_turbo(cfg, feat, turbo, job, slot.done)? }
-                else { download_single_turbo(cfg, feat, turbo, job, slot.done)? }
+                turbo_file(cfg, feat, job, slot, pool.upload, turbo)?
                 true
             } catch {
                 FtpError { msg } => { error = msg; false }
@@ -165,6 +128,14 @@ priv fn file_worker(
             let since = 0u64
             let attempts = 0u64
             while attempts <= opts.max_retries && !token.is_cancelled() {
+                if attempts > 0 && !port_pressure(error) {
+                    // Give a restarting server time to accept a fresh login.
+                    // Backoff is cancellable, and a bad resume retries immediately.
+                    if !error.starts_with("SHA-256 mismatch") {
+                        let delay = std.num.min(5000, attempts*attempts*400)
+                        if (try std.tasks.sleep(std.time.millis(delay.to_i64()))).is_err() { break }
+                    }
+                }
                 let cli = match move session {
                     .Some(c) => move c,
                     .None => match (try FtpClient.connect(cfg, feat)) {
@@ -179,7 +150,10 @@ priv fn file_worker(
                         }
                     },
                 }
-                match (try standard_file(mut cli, job, slot, pool.upload, opts)) {
+                let attempt = if attempts > 0 && opts.conflict is .Resume {
+                    EngineOptions { conflict: .Overwrite, ..opts }
+                } else { opts }
+                match (try standard_file(mut cli, job, slot, pool.upload, attempt)) {
                     .Ok(skip) => {
                         session = .Some(move cli)
                         skipped = skip
