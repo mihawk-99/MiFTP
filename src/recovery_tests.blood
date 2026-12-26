@@ -50,3 +50,86 @@ test "Desktop work files use stable siblings unique to a batch, direction and bo
         assert stage_leaf(move_file, true) != leaf
     }
 }
+
+// Use the real engine, one slot, and a throttled child. The other selection
+// must finish while the first remains paused, before we raise the speed cap.
+priv fn desktop_pause_test(s: SolState, root: str)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let job = new_job(s, .Upload)
+    job.opts = EngineOptions { max_workers: 1, prefer_turbo: false, upload_kib: 1024, verify_sha256: true, show_progress: false }
+    job.paths = ["$root/pause/large", "$root/pause/small"]
+    job.destination = "$root/pause/out"
+    let meter = TransferMeter { stage_id: "1-53" }
+    watch_rows(mut meter, transfer_rows(job), 0)
+    let slots = transfer_slots(1)
+    update_limits(slots, job.opts)
+    let notices = std.sync.Mutex.new<Vec<ChildNotice>>([])
+    scope {
+        let sending = fork { stream_selection(job, slots, meter, notices) }
+        let began = std.perf.now_ns()
+        while read_meter(meter.rows[0]).done < 50000 && std.perf.now_ns() - began < 3000000000 {
+            let _ = try std.tasks.sleep(std.time.millis(10))
+        }
+        assert read_meter(meter.rows[0]).done > 0 && read_meter(meter.rows[0]).outcome == 0
+        let row = transfer_row(job, 0)
+        row.paused = true
+        set_control(meter.rows[0], row)
+        let _ = meter.reorder.fetch_add(1, .Release)
+        while read_meter(meter.rows[1]).outcome == 0 && std.perf.now_ns() - began < 4000000000 {
+            let _ = try std.tasks.sleep(std.time.millis(10))
+        }
+        let advanced = read_meter(meter.rows[1]).outcome == FILE_OK && read_meter(meter.rows[0]).outcome == 0
+        row.paused = false
+        set_rate(slots.send, 0)
+        set_control(meter.rows[0], row)
+        let _ = meter.reorder.fetch_add(1, .Release)
+        let sum = std.tasks.Task.join_ok(move sending)
+        assert advanced && sum.failed_files == 0 && sum.completed_files == 2 && sum.total_files == 2
+    }
+    let read = read_meter(meter.rows[0])
+    assert read.outcome == FILE_OK && read.total == 2097152 && read.existing > 0 && read.existing + read.done == read.total
+    assert (try compute_local_sha256("$root/pause/large/blob.bin")).ok() == (try compute_local_sha256("$root/pause/out/large/blob.bin")).ok()
+    let events = std.sync.Mutex.into_inner(move notices)
+    assert events.len() == 4 && events[1].suspended && events[2].suspended && events[3].outcome == FILE_OK
+}
+
+// The loopback fixture sends one byte and leaves the socket open.
+test "Cancel one stalled socket without interrupting the rest of the queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let .Some(value) = std.sys.Env.var("MIFTP_STALLED_SERVER") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_STALLED_ROOT") else { return }
+        let port = ((try std.num.parse_u64(value)).ok() ?? 0).to_u16()
+        let cfg = ServerConfig { port }
+        let feat = ServerFeatures { probed: true, size: true }
+        let slots = transfer_slots(1)
+        let meter = TransferMeter {}
+        let s = fixture()
+        let job = new_job(s, .Download)
+        job.paths = ["/target", "/next"]
+        job.destination = root.clone()
+        watch_rows(mut meter, transfer_rows(job), 0)
+        let files: Vec<FileJob> = [
+            FileJob { local_path: "$root/target", remote_path: "/target", size: 131072 },
+            FileJob { local_path: "$root/next", remote_path: "/next", size: 3, row: 1 },
+        ]
+        let opts = EngineOptions { show_progress: false, max_workers: 1 }
+        scope {
+            let signal = fork {
+                let start = std.perf.now_ns()
+                while read_meter(meter.rows[0]).done == 0 && std.perf.now_ns() - start < 3000000000 {
+                    let _ = try std.tasks.sleep(std.time.millis(5))
+                }
+                let row = transfer_row(job, 0)
+                row.cancelled = true
+                set_control(meter.rows[0], row)
+                std.perf.now_ns()
+            }
+            let sum = run_file_pool(slots, meter, cfg, feat, opts, move files, false, std.perf.now_ns())
+            let stopped = std.tasks.Task.join_ok(move signal)
+            assert std.perf.now_ns() - stopped < 2000000000
+            assert sum.completed_files == 1 && sum.failed_files == 1 && sum.transferred_bytes == 3
+        }
+        assert read_meter(meter.rows[0]).outcome == FILE_FAILED && read_meter(meter.rows[1]).outcome == FILE_OK
+    }
+}

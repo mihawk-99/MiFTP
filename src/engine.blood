@@ -32,6 +32,7 @@ pub struct FileJob {
     pub size: u64
     pub mtime_sec: i64 = 0
     stage_id: str = ""
+    suspended: bool = false
     reuse_stage: bool = false
     previous_hash: str = ""
     row: u64 = 0
@@ -55,13 +56,19 @@ priv struct FileMeter {
     results: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0)
 }
 
+priv fn worker_counters() -> Vec<std.sync.Atomic<u64>> {
+    let counters: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..128 { counters.push(std.sync.Atomic.new<u64>(0)) }
+    counters
+}
+
 priv struct TransferMeter {
     stage_id: str = ""
     reuse_stage: bool = false
     quota: SiteQuota = SiteQuota {}
     id: u64 = 0
     reorder: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    workers: Vec<std.sync.Atomic<u64>> = []
+    workers: Vec<std.sync.Atomic<u64>> = worker_counters()
     fallback: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     discovered: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     completed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
@@ -330,15 +337,16 @@ priv fn verify_sha256_parallel(
     remote_path: str,
     preserve_mtime: bool,
     mtime_sec: i64,
+    slots: TransferSlots, slot: FileMeter,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
     let (local_sha, remote_sha) = all {
-        compute_local_sha256(local_path)?,
+        hash_local(local_path, slot)?,
         {
             let vcli = FtpClient.connect(cfg, feat)?
             defer FtpClient.close(move vcli)
-            let rsha = vcli.remote_sha256(remote_path)?
+            let rsha = hash_remote(mut vcli, remote_path, slots, slot)?
             if preserve_mtime && feat.mfmt && mtime_sec > 0 {
                 vcli.set_mtime(remote_path, mtime_sec)
             }
@@ -398,7 +406,7 @@ priv fn upload_single_turbo(
                 let last_err: str = ""
                 let attempt: u64 = 0
                 while attempt <= max_retries {
-                    if failed.load(std.sync.Ordering.Relaxed) || slot.cancelled.load(.Acquire) { break }
+                    if failed.load(std.sync.Ordering.Relaxed) || file_stopped(slot) { break }
                     let step = try {
                         let wcli = FtpClient.connect(cfg_ref, feat)?
                         defer FtpClient.close(move wcli)
@@ -439,7 +447,7 @@ priv fn upload_single_turbo(
     // Post-transfer parallel local + remote SHA-256 verification + mtime preservation
     if opts.verify_sha256 {
         verify_sha256_parallel(
-            cfg, feat, job.local_path, job.remote_path, opts.preserve_mtime, job.mtime_sec
+            cfg, feat, job.local_path, job.remote_path, opts.preserve_mtime, job.mtime_sec, slots, slot
         )?
     } else if opts.preserve_mtime && feat.mfmt && job.mtime_sec > 0 {
         let mcli = FtpClient.connect(cfg, feat)?
@@ -491,7 +499,7 @@ priv fn download_single_turbo(
                 let last_err: str = ""
                 let attempt: u64 = 0
                 while attempt <= max_retries {
-                    if failed.load(std.sync.Ordering.Relaxed) || slot.cancelled.load(.Acquire) { break }
+                    if failed.load(std.sync.Ordering.Relaxed) || file_stopped(slot) { break }
                     let step = try {
                         let wcli = FtpClient.connect(cfg_ref, feat)?
                         defer FtpClient.close(move wcli)
@@ -532,6 +540,6 @@ priv fn download_single_turbo(
     let _ = std.sync.Mutex.into_inner(move first_err)
 
     if opts.verify_sha256 {
-        verify_sha256_parallel(cfg, feat, job.local_path, job.remote_path, false, 0)?
+        verify_sha256_parallel(cfg, feat, job.local_path, job.remote_path, false, 0, slots, slot)?
     }
 }

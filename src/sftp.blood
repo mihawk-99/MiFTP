@@ -238,7 +238,7 @@ priv fn sftp_list(cli: FtpClient, path: str, mut folder_mode: str) -> Vec<Remote
     entries
 }
 
-priv fn sftp_read(h: u64, mut buf: std.bytes.Bytes, maximum: u64) -> u64
+priv fn sftp_read(h: u64, mut buf: std.bytes.Bytes, maximum: u64, slot: FileMeter) -> u64
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
@@ -250,11 +250,11 @@ priv fn sftp_read(h: u64, mut buf: std.bytes.Bytes, maximum: u64) -> u64
         let rc = SecureIO.sftp_read(h, mut buf.slice_mut(at, at + cap), cap)
         if rc >= 0 { buf.truncate(at + rc.to_u64()); return rc.to_u64() }
         if rc != -37 { fail FtpError { msg: "SFTP read failed ($rc)" } }
-        await_socket(start)?
+        wait_for_data(slot, start)?
     }
 }
 
-priv fn sftp_write(h: u64, buf: std.bytes.Bytes)
+priv fn sftp_write(h: u64, buf: std.bytes.Bytes, slot: FileMeter)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let off = 0u64
@@ -269,11 +269,11 @@ priv fn sftp_write(h: u64, buf: std.bytes.Bytes)
             continue
         }
         if rc != -37 && rc != 0 { fail FtpError { msg: "SFTP write failed ($rc)" } }
-        await_socket(start)?
+        wait_for_data(slot, start)?
     }
 }
 
-priv fn sftp_digest(mut cli: FtpClient, path: str) -> str
+priv fn sftp_digest(mut cli: FtpClient, path: str, slots: TransferSlots, slot: FileMeter) -> str
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let h = sftp_open(cli, path, false, false, false)?
@@ -281,7 +281,9 @@ priv fn sftp_digest(mut cli: FtpClient, path: str) -> str
     let hash = std.crypto.Sha256.new()
     loop {
         cli.io_buf.clear()
-        if sftp_read(h, mut cli.io_buf, DATA_CHUNK_BYTES)? == 0 { break }
+        let got = sftp_read(h, mut cli.io_buf, io_chunk(slots.receive, DATA_CHUNK_BYTES), slot)?
+        if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
+        if got == 0 { break }
         hash.update(cli.io_buf.view_of())
     }
     hex_of_digest(hash.finish())

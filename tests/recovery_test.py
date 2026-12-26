@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Fault-injection tests. The in-memory FTP fixture binds exclusively to loopback."""
 
+import os
 import socket
 import socketserver
 import subprocess
@@ -51,6 +52,11 @@ class FTP(socketserver.StreamRequestHandler):
                     with conn:
                         if cmd == "RETR":
                             payload = s.files[arg]
+                            if s.fault == "stall" and arg == "/target":
+                                conn.sendall(payload[:1])
+                                conn.settimeout(5)
+                                s.saw_cancel = conn.recv(1) == b""
+                                return
                             if s.fault == "short":
                                 payload = payload[:3]
                             conn.sendall(payload)
@@ -126,6 +132,21 @@ def check_streaming(server, root):
     print("PASS first file starts before the scan finishes")
 
 
+def check_cancel(server, root):
+    server.files = {"/target": PAYLOAD, "/next": b"new"}
+    server.fault = "stall"
+    server.saw_cancel = False
+    (root / "target").write_bytes(ORIGINAL)
+    env = dict(os.environ, MIFTP_STALLED_SERVER=str(server.server_address[1]),
+               MIFTP_STALLED_ROOT=str(root), BLOOD_NO_VERDICT_CACHE="1")
+    result = subprocess.run(["blood", "test", "-k", "Cancel one stalled socket"],
+                            cwd=BINARY.parent, env=env, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, (result.stdout, result.stderr[-1200:])
+    assert server.saw_cancel and (root / "target").read_bytes() == ORIGINAL
+    assert (root / "next").read_bytes() == b"new" and not list(root.glob(".miftp-*.part"))
+    print("PASS cancel a stalled file and finish the next file on the same worker")
+
+
 def main():
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), FTP) as server, \
             tempfile.TemporaryDirectory(prefix="miftp-recovery-") as tmp:
@@ -138,6 +159,7 @@ def main():
             run(server, root, "rename")
             run(server, root, "reset")
             run(server, root, "none", "download")
+            check_cancel(server, root)
             check_streaming(server, root)
         finally:
             server.shutdown()

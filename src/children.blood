@@ -7,6 +7,7 @@ priv struct ChildNotice {
     batch: u64
     row: u64
     worker: u64
+    suspended: bool = false
     name: str = ""
     size: u64 = 0
     outcome: u8 = 0
@@ -44,10 +45,21 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
         if i >= live.len() || event.row >= live[i].count || event.worker >= live[i].children.len() { continue }
         let row = live[i].first + event.row
         if row >= s.running.len() || s.running[row].archived { continue }
-        if event.outcome == 0 {
+        if event.outcome == 0 && event.name.is_empty() {
+            live[i].children[event.worker].active = false
+        } else if event.outcome == 0 {
             let index = s.running[row].children.len()
+            if event.suspended {
+                // Resuming the same relative file must not create a second
+                // child, even if the retry is assigned to another worker.
+                for j in 0..index {
+                    if s.running[row].children[j].name == event.name { index = j; break }
+                }
+            }
             live[i].children[event.worker] = ChildSlot { row: event.row, index, active: true }
-            s.running[row].children.push(ChildFile { name: move event.name, size: event.size })
+            if index == s.running[row].children.len() {
+                s.running[row].children.push(ChildFile { name: move event.name, size: event.size })
+            }
         } else {
             let pos = live[i].children[event.worker]
             live[i].children[event.worker].active = false
@@ -81,7 +93,8 @@ priv fn child_row(parent: TransferRow, file: ChildFile) -> TransferRow {
     TransferRow {
         op: parent.op, local: std.path.join(parent.local, file.name), remote: join_remote_path(parent.remote, file.name),
         host: parent.host.clone(), user: parent.user.clone(), protocol: parent.protocol.clone(), port: parent.port,
-        priority: parent.priority, started: true, paused: parent.paused, size: file.size, status,
+        priority: parent.priority, started: true, paused: parent.paused && file.outcome == 0, size: file.size, status,
+        verify: parent.verify, policy: parent.policy,
         outcome: file.outcome, transferred: file.transferred,
         progress: if file.size > 0 { file.transferred.to_f64()/file.size.to_f64() } else { 0.0 },
     }

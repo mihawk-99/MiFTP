@@ -30,12 +30,18 @@ priv fn io_chunk(lane: RateLane, maximum: u64) -> u64 {
 }
 
 priv fn wait_ready(slots: TransferSlots, slot: FileMeter) -> bool needs { std.tasks.Tasks } {
-    while slot.paused.load(.Acquire) || slots.limit.load(.Acquire) == 0 {
-        if slot.cancelled.load(.Acquire) || (try std.tasks.sleep(std.time.millis(30))).is_err() {
+    // Only a global pause can keep a worker in place. A paused row yields
+    // its session and its slot so a one-worker queue can make progress.
+    while slots.limit.load(.Acquire) == 0 {
+        if file_stopped(slot) || (try std.tasks.sleep(std.time.millis(30))).is_err() {
             return false
         }
     }
-    !slot.cancelled.load(.Acquire)
+    !file_stopped(slot)
+}
+
+priv fn file_stopped(slot: FileMeter) -> bool {
+    slot.paused.load(.Acquire) || slot.cancelled.load(.Acquire)
 }
 
 priv fn throttle(slots: TransferSlots, slot: FileMeter, lane: RateLane, bytes: u64) -> bool

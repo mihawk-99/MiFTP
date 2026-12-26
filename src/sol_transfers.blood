@@ -277,6 +277,24 @@ priv fn browse_while_copying(mut d: Desktop, mut s: SolState)
     d.dirty = true
 }
 
+// A suspended selection may stay live until Resume. It must not block an
+// independent drop when the user has limited concurrent transfers to one.
+priv fn room_for_batch(s: SolState, live: Vec<LiveBatch>) -> bool {
+    if live.len() >= 128 { return false }
+    if live.len() < s.opts.max_workers { return true }
+    let busy = 0u64
+    for i in 0..live.len() {
+        for j in live[i].first..live[i].first + live[i].count {
+            if !s.running[j].archived && !s.running[j].paused {
+                busy += 1
+                break
+            }
+        }
+        if busy >= s.opts.max_workers { return false }
+    }
+    true
+}
+
 priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
 {
@@ -311,8 +329,8 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
                 d.dirty = true
             }
             if live.is_empty() { break }
-            if !s.paused && !hold && !blocked && !s.queue.is_empty() && live.len() < s.opts.max_workers &&
-                slots.active.load(.Acquire) < s.opts.max_workers {
+            if !s.paused && !hold && !blocked && !s.queue.is_empty() &&
+                slots.active.load(.Acquire) < s.opts.max_workers && room_for_batch(s, live) {
                 if next_ready(mut s) is .Some(job) {
                     if collides(s.running, job) {
                         s.queue.push_front(move job)

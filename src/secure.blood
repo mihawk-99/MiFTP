@@ -3,7 +3,15 @@
 
 namespace miftp
 
+// Linux 64-bit timeval, used for bounded waits on blocking FTP data sockets.
+@repr(C)
+priv struct SocketInterval {
+    seconds: i64
+    micros: i64
+}
+
 priv shareable extern service SecureIO {
+    fn set_interval(fd: i32, level: i32, key: i32, mut interval: SocketInterval, size: u32) -> i32 = "setsockopt"
     fn ssh_init(flags: i32) -> i32 = "libssh2_init"
     fn ssh_exit() = "libssh2_exit"
     fn ssh_session(alloc: u64, free: u64, realloc: u64, opaque: u64) -> u64 = "libssh2_session_init_ex"
@@ -142,7 +150,26 @@ priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64) -> u64
 // Wait for the server to consume the upload and acknowledge close_notify.
 // Immediately closing with unread TLS tickets can reset the TCP stream
 // while the last encrypted records are still queued in the kernel.
-priv fn finish_tls_upload(tls: u64)
+// Limit blocking on a data socket to one short interval. Keep kernel
+// wakeups for ready data, so each tiny file does not incur a polling delay.
+// FTPS and SFTP already use nonblocking I/O.
+priv fn watch_data_socket(fd: std.os.Fd, tls: u64, upload: bool)
+    needs { SecureIO } fails { FtpError }
+{
+    if tls != 0 { return }
+    let t = SocketInterval { seconds: 0, micros: 100000 }
+    let key = if upload { 21i32 } else { 20i32 } // SO_SNDTIMEO / SO_RCVTIMEO
+    if SecureIO.set_interval(fd.borrow().raw_fd(), 1, key, mut t, 16) != 0 {
+        fail FtpError { msg: "Cannot set the FTP data timeout" }
+    }
+}
+
+priv fn wait_for_data(slot: FileMeter, start: u64) needs { std.tasks.Tasks } fails { FtpError } {
+    if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+    await_socket(start)?
+}
+
+priv fn finish_tls_upload(tls: u64, slot: FileMeter)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     if tls == 0 { return }
@@ -157,7 +184,7 @@ priv fn finish_tls_upload(tls: u64)
                 fail FtpError { msg: "TLS upload completion failed (code $err)" }
             }
         }
-        await_socket(start)?
+        wait_for_data(slot, start)?
     }
 }
 
@@ -170,11 +197,24 @@ priv fn close_tls(tls: u64) needs { SecureIO } {
 priv fn wire_recv(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64) -> u64
     needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
 {
-    if tls == 0 {
-        return try { std.sys.Net.recv_upto(fd, mut buf, limit)? }
-               catch { e => fail FtpError { msg: "Socket receive failed: $e" } }
-    }
+    read_wire(fd, tls, mut buf, limit, FileMeter {})?
+}
+
+priv fn read_wire(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64, slot: FileMeter) -> u64
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
     let start = std.perf.now_ns()
+    if tls == 0 {
+        loop {
+            match (try std.sys.Net.recv_upto(fd, mut buf, limit)) {
+                .Ok(got) => return got,
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) { fail FtpError { msg: "Socket receive failed: $e" } }
+                    wait_for_data(slot, start)?
+                },
+            }
+        }
+    }
     let at = buf.len()
     // SSL_read returns at most one 16 KiB application record.
     let cap = std.num.min(limit, 16384)
@@ -190,21 +230,37 @@ priv fn wire_recv(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64)
         let err = SecureIO.error(tls, rc)
         if err == 6 { buf.truncate(at); return 0 } // close_notify
         if err != 2 && err != 3 { fail FtpError { msg: "TLS read failed (code $err)" } }
-        await_socket(start)?
+        wait_for_data(slot, start)?
     }
 }
 
 priv fn wire_send(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes)
     needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
 {
-    if tls == 0 {
-        try { std.sys.Net.send(fd, buf)? }
-        catch { e => fail FtpError { msg: "Socket send failed: $e" } }
-        return
-    }
+    write_wire(fd, tls, buf, FileMeter {})?
+}
+
+priv fn write_wire(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes, slot: FileMeter)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
     let start = std.perf.now_ns()
     let off = 0u64
     while off < buf.len() {
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+        if tls == 0 {
+            match (try std.sys.Net.send_from(fd, buf, off)) {
+                .Ok(n) => {
+                    if n == 0 { fail FtpError { msg: "Socket closed while sending" } }
+                    off += n
+                    start = std.perf.now_ns()
+                },
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) { fail FtpError { msg: "Socket send failed: $e" } }
+                    wait_for_data(slot, start)?
+                },
+            }
+            continue
+        }
         let end = std.num.min(buf.len(), off + 65536)
         SecureIO.clear_errors()
         let rc = SecureIO.write(tls, buf.view_range(off, end), (end - off).to_i32())
@@ -215,6 +271,6 @@ priv fn wire_send(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes)
         }
         let err = SecureIO.error(tls, rc)
         if err != 2 && err != 3 { fail FtpError { msg: "TLS write failed (code $err)" } }
-        await_socket(start)?
+        wait_for_data(slot, start)?
     }
 }

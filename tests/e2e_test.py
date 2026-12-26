@@ -168,6 +168,9 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
     (root / "batch/files/sub/bad.bin").write_text("retry")
     (root / "batch/files/sub/good.bin").write_text("unchanged")
     (root / "batch/files/other.bin").write_text("also pass")
+    (root / "pause/large").mkdir(parents=True)
+    (root / "pause/large/blob.bin").write_bytes(os.urandom(2 * 1024 * 1024))
+    (root / "pause/small").write_text("next file")
     moved = {}
     for name in ("move-local", "move-remote"):
         parent = root / name
@@ -290,6 +293,7 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
     assert sha256_file(root / "inbox" / "MiFTP test.bin") == sha256_file(source)
     assert not list(root.rglob(".miftp-*.part"))
     print("PASS desktop: failed-child retry, read-only and opt-in small upload tests, scratch cleanup")
+    print("PASS desktop: a paused folder frees the sole worker and resumes its verified partial upload")
     print("PASS desktop: restore Quickconnect, mixed upload/download drops and byte verification")
     print("PASS desktop: cancel stalled connection, connect, upload, cancel overwrite, download, skip and disconnect")
     print("PASS desktop: Shift/Ctrl selection, drag both ways, native file drop, skip conflicts, mkdir, rename and verify")

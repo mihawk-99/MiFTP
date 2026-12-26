@@ -489,7 +489,15 @@ pub fn FtpClient.remote_sha256(mut cli: FtpClient, path: str) -> str
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
-    if cli.sftp != 0 { return sftp_digest(mut cli, path)? }
+    let slots = TransferSlots { limit: std.sync.Atomic.new<u64>(1) }
+    hash_remote(mut cli, path, slots, FileMeter {})?
+}
+
+priv fn hash_remote(mut cli: FtpClient, path: str, slots: TransferSlots, slot: FileMeter) -> str
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+    fails { FtpError }
+{
+    if cli.sftp != 0 { return sftp_digest(mut cli, path, slots, slot)? }
     if !cli.feat.xsha256 {
         // A server without XSHA256 can still verify by reading back the
         // object. Stream into the hash instead of storing a second copy.
@@ -503,9 +511,11 @@ pub fn FtpClient.remote_sha256(mut cli: FtpClient, path: str) -> str
             }
             let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
             defer close_tls(tls)
+            watch_data_socket(data, tls, false)?
             loop {
                 cli.io_buf.clear()
-                let got = wire_recv(data, tls, mut cli.io_buf, DATA_CHUNK_BYTES)?
+                let got = read_wire(data, tls, mut cli.io_buf, io_chunk(slots.receive, DATA_CHUNK_BYTES), slot)?
+                if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
                 if got == 0 { break }
                 hash.update(cli.io_buf.view_of())
             }
@@ -554,7 +564,7 @@ priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
         cli.io_buf.clear()
         while cli.io_buf.len() < length {
             let left = length - cli.io_buf.len()
-            if sftp_read(h, mut cli.io_buf, left)? == 0 { fail FtpError { msg: "Short SFTP probe" } }
+            if sftp_read(h, mut cli.io_buf, left, FileMeter {})? == 0 { fail FtpError { msg: "Short SFTP probe" } }
         }
         return
     }
@@ -681,6 +691,7 @@ priv fn pump_payload(
     mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, h: u64, p: Payload,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
+    if h == 0 { watch_data_socket(data, tls, p.upload)? }
     buf.clear()
     if p.upload {
         while progress < p.length {
@@ -690,11 +701,11 @@ priv fn pump_payload(
                       catch { e => fail FtpError { msg: "Local read error: $e" } }
             if got == 0 { fail FtpError { msg: "Unexpected EOF reading local file" } }
             if !throttle(slots, slot, slots.send, got) { fail FtpError { msg: "Cancelled" } }
-            if h != 0 { sftp_write(h, buf)? } else { wire_send(data, tls, buf)? }
+            if h != 0 { sftp_write(h, buf, slot)? } else { write_wire(data, tls, buf, slot)? }
             progress += got
             record_bytes(slot, current, got)
         }
-        finish_tls_upload(tls)?
+        finish_tls_upload(tls, slot)?
         return
     }
     let at = p.offset
@@ -702,8 +713,8 @@ priv fn pump_payload(
         let space = DATA_CHUNK_BYTES - buf.len()
         let cap = if p.ranged { std.num.min(space, p.length - progress) } else { space }
         let want = io_chunk(slots.receive, cap)
-        let got = if h != 0 { sftp_read(h, mut buf, want)? }
-                  else { wire_recv(data, tls, mut buf, want)? }
+        let got = if h != 0 { sftp_read(h, mut buf, want, slot)? }
+                  else { read_wire(data, tls, mut buf, want, slot)? }
         if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
         if got > p.length - progress { fail FtpError { msg: "Download exceeded the expected file size" } }
         if got > 0 {
@@ -810,6 +821,12 @@ pub fn compute_local_sha256(local_path: str) -> str
     needs { std.sys.Fs }
     fails { FtpError }
 {
+    hash_local(local_path, FileMeter {})?
+}
+
+priv fn hash_local(local_path: str, slot: FileMeter) -> str
+    needs { std.sys.Fs } fails { FtpError }
+{
     let fd = try {
         std.sys.Fs.open(local_path, .Read)?
     } catch {
@@ -821,6 +838,7 @@ pub fn compute_local_sha256(local_path: str) -> str
     let buf = std.bytes.Bytes.with_capacity(DATA_CHUNK_BYTES)
     let off: u64 = 0
     loop {
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
         buf.clear()
         let got = try {
             std.sys.Fs.read_at(fd, off, DATA_CHUNK_BYTES, mut buf)?

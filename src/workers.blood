@@ -154,12 +154,15 @@ priv fn file_worker(
             if (try std.tasks.sleep(std.time.millis(12))).is_err() { break }
             continue
         }
-        defer release_site_slot(slots, meter.quota)
         let item = claim_file(queue, meter)
         let .Some(job) = move item else {
+            release_site_slot(slots, meter.quota)
+            if move session is .Some(cli) { FtpClient.close(move cli) }
+            session = .None
             if (try std.tasks.sleep(std.time.millis(15))).is_err() { break }
             continue
         }
+        defer release_site_slot(slots, meter.quota)
         job.stage_id = meter.stage_id.clone()
         job.reuse_stage = job.reuse_stage || meter.reuse_stage
         let _ = pool.next.fetch_add(1, .Relaxed)
@@ -169,7 +172,7 @@ priv fn file_worker(
         let child = !job.child.is_empty() && !meter.rows.is_empty()
         if child {
             post_notice(notices, ChildNotice {
-                batch: meter.id, row: job.row, worker, name: job.child.clone(), size: job.size,
+                batch: meter.id, row: job.row, worker, name: job.child.clone(), size: job.size, suspended: job.suspended,
             })
         }
         if !meter.rows.is_empty() { start_file(slot, std.perf.now_ns()) }
@@ -181,6 +184,11 @@ priv fn file_worker(
         let error = ""
         if file_cancelled(slot) {
             let _ = slots.streams.fetch_sub(extra, .Release)
+            if job.suspended && !job.stage_id.is_empty() {
+                let stage = stage_job(job, pool.upload)
+                if pool.upload { remove_staged_upload(cfg, feat, stage.remote_path) }
+                else { remove_local_partial(stage.local_path) }
+            }
             error = "Cancelled"
         } else if extra > 0 {
             defer { let _ = slots.streams.fetch_sub(extra, .Release) }
@@ -233,6 +241,11 @@ priv fn file_worker(
                     },
                     .Err(FtpError { msg }) => {
                         error = msg
+                        if file_stopped(slot) {
+                            FtpClient.close(move cli)
+                            session = .None
+                            break
+                        }
                         if port_pressure(error) {
                             session = .Some(move cli)
                             if !wait_for_port(slots, mut since) { break }
@@ -244,6 +257,18 @@ priv fn file_worker(
                     },
                 }
             }
+        }
+        if !ok && deferred_file(slot) && !token.is_cancelled() {
+            if child { post_notice(notices, ChildNotice { batch: meter.id, row: job.row, worker, suspended: true }) }
+            if move session is .Some(cli) { FtpClient.close(move cli) }
+            session = .None
+            // The file is already counted in discovered and remaining.
+            // Reinsert on the ready side to cover a racing Resume click.
+            job.suspended = true
+            job.reuse_stage = true
+            queue.with { mut ready => ready.files.push_back(move job) }
+            let _ = pool.next.fetch_sub(1, .Release)
+            continue
         }
         if child {
             post_notice(notices, ChildNotice {
