@@ -251,7 +251,7 @@ priv fn replace_listing(mut pane: Browser, move next: Browser, rows: u64) {
 }
 
 @derive(Copy, Eq)
-priv enum Operation { Idle, Connect, Local, Remote, Refresh, Upload, Download, Create, Rename, Move, CopyItems, Delete, Permissions, ExpandLocal, ExpandRemote }
+priv enum Operation { Idle, Connect, Local, Remote, Refresh, Upload, Download, Create, Rename, Move, CopyItems, FindTree, CompareTree, Delete, Permissions, ExpandLocal, ExpandRemote }
 
 priv fn copying(op: Operation) -> bool { op is .Upload | .Download }
 
@@ -267,6 +267,9 @@ priv struct SolJob {
     sizes: Vec<u64> = []
     destination: str = ""
     source_parent: str = ""
+    query: FileQuery = FileQuery {}
+    guards: std.Map<str, Difference> = std.Map.new<str, Difference>()
+    folders_only: bool = false
     cut: bool = false
     approved: bool = false
     priority: u8 = 2
@@ -279,6 +282,7 @@ priv struct SolJob {
 }
 
 priv struct SolReply {
+    report: TreeReport = TreeReport {}
     moved: u64 = 0
     changed: u64 = 0
     trashed: bool = false
@@ -409,7 +413,9 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
         }
     }
     let result = try {
-        if copying(job.op) { preflight(job, mut reply)? }
+        if job.op is .FindTree | .CompareTree { reply.report = tree_report(job)?; return reply }
+        if !job.guards.is_empty() { check_sync_plan(job)? }
+        else if copying(job.op) { preflight(job, mut reply)? }
         if !reply.conflicts.is_empty() { return reply }
         if copying(job.op) { reply.summary = .Some(stream_selection(job, slots, meter, notices)) }
         let change = changing || job.op is .Create | .Rename | .Move | .CopyItems

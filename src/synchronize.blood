@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn permits_direction(pair: Difference, op: Operation) -> bool {
+    if pair.blocked { return false }
+    if op is .Upload { return pair.local is .Some(_) }
+    if op is .Download { return pair.remote is .Some(_) }
+    false
+}
+
+priv fn next_direction(pair: Difference) -> Operation {
+    if pair.blocked { return .Idle }
+    if pair.direction is .Idle {
+        if permits_direction(pair, .Upload) { return .Upload }
+        if permits_direction(pair, .Download) { return .Download }
+    }
+    if pair.direction is .Upload && permits_direction(pair, .Download) { return .Download }
+    .Idle
+}
+
+priv fn sync_choices(mut panel: ScanPanel, choice: ScanAction) {
+    panel.selected = 0
+    for i in 0..panel.report.differences.len() {
+        let op = if choice is .Both { panel.report.differences[i].suggested }
+                 else if choice is .Upload { Operation.Upload }
+                 else if choice is .Download { Operation.Download }
+                 else { Operation.Idle }
+        if permits_direction(panel.report.differences[i], op) {
+            panel.report.differences[i].direction = op
+            panel.selected += 1
+        } else { panel.report.differences[i].direction = .Idle }
+    }
+}
+
+priv fn schedule_sync(mut s: SolState) {
+    if !s.connected || s.scan.selected == 0 || s.local.path != s.scan.local || s.remote.path != s.scan.remote { return }
+    let groups = std.Map.new<str, u64>()
+    let jobs: Vec<SolJob> = []
+    for pair in s.scan.report.differences {
+        if !permits_direction(pair, pair.direction) { continue }
+        let up = pair.direction is .Upload
+        let source = std.path.join(if up { s.local.path } else { s.remote.path }, pair.path)
+        let target = std.path.join(if up { s.remote.path } else { s.local.path }, pair.path)
+        let folder = parent_remote_dir(target)
+        let item = if up { pair.local.clone() } else { pair.remote.clone() }
+        let .Some(entry) = move item else { continue }
+        let key = "$up/${entry.dir}/$folder"
+        if !groups.contains_str(key) {
+            let job = new_job(s, pair.direction)
+            job.approved = true
+            job.folders_only = entry.dir
+            job.destination = folder.clone()
+            job.source_parent = parent_remote_dir(source)
+            job.opts.conflict = .Overwrite
+            groups.insert_str_view(key, jobs.len())
+            jobs.push(move job)
+        }
+        let i = groups.get_cloned_str(key) ?? 0
+        jobs[i].guards.insert_str_view(basename_of(source), pair.clone())
+        jobs[i].paths.push(move source)
+        jobs[i].sizes.push(entry.size)
+    }
+    for job in move jobs { s.queue.push_back(move job) }
+    s.status = "Queued ${s.scan.selected} selected items. No deletions."
+    s.queue_dirty = true
+    s.chosen_tab = .Waiting
+    close_scan(mut s)
+}
+
+priv fn same_metadata(item: Option<TreeItem>, current: Option<RemoteEntry>) -> bool {
+    if item is .Some(expected) && current is .Some(actual) {
+        return !actual.is_symlink && !expected.link && actual.is_dir == expected.dir &&
+               (actual.is_dir || (actual.size == expected.size && actual.modify == expected.modified))
+    }
+    item is .None && current is .None
+}
+
+priv fn ensure_plan_parent(mut cli: FtpClient, root: str, parent: str, upload: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { FtpError }
+{
+    let path = root.clone()
+    if path == parent { return }
+    let relative = std.path.relative(root, parent)
+    for name in relative.split("/") {
+        if !listing_name(name) { fail FtpError { msg: "Invalid synchronization destination" } }
+        let child = std.path.join(path, name)
+        if upload {
+            let found = false
+            for item in cli.list_dir(path)? {
+                if item.name == name {
+                    if !item.is_dir || item.is_symlink { fail FtpError { msg: "Destination changed: $child" } }
+                    found = true
+                    break
+                }
+            }
+            if !found { cli.mkdir_recursive(child)? }
+        } else { ensure_download_dir(child)? }
+        path = child
+    }
+}
+
+// Verify both endpoints again immediately before a queued group starts.
+// An intervening edit, deletion or new file invalidates this part of the plan.
+priv fn check_sync_plan(job: SolJob)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+{
+    let upload = job.op is .Upload
+    let cli = FtpClient.connect(job.cfg, job.feat)?
+    defer FtpClient.close(move cli)
+    ensure_plan_parent(mut cli, if upload { job.remote } else { job.local }, job.destination, upload)?
+    let local_parent = if upload { job.source_parent.clone() } else { job.destination.clone() }
+    let remote_parent = if upload { job.destination.clone() } else { job.source_parent.clone() }
+    let local = std.Map.new<str, RemoteEntry>()
+    let remote = std.Map.new<str, RemoteEntry>()
+    for item in read_local_items(local_parent, true)? { local.insert_str_view(item.name, item.clone()) }
+    for item in cli.list_dir(remote_parent)? { remote.insert_str_view(item.name, item.clone()) }
+    for path in job.paths {
+        let name = basename_of(path)
+        let .Some(pair) = job.guards.get_cloned_str(name) else { fail FtpError { msg: "Missing comparison for $name" } }
+        if !same_metadata(pair.local, local.get_cloned_str(name)) || !same_metadata(pair.remote, remote.get_cloned_str(name)) {
+            // A selected subdirectory may already have been created to hold
+            // another selected item. Creating an existing folder is harmless.
+            if job.folders_only {
+                let target = if upload { remote.get_cloned_str(name) } else { local.get_cloned_str(name) }
+                if target is .Some(dir) && dir.is_dir && !dir.is_symlink { continue }
+            }
+            fail FtpError { msg: "$name changed since comparison. Compare again before copying." }
+        }
+    }
+}

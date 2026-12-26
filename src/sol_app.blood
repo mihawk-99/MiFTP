@@ -4,7 +4,7 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Field { None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit }
+priv enum Field { None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
 
 @derive(Copy, Eq)
 priv enum Menu { Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
@@ -13,7 +13,7 @@ priv enum Menu { Context, File, Edit, View, Transfer, Server, Bookmarks, Help, S
 priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, Reset }
 
 @derive(Copy, Eq)
-priv enum Page { None, Settings, Shortcuts, About, Search, Delete, Permissions }
+priv enum Page { None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
 
 @derive(Copy, Eq)
 priv enum TransferTab { Waiting, Failed, Successful }
@@ -58,6 +58,8 @@ priv enum Action {
     Compare
     Sync
     FindNext
+    Scan { command: ScanAction }
+    Result { index: u64 }
     Retry { index: u64 }
     ClearHistory
     Unqueue { index: u64 }
@@ -139,6 +141,8 @@ priv struct SolState {
     last_result: str = ""
     prefs: Preferences = Preferences {}
     page: Page = .None
+    scan: ScanPanel = ScanPanel {}
+    focus_result: str = ""
     optimize: bool = false
     upload_test: bool = false
     measuring: bool = false
@@ -196,7 +200,10 @@ priv fn field_value(s: SolState, field: Field) -> str {
         .UpLimit => "${s.opts.upload_kib}",
         .DownLimit => "${s.opts.download_kib}",
         .MaxTransfers => "${s.opts.max_workers}",
-        .None | .ItemName | .Search | .Mode => "",
+        .MinSize => s.scan.minimum.clone(),
+        .MaxSize => s.scan.maximum.clone(),
+        .Search => s.scan.query.term.clone(),
+        .None | .ItemName | .Mode => "",
     }
 }
 
@@ -207,6 +214,9 @@ priv fn blur(mut s: SolState) {
         .User => s.cfg.user = s.input.clone(),
         .Password => s.cfg.pass = s.input.clone(),
         .Directory => s.remote.path = s.input.trim(),
+        .Search => s.scan.query.term = s.input.trim(),
+        .MinSize => s.scan.minimum = s.input.trim(),
+        .MaxSize => s.scan.maximum = s.input.trim(),
         .UpLimit | .DownLimit => {
             let value = std.num.min(100000000, (try std.num.parse_u64(s.input)).ok() ?? 0)
             if s.field is .UpLimit { s.opts.upload_kib = value; s.prefs.upload_kib = value }
@@ -230,17 +240,17 @@ priv fn edit(mut s: SolState, field: Field) {
     s.field = field
     s.cursor = s.input.len()
     s.all_selected = !s.input.is_empty()
-    if !(field is .MaxTransfers | .UpLimit | .DownLimit) { s.active = if field is .LocalPath { .Local } else { .Remote } }
+    if !(field is .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
 }
 
 priv fn insert_text(mut s: SolState, text: str) {
     if s.field is .None || text.contains("\n") || text.contains("\r") || text.contains("\t") { return }
-    if s.field is .Port | .MaxTransfers | .UpLimit | .DownLimit {
+    if s.field is .Port | .MaxTransfers | .UpLimit | .DownLimit | .MinSize | .MaxSize {
         let bytes: [u8] = text
         for b in bytes { if b < '0' || b > '9' { return } }
     }
     let limit: u64 = if s.field is .Port { 5 } else if s.field is .MaxTransfers { 3 }
-                     else if s.field is .UpLimit | .DownLimit { 9 } else if s.field is .Mode { 4 } else { 4096 }
+                     else if s.field is .UpLimit | .DownLimit { 9 } else if s.field is .MinSize | .MaxSize { 13 } else if s.field is .Mode { 4 } else { 4096 }
     if s.all_selected {
         if text.len() > limit { return }
         s.input = text.clone()
@@ -320,6 +330,8 @@ priv fn begin_job(mut s: SolState, move job: SolJob) {
         .Download => "Downloading ${batch_label(job)}",
         .Create => "Creating folder…",
         .Rename => "Renaming item…",
+        .FindTree => "Searching files…",
+        .CompareTree => "Comparing folders…",
         .CopyItems => "Copying ${batch_label(job)} to ${job.destination}…",
         .Move => "Moving ${batch_label(job)} to ${job.destination}…",
         .Delete => "Deleting ${batch_label(job)}…",
@@ -506,6 +518,10 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     s.hover = .None
     s.speed = ""
     s.error = false
+    if op is .FindTree | .CompareTree {
+        finish_scan(mut s, move reply)
+        return
+    }
     if s.synced && op is .Refresh && !reply.error.is_empty() {
         problem(mut s, "Synchronized browsing failed. ${reply.error}")
         return
@@ -547,6 +563,11 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         s.connected = true
         replace_listing(mut s.remote, move pane, s.remote_rows)
         populate_tree(mut s.remote_tree, s.remote, true)
+    }
+    if !s.focus_result.is_empty() && op is .Local | .Remote {
+        if op is .Local { select_result(mut s.local, s.focus_result, s.local_rows) }
+        else { select_result(mut s.remote, s.focus_result, s.remote_rows) }
+        s.focus_result = ""
     }
     if op is .Connect && s.connected && reply.error.is_empty() { restore_connected_queue(mut s) }
     if move reply.summary is .Some(summary) {

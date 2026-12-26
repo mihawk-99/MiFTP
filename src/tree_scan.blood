@@ -1,0 +1,212 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv struct FileQuery {
+    term: str = ""
+    recursive: bool = true
+    hidden: bool = false
+    kind: u8 = 0
+    minimum: u64 = 0
+    maximum: u64 = 0
+    checksum: bool = false
+}
+
+priv struct TreeItem {
+    path: str
+    dir: bool
+    size: u64
+    modified: str
+    link: bool = false
+}
+
+priv struct Difference {
+    path: str
+    local: Option<TreeItem> = .None
+    remote: Option<TreeItem> = .None
+    reason: str = ""
+    direction: Operation = .Idle
+    suggested: Operation = .Idle
+    blocked: bool = false
+}
+
+priv struct TreeReport {
+    results: Vec<TreeItem> = []
+    differences: Vec<Difference> = []
+    ignored: u64 = 0
+    compared: u64 = 0
+}
+
+// Greedy glob matching with a single backtracking point. '?' and '*'
+// advance over graphemes so a non-ASCII filename stays intact.
+priv fn matches_pattern(pattern: str, name: str) -> bool {
+    if pattern.is_empty() || pattern == "*" { return true }
+    let subject = std.text.lower(name)
+    if !pattern.contains("*") && !pattern.contains("?") { return subject.contains(pattern) }
+    let p = 0u64
+    let i = 0u64
+    let star = 0u64
+    let back = 0u64
+    while i < subject.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            star = p
+            back = i
+            continue
+        }
+        if p < pattern.len() {
+            let next = std.text.next_grapheme(subject, i)
+            let end = std.text.next_grapheme(pattern, p)
+            if pattern.byte(p) == '?' || pattern[p..end] == subject[i..next] {
+                p = end
+                i = next
+                continue
+            }
+        }
+        if star == 0 || back >= subject.len() { return false }
+        back = std.text.next_grapheme(subject, back)
+        i = back
+        p = star
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn matches_query(q: FileQuery, e: RemoteEntry) -> bool {
+    if e.is_symlink || (q.kind == 1 && e.is_dir) || (q.kind == 2 && !e.is_dir) { return false }
+    if (q.minimum > 0 || q.maximum > 0) &&
+       (e.is_dir || e.size < q.minimum || (q.maximum > 0 && e.size > q.maximum)) { return false }
+    matches_pattern(q.term, e.name)
+}
+
+priv fn visit_entries(entries: Vec<RemoteEntry>, relative: str, q: FileQuery, comparing: bool,
+                      mut pending: Vec<str>, mut results: Vec<TreeItem>) {
+    for entry in entries {
+        if !listing_name(entry.name) || (!q.hidden && entry.name.starts_with(".")) { continue }
+        let path = std.path.join(relative, entry.name)
+        if q.recursive && entry.is_dir && !entry.is_symlink { pending.push(path.clone()) }
+        if comparing || matches_query(q, entry) {
+            results.push(TreeItem { path, dir: entry.is_dir, size: entry.size, modified: entry.modify.clone(), link: entry.is_symlink })
+        }
+    }
+}
+
+priv fn scan_local_tree(root: str, q: FileQuery, comparing: bool) -> Vec<TreeItem>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    let pending: Vec<str> = [""]
+    let out: Vec<TreeItem> = []
+    scope {
+        while (try pending.pop()).ok() is .Some(dir) {
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Scan cancelled" } }
+            let path = if dir.is_empty() { root.clone() } else { std.path.join(root, dir) }
+            let entries = read_local_items(path, q.hidden)?
+            visit_entries(entries, dir, q, comparing, mut pending, mut out)
+        }
+    }
+    out
+}
+
+priv fn scan_remote_tree(mut cli: FtpClient, root: str, q: FileQuery, comparing: bool) -> Vec<TreeItem>
+    needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let pending: Vec<str> = [""]
+    let out: Vec<TreeItem> = []
+    scope {
+        while (try pending.pop()).ok() is .Some(dir) {
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Scan cancelled" } }
+            let path = if dir.is_empty() { root.clone() } else { join_remote_path(root, dir) }
+            let entries = cli.list_dir(path)?
+            visit_entries(entries, dir, q, comparing, mut pending, mut out)
+        }
+    }
+    out
+}
+
+priv fn choose_difference(mut item: Difference, checked: bool, identical: bool) -> bool {
+    if item.local is .Some(a) && item.remote is .Some(b) {
+        if a.link || b.link || a.dir != b.dir {
+            item.reason = "Type conflict"
+            item.blocked = true
+            return true
+        }
+        if a.dir { return false }
+        let first = utc_stamp(a.modified)
+        let second = utc_stamp(b.modified)
+        if (checked && identical) || (!checked && a.size == b.size && first is .Some(_) && first == second) { return false }
+        if first is .Some(left) && second is .Some(right) && left != right {
+            item.reason = if left > right { "Local newer" } else { "Remote newer" }
+            item.suggested = if left > right { .Upload } else { .Download }
+        } else { item.reason = if a.size != b.size { "Size differs" } else if checked { "Content differs" } else { "Check dates" } }
+    } else if item.local is .Some(local) {
+        if local.link { return false }
+        item.reason = "Local only"
+        item.suggested = .Upload
+    } else if item.remote is .Some(remote) {
+        if remote.link { return false }
+        item.reason = "Remote only"
+        item.suggested = .Download
+    }
+    item.direction = item.suggested
+    true
+}
+
+// Build one relative-path index, then compare each pair at most once.
+// A directory/file mismatch or link blocks that whole subtree.
+priv fn compare_trees(job: SolJob, mut cli: FtpClient, move local: Vec<TreeItem>, move remote: Vec<TreeItem>)
+    -> TreeReport needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let pairs: Vec<Difference> = []
+    let index = std.Map.new<str, u64>()
+    let blocked = std.Set.new<str>()
+    for entry in move local {
+        if entry.link { let _ = blocked.insert(entry.path.clone()) }
+        index.insert_str_view(entry.path, pairs.len())
+        pairs.push(Difference { path: entry.path.clone(), local: .Some(move entry) })
+    }
+    for entry in move remote {
+        if entry.link { let _ = blocked.insert(entry.path.clone()) }
+        if index.get_cloned_str(entry.path) is .Some(i) {
+            if pairs[i].local is .Some(l) && l.dir != entry.dir { let _ = blocked.insert(entry.path.clone()) }
+            pairs[i].remote = .Some(move entry)
+        } else { pairs.push(Difference { path: entry.path.clone(), remote: .Some(move entry) }) }
+    }
+    let report = TreeReport { compared: pairs.len() }
+    scope {
+        for pair in move pairs {
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Comparison cancelled" } }
+            let parent = (try std.path.parent(pair.path)).ok() ?? ""
+            let skip = false
+            while !parent.is_empty() && parent != "." && parent != "/" {
+                if blocked.contains_str(parent) { skip = true; break }
+                parent = (try std.path.parent(parent)).ok() ?? ""
+            }
+            if skip { report.ignored += 1; continue }
+            let same = false
+            if job.query.checksum && pair.local is .Some(a) && pair.remote is .Some(b) &&
+               !a.link && !b.link && !a.dir && !b.dir && a.size == b.size {
+                same = compute_local_sha256(std.path.join(job.local, pair.path))? ==
+                       cli.remote_sha256(join_remote_path(job.remote, pair.path))?
+            }
+            if choose_difference(mut pair, job.query.checksum, same) { report.differences.push(move pair) }
+        }
+    }
+    report.differences.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    report
+}
+
+priv fn tree_report(job: SolJob) -> TreeReport
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let compare = job.op is .CompareTree
+    if !compare && job.side is .Local {
+        return TreeReport { results: scan_local_tree(job.local, job.query, false)? }
+    }
+    let cli = FtpClient.connect(job.cfg, job.feat)?
+    defer FtpClient.close(move cli)
+    if !compare { return TreeReport { results: scan_remote_tree(mut cli, job.remote, job.query, false)? } }
+    let local = scan_local_tree(job.local, job.query, true)?
+    let remote = scan_remote_tree(mut cli, job.remote, job.query, true)?
+    compare_trees(job, mut cli, move local, move remote)?
+}

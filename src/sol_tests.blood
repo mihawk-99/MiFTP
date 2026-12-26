@@ -697,6 +697,7 @@ test "Sol desktop window and file actions" {
             click_action(mut d, mut reopened, .Cancel)
             desktop_folder_retry(mut d, mut reopened, root)
             desktop_clipboard(mut d, mut reopened, root)
+            desktop_scan(mut d, mut reopened, root)
             desktop_moves(mut d, mut reopened, .Remote, "$root/move-remote")
             desktop_file_changes(mut d, mut reopened, .Remote, "$root/actions-remote")
         }
@@ -1763,4 +1764,115 @@ priv fn desktop_clipboard(mut d: Desktop, mut s: SolState, root: str)
     click_action(mut d, mut s, .Cancel)
     assert (try std.sys.Fs.read_text("$root/clip-remote/Folder/test (1).txt")).ok() == .Some("clipboard")
     assert (try std.sys.Fs.read_text("$root/clip-local/Folder/test.txt")).ok() == .Some("clipboard")
+}
+
+test "Recursive filters match Unicode graphemes, sizes, kinds and hidden entries" {
+    assert matches_pattern("gr?en*.bin", "Gr水en files.BIN")
+    assert matches_pattern("a*?*c", "abbbbbc")
+    assert !matches_pattern("a?c", "abbbc")
+    assert matches_pattern("save", "Battle SAVE 3")
+    assert !matches_pattern("*.zip", "test.zips")
+    let query = FileQuery { term: "*.bin", minimum: 1024, maximum: 2048 }
+    let pending: Vec<str> = []
+    let results: Vec<TreeItem> = []
+    visit_entries([
+        RemoteEntry { name: ".dot.bin", size: 1024 },
+        RemoteEntry { name: "inside", is_dir: true },
+        RemoteEntry { name: "link", is_dir: true, is_symlink: true },
+        RemoteEntry { name: "test.bin", size: 2048 },
+        RemoteEntry { name: "small.bin", size: 402 },
+    ], "one", query, false, mut pending, mut results)
+    assert pending == ["one/inside"] && results.len() == 1 && results[0].path == "one/test.bin"
+}
+
+test "Compare suggestions never resolve a type conflict or ambiguous timestamp" {
+    let a = TreeItem { path: "file", dir: false, size: 11, modified: "20251201090000" }
+    let b = TreeItem { path: "file", dir: false, size: 12, modified: "20251201090000" }
+    let pair = Difference { path: "file", local: .Some(a.clone()), remote: .Some(b.clone()) }
+    assert choose_difference(mut pair, false, false) && pair.direction is .Idle
+    assert next_direction(pair) is .Upload
+    b.modified = "20260101010000"
+    pair.remote = .Some(b.clone())
+    assert choose_difference(mut pair, false, false) && pair.direction is .Download
+    b.dir = true
+    pair.remote = .Some(b.clone())
+    assert choose_difference(mut pair, false, false) && pair.blocked && next_direction(pair) is .Idle
+    assert !same_metadata(.Some(a), .Some(RemoteEntry { name: "file", size: 12 }))
+}
+
+priv fn desktop_scan(mut d: Desktop, mut s: SolState, root: str)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    for side in [ActivePane.Local, ActivePane.Remote] {
+        let path = if side is .Local { "$root/plan/local" } else { "$root/plan/remote" }
+        navigate(mut s, side, path)
+        test_job(mut d, mut s)
+        handle_key(mut s, 'f', 0x40, false)
+        assert s.page is .Search && s.field is .Search
+        insert_text(mut s, "Match ?.TXT")
+        handle_key(mut s, 13, 0, false)
+        test_job(mut d, mut s)
+        assert s.scan.report.results.len() == 1
+        assert s.scan.report.results[0].path == "nested/Match 水.txt"
+        click_action(mut d, mut s, .Result(0))
+        test_job(mut d, mut s)
+        assert active_paths(s) == ["$path/nested/Match 水.txt"]
+        navigate(mut s, side, path)
+        test_job(mut d, mut s)
+    }
+    handle_key(mut s, 's', 0x41, false)
+    assert s.page is .Synchronize
+    activate(mut s, .Scan(.Checksum), false)
+    activate(mut s, .Scan(.Start), false)
+    test_job(mut d, mut s)
+    assert s.scan.report.differences.len() == 5
+    let found = false
+    for i in 0..s.scan.report.differences.len() {
+        if s.scan.report.differences[i].path == "folder/exclude.dat" {
+            click_action(mut d, mut s, .Result(i))
+            found = true
+            break
+        }
+    }
+    assert found && s.scan.selected == 3 && present(mut d, s)
+    click_action(mut d, mut s, .Scan(.Apply))
+    assert s.page is .None && waiting_count(s) == 3
+    while next_ready(mut s) is .Some(job) {
+        begin_job(mut s, move job)
+        test_job(mut d, mut s)
+    }
+    assert (try std.sys.Fs.read_text("$root/plan/local/remote.txt")).ok() == .Some("remote")
+    assert (try std.sys.Fs.read_text("$root/plan/remote/folder/include.dat")).ok() == .Some("include")
+    assert (try std.sys.Fs.exists("$root/plan/remote/folder/exclude.dat")).ok() == .Some(false)
+    assert (try std.sys.Fs.read_text("$root/plan/local/check.txt")).ok() == .Some("A")
+    assert (try std.sys.Fs.read_text("$root/plan/remote/check.txt")).ok() == .Some("B")
+}
+
+test "Desktop explorer previews" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        s.connected = true
+        s.cfg.host = "test.example"
+        s.remote.path = "/data/Games"
+        open_scan(mut s, false)
+        insert_text(mut s, "*.bin")
+        s.scan.report.results = [
+            TreeItem { path: "games/library/state.bin", dir: false, size: 4000, modified: "20261221121200" },
+            TreeItem { path: "games/addons/pack.bin", dir: false, size: 1345280, modified: "20261225150100" },
+        ]
+        let _ = sample_frame(art, 1280, 720, s, "search")
+        close_scan(mut s)
+        open_scan(mut s, true)
+        let a = TreeItem { path: "state.bin", dir: false, size: 866222000, modified: "20261222140000" }
+        let b = TreeItem { path: "state.bin", dir: false, size: 64000000, modified: "20261222110000" }
+        s.scan.report.differences = [
+            Difference { path: "games/library/state.bin", reason: "Local newer", local: .Some(a.clone()), remote: .Some(b.clone()), direction: .Upload },
+            Difference { path: "games/addons/pack.bin", reason: "Remote only", remote: .Some(b.clone()), direction: .Download },
+            Difference { path: "games/data/index.json", reason: "Content differs", local: .Some(b.clone()), remote: .Some(b.clone()) },
+        ]
+        s.scan.selected = 2
+        let _ = sample_frame(art, 1280, 720, s, "synchronize")
+    }
 }

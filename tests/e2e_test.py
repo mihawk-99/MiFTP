@@ -136,6 +136,17 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
     for side in ("local", "remote"):
         tree = root / f"actions-{side}"
         guard = root / f"guard-{side}"
+        plan = root / "plan" / side
+        (plan / "nested").mkdir(parents=True)
+        (plan / "nested/Match 水.txt").write_text("match")
+        (plan / "check.txt").write_text("A" if side == "local" else "B")
+        os.utime(plan / "check.txt", (1600000000,) * 2)
+        if side == "local":
+            (plan / "folder").mkdir()
+            for name in ("include", "exclude"):
+                (plan / f"folder/{name}.dat").write_text(name)
+        else:
+            (plan / "remote.txt").write_text("remote")
         (root / f"clip-{side}/Folder").mkdir(parents=True)
         (root / f"clip-{side}/test.txt").write_text("clipboard")
         guard.mkdir(mode=0o700)

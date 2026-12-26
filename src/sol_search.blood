@@ -1,0 +1,267 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum ScanAction { Start, Local, Remote, Subfolders, Hidden, Kind, Checksum, Both, Upload, Download, Clear, Apply, Prev, Next }
+
+priv struct ScanPanel {
+    query: FileQuery = FileQuery {}
+    local: str = ""
+    remote: str = ""
+    minimum: str = ""
+    maximum: str = ""
+    side: ActivePane = .Local
+    report: TreeReport = TreeReport {}
+    selected: u64 = 0
+    top: u64 = 0
+    note: str = ""
+}
+
+priv const SCAN_ROWS: u64 = 8
+
+priv fn open_scan(mut s: SolState, sync: bool) {
+    if sync && !s.connected { return }
+    s.page = if sync { .Synchronize } else { .Search }
+    s.scan = ScanPanel {
+        side: if s.connected { s.active } else { .Local },
+        local: s.local.path.clone(), remote: s.remote.path.clone(), query: FileQuery { hidden: s.hidden },
+        note: if sync { "Compare both trees. No files will be deleted." } else { "Use * for any text or ? for one character. Select a result to show it." },
+    }
+    if !sync { edit(mut s, .Search) }
+}
+
+priv fn close_scan(mut s: SolState) {
+    blur(mut s)
+    s.scan = ScanPanel {}
+    s.page = .None
+    s.hover = .None
+}
+
+priv fn start_scan(mut s: SolState) {
+    blur(mut s)
+    let sync = s.page is .Synchronize
+    let job = new_job(s, if sync { .CompareTree } else { .FindTree })
+    job.side = s.scan.side
+    job.query = s.scan.query.clone()
+    job.query.term = std.text.lower(job.query.term)
+    job.query.minimum = ((try std.num.parse_u64(s.scan.minimum)).ok() ?? 0)*1024
+    job.query.maximum = ((try std.num.parse_u64(s.scan.maximum)).ok() ?? 0)*1024
+    if job.query.maximum > 0 && job.query.minimum > job.query.maximum {
+        s.scan.note = "The maximum must be at least the minimum."
+        return
+    }
+    s.scan.report = TreeReport {}
+    s.scan.selected = 0
+    s.scan.top = 0
+    s.scan.note = if sync { "Comparing folders…" } else { "Searching…" }
+    if copying(s.busy) { s.pending = .Some(move job) }
+    else { begin_job(mut s, move job) }
+}
+
+priv fn finish_scan(mut s: SolState, move reply: SolReply) {
+    s.scan.report = move reply.report
+    if !reply.error.is_empty() {
+        s.scan.note = move reply.error
+        s.status = s.scan.note.clone()
+        return
+    }
+    if s.page is .Synchronize {
+        sync_choices(mut s.scan, .Both)
+        s.scan.note = "${s.scan.report.compared} compared   ·   ${s.scan.report.differences.len()} differences   ·   Click a row to change its direction."
+    } else {
+        s.scan.note = "${s.scan.report.results.len()} results. Select a row to show the item in its folder."
+    }
+    s.status = s.scan.note.clone()
+}
+
+priv fn scan_count(s: SolState) -> u64 {
+    if s.page is .Search { s.scan.report.results.len() } else { s.scan.report.differences.len() }
+}
+
+priv fn scroll_scan(mut s: SolState, delta: f64) {
+    let count = scan_count(s)
+    let end = count - std.num.min(count, SCAN_ROWS)
+    s.scan.top = std.f64.clamp(s.scan.top.to_f64() + delta, 0.0, end.to_f64()).to_u64()
+}
+
+priv fn select_result(mut pane: Browser, full: str, count: u64) {
+    if pane.path != parent_remote_dir(full) { return }
+    let name = basename_of(full)
+    for i in 0..pane.items.len() {
+        if pane.items[i].name == name { select_row(mut pane, i, count); return }
+    }
+}
+
+priv fn open_result(mut s: SolState, index: u64) {
+    if index >= scan_count(s) { return }
+    if s.page is .Synchronize {
+        let op = next_direction(s.scan.report.differences[index])
+        if !(s.scan.report.differences[index].direction is .Idle) { s.scan.selected -= 1 }
+        if !(op is .Idle) { s.scan.selected += 1 }
+        s.scan.report.differences[index].direction = op
+        return
+    }
+    let local = s.scan.side is .Local
+    let root = if local { s.scan.local.clone() } else { s.scan.remote.clone() }
+    s.focus_result = std.path.join(root, s.scan.report.results[index].path)
+    if local && s.scan.query.hidden { s.hidden = true }
+    s.active = s.scan.side
+    let path = parent_remote_dir(s.focus_result)
+    close_scan(mut s)
+    request(mut s, if local { .Local } else { .Remote }, path)
+}
+
+priv fn scan_action(mut s: SolState, action: Action) {
+    if s.busy is .FindTree | .CompareTree {
+        if action is .Cancel { s.cancel = true; s.scan.note = "Cancelled" }
+        return
+    }
+    if action is .Cancel { close_scan(mut s); return }
+    if action is .Edit(field) { edit(mut s, field); return }
+    if action is .Result(i) { open_result(mut s, i); return }
+    let .Scan(cmd) = action else { return }
+    blur(mut s)
+    match cmd {
+        .Start => start_scan(mut s),
+        .Prev => scroll_scan(mut s, -8.0),
+        .Next => scroll_scan(mut s, 8.0),
+        .Apply => schedule_sync(mut s),
+        .Both | .Upload | .Download | .Clear => sync_choices(mut s.scan, cmd),
+        _ => {
+            s.scan.report = TreeReport {}
+            s.scan.selected = 0
+            s.scan.top = 0
+            s.scan.note = ""
+            if cmd is .Local { s.scan.side = .Local }
+            if cmd is .Remote && s.connected { s.scan.side = .Remote }
+            if cmd is .Subfolders { s.scan.query.recursive = !s.scan.query.recursive }
+            if cmd is .Hidden { s.scan.query.hidden = !s.scan.query.hidden }
+            if cmd is .Kind { s.scan.query.kind = (s.scan.query.kind + 1)%3 }
+            if cmd is .Checksum { s.scan.query.checksum = !s.scan.query.checksum }
+        },
+    }
+}
+
+priv fn scan_field(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: bool) needs { Sol } {
+    if key == 27 { scan_action(mut s, .Cancel); return }
+    if s.busy is .FindTree | .CompareTree { return }
+    if enter { scan_action(mut s, .Scan(.Start)); return }
+    if key == KEY_DOWN { scroll_scan(mut s, 1.0); return }
+    if key == KEY_UP { scroll_scan(mut s, -1.0); return }
+    if key == KEY_PAGE_DOWN { scroll_scan(mut s, 8.0); return }
+    if key == KEY_PAGE_UP { scroll_scan(mut s, -8.0); return }
+    if !(s.page is .Search) { return }
+    if key == 9 {
+        let next = if s.field is .Search { if shift { Field.MaxSize } else { Field.MinSize } }
+                   else if s.field is .MinSize { if shift { Field.Search } else { Field.MaxSize } }
+                   else if shift { Field.MinSize } else { Field.Search }
+        edit(mut s, next)
+    } else if !(s.field is .None) { edit_key(mut s, key, ctrl) }
+}
+
+priv fn tool_surface(c: Canvas, v: Layout, s: SolState, title: str, width: f64, height: f64) -> Rect needs { Sol } {
+    let p = palette(s)
+    let r = box((v.w - width)*0.5, (v.h - height)*0.5, width, height)
+    fill(c.cr, box(r.x + 4.0, r.y + 6.0, r.w, r.h), 6.0, INK, 0.4)
+    fill(c.cr, r, 5.0, p.window, 1.0)
+    outline(c.cr, r, 5.0, p.border, 1.0)
+    label(c, title, box(r.x + 20.0, r.y + 8.0, r.w - 80.0, 32.0), 21.0, true, p.text, .Left)
+    monarch(c, r.x + r.w - 39.0, r.y + 24.0, 38.0, true, -1.0)
+    segment(c.cr, r.x + 18.0, r.y + 47.0, r.x + r.w - 18.0, r.y + 47.0, p.border, 1.0)
+    r
+}
+
+priv fn hint_size(entry: Option<TreeItem>) -> str {
+    if entry is .Some(e) { return if e.dir { "Folder" } else { fmt_bytes(e.size) } }
+    "—"
+}
+
+priv fn draw_scan(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    let sync = s.page is .Synchronize
+    let busy = s.busy is .FindTree | .CompareTree
+    let p = palette(s)
+    let r = tool_surface(c, v, s, if sync { "Synchronize folders" } else { "Find files and folders" }, 846.0, 526.0)
+    let x = r.x + 20.0
+    let y = r.y + 58.0
+    let q = s.scan.query
+    if sync {
+        ui_text(c, "Local", box(x, y, 65.0, 22.0), p.muted, .Left)
+        ui_text(c, s.scan.local, box(x + 72.0, y, 572.0, 22.0), p.text, .Path)
+        ui_text(c, "Remote", box(x, y + 23.0, 65.0, 22.0), p.muted, .Left)
+        ui_text(c, s.scan.remote, box(x + 72.0, y + 23.0, 572.0, 22.0), p.text, .Path)
+        button(c, s, mut hits, box(x + 658.0, y + 4.0, 148.0, 33.0), "Compare", .Scan(.Start), true)
+        button(c, s, mut hits, box(x, y + 54.0, 98.0, 30.0), "Suggested", .Scan(.Both), false)
+        button(c, s, mut hits, box(x + 104.0, y + 54.0, 104.0, 30.0), "Upload all", .Scan(.Upload), false)
+        button(c, s, mut hits, box(x + 214.0, y + 54.0, 120.0, 30.0), "Download all", .Scan(.Download), false)
+        button(c, s, mut hits, box(x + 340.0, y + 54.0, 74.0, 30.0), "Clear", .Scan(.Clear), false)
+        button(c, s, mut hits, box(x + 428.0, y + 54.0, 134.0, 30.0), "Include hidden", .Scan(.Hidden), q.hidden)
+        button(c, s, mut hits, box(x + 568.0, y + 54.0, 238.0, 30.0), if s.feat.xsha256 { "Compare SHA-256" } else { "SHA-256 via full readback" }, .Scan(.Checksum), q.checksum)
+    } else {
+        text_field(c, s, mut hits, box(x, y, 381.0, 34.0), .Search, "")
+        button(c, s, mut hits, box(x + 392.0, y, 94.0, 34.0), "Local", .Scan(.Local), s.scan.side is .Local)
+        if s.connected {
+            button(c, s, mut hits, box(x + 491.0, y, 104.0, 34.0), "Remote", .Scan(.Remote), s.scan.side is .Remote)
+        }
+        button(c, s, mut hits, box(x + 657.0, y, 149.0, 34.0), "Search", .Scan(.Start), true)
+        button(c, s, mut hits, box(x, y + 46.0, 124.0, 31.0), "Subfolders", .Scan(.Subfolders), q.recursive)
+        button(c, s, mut hits, box(x + 130.0, y + 46.0, 129.0, 31.0), "Include hidden", .Scan(.Hidden), q.hidden)
+        let kind = if q.kind == 1 { "Files only" } else if q.kind == 2 { "Folders only" } else { "All types" }
+        button(c, s, mut hits, box(x + 265.0, y + 46.0, 117.0, 31.0), kind, .Scan(.Kind), false)
+        ui_text(c, "Min KiB", box(x + 400.0, y + 46.0, 73.0, 31.0), p.muted, .Left)
+        text_field(c, s, mut hits, box(x + 474.0, y + 46.0, 114.0, 31.0), .MinSize, "")
+        ui_text(c, "Max KiB", box(x + 609.0, y + 46.0, 74.0, 31.0), p.muted, .Left)
+        text_field(c, s, mut hits, box(x + 690.0, y + 46.0, 116.0, 31.0), .MaxSize, "")
+    }
+    y += 94.0
+    let header = box(x, y, 806.0, 29.0)
+    fill(c.cr, header, 2.0, p.header, 1.0)
+    cell(c, box(x, y, 371.0, 29.0), if sync { "Relative path" } else { "Name and location" }, p.text, .Left)
+    if sync {
+        cell(c, box(x + 340.0, y, 99.0, 29.0), "Local", p.text, .Right)
+        cell(c, box(x + 440.0, y, 99.0, 29.0), "Remote", p.text, .Right)
+        cell(c, box(x + 553.0, y, 136.0, 29.0), "Difference", p.text, .Left)
+        cell(c, box(x + 696.0, y, 106.0, 29.0), "Action", p.text, .Left)
+    } else {
+        cell(c, box(x + 475.0, y, 124.0, 29.0), "Size", p.text, .Right)
+        cell(c, box(x + 622.0, y, 182.0, 29.0), "Last modified", p.text, .Left)
+    }
+    y += 29.0
+    fill(c.cr, box(x, y, 806.0, 224.0), 0.0, p.body, 1.0)
+    let count = scan_count(s)
+    for i in s.scan.top..std.num.min(count, s.scan.top + SCAN_ROWS) {
+        let area = box(x, y, 806.0, 28.0)
+        if s.hover == .Result(i) { fill(c.cr, area, 0.0, p.hovered, 1.0) }
+        target(mut hits, area, .Result(i))
+        if sync {
+            let row = s.scan.report.differences[i]
+            let op = row.direction
+            let name = if op is .Upload { "→ Upload" } else if op is .Download { "← Download" } else { "Skip" }
+            cell(c, box(x, y, 336.0, 28.0), row.path, p.text, .Path)
+            cell(c, box(x + 340.0, y, 99.0, 28.0), hint_size(row.local), p.muted, .Right)
+            cell(c, box(x + 440.0, y, 99.0, 28.0), hint_size(row.remote), p.muted, .Right)
+            cell(c, box(x + 553.0, y, 141.0, 28.0), row.reason, if row.blocked { p.error } else { p.text }, .Left)
+            cell(c, box(x + 696.0, y, 109.0, 28.0), name, if op is .Idle { p.muted } else { p.accent }, .Left)
+        } else {
+            let entry = s.scan.report.results[i]
+            cell(c, box(x, y, 473.0, 28.0), entry.path, if entry.dir { p.accent } else { p.text }, .Path)
+            cell(c, box(x + 475.0, y, 124.0, 28.0), if entry.dir { "Folder" } else { fmt_bytes(entry.size) }, p.muted, .Right)
+            cell(c, box(x + 622.0, y, 182.0, 28.0), display_time(entry.modified), p.muted, .Left)
+        }
+        y += 28.0
+    }
+    y = r.y + 416.0
+    ui_text(c, s.scan.note, box(x, y, 806.0, 29.0), p.muted, .Left)
+    y += 48.0
+    if count > SCAN_ROWS {
+        button(c, s, mut hits, box(x, y, 36.0, 32.0), "‹", .Scan(.Prev), false)
+        button(c, s, mut hits, box(x + 44.0, y, 36.0, 32.0), "›", .Scan(.Next), false)
+        ui_text(c, "${s.scan.top+1}–${std.num.min(count, s.scan.top+SCAN_ROWS)} of $count", box(x + 92.0, y, 230.0, 32.0), p.muted, .Left)
+    }
+    if busy { hits.clear() }
+    if sync && !busy && s.scan.selected > 0 {
+        button(c, s, mut hits, box(x + 390.0, y, 263.0, 34.0), "Queue selected (${s.scan.selected})", .Scan(.Apply), true)
+    }
+    button(c, s, mut hits, box(x + 669.0, y, 137.0, 34.0), if busy { "Stop" } else { "Close" }, .Cancel, false)
+}
