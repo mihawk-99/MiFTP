@@ -12,6 +12,7 @@ priv struct BatchWork {
 }
 
 priv struct LiveBatch {
+    quota: SiteQuota = SiteQuota {}
     id: u64
     first: u64
     count: u64
@@ -52,12 +53,29 @@ priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.
         for row in move transfer_rows(job) { s.running.push(move row) }
         sync_queue_rows(mut s)
     }
-    let meter = TransferMeter { id }
+    // At most 128 batches can be live. Allocate one counter for each
+    // endpoint with a configured ceiling, shared by overlapping drops.
+    let quota = job.quota
+    if quota.maximum > 0 {
+        let used = [false; 128]
+        let shared = false
+        for batch in live {
+            if batch.quota.maximum == 0 { continue }
+            used[batch.quota.index] = true
+            if batch.first < s.running.len() && same_server(s.running[batch.first], job.cfg) {
+                quota.index = batch.quota.index
+                shared = true
+                break
+            }
+        }
+        if !shared { while used[quota.index] { quota.index += 1 } }
+    }
+    let meter = TransferMeter { id, quota }
     watch_rows(mut meter, s.running, first)
     let handle = std.sync.Shared.new(move meter)
     let children: Vec<ChildSlot> = []
     for _ in 0..128 { children.push(ChildSlot {}) }
-    live.push_linear(LiveBatch { id, first, children, count: job.paths.len(), meter: handle.share() })
+    live.push_linear(LiveBatch { id, quota, first, children, count: job.paths.len(), meter: handle.share() })
     let work = BatchWork { id, job: move job, meter: move handle }
     match move inbox.try_send(move work) {
         .Ok(_) => {},
@@ -102,7 +120,7 @@ priv fn path_collision(rows: Vec<TransferRow>, job: SolJob, remote: bool) -> boo
     let index = PathIndex {}
     for row in rows {
         if row.archived { continue }
-        if remote && (row.op is .Upload || job.op is .Upload) { index_path(mut index, row.remote) }
+        if remote && same_server(row, job.cfg) && (row.op is .Upload || job.op is .Upload) { index_path(mut index, row.remote) }
         if !remote && (row.op is .Download || job.op is .Download) { index_path(mut index, row.local) }
     }
     if index.paths.is_empty() { return false }
@@ -120,7 +138,7 @@ priv fn collides(rows: Vec<TransferRow>, job: SolJob) -> bool {
             let next = transfer_row(job, i)
             for row in rows {
                 if row.archived { continue }
-                if (next.op is .Upload || row.op is .Upload) && overlapping_path(row.remote, next.remote) { return true }
+                if same_server(row, job.cfg) && (next.op is .Upload || row.op is .Upload) && overlapping_path(row.remote, next.remote) { return true }
                 if (next.op is .Download || row.op is .Download) && overlapping_path(row.local, next.local) { return true }
             }
         }
@@ -204,6 +222,7 @@ priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: 
     } else {
         s.busy = result.job.op
         s.destination = result.job.destination.clone()
+        route_batch(mut s, result.job, mut result.reply)
         confirm_cut(mut s, result.job, result.reply)
         finish_job(mut s, move result.reply)
         if conflict {

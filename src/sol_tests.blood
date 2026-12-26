@@ -28,7 +28,7 @@ priv fn sample_frame(art: SolArt, w: i32, h: i32, state: SolState, name: str) ->
 {
     let surface = Sol.surface(0, w, h)
     defer Sol.drop_surface(surface)
-    let v = layout_custom(w, h, state.prefs)
+    let v = layout_tabs(w, h, state.prefs, state.tabs.len() > 1)
     let c = canvas(surface, art, v.scale)
     defer drop_canvas(c)
     let hits: Vec<Target> = []
@@ -1875,4 +1875,119 @@ test "Desktop explorer previews" {
         s.scan.selected = 2
         let _ = sample_frame(art, 1280, 720, s, "synchronize")
     }
+}
+
+test "Site management migrates legacy profiles, isolates credentials and follows protocol defaults" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.default_hosts = "/home/demo/.ssh/known_hosts"
+        let legacy = Site { host: "console.test", local: "/home/demo" }
+        let old = "{\"host\":\"console.test\",\"port\":\"2121\",\"user\":\"anonymous\",\"local\":\"/home/demo\",\"remote\":\"/data\"}"
+        let upgraded = (try std.json.decode<Site>(old)).ok() ?? Site {}
+        assert upgraded.host == legacy.host && upgraded.protocol == "ftp"
+        s.sites.push(legacy)
+        handle_key(mut s, 's', 0x40, false)
+        assert s.page is .Manager && s.manager.index == .Some(0)
+        manager_action(mut s, .Manage(.Duplicate))
+        insert_text(mut s, "Studio")
+        manager_action(mut s, .Protocol(.Sftp))
+        assert s.manager.draft.port == "22" && s.manager.draft.remote == "/"
+        manager_action(mut s, .Edit(.Site(.Host)))
+        insert_text(mut s, "studio.test")
+        manager_action(mut s, .Edit(.Site(.User)))
+        insert_text(mut s, "tester")
+        manager_action(mut s, .Edit(.Site(.Secret)))
+        insert_text(mut s, "private-sample")
+        manager_action(mut s, .Edit(.Site(.Limit)))
+        insert_text(mut s, "250")
+        manager_action(mut s, .Manage(.Save))
+        assert s.page is .Manager && !s.manager.note.is_empty() && s.sites.len() == 1
+        manager_action(mut s, .Edit(.Site(.Limit)))
+        insert_text(mut s, "5")
+        manager_action(mut s, .Manage(.Save))
+        assert s.page is .None && s.sites.len() == 2 && s.sites[1].name == "Studio"
+        assert s.sites[1].maximum == 5 && s.secret_pending is .None
+        assert !settings_text(s).contains("private-sample")
+        let t = fixture()
+        assert restore_settings(mut t, settings_text(s))
+        open_manager(mut t, false)
+        choose_site(mut t, 1)
+        manager_action(mut t, .Edit(.Site(.Identity)))
+        insert_text(mut t, "/keys/ed25519")
+        manager_action(mut t, .Edit(.Site(.Secret)))
+        insert_text(mut t, "private-sample")
+        manager_action(mut t, .Manage(.Remember))
+        let art = load_art()
+        defer drop_art(art)
+        let _ = sample_frame(art, 920, 560, t, "manager")
+        manager_action(mut t, .Manage(.Connect))
+        assert t.cfg.protocol == "sftp" && t.cfg.identity == "/keys/ed25519" && t.cfg.port == 22
+        assert t.pending is .Some(job) && job.save_secret && job.quota.maximum == 5 && job.cfg.pass == "private-sample"
+        assert t.remote.path == "/" && t.site_local == "/home/demo" && !settings_text(t).contains(t.cfg.pass)
+        open_manager(mut s, false)
+        manager_action(mut s, .Manage(.Delete))
+        assert s.sites.len() == 2 && s.manager.removing
+        manager_action(mut s, .Manage(.Delete))
+        assert s.sites.len() == 1 && s.sites[0].name == "Studio"
+        close_manager(mut s)
+        s.cfg.pass = "sensitive"
+        choose_protocol(mut s, .Ftps)
+        assert s.cfg.pass.is_empty() && s.port == "21"
+        choose_protocol(mut s, .Sftp)
+        assert s.port == "22" && s.cfg.known_hosts == s.default_hosts
+        let key = LastConnection { protocol: "ftps", host: "a", user: "A", port: 21, remote: "/", keyring: true }
+        assert !use_keyring(.Some(key), ServerConfig { host: "a", user: "A", port: 21, pass: "" })
+    }
+}
+
+test "Tabs preserve folders and selections, route background results and protect queued work" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.connected = true
+        s.cfg.host = "console.test"
+        s.cfg.pass = "test-secret"
+        s.remote.path = "/data"
+        s.remote.items = [RemoteEntry { name: "old" }]
+        let job = new_job(s, .Upload)
+        job.paths = ["/home/demo/info"]
+        job.destination = "/data"
+        handle_key(mut s, 't', 0x40, false)
+        assert s.tabs.len() == 2 && !s.connected && s.cfg.pass.is_empty()
+        assert s.local.marked.is_empty() && s.local.path == "/home/mihawk"
+        blur(mut s)
+        s.connected = true
+        s.cfg.host = "second.test"
+        s.remote.path = "/data"
+        s.remote.items = [RemoteEntry { name: "second" }]
+        let result = SolReply { remote: .Some(Browser { path: "/data", items: [RemoteEntry { name: "result" }] }) }
+        route_batch(mut s, job, mut result)
+        assert result.remote is .None && s.remote.items[0].name == "second"
+        let art = load_art()
+        defer drop_art(art)
+        let _ = sample_frame(art, 1360, 810, s, "tabs")
+        handle_key(mut s, 9, 0x40, false)
+        assert s.tab == 0 && s.cfg.pass == "test-secret" && s.remote.items[0].name == "result"
+        assert s.local.marked.len() == 1
+        s.queue.push_back(move job)
+        handle_key(mut s, 'w', 0x40, false)
+        assert s.tabs.len() == 2 && s.queue.len() == 1
+        handle_key(mut s, 9, 0x41, false)
+        assert s.tab == 1
+        handle_key(mut s, 'w', 0x40, false)
+        assert s.tabs.is_empty() && s.cfg.host == "console.test" && s.queue.len() == 1
+    }
+}
+
+test "Per-site limits apply to overlapping batches within the global ceiling" {
+    let slots = transfer_slots(3)
+    let a = SiteQuota { maximum: 1 }
+    let b = SiteQuota { maximum: 4, index: 1 }
+    assert take_site_slot(slots, a)
+    assert !take_site_slot(slots, a)
+    assert take_site_slot(slots, b) && take_site_slot(slots, b)
+    assert !take_site_slot(slots, b)
+    release_site_slot(slots, a)
+    assert take_site_slot(slots, b)
+    for _ in 0..3 { release_site_slot(slots, b) }
+    assert slots.active.load(.Acquire) == 0
 }

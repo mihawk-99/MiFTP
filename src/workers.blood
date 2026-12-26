@@ -6,7 +6,14 @@ namespace miftp
 // The desktop shares this budget across selections, drops and both directions.
 // A file owns one slot for its whole lifetime, including retries and verification.
 // A lower limit lets already active files finish. Zero pauses new starts.
+@derive(Copy)
+priv struct SiteQuota {
+    maximum: u64 = 0
+    index: u64 = 0
+}
+
 priv struct TransferSlots {
+    sites: Vec<std.sync.Atomic<u64>> = []
     send: RateLane = RateLane {}
     receive: RateLane = RateLane {}
     limit: std.sync.Atomic<u64>
@@ -16,7 +23,9 @@ priv struct TransferSlots {
 }
 
 priv fn transfer_slots(limit: u64) -> TransferSlots {
-    TransferSlots { limit: std.sync.Atomic.new<u64>(std.num.clamp(limit, 1, 128)) }
+    let sites: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..128 { sites.push(std.sync.Atomic.new<u64>(0)) }
+    TransferSlots { sites, limit: std.sync.Atomic.new<u64>(std.num.clamp(limit, 1, 128)) }
 }
 
 // Every active file needs a primary stream. Additional Turbo streams
@@ -32,6 +41,32 @@ priv fn reserve_streams(slots: TransferSlots, wanted: u64, cap: u64) -> u64 {
     }
 }
 
+priv fn worker_ceiling(slots: TransferSlots, quota: SiteQuota) -> u64 {
+    let global = slots.limit.load(.Acquire)
+    if quota.maximum == 0 { global } else { std.num.min(global, quota.maximum) }
+}
+
+priv fn site_counter(slots: TransferSlots, index: u64) -> view std.sync.Atomic<u64> {
+    slots.sites[index]
+}
+
+priv fn take_site_slot(slots: TransferSlots, quota: SiteQuota) -> bool {
+    if quota.maximum == 0 { return take_slot(slots) }
+    reserve_site(slots, site_counter(slots, quota.index), quota.maximum)
+}
+
+priv fn reserve_site(slots: TransferSlots, counter: std.sync.Atomic<u64>, limit: u64) -> bool {
+    loop {
+        let n = counter.load(.Acquire)
+        if n >= limit { return false }
+        let (_, ok) = counter.compare_exchange(n, n + 1, .AcqRel, .Relaxed)
+        if ok { break }
+    }
+    if take_slot(slots) { return true }
+    let _ = counter.fetch_sub(1, .Release)
+    false
+}
+
 priv fn take_slot(slots: TransferSlots) -> bool {
     loop {
         let active = slots.active.load(.Acquire)
@@ -44,6 +79,15 @@ priv fn take_slot(slots: TransferSlots) -> bool {
         let _ = slots.active.fetch_sub(1, .Release)
         return false
     }
+}
+
+priv fn release_counter(counter: std.sync.Atomic<u64>) {
+    let _ = counter.fetch_sub(1, .Release)
+}
+
+priv fn release_site_slot(slots: TransferSlots, quota: SiteQuota) {
+    if quota.maximum != 0 { release_counter(site_counter(slots, quota.index)) }
+    release_slot(slots)
 }
 
 priv fn release_slot(slots: TransferSlots) {
@@ -103,13 +147,13 @@ priv fn file_worker(
             if (try std.tasks.sleep(std.time.millis(4))).is_err() { break }
             continue
         }
-        if !take_slot(slots) {
+        if !take_site_slot(slots, meter.quota) {
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             if (try std.tasks.sleep(std.time.millis(12))).is_err() { break }
             continue
         }
-        defer release_slot(slots)
+        defer release_site_slot(slots, meter.quota)
         let item = claim_file(queue, meter)
         let .Some(job) = move item else {
             if (try std.tasks.sleep(std.time.millis(15))).is_err() { break }
@@ -126,7 +170,7 @@ priv fn file_worker(
             })
         }
         if !meter.rows.is_empty() { start_file(slot, std.perf.now_ns()) }
-        let limit = slots.limit.load(.Acquire)
+        let limit = worker_ceiling(slots, meter.quota)
         let wanted = file_streams(opts, feat, pool.upload, job.size, count, limit)
         let extra = reserve_streams(slots, wanted - 1, limit)
         let ok = false
@@ -232,7 +276,7 @@ priv fn consume_files(
             let count = meter.discovered.load(.Acquire)
             let complete = meter.completed.load(.Acquire)
             if !scanning && complete >= count { break }
-            let wanted = std.num.min(count, std.num.min(128, slots.limit.load(.Acquire)))
+            let wanted = std.num.min(count, std.num.min(128, worker_ceiling(slots, meter.quota)))
             while tasks.len() < wanted {
                 let id = tasks.len()
                 let worker = fork {

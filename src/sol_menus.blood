@@ -59,15 +59,25 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
             }
             if menu is .Edit { menu_item(mut items, "Settings…", "", .Page(.Settings)) }
         },
+        .Transport => {
+            checked(mut items, "FTP", s.cfg.protocol == "ftp", .Protocol(.Ftp))
+            checked(mut items, "FTPS (explicit TLS)", s.cfg.protocol == "ftps", .Protocol(.Ftps))
+            checked(mut items, "SFTP (SSH)", s.cfg.protocol == "sftp", .Protocol(.Sftp))
+        },
         .File | .Sites => {
+            menu_item(mut items, "Site Manager…", "Ctrl+S", .Page(.Manager))
+            if menu is .File {
+                menu_item(mut items, "New tab", "Ctrl+T", .NewTab)
+                if s.tabs.len() > 1 { menu_item(mut items, "Close tab", "Ctrl+W", .CloseTab(s.tab)) }
+            }
             if !s.connected { menu_item(mut items, "New connection", "Ctrl+N", .FocusConnection) }
             if !s.cfg.host.is_empty() { menu_item(mut items, "Save current site", "", .SaveSite) }
-            if !s.connected {
-                for i in 0..s.sites.len() {
-                    let site = s.sites[i]
-                    menu_item(mut items, "${site.user}@${site.host}", site.port, .History(i))
-                }
-            } else if idle && s.queue.is_empty() { menu_item(mut items, "Disconnect", "Ctrl+D", .Disconnect) }
+            for i in 0..std.num.min(s.sites.len(), 10) {
+                let site = s.sites[i]
+                let title = if site.name.is_empty() { "${site.user}@${site.host}" } else { site.name.clone() }
+                menu_item(mut items, title, "${to_upper_ascii(site.protocol)}  ${site.port}", .History(i))
+            }
+            if s.connected && (idle || copying(s.busy)) && !tab_in_use(s, s.tab_id) { menu_item(mut items, "Disconnect", "Ctrl+D", .Disconnect) }
             if menu is .File { menu_item(mut items, "Exit", "Ctrl+Q", .Quit) }
         },
         .View => {
@@ -106,7 +116,7 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
         },
         .Server => {
             if s.connected {
-                if idle && s.queue.is_empty() { menu_item(mut items, "Disconnect", "Ctrl+D", .Disconnect) }
+                if !tab_in_use(s, s.tab_id) { menu_item(mut items, "Disconnect", "Ctrl+D", .Disconnect) }
                 menu_item(mut items, "Synchronize folders…", "Ctrl+Shift+S", .Page(.Synchronize))
                 checked(mut items, "Directory comparison", s.compare, .Compare)
                 checked(mut items, "Synchronized browsing", s.synced, .Sync)
@@ -188,14 +198,7 @@ priv fn view_action(mut s: SolState, part: ViewPart) {
 
 priv fn remember(mut s: SolState, bookmark: bool) {
     let local_only = bookmark && !s.connected
-    let defaults = ServerConfig {}
-    let site = Site {
-        host: if local_only { "" } else { s.cfg.host.clone() },
-        port: if local_only || s.port.is_empty() { "${defaults.port}" } else { s.port.clone() },
-        user: if local_only { "" } else if s.cfg.user.is_empty() { defaults.user } else { s.cfg.user.clone() },
-        local: s.local.path.clone(),
-        remote: if local_only { "/" } else { initial_folder(s.remote.path) },
-    }
+    let site = if local_only { Site { local: s.local.path.clone(), remote: "/", user: "" } } else { current_site(s) }
     if !valid_site(site) || (!bookmark && site.host.is_empty()) {
         problem(mut s, "Check the host, port and directory before saving.")
         return
@@ -206,8 +209,7 @@ priv fn remember(mut s: SolState, bookmark: bool) {
         s.bookmarks.push(move site)
         s.status = "Bookmark added"
     } else {
-        s.sites.retain { e => e.user != site.user || e.host != site.host || e.port != site.port }
-        if s.sites.len() >= 18 { assert (try s.sites.remove(0)).is_ok() }
+        s.sites.retain { e => e.user != site.user || e.host != site.host || e.port != site.port || e.protocol != site.protocol }
         s.sites.push(move site)
         s.status = "Site saved without password"
     }
@@ -225,17 +227,11 @@ priv fn visit_history(mut s: SolState, menu: Menu, i: u64) {
     } else if menu is .Bookmarks && i < s.bookmarks.len() {
         let item = s.bookmarks[i].clone()
         if item.host.is_empty() { navigate(mut s, .Local, item.local) }
-        else if s.connected && s.cfg.host == item.host && s.port == item.port { navigate(mut s, .Remote, item.remote) }
+        else if s.connected && s.cfg.host == item.host && s.port == item.port && s.cfg.user == item.user && s.cfg.protocol == item.protocol { navigate(mut s, .Remote, item.remote) }
         else { problem(mut s, "Connect to ${item.host}:${item.port} first.") }
-    } else if menu is .File | .Sites && i < s.sites.len() && !s.connected {
+    } else if menu is .File | .Sites && i < s.sites.len() {
         let site = s.sites[i].clone()
-        s.cfg.host = site.host
-        s.cfg.user = site.user
-        s.port = site.port
-        s.remote.path = site.remote
-        s.cfg.pass = ""
-        s.prefs.quick = true
-        edit(mut s, .Password)
+        use_site(mut s, site, "", site.keyring || site.user == "anonymous" || !site.identity.is_empty())
     }
 }
 
@@ -262,6 +258,14 @@ priv fn search_next(mut s: SolState) {
 priv fn retry_row(mut s: SolState, i: u64) {
     if i >= s.failed.len() { return }
     let row = s.failed[i].clone()
+    if !s.connected || !same_server(row, s.cfg) {
+        for n in 0..s.tabs.len() {
+            if n != s.tab && s.tabs[n].connected && same_server(row, s.tabs[n].cfg) {
+                switch_tab(mut s, n)
+                break
+            }
+        }
+    }
     if !s.connected || !same_server(row, s.cfg) {
         problem(mut s, "Reconnect to ${row.host}:${row.port} to retry.")
         return

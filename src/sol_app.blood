@@ -4,16 +4,16 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Field { None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
+priv enum Field { Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
 
 @derive(Copy, Eq)
-priv enum Menu { Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
+priv enum Menu { Transport, Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
 
 @derive(Copy, Eq)
 priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, Reset }
 
 @derive(Copy, Eq)
-priv enum Page { None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
+priv enum Page { Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
 
 @derive(Copy, Eq)
 priv enum TransferTab { Waiting, Failed, Successful }
@@ -55,6 +55,13 @@ priv enum Action {
     ClearLog
     Bookmark
     SaveSite
+    Protocol { kind: Transport }
+    Manage { command: SiteCommand }
+    ChooseSite { index: u64 }
+    NewTab
+    SwitchTab { index: u64 }
+    CloseTab { index: u64 }
+    NextTab { back: bool }
     Compare
     Sync
     FindNext
@@ -110,6 +117,17 @@ priv struct Drag {
 }
 
 priv struct SolState {
+    manager: Manager = Manager {}
+    secret_pending: Option<ServerConfig> = .None
+    tabs: Vec<SiteTab> = []
+    tab: u64 = 0
+    tab_id: u64 = 1
+    next_tab: u64 = 2
+    quota: SiteQuota = SiteQuota {}
+    default_hosts: str = ""
+    save_secret: bool = true
+    site_local: str = ""
+    site_label: str = ""
     cfg: ServerConfig = ServerConfig {}
     port: str = "2121"
     opts: EngineOptions = EngineOptions { show_progress: false }
@@ -191,6 +209,7 @@ priv struct SolState {
 priv fn field_value(s: SolState, field: Field) -> str {
     if field == s.field { return s.input.clone() }
     match field {
+        .Site(key) => site_value(s.manager, key),
         .Host => s.cfg.host.clone(),
         .Port => s.port.clone(),
         .User => s.cfg.user.clone(),
@@ -209,6 +228,7 @@ priv fn field_value(s: SolState, field: Field) -> str {
 
 priv fn blur(mut s: SolState) {
     match s.field {
+        .Site(key) => change_site_value(mut s.manager, key, s.input),
         .Host => s.cfg.host = s.input.trim(),
         .Port => s.port = s.input.trim(),
         .User => s.cfg.user = s.input.clone(),
@@ -240,16 +260,16 @@ priv fn edit(mut s: SolState, field: Field) {
     s.field = field
     s.cursor = s.input.len()
     s.all_selected = !s.input.is_empty()
-    if !(field is .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
+    if !(field is .Site(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
 }
 
 priv fn insert_text(mut s: SolState, text: str) {
     if s.field is .None || text.contains("\n") || text.contains("\r") || text.contains("\t") { return }
-    if s.field is .Port | .MaxTransfers | .UpLimit | .DownLimit | .MinSize | .MaxSize {
+    if s.field is .Site(.Port) | .Site(.Limit) | .Port | .MaxTransfers | .UpLimit | .DownLimit | .MinSize | .MaxSize {
         let bytes: [u8] = text
         for b in bytes { if b < '0' || b > '9' { return } }
     }
-    let limit: u64 = if s.field is .Port { 5 } else if s.field is .MaxTransfers { 3 }
+    let limit: u64 = if s.field is .Site(.Port) | .Port { 5 } else if s.field is .Site(.Limit) | .MaxTransfers { 3 }
                      else if s.field is .UpLimit | .DownLimit { 9 } else if s.field is .MinSize | .MaxSize { 13 } else if s.field is .Mode { 4 } else { 4096 }
     if s.all_selected {
         if text.len() > limit { return }
@@ -296,7 +316,8 @@ priv fn problem(mut s: SolState, message: str) {
 
 priv fn new_job(s: SolState, op: Operation) -> SolJob {
     SolJob {
-        op, cfg: s.cfg.clone(), feat: s.feat, opts: s.opts,
+        op, cfg: s.cfg.clone(), feat: s.feat, opts: s.opts, tab_id: s.tab_id,
+        quota: s.quota, save_secret: s.save_secret, site_local: s.site_local.clone(),
         local: s.local.path.clone(), remote: s.remote.path.clone(),
         hidden: s.hidden, side: s.active,
     }
@@ -374,21 +395,25 @@ priv fn initial_folder(path: str) -> str {
 priv fn connect_server(mut s: SolState) {
     blur(mut s)
     let defaults = ServerConfig {}
-    if s.port.is_empty() { s.port = "${defaults.port}" }
+    if s.port.is_empty() { s.port = "${protocol_port(s.cfg.protocol)}" }
     let port = (try std.num.parse_u64(s.port)).ok() ?? 0
     if s.cfg.host.is_empty() {
         problem(mut s, "Enter a host name or IPv4 address.")
         edit(mut s, .Host)
+    } else if s.cfg.protocol == "sftp" && s.cfg.user.is_empty() {
+        problem(mut s, "Enter an SSH username.")
+        edit(mut s, .User)
     } else if port < 1 || port > 65535 {
         problem(mut s, "Port must be between 1 and 65535.")
         edit(mut s, .Port)
     } else {
         if s.cfg.user.is_empty() { s.cfg.user = defaults.user.clone() }
         s.cfg.port = port.to_u16()
-        if s.cfg.user == defaults.user && s.cfg.pass.is_empty() && !use_keyring(s.last_connection, s.cfg) {
+        if s.cfg.protocol == "sftp" && s.cfg.known_hosts.is_empty() { s.cfg.known_hosts = s.default_hosts.clone() }
+        if s.cfg.protocol != "sftp" && s.cfg.user == defaults.user && s.cfg.pass.is_empty() && !use_keyring(s.last_connection, s.cfg) {
             s.cfg.pass = defaults.pass
         }
-        s.remote.path = initial_folder(s.remote.path)
+        s.remote.path = protocol_folder(s.cfg.protocol, s.remote.path)
         s.feat = ServerFeatures {}
         request(mut s, .Connect, "")
     }

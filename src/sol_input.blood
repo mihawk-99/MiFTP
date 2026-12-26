@@ -53,6 +53,7 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         if action is .Cancel | .Optimize { s.stop_test = true }
         return
     }
+    if s.page is .Manager { manager_action(mut s, action); return }
     if s.page is .Search | .Synchronize { scan_action(mut s, action); return }
     if s.page is .Delete | .Permissions {
         file_dialog_action(mut s, action)
@@ -88,10 +89,12 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
     }
     if !(s.busy is .Idle) {
         if action is .Cancel { s.cancel = true; return }
-        if !copying(s.busy) || action is .Disconnect | .Connect | .Create | .Rename { return }
+        if !copying(s.busy) || action is .Create | .Rename { return }
     }
     if !(action is .Edit(_)) { blur(mut s) }
     match action {
+        .Page(.Manager) => open_manager(mut s, false),
+        .Protocol(kind) => choose_protocol(mut s, kind),
         .Page(.Search) => open_scan(mut s, false),
         .Page(.Synchronize) => open_scan(mut s, true),
         .Page(.Delete) => prompt_files(mut s, .Delete, false),
@@ -110,9 +113,13 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
             if page is .Search { s.field = .Search; s.naming_error = "" }
         },
         .Toggle(part) => view_action(mut s, part),
+        .NewTab => new_tab(mut s),
+        .CloseTab(i) => close_tab(mut s, i),
+        .SwitchTab(i) => switch_tab(mut s, i),
+        .NextTab(back) => next_tab(mut s, back),
         .History(i) => visit_history(mut s, menu, i),
         .Bookmark => remember(mut s, true),
-        .SaveSite => remember(mut s, false),
+        .SaveSite => open_manager(mut s, true),
         .Compare => s.compare = !s.compare,
         .Sync => if s.connected { s.synced = !s.synced },
         .Retry(i) => retry_row(mut s, i),
@@ -179,21 +186,25 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         .FocusConnection => {
             if !s.connected {
                 s.prefs.quick = true
-                s.cfg = ServerConfig { verbose: s.cfg.verbose }
+                s.cfg = ServerConfig { verbose: s.cfg.verbose, known_hosts: s.default_hosts.clone() }
+                s.save_secret = true
+                s.quota = SiteQuota {}
+                s.site_label = ""
+                s.site_local = ""
+                s.last_connection = .None
                 s.remote.path = ""
                 quick_form(mut s)
             }
         },
         .Connect => connect_server(mut s),
         .Disconnect => {
-            if !s.queue.is_empty() { problem(mut s, "Resume or clear the queue before disconnecting."); return }
+            if tab_in_use(s, s.tab_id) { problem(mut s, "Finish or clear transfers for this tab before disconnecting."); return }
             s.connected = false
             s.cfg.pass = ""
             s.compare = false
             s.synced = false
             s.remote_tree = FolderTree {}
             s.remote = Browser { path: s.remote.path.clone() }
-            s.queue.clear()
             s.feat = ServerFeatures {}
             s.status = "Disconnected"
             log_line(mut s, false, "Disconnected")
@@ -226,7 +237,7 @@ priv fn edit_key(mut s: SolState, key: u32, ctrl: bool) needs { Sol } {
         defer Sol.free(p)
         let text = native_string(p)
         if !text.is_empty() { insert_text(mut s, text) }
-    } else if ctrl && (key == 'c' || key == 'x') && s.all_selected && !(s.field is .Password) {
+    } else if ctrl && (key == 'c' || key == 'x') && s.all_selected && !(s.field is .Password | .Site(.Secret)) {
         let _ = Sol.set_clipboard(terminated(s.input))
         if key == 'x' { insert_text(mut s, "") }
     } else if key == 8 || key == 127 {
@@ -300,6 +311,7 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
         if key == 27 || enter { return }
     }
     if s.measuring { if key == 27 { s.stop_test = true }; return }
+    if s.page is .Manager { if !repeated || !enter { manager_key(mut s, key, ctrl, shift, enter) }; return }
     if s.page is .Search | .Synchronize { scan_field(mut s, key, ctrl, shift, enter); return }
     if s.page is .Delete | .Permissions {
         if key == 27 { file_dialog_action(mut s, .Cancel) }
@@ -338,6 +350,10 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
         else if enter && !repeated { activate(mut s, .Confirm, false) }
         return
     }
+    if ctrl && !shift && key == 's' { activate(mut s, .Page(.Manager), false); return }
+    if ctrl && !repeated && key == 't' { activate(mut s, .NewTab, false); return }
+    if ctrl && !repeated && key == 'w' { activate(mut s, .CloseTab(s.tab), false); return }
+    if ctrl && key == 9 { activate(mut s, .NextTab(shift), false); return }
     if key == 0x4000003a { activate(mut s, .Page(.Shortcuts), false); return }
     if ctrl && shift && key == 's' { activate(mut s, .Page(.Synchronize), false); return }
     if ctrl && key == 'f' { activate(mut s, .Page(.Search), false); return }

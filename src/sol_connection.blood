@@ -7,6 +7,12 @@ namespace miftp
 // separately so a later exit from an older window cannot overwrite it.
 @derive(std.Json)
 priv struct LastConnection {
+    protocol: str = "ftp"
+    ca_file: str = ""
+    identity: str = ""
+    known_hosts: str = ""
+    maximum: u64 = 0
+    remember: bool = true
     host: str
     port: u16
     user: str
@@ -22,7 +28,9 @@ priv struct ConnectionResult {
 }
 
 priv fn valid_connection(last: LastConnection) -> bool {
-    !last.host.is_empty() && !last.host.contains("@") && !last.host.contains("/") &&
+    valid_protocol(last.protocol) && last.maximum <= 128 && valid_setting(last.ca_file) &&
+        valid_setting(last.identity) && valid_setting(last.known_hosts) &&
+        !last.host.is_empty() && !last.host.contains("@") && !last.host.contains("/") &&
         last.port > 0 && !last.user.is_empty() && last.remote.starts_with("/") &&
         valid_setting(last.host) && valid_setting(last.user) && valid_setting(last.remote)
 }
@@ -34,6 +42,12 @@ priv fn load_connection(mut s: SolState, path: str, explicit_folder: bool) needs
     let .Some(last) = (try std.json.decode<LastConnection>(text)).ok() else { return }
     if !valid_connection(last) { return }
     blur(mut s)
+    s.cfg.protocol = last.protocol.clone()
+    s.cfg.identity = last.identity.clone()
+    s.cfg.ca_file = last.ca_file.clone()
+    s.cfg.known_hosts = if last.known_hosts.is_empty() { s.default_hosts.clone() } else { last.known_hosts.clone() }
+    s.quota.maximum = last.maximum
+    s.save_secret = last.remember
     s.cfg.host = last.host.clone()
     s.cfg.user = last.user.clone()
     s.cfg.pass = ""
@@ -52,7 +66,8 @@ priv fn save_connection(path: str, last: LastConnection) -> bool needs { std.sys
 
 priv fn use_keyring(last: Option<LastConnection>, cfg: ServerConfig) -> bool {
     if last is .Some(c) {
-        return c.keyring && cfg.pass.is_empty() && c.host == cfg.host && c.port == cfg.port && c.user == cfg.user
+        return c.keyring && c.protocol == cfg.protocol && c.identity == cfg.identity &&
+               cfg.pass.is_empty() && c.host == cfg.host && c.port == cfg.port && c.user == cfg.user
     }
     false
 }
@@ -65,9 +80,16 @@ priv fn keyring_command(cfg: ServerConfig, store: bool) -> std.sys.Command {
     cmd.stderr = .Null
     if store { cmd.args = ["store", "--label=MiFTP Quickconnect (${cfg.host}:${cfg.port})"] }
     else { cmd.args = ["lookup"] }
-    for arg in ["--", "application", "io.github.mihawk99.MiFTP", "host", cfg.host.clone(),
+    // Keep the original FTP lookup compatible. Use a distinct namespace
+    // for encrypted sites so a legacy FTP lookup cannot match their secrets.
+    let app = if cfg.protocol == "ftp" { "io.github.mihawk99.MiFTP" } else { "io.github.mihawk99.MiFTP.${cfg.protocol}" }
+    for arg in ["--", "application", app, "host", cfg.host.clone(),
                 "port", "${cfg.port}", "user", cfg.user.clone()] {
         cmd.args.push(arg.clone())
+    }
+    if cfg.protocol == "sftp" {
+        cmd.args.push("identity")
+        cmd.args.push(if cfg.identity.is_empty() { "password" } else { cfg.identity.clone() })
     }
     cmd
 }
@@ -110,11 +132,19 @@ priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResu
     let defaults = ServerConfig {}
     let custom = !cfg.pass.is_empty() && !(cfg.user == defaults.user && cfg.pass == defaults.pass)
     let last = LastConnection {
+        protocol: cfg.protocol.clone(), ca_file: cfg.ca_file.clone(), identity: cfg.identity.clone(),
+        known_hosts: if cfg.protocol == "sftp" { cfg.known_hosts.clone() } else { "" },
+        maximum: job.quota.maximum, remember: job.save_secret,
         host: cfg.host.clone(), user: cfg.user.clone(), port: cfg.port, remote: request.remote.clone(), keyring,
     }
     let warning = ""
+    if !job.site_local.is_empty() && job.site_local != job.local {
+        if (try read_local_items(job.site_local, job.hidden)) is .Ok(items) {
+            reply.local = .Some(Browser { path: job.site_local.clone(), items: move items })
+        } else { warning = "Cannot open the site's local folder. Kept the current folder." }
+    }
     if !path.is_empty() && valid_connection(last) {
-        if custom && !keyring {
+        if custom && !keyring && job.save_secret {
             last.keyring = store_secret(cfg)
             if !last.keyring { warning = "Keyring unavailable. Quickconnect will need your password next time." }
         }

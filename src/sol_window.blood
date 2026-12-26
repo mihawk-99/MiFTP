@@ -61,7 +61,7 @@ priv fn resize(mut d: Desktop, mut s: SolState) -> bool needs { Sol } {
     destroy_layers(d)
     d.pixels_w = w
     d.pixels_h = h
-    d.layout = layout_custom(d.width, d.height, s.prefs)
+    d.layout = layout_tabs(d.width, d.height, s.prefs, s.tabs.len() > 1)
     d.base = Sol.surface(0, w, h)
     d.front = Sol.surface(0, w, h)
     // CAIRO_FORMAT_ARGB32 and SDL_PIXELFORMAT_ARGB8888 have matching native order.
@@ -179,6 +179,10 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
         s.menu = .Some(Popup { menu, x: target.bounds.x, y: 26.0 })
         d.dirty = true
     }
+    if ev.kind == 0x401 && button == 2 && a is .SwitchTab(index) && interactive(s) {
+        close_tab(mut s, index)
+        d.dirty = true
+    }
     if ev.kind == 0x401 && button == 3 {
         if interactive(s) && inside(v.queue, x, y) {
             s.queue_choice = .None
@@ -254,9 +258,10 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         0x400 | 0x401 | 0x402 => pointer(mut d, mut s, ev),
         0x1000 | 0x1002 | 0x1003 | 0x1004 => file_drop(mut d, mut s, ev),
         0x403 => {
-            if s.page is .Search | .Synchronize {
+            if s.page is .Search | .Synchronize | .Manager {
                 let delta = std.f32.from_bits(ev.b).to_f64()
-                scroll_scan(mut s, if ev.c == 1 { delta*3.0 } else { -delta*3.0 })
+                let step = if ev.c == 1 { delta*3.0 } else { -delta*3.0 }
+                if s.page is .Manager { scroll_sites(mut s, step) } else { scroll_scan(mut s, step) }
                 d.dirty = true
                 return
             }
@@ -265,7 +270,10 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
             let y = std.f32.from_bits(ev.e).to_f64()/d.layout.scale
             let delta = std.f32.from_bits(ev.b).to_f64()
             let step = if ev.c == 1 { delta*3.0 } else { -delta*3.0 }
-            if inside(d.layout.log, x, y) {
+            if inside(d.layout.tabs, x, y) && d.layout.tabs.h > 0.0 {
+                next_tab(mut s, step < 0.0)
+                d.dirty = true
+            } else if inside(d.layout.log, x, y) {
                 let n = std.f64.floor(d.layout.log.h/20.5).to_u64()
                 let max = s.log.len() - std.num.min(n, s.log.len())
                 s.log_offset = std.f64.clamp(s.log_offset.to_f64() - step, 0.0, max.to_f64()).to_u64()
@@ -291,8 +299,8 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         },
         _ => {},
     }
-    if s.prefs != d.layout.prefs && d.width > 0 && d.height > 0 {
-        d.layout = layout_custom(d.width, d.height, s.prefs)
+    if (s.prefs != d.layout.prefs || (s.tabs.len() > 1) != (d.layout.tabs.h > 0.0)) && d.width > 0 && d.height > 0 {
+        d.layout = layout_tabs(d.width, d.height, s.prefs, s.tabs.len() > 1)
         sync_rows(mut s, d.layout)
         d.dirty = true
     }
@@ -464,6 +472,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     let d = Desktop { window, renderer, art, hand, beam, ew, ns, start: std.perf.now_ns() }
     let home = std.sys.Env.var("HOME") ?? "/"
     let s = SolState {
+        default_hosts: std.path.join(home, ".ssh/known_hosts"),
         cfg: cfg.clone(), port: "${cfg.port}", opts: EngineOptions { show_progress: false, ..opts },
         local: Browser { path: home },
         remote: Browser { path: remote.clone() },
@@ -491,6 +500,10 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     request(mut s, .Local, s.local.path.clone())
     let connect = auto_connect
     while !s.quit {
+        if s.sites_changed && store_settings(s, config) { s.sites_changed = false }
+        if std.mem.replace(mut s.secret_pending, .None) is .Some(secret) {
+            if !store_secret(secret) { problem(mut s, "Site saved. The keyring could not store the password.") }
+        }
         if s.after_cut is .Some(_) && interactive(s) && s.busy is .Idle {
             show_cut_prompt(mut s)
             d.dirty = true
@@ -500,7 +513,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
             if move pending is .Some(job) {
                 process_job(mut d, mut s, move job)
             }
-        } else if s.connected && !s.paused && ready_job(s) is .Some(_) && s.confirm is .Idle && s.naming is .Idle && s.page is .None {
+        } else if !s.paused && ready_job(s) is .Some(_) && s.confirm is .Idle && s.naming is .Idle && s.page is .None {
             if next_ready(mut s) is .Some(next) {
                 next.opts = EngineOptions { conflict: next.opts.conflict, ..s.opts }
                 begin_job(mut s, move next)
