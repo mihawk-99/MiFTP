@@ -3,121 +3,176 @@
 
 # MiFTP
 
-**MiFTP** is a desktop FTP client written in [Blood](https://github.com/anomalyco/blood). Its graphical interface, terminal commander, and command line share the same multi-stream transfer engine for standard FTP servers and the tuned PS5 `ftpsrv` payload.
+**MiFTP** is a Linux desktop client for FTP, explicit FTPS and SFTP, written in [Blood](https://github.com/anomalyco/blood). The Sol desktop, terminal commander and command line share a parallel transfer engine. Compatible PS5 `ftpsrv` servers also support Turbo transfers.
 
-![MiFTP Sol desktop with sample local and remote folders and blue butterflies](docs/sol.png)
+![MiFTP with local and remote directory trees, sortable file lists and the blue butterflies in the message log](docs/sol.png)
 
-## Sol desktop
+## Connect
 
-Run `./miftp` on Linux. Enter a host in the Quickconnect bar and click **Quickconnect**. The defaults are anonymous FTP on port `2121` and the PS5 folder `/data`. Use `/` for the server root. To connect on startup, run `./miftp -H 192.168.1.100 -P 2121 gui /data`.
+Run `./miftp`, enter a host and click **Quickconnect**. For a PS5 running `ftpsrv`, start with anonymous FTP on port `2121` and the folder `/data`. Use `/` for the server root.
 
-MiFTP remembers the host, port, username and starting directory after a successful connection. The next launch fills the bar and waits for you to click **Quickconnect**. Anonymous FTP needs no stored password. For other passwords MiFTP uses the desktop Secret Service through `/usr/bin/secret-tool` when available. If the keyring is unavailable, enter the password again. The desktop stores connection details in `quickconnect.json` and preferences in `desktop.json` under `$XDG_CONFIG_HOME/miftp` or `~/.config/miftp`. Both files exclude passwords.
+MiFTP remembers the last successful connection. The next launch fills in the protocol, host, port, username and starting folder and waits for **Quickconnect**. To connect on launch, use `./miftp -H 192.168.1.100 -P 2121 gui /data`.
 
-The FileZilla-style layout places the message log above the two directory trees and file lists, with the transfer queue below. Drag the dividers and column edges to adjust them. Click **Last modified** on either side to sort. Local timestamps and remote MLSD dates use the desktop time zone. **View** controls the panels, [Classic light](docs/classic.png) and **Reduce motion**. The blue butterflies stay in the message log.
+Open [Site Manager](docs/manager.png) with **Ctrl+S** to create, duplicate, edit or remove profiles. Each site can have its own local and remote folders, authentication settings and simultaneous transfer limit. A limit of `0` inherits the global setting. Use **Ctrl+T** for a [second connection tab](docs/tabs.png). Each tab keeps its own folders, selection and log. All tabs share the transfer queue.
 
-### Transfer settings
+| Protocol | Default port | What to configure |
+|---|---:|---|
+| FTP | 2121 | Plain FTP for compatible servers on a trusted network. Use port 21 for a server listening there. |
+| FTPS | 21 | Explicit TLS for the control and data connections. Use the system trust store or supply a CA bundle. The certificate must match the hostname or IP address. |
+| SFTP | 22 | Supply a username and a password or SSH private key. For an encrypted key, enter its passphrase in the password field. The host key must match a verified OpenSSH `known_hosts` entry. |
 
-Open **Transfer → Transfer settings…** or click the sliders on the toolbar.
+Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/known_hosts`. Nonstandard ports use an entry for `[host]:port`. Unknown or changed keys and invalid TLS certificates stop the connection. MiFTP never retries an encrypted connection over plain FTP.
 
-- **Maximum simultaneous transfers** accepts 1–128 files, with a default of 16. The limit covers uploads and downloads together, including separate drops and files inside folders. Increasing it can start waiting files immediately. Decreasing it lets active files finish. Standard FTP workers reuse their connections.
-- **Turbo FTP** splits large files on compatible servers. **Maximum streams per Turbo file** sets an upper limit of 1–32. MiFTP gives files priority and uses spare capacity for additional streams.
-- **Find optimized settings** adjusts those three fields. When connected and idle, MiFTP tries 1, 2, 4, 8 and 16 parallel connections. It chooses the smallest count within 10% of the best successful rate. The read-only test samples up to 15.5 MiB from one file in the current remote folder, using ranged reads or resume for large files. It writes no files. If no suitable file is available, it times FTP responses. Offline, it uses a local CPU estimate. **Stop test** or Esc cancels without applying changes.
-- **Verify SHA-256** checks file contents on servers that support `XSHA256`. The optimizer leaves this setting alone. MiFTP saves transfer preferences when the window closes.
+**Remember in desktop keyring** uses the Secret Service through `/usr/bin/secret-tool`. If the keyring is unavailable, enter the password again. Anonymous FTP needs no saved password. MiFTP keeps passwords and key passphrases out of the settings and queue files.
 
-[View the Transfer settings dialog](docs/settings.png)
+## Work with files
 
-### Selecting and moving files
+The FileZilla-style layout puts the message log above the local and remote file browsers and the queue below. Drag splitters or column edges to resize them. Click **Last modified** in either list to sort by date. Local timestamps and remote MLSD dates use the desktop time zone. The blue butterflies stay in the log. **View** offers panel toggles, [Classic light](docs/classic.png) and **Reduce motion**.
 
-With a file list focused, press any letter to select the first name starting with that letter in the current sort order. Repeat the letter to cycle through matches, wrapping at the end. Type several letters quickly to narrow the match. Typing selects an item without opening or transferring it. Use **Ctrl+F** to find text anywhere in a name.
-
-Drag selected items onto **`..`** in the same pane to move them up one folder. You can also drop on another folder in that list or its directory tree. Local moves work offline within one filesystem. Remote moves use the FTP server's rename commands (`RNFR` and `RNTO`). MiFTP checks for existing names before moving a group and blocks moves that conflict with active or queued transfers.
-
-### Deleting files and changing permissions
-
-Right-click a selection in either list and choose **Delete…**, or press **Delete**. Check the path and confirm to permanently remove the selected items. Deleting a folder includes its contents. Press **Esc** to cancel the prompt.
-
-Choose **Change permissions…** for a selection or **Edit → Current folder permissions…** for the open folder. Use the owner, group and others checkboxes or enter an octal mode such as `755`. By default, only the selection or current folder changes. Check **Recurse into subdirectories** and choose **Files and folders**, **Files only** or **Folders only**. To set folders to `755` and files to `644`, apply each scope separately.
-
-Remote permission changes require `SITE CHMOD` support. MiFTP skips symbolic links when changing permissions and removes the link itself when deleting one. It blocks changes to items in active or queued transfers and protects the local filesystem root. Cancelling during a batch leaves completed changes in place.
-
-### Transferring files
-
-Drag to the opposite pane to copy files or folders. You can also drop local files from your desktop onto the remote pane, choose **Upload** or **Download** from the context menu, or use **Transfer**. Each selected item has its own progress and speed. A folder row combines its contents. The status bar shows overall progress. **Transfer → Process queue** pauses or resumes new starts.
-
-For uploads and downloads, MiFTP asks before replacing existing items. The `--skip` and `--resume` flags select size-based conflict policies. Cancelling an active transfer can leave partial files.
-
-| Action | Desktop control |
+| Action | Desktop controls |
 |---|---|
-| Select individual items or a range | Ctrl+click or Shift+click |
-| Select all or copy paths | Ctrl+A or Ctrl+C |
-| Switch panes or step through fields | Tab or Shift+Tab |
-| Navigate the file list | ↑ / ↓, Page Up / Page Down, Home / End |
-| Select the first match or cycle through matches | Type a prefix or repeat a letter |
+| Select an item, toggle individual items or extend a range | Click, Ctrl+click, Shift+click |
+| Select by name | Type a prefix. Repeat a letter to cycle through matches. |
+| Navigate the list | Arrows, Page Up, Page Down, Home, End |
+| Select all or copy the selected paths | Ctrl+A, Ctrl+Shift+C |
+| Cut, copy or paste files | Ctrl+X, Ctrl+C, Ctrl+V |
 | Open a folder or transfer a file | Double-click or Enter |
-| Go up a folder or edit the path | Backspace or Ctrl+L |
-| Create a directory or rename an item | Ctrl+Shift+N or F2 |
-| Confirm permanent deletion of selected items | Delete, then confirm |
-| Change permissions | Right-click a selection or use Edit |
-| Find a file or toggle local hidden files | Ctrl+F or Ctrl+H |
-| New connection or disconnect | Ctrl+N or Ctrl+D |
-| Refresh both panes | F5 |
-| Show keyboard help | F1 |
-| Cancel an edit, prompt or active transfer | Esc |
-| Quit | Ctrl+Q |
+| Go up one folder, edit a path or switch panes | Backspace, Ctrl+L, Tab |
+| Create a folder or rename an item | Ctrl+Shift+N, F2 |
+| Trash local items or permanently delete | Delete, Shift+Delete |
+| View or edit a file | Ctrl+E |
+| Find files or toggle hidden files | Ctrl+F, Ctrl+H |
+| Open Site Manager or synchronize folders | Ctrl+S, Ctrl+Shift+S |
+| New connection or disconnect | Ctrl+N, Ctrl+D |
+| Open or close a connection tab | Ctrl+T, Ctrl+W |
+| Switch connection tabs | Ctrl+Tab, Ctrl+Shift+Tab |
+| Refresh, show help, cancel or quit | F5, F1, Esc, Ctrl+Q |
 
-Use `./miftp tui` for the terminal commander. Typing selects matching names here too. Press **F2** for the actions menu, use the arrows and Enter to choose a transfer or change settings, and press Esc to close the menu. F5 refreshes and Ctrl+Q quits. Without a display, `./miftp` in an interactive terminal opens the commander automatically.
+With a file list focused, pressing **D** selects the first name starting with D in the current sort order. Press D again for the next match. The selection wraps around. Typing alone never starts a transfer.
 
-## Transfer engine
+### Move, copy and delete
 
-- The same Blood workers serve the desktop, terminal and command line. Use `-j` for simultaneous files and `-s` for Turbo streams per file.
-- Standard FTP supports `EPSV`/`PASV`, `STOR`/`RETR`, `MLSD`/`LIST` and `REST`. Use `--no-turbo` to force this mode.
-- Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. Files of at least 8 MiB are eligible by default. Streams share a file descriptor, with disjoint ranges and reusable 2 MiB I/O buffers.
-- `FtpClient` is a Blood linear type. Structured tasks close their FTP connections on exit.
+- Drag onto **`..`** in the same pane to move items up one level. Drop onto another folder in that pane or in its directory tree to move them there. Local moves require the same filesystem. Remote moves require server support for renaming.
+- Drag to the opposite pane to upload or download. You can also drop local files from the desktop onto the remote pane. Right-click for transfer, rename, permission and delete actions.
+- Pasting a copy in the same folder gives it a numbered name. Cutting across panes first transfers and verifies the files. MiFTP requests separate confirmation before removing the originals. Failed, skipped or interrupted copies leave the sources in place.
+- Local **Delete** uses the desktop Trash. **Shift+Delete** requests permanent deletion. Remote deletion is always permanent. Check the path before confirming. Deleting a folder includes its contents.
 
-## Building & Testing
+### Permissions
 
-The desktop build targets 64-bit Linux and was tested with [Blood](https://github.com/anomalyco/blood) v0.0.23. It links SDL3, Cairo, Pango with PangoCairo, GLib/GObject, and Fontconfig. On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig`. Install development packages on distributions that package the linker files separately.
+Right-click a selection and choose [Change permissions](docs/permissions.png), or choose **Edit → Current folder permissions**. Use the checkboxes or type an octal mode such as `755`. Enable **Recurse into subdirectories** to include children. Apply **Folders only** with `755` and **Files only** with `644` to give the two groups different modes.
+
+FTP and FTPS require server support for `SITE CHMOD`. SFTP uses file attributes. MiFTP skips symbolic links for permission changes and deletes the link itself when removing a link. Cancelling a batch keeps changes already applied.
+
+### Find, compare and edit
+
+- [Find files](docs/search.png) searches the local or remote folder. Enter part of a name, or use `*` for any text and `?` for one character. Filter by type and size in KiB. Toggle subfolders and hidden items independently. Choose a result to reveal it in its parent folder.
+- [Synchronize folders](docs/synchronize.png) compares the current trees by relative path, size and modification date. Enable SHA-256 to compare contents. Review the suggestions, click rows to change direction or skip, then choose **Queue selected**. A selected folder creates the directory. Its children have independent choices. MiFTP rechecks the plan before copying and never schedules deletions through sync.
+- **View/Edit** uses the system text editor. Local files open directly. Remote files get private working copies. In **Edit → [Files being edited](docs/edited.png)**, reopen the copy, upload manually or enable automatic uploads on save. MiFTP checks for remote changes before replacing the original. A conflict keeps the local copy. Automatic uploads turn off on restart. **Stop watching** keeps the working copy.
+
+## Transfer settings
+
+Open **Transfer → [Transfer settings](docs/settings.png)** or use the sliders on the toolbar.
+
+| Setting | Behavior |
+|---|---|
+| Maximum simultaneous transfers | Type a number from 1 to 128. The default is 16. Uploads, downloads, separate drops and files inside folders share this limit. Raising it can start waiting files. Lowering it lets active files finish. |
+| Turbo FTP | Compatible servers can split a large file across multiple streams. The default threshold is 8 MiB. Set 1–32 streams per Turbo file. Multiple files have priority over extra streams. |
+| Verify SHA-256 | Check file contents before publishing. Uses `XSHA256` when supported. Otherwise MiFTP reads the remote file back, which adds download traffic. |
+| Upload and Download | Shared rate limits in KiB/s. Set either to `0` for unlimited throughput in that direction. |
+| Desktop notifications | Opt in to notifications when the queue finishes. Requires `notify-send`. |
+
+### Find optimized settings
+
+Connect to the destination, open the folder you expect to use and wait for any current transfers to finish. Click **Find optimized settings**. MiFTP applies the smallest worker count within 10% of the best rate in the test. A site limit also caps every trial.
+
+- The default read-only test tries up to 16 workers. It samples up to 15.5 MiB from a suitable file, or times server responses if none is available. It adjusts simultaneous transfers, Turbo and streams. Offline, MiFTP uses a local CPU estimate.
+- For a folder with thousands of small files, enable **Test small uploads in this folder** before running the optimizer. It creates a temporary directory on the server and uploads two 4 KiB files per worker per trial. It increases the worker count until gains level off or the limit is reached. It adjusts only simultaneous transfers and cleans up its test files.
+- **Stop test** or Esc cancels the test without applying the results. Neither mode changes verification or bandwidth limits. If cleanup fails, the message log records the temporary directory.
+
+### Queue, conflicts and recovery
+
+![Three simultaneous uploads showing different progress and speeds, and the aggregate queue status](docs/progress.png)
+
+The desktop starts transfers while it scans a tree. A bounded work queue feeds reusable connections. Each row shows its own progress and average speed. Expand a folder to see its files. The status bar reports the overall average rate, active transfers, file count, files per second, bytes remaining and estimated time. While scanning, more files can still join the total.
+
+Right-click a queued item to pause, resume, cancel, change priority or move it to the top or bottom. A paused item frees its slot. **Transfer → Process queue** pauses and resumes the whole queue. Retry from **Failed transfers**. A completed folder scan lets MiFTP retry just the failed children.
+
+When a name already exists, choose **Replace**, **Resume**, **Overwrite if newer**, **Rename / keep both** or **Skip existing**. Apply the decision to one conflict or all. **Rename / keep both** uses a numbered name. A folder decision applies to its contents.
+
+MiFTP writes a sibling `.miftp-…part` file, checks the transfer and then renames the completed file. This needs space for the new copy and server permission to rename. If the server refuses replacement, the original stays in place. Transient connection failures trigger retries. Resumed transfers always check SHA-256. A bad prefix triggers a fresh transfer. Reusing a pre-existing partial destination on an upload requires server-side copy support. Without it, MiFTP can upload a fresh copy.
+
+Closing MiFTP saves unfinished work, pauses, priorities, failures and success history. Reopen it and connect with the same protocol, host, port and username to continue. Restored work stays offline until the matching site connects. Interrupted transfers can leave private partial files needed for recovery. If the saved queue is unreadable, MiFTP preserves it and logs the path used for the new queue.
+
+Settings live in `$XDG_CONFIG_HOME/miftp` or `~/.config/miftp`. The files are `desktop.json`, `quickconnect.json`, `queue.json` and `edited-files.json`. Remote working copies live under `$XDG_CACHE_HOME/miftp/edits` or `~/.cache/miftp/edits`. Save important edits outside the cache before clearing it.
+
+## Terminal and command line
+
+Run `./miftp tui` for the dual-pane terminal commander. Type a name to select, press **F2** for actions and choose a command with the arrows and Enter. **F5** refreshes and **Ctrl+Q** quits. With no display, an interactive terminal opens this interface automatically.
+
+```bash
+# Connect to a PS5 in the terminal
+./miftp -H 192.168.1.100 -P 2121 tui /data
+
+# Upload a folder with 32 workers and up to 8 Turbo streams per large file
+./miftp -H 192.168.1.100 -j 32 -s 8 --verify upload ./my_folder /data
+
+# Resume a download with a shared 20 MiB/s download cap
+./miftp -H 192.168.1.100 --resume --download-limit 20480 download /data/my_folder ./local_dst
+
+# Use standard FTP or test a writable folder with a 256 MiB round trip
+./miftp -H 192.168.1.100 --no-turbo -j 16 --newer upload ./file.bin /data
+./miftp -H 192.168.1.100 -j 16 -s 8 bench /data 256
+
+# Open the desktop with explicit FTPS or list a directory with SSH key authentication
+./miftp --ftps --ca-file /path/to/ca.pem gui /
+./miftp --sftp -H files.example.org -u alice --identity "$HOME/.ssh/id_ed25519" ls /
+```
+
+Run `./miftp --help` for all options. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
+
+FTP uses passive `EPSV` or `PASV` data connections, `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On compatible servers Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. The default transfer buffer is 2 MiB. Use `--no-turbo` to disable ranged transfers.
+
+## Build and install
+
+Tested on 64-bit Linux with [Blood](https://github.com/anomalyco/blood) v0.0.23, SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, OpenSSL and libssh2 1.11.1. The libssh2 build must export `libssh2_sftp_posix_rename_ex`. On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig openssl libssh2`. Install development packages where linker files are packaged separately.
 
 ```bash
 blood check
 blood test
 blood lint
 blood build --opt 3 -o miftp
+./install-desktop.sh
 ./miftp
 ```
 
-Keep [assets/sol](assets/sol) next to the executable. Run `./install-desktop.sh` to register this build in your application menu and create `MiFTP.desktop` in the project directory. Run it again if you move the build. The launcher and taskbar use the butterfly with white FTP lettering. Small window icons use the plain blue butterfly. On Arch, `libsecret` provides the optional keyring helper and `ttf-fira-sans` provides the preview fonts. All three interfaces use the same binary and shared libraries.
+Keep [assets/sol](assets/sol) next to the executable. The installer registers the application for your user and writes `MiFTP.desktop` in the project directory. Run it again if you move the build. The launcher and taskbar use the butterfly with white diagonal FTP lettering. Small window icons use the plain butterfly. The optional Arch packages `libsecret`, `libnotify` and `ttf-fira-sans` provide the keyring helper, notifications and preview fonts.
 
-Run the end-to-end integration suite with a local test build of `ftpsrv-posix.elf` bound to loopback. Add `--desktop` to drive the SDL window headlessly and verify transfers, moves, deletion and recursive permissions on temporary files. The optional preview command renders sample data without connecting to a server.
+## Test
+
+The integration tests use temporary files and loopback endpoints. For the PS5-compatible tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the OpenSSL command. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`.
 
 ```bash
-FTPSRV_BIN=/path/to/ftpsrv-posix.elf python3 tests/e2e_test.py --desktop
+export FTPSRV_BIN=/path/to/ftpsrv-posix.elf
+python3 tests/e2e_test.py --desktop
+python3 tests/terminal_test.py
+python3 tests/recovery_test.py
+python3 tests/restart_test.py
+python3 tests/secure_test.py
+python3 tests/desktop_services_test.py
+python3 tests/scale_test.py --files 5000 --workers 16
+
+# Render the desktop previews with sample data, without a server
 mkdir -p build/previews
-BLOOD_NO_VERDICT_CACHE=1 MIFTP_TEST_DIR="$PWD/build/previews" blood test -k "Sol loads"
+BLOOD_NO_VERDICT_CACHE=1 MIFTP_TEST_DIR="$PWD/build/previews" blood test
 ```
 
-## Quick Usage
+The scale test uploads and downloads a tree, checks each file byte for byte and verifies the queue history. Add `--flat` for a separate queue row per file. Large runs such as `--files 100000` create hundreds of thousands of temporary files and TCP connections. Allow the system to release those connections before another large run. Loopback rates measure the local test setup only.
 
-```bash
-# Launch interactive dual-pane TUI commander
-./miftp -H 192.168.1.100 -P 2121 tui /data
+## Historical benchmarks on Linux NVMe loopback
 
-# Upload a large file or nested folder with 32 workers + 8 Turbo streams + SHA-256 verify
-./miftp -H 192.168.1.100 -P 2121 -j 32 -s 8 --verify upload ./my_folder /data
+The following results are medians of three runs from the original FTP engine benchmarks. They predate the new queue and staged replacements.
 
-# Download a remote folder or file
-./miftp -H 192.168.1.100 -P 2121 -j 32 -s 8 download /data/my_folder ./local_dst
-
-# Built-in upload + download + bit-exact SHA-256 benchmark (default 64 MiB)
-./miftp -H 192.168.1.100 -P 2121 -j 16 -s 8 bench /data 256
-
-# Standard RFC 959 mode against stock FTP servers
-./miftp -H 192.168.1.100 -P 2121 --no-turbo -j 16 --resume upload ./file.bin /data
-```
-
-## Measured Benchmarks (Linux NVMe Loopback, Median of 3 Runs)
-
-Comparing traditional PS5 FTP server builds (`ps5-payload-dev/ftpsrv`, upstream `drakmor/ftpsrv`) vs our tuned `ftpsrv` fork (`2 MiB` coalesced I/O, pre-`listen()` progressive socket buffers, UFS-safe `sendfile`, PFS-only `O_CREAT` lock, Turbo `ALLOC`/`PSTOR`/`PRETR`/`MKDP`/`XSHA256`):
+The tests compared PS5 FTP server builds from `ps5-payload-dev/ftpsrv` and `drakmor/ftpsrv` with a tuned `ftpsrv` fork using coalesced 2 MiB I/O, progressive socket buffers, UFS `sendfile`, a PFS `O_CREAT` lock and Turbo extensions.
 
 ### 1 GiB Single File (Real NVMe)
 

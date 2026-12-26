@@ -1883,6 +1883,16 @@ priv fn desktop_scan(mut d: Desktop, mut s: SolState, root: str)
     assert (try std.sys.Fs.read_text("$root/plan/remote/check.txt")).ok() == .Some("B")
 }
 
+// Use the same tree and item counts as a completed directory listing.
+priv fn preview_listing(mut s: SolState) {
+    count_items(mut s.remote)
+    populate_tree(mut s.remote_tree, s.remote, true)
+    s.port = "${s.cfg.port}"
+    s.status = "Connected to ${s.cfg.host}:${s.port}"
+    log_line(mut s, false, s.status.clone())
+    log_line(mut s, false, "Directory listing of ${s.remote.path} successful")
+}
+
 test "Desktop explorer previews" {
     provide { Sol, std.sys.Host } {
         let art = load_art()
@@ -1891,23 +1901,30 @@ test "Desktop explorer previews" {
         s.connected = true
         s.cfg.host = "test.example"
         s.remote.path = "/data/Games"
+        s.remote.items = [RemoteEntry { name: "games", is_dir: true, mode: "0755" }]
+        preview_listing(mut s)
         open_scan(mut s, false)
         insert_text(mut s, "*.bin")
         s.scan.report.results = [
-            TreeItem { path: "games/library/state.bin", dir: false, size: 4000, modified: "20261221121200" },
-            TreeItem { path: "games/addons/pack.bin", dir: false, size: 1345280, modified: "20261225150100" },
+            TreeItem { path: "games/library/state.bin", dir: false, size: 866222000, modified: "20261222140000" },
+            TreeItem { path: "games/library/save.bin", dir: false, size: 1345280, modified: "20261225150100" },
         ]
+        s.scan.note = "2 matches"
         let _ = sample_frame(art, 1280, 720, s, "search")
         close_scan(mut s)
         open_scan(mut s, true)
-        let a = TreeItem { path: "state.bin", dir: false, size: 866222000, modified: "20261222140000" }
-        let b = TreeItem { path: "state.bin", dir: false, size: 64000000, modified: "20261222110000" }
+        s.scan.query.checksum = true
+        let a = TreeItem { path: "games/library/state.bin", dir: false, size: 866222000, modified: "20261222140000" }
+        let b = TreeItem { path: "games/library/state.bin", dir: false, size: 64000000, modified: "20261222110000" }
+        let c = TreeItem { path: "games/addons/pack.bin", dir: false, size: 24576310, modified: "20261222110000" }
+        let d = TreeItem { path: "games/data/index.json", dir: false, size: 3464, modified: "20261222110000" }
         s.scan.report.differences = [
-            Difference { path: "games/library/state.bin", reason: "Local newer", local: .Some(a), remote: .Some(b.clone()), direction: .Upload },
-            Difference { path: "games/addons/pack.bin", reason: "Remote only", remote: .Some(b.clone()), direction: .Download },
-            Difference { path: "games/data/index.json", reason: "Content differs", local: .Some(b.clone()), remote: .Some(b.clone()) },
+            Difference { path: "games/addons/pack.bin", reason: "Remote only", remote: .Some(c), direction: .Download },
+            Difference { path: "games/data/index.json", reason: "Content differs", local: .Some(d.clone()), remote: .Some(d) },
+            Difference { path: "games/library/state.bin", reason: "Local newer", local: .Some(a), remote: .Some(b), direction: .Upload },
         ]
         s.scan.selected = 2
+        s.scan.note = "3 differences"
         let _ = sample_frame(art, 1280, 720, s, "synchronize")
     }
 }
@@ -1992,11 +2009,17 @@ test "Tabs preserve folders and selections, route background results and protect
         blur(mut s)
         s.connected = true
         s.cfg.host = "second.test"
+        s.cfg.user = "anonymous"
         s.remote.path = "/data"
-        s.remote.items = [RemoteEntry { name: "second" }]
+        s.remote.items = [
+            RemoteEntry { name: "archives", is_dir: true, modify: "20261222140000", mode: "0755" },
+            RemoteEntry { name: "games", is_dir: true, modify: "20261225121212", mode: "0755" },
+            RemoteEntry { name: "readme.txt", size: 860, modify: "20261221110000", mode: "0644" },
+        ]
+        preview_listing(mut s)
         let result = SolReply { remote: .Some(Browser { path: "/data", items: [RemoteEntry { name: "result" }] }) }
         route_batch(mut s, job, mut result)
-        assert result.remote is .None && s.remote.items[0].name == "second"
+        assert result.remote is .None && s.remote.items[0].name == "archives"
         let art = load_art()
         defer drop_art(art)
         let _ = sample_frame(art, 1360, 810, s, "tabs")
