@@ -11,13 +11,39 @@ priv fn scratch_leaf(path: str) -> str needs { std.sys.Fs } {
     ".miftp-$pid-$nonce.part"
 }
 
+priv fn valid_stage_id(value: str) -> bool {
+    if value.is_empty() { return true }
+    if value.len() > 48 || value.starts_with("-") || value.ends_with("-") { return false }
+    let count = 0u64
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '-' { count += 1 }
+        else if b < '0' || b > '9' { return false }
+    }
+    count == 1
+}
+
+// One opaque id is journaled per batch. Deriving the sibling from both
+// full paths keeps even a 100,000-file tree recoverable with one id.
+// Never trust a path to an arbitrary partial file from the queue JSON.
+priv fn stage_leaf(job: FileJob, upload: bool) -> str needs { std.sys.Fs } {
+    if job.stage_id.is_empty() { return scratch_leaf(job.local_path) }
+    let hash = std.crypto.Sha256.new()
+    hash.update("${job.stage_id}/$upload\0")
+    hash.update(job.local_path)
+    hash.update("\0")
+    hash.update(job.remote_path)
+    let hex = hex_of_digest(hash.finish())
+    ".miftp-${hex[0..32]}.part"
+}
+
 priv fn stage_job(job: FileJob, upload: bool) -> FileJob needs { std.sys.Fs } {
     let stage = job.clone()
     if upload {
-        stage.remote_path = join_remote_path(parent_remote_dir(job.remote_path), scratch_leaf(job.remote_path))
+        stage.remote_path = join_remote_path(parent_remote_dir(job.remote_path), stage_leaf(job, true))
     } else {
         let dir = (try std.path.parent(job.local_path)).ok() ?? "."
-        stage.local_path = std.path.join(dir, scratch_leaf(job.local_path))
+        stage.local_path = std.path.join(dir, stage_leaf(job, false))
     }
     stage
 }
@@ -97,26 +123,63 @@ priv fn remove_staged_upload(cfg: ServerConfig, feat: ServerFeatures, path: str)
     }
 }
 
+// Reuse a sequential prefix from a previous desktop process or a paused
+// worker. Reject links and use only the sibling derived for this file.
+// Complete-length preallocations still have to pass the content check.
+priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool) -> u64
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if job.stage_id.is_empty() || !job.reuse_stage { return 0 }
+    let size = 0u64
+    if upload {
+        let .Ok(length) = try cli.file_size(stage.remote_path) else { return 0 }
+        size = length
+    } else {
+        let .Ok(st) = try std.sys.Fs.lstat(stage.local_path) else { return 0 }
+        if !(st.kind is .File) || st.nlink != 1 {
+            fail FtpError { msg: "Unsafe partial download. Left unchanged: ${stage.local_path}" }
+        }
+        size = st.len
+    }
+    if size != 0 && size <= job.size && (cli.feat.rest_stream || size == job.size) { return size }
+    if upload { cli.remove_file(stage.remote_path)? }
+    else if (try std.sys.Fs.remove(stage.local_path)).is_err() {
+        fail FtpError { msg: "Could not discard obsolete partial download" }
+    }
+    0
+}
+
+priv fn discard_partial(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    if upload {
+        if (try cli.remove_file(stage.remote_path)).is_err() {
+            remove_staged_upload(cli.cfg, cli.feat, stage.remote_path)
+        }
+    } else if stage.local_path != job.local_path {
+        // Never recursively delete a directory substituted for the file.
+        if (try std.sys.Fs.lstat(stage.local_path)) is .Ok(st) && st.kind is .File && st.nlink == 1 {
+            let _ = try std.sys.Fs.remove(stage.local_path)
+        }
+    }
+}
+
 // A verified skip and every resume require byte equality. A damaged prefix
 // fails verification and the worker's next attempt restarts at offset zero.
 priv fn standard_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool, opts: EngineOptions,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let stage = stage_job(job, upload)
-    let offset = 0u64
-    let writing = false
+    let offset = previous_stage(mut cli, job, stage, upload)?
+    let writing = offset > 0
     errdefer {
-        if writing {
-            if upload {
-                if (try cli.remove_file(stage.remote_path)).is_err() {
-                    remove_staged_upload(cli.cfg, cli.feat, stage.remote_path)
-                }
-            }
-            else { let _ = try std.sys.Fs.remove(stage.local_path) }
-        }
+        let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
+                   (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
+        if writing && !keep { discard_partial(mut cli, job, stage, upload) }
     }
     if opts.conflict is .Newer {
         if !source_is_newer(mut cli, job, upload)? {
+            if offset > 0 { discard_partial(mut cli, job, stage, upload) }
             credit_existing(slot, job.size)
             return true
         }
@@ -130,10 +193,11 @@ priv fn standard_file(
             if bytes == job.size {
                 if (opts.conflict is .SkipSameSize && !opts.verify_sha256) ||
                    compute_local_sha256(job.local_path)? == cli.remote_sha256(job.remote_path)? {
+                    if offset > 0 { discard_partial(mut cli, job, stage, upload) }
                     credit_existing(slot, job.size)
                     return true
                 }
-            } else if opts.conflict is .Resume && bytes > 0 && bytes < job.size {
+            } else if offset == 0 && opts.conflict is .Resume && bytes > 0 && bytes < job.size {
                 writing = true
                 offset = seed_resume(mut cli, job, stage, upload, bytes)?
             }
@@ -142,12 +206,14 @@ priv fn standard_file(
     credit_existing(slot, offset)
     errdefer { let _ = slot.existing.fetch_sub(offset, .Relaxed) }
     writing = true
-    if upload {
+    if offset == job.size && offset > 0 {
+        // The previous process may have stopped between verification and publication.
+    } else if upload {
         cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot, slots, current)?
     } else {
         cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, slot, slots, current)?
     }
-    errdefer { let _ = slot.done.fetch_sub(job.size - offset, .Relaxed) }
+    errdefer { undo_bytes(slot, current, job.size - offset) }
     if opts.verify_sha256 || offset > 0 {
         if compute_local_sha256(stage.local_path)? != cli.remote_sha256(stage.remote_path)? {
             fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }

@@ -46,8 +46,17 @@ priv fn release_monitor(move batch: LiveBatch) {
     std.sync.Shared.release(move meter)
 }
 
+priv fn dispatch_options(current: EngineOptions, queued: EngineOptions) -> EngineOptions {
+    EngineOptions { conflict: queued.conflict, verify_sha256: queued.verify_sha256 || current.verify_sha256, ..current }
+}
+
 priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.Channel<BatchWork>,
-                     move job: SolJob, id: u64) {
+                     move job: SolJob, id: u64) needs { std.sys.Fs } {
+    let reuse = !job.stage_id.is_empty()
+    if !reuse && !s.queue_path.is_empty() {
+        let (pid, nonce) = std.sys.Fs.temp_seed(job.destination)
+        job.stage_id = "$pid-$nonce"
+    }
     let first = if id == 0 { 0u64 } else { s.running.len() }
     if id != 0 {
         for row in move transfer_rows(job) { s.running.push(move row) }
@@ -70,7 +79,12 @@ priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.
         }
         if !shared { while used[quota.index] { quota.index += 1 } }
     }
-    let meter = TransferMeter { id, quota }
+    if id == 0 {
+        for row in 0..s.running.len() { s.running[row].stage_id = job.stage_id.clone() }
+    }
+    s.queue_dirty = true
+    checkpoint_queue(mut s, true)
+    let meter = TransferMeter { id, quota, stage_id: job.stage_id.clone(), reuse_stage: reuse }
     watch_rows(mut meter, s.running, first)
     let handle = std.sync.Shared.new(move meter)
     let children: Vec<ChildSlot> = []
@@ -275,7 +289,6 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     let inbox = std.sync.Channel.unbounded<BatchWork>()
     let replies = std.sync.Channel.unbounded<BatchResult>()
     let live: Vec<LiveBatch> = Vec.new_linear()
-    checkpoint_queue(mut s, true)
     submit_batch(mut s, mut live, inbox, move initial, 0)
     let start = std.perf.now_ns()
     let finished = TransferTotals {}
@@ -305,7 +318,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
                         s.queue.push_front(move job)
                         blocked = true
                     } else {
-                        job.opts = EngineOptions { conflict: job.opts.conflict, ..s.opts }
+                        job.opts = dispatch_options(s.opts, job.opts)
                         submit_batch(mut s, mut live, inbox, move job, tasks.len())
                         let task = fork { run_batch(inbox, replies, slots, notices) }
                         tasks.push_linear(move task)
@@ -323,6 +336,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
             pump(mut d, mut s)
             if s.pending is .Some(_) && !s.quit && !s.cancel { browse_while_copying(mut d, mut s) }
         }
+        if s.quit { slots.preserve.store(true, .Release) }
         std.sync.Channel.close(inbox)
         for task in move tasks {
             if s.cancel || s.quit { std.tasks.Task.cancel(move task) }

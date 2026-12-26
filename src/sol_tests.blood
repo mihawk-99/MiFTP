@@ -1222,8 +1222,10 @@ test "A completed drop stays in aggregate progress and leaves the waiting tab ex
     second.destination = "/local"
     let inbox = std.sync.Channel.unbounded<BatchWork>()
     begin_job(mut s, first.clone())
-    submit_batch(mut s, mut live, inbox, first.clone(), 0)
-    submit_batch(mut s, mut live, inbox, second.clone(), 1)
+    provide { std.sys.Host } {
+        submit_batch(mut s, mut live, inbox, first.clone(), 0)
+        submit_batch(mut s, mut live, inbox, second.clone(), 1)
+    }
     std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
     for i in 0..2 {
         live[i].meter.with { meter =>
@@ -1838,6 +1840,12 @@ priv fn desktop_scan(mut d: Desktop, mut s: SolState, root: str)
     assert found && s.scan.selected == 3 && present(mut d, s)
     click_action(mut d, mut s, .Scan(.Apply))
     assert s.page is .None && waiting_count(s) == 3
+    // Exercise the actual transfer plan after a queue round trip.
+    let snapshot = queue_text(s)
+    s.queue = std.VecDeque.new<SolJob>()
+    assert restore_queue(mut s, snapshot)
+    restore_connected_queue(mut s)
+    assert s.offline.is_empty() && waiting_count(s) == 3
     while next_ready(mut s) is .Some(job) {
         begin_job(mut s, move job)
         test_job(mut d, mut s)

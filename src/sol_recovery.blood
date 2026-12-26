@@ -3,6 +3,35 @@
 
 namespace miftp
 
+// Preserve both sides of a selective synchronization. Losing this state
+// on restart could turn a folder-only creation into a recursive transfer.
+@derive(std.Json)
+priv struct SavedPlan {
+    local: Option<TreeItem> = .None
+    remote: Option<TreeItem> = .None
+    path: str
+    local_root: str
+    remote_root: str
+    folders_only: bool
+}
+
+priv fn transfer_guard(job: SolJob, path: str) -> Option<SavedPlan> {
+    if job.guards.is_empty() { return .None }
+    let .Some(pair) = job.guards.get_cloned_str(basename_of(path)) else { return .None }
+    .Some(SavedPlan { local: move pair.local, remote: move pair.remote, path: move pair.path,
+                      local_root: job.local.clone(), remote_root: job.remote.clone(), folders_only: job.folders_only })
+}
+
+priv fn valid_plan(r: SavedTransfer) -> bool {
+    let .Some(p) = r.plan else { return true }
+    if p.path.starts_with("/") || !valid_queue_path("/${p.path}") ||
+       !p.local_root.starts_with("/") || !p.remote_root.starts_with("/") ||
+       std.path.join(p.local_root, p.path) != r.local || std.path.join(p.remote_root, p.path) != r.remote { return false }
+    let source = if r.upload { p.local.clone() } else { p.remote.clone() }
+    if source is .Some(item) { return !item.link && item.path == p.path && item.dir == p.folders_only }
+    false
+}
+
 // Store only file identities and operation flags. A password, a raw server
 // reply and the live ServerConfig must never reach the queue file.
 @derive(std.Json)
@@ -19,6 +48,9 @@ priv struct SavedTransfer {
     priority: u8
     paused: bool
     started: bool
+    verify: bool = false
+    stage_id: str = ""
+    plan: Option<SavedPlan> = .None
     policy: str = "overwrite"
     children: Vec<ChildFile> = []
 }
@@ -50,6 +82,7 @@ priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
         }
     }
     SavedTransfer {
+        verify: row.verify, plan: row.plan.clone(), stage_id: if outcome == 0 { row.stage_id.clone() } else { "" },
         children, policy: policy_text(row.policy), protocol: row.protocol.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
         priority: row.priority, paused: row.paused, outcome, started: row.started || row.recovering,
@@ -84,7 +117,7 @@ priv fn restore_queue(mut s: SolState, text: str) -> bool {
         for child in r.children {
             if child.name.starts_with("/") || !valid_queue_path("/${child.name}") { return false }
         }
-        if !valid_queue_path(r.local) || !valid_queue_path(r.remote) ||
+        if !valid_plan(r) || !valid_stage_id(r.stage_id) || !valid_queue_path(r.local) || !valid_queue_path(r.remote) ||
             !valid_setting(r.user) || r.user.is_empty() || !valid_setting(r.host) || r.host.is_empty() ||
             r.host.contains("/") || r.host.contains("@") || r.port == 0 ||
             (r.protocol != "ftp" && r.protocol != "ftps" && r.protocol != "sftp") ||
@@ -99,6 +132,7 @@ priv fn restore_queue(mut s: SolState, text: str) -> bool {
             op: if r.upload { .Upload } else { .Download },
             protocol: move r.protocol, host: move r.host, port: r.port, user: move r.user,
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
+            verify: r.verify, plan: move r.plan, stage_id: move r.stage_id,
             policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering: r.started, outcome: r.outcome,
         }
         if r.outcome == 0 { s.offline.push(move row) }
@@ -142,6 +176,18 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     job.destination = parent_remote_dir(dest)
     job.priority = row.priority
     job.opts.conflict = row.policy
+    job.opts.verify_sha256 = job.opts.verify_sha256 || row.verify
+    job.stage_id = row.stage_id.clone()
+    job.source_parent = parent_remote_dir(source)
+    if row.plan is .Some(p) {
+        job.local = p.local_root.clone()
+        job.remote = p.remote_root.clone()
+        job.approved = true
+        job.folders_only = p.folders_only
+        job.guards.insert_str_view(basename_of(source), Difference {
+            path: p.path.clone(), local: p.local.clone(), remote: p.remote.clone(), direction: row.op,
+        })
+    }
     job.paused = row.paused
     job.recovering = row.recovering
     if basename_of(source) != basename_of(dest) { job.target_name = basename_of(dest) }
@@ -161,9 +207,14 @@ priv fn restore_connected_queue(mut s: SolState) {
         let next = row_job(s, row)
         if std.mem.replace(mut current, .None) is .Some(job) {
             if job.op == next.op && job.opts.conflict == next.opts.conflict && job.destination == next.destination && job.paused == next.paused &&
+                job.stage_id == next.stage_id && job.opts.verify_sha256 == next.opts.verify_sha256 &&
+                job.guards.is_empty() == next.guards.is_empty() && job.folders_only == next.folders_only &&
+                job.local == next.local && job.remote == next.remote &&
                 job.priority == next.priority && job.recovering == next.recovering &&
                 job.target_name.is_empty() && next.target_name.is_empty() &&
                 parent_remote_dir(job.paths[0]) == parent_remote_dir(next.paths[0]) {
+                let name = basename_of(next.paths[0])
+                if next.guards.get_cloned_str(name) is .Some(pair) { job.guards.insert_str_view(name, move pair) }
                 job.paths.push(next.paths[0].clone())
                 job.sizes.push(row.size)
                 current = .Some(move job)

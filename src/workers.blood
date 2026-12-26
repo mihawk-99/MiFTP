@@ -13,6 +13,7 @@ priv struct SiteQuota {
 }
 
 priv struct TransferSlots {
+    preserve: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     sites: Vec<std.sync.Atomic<u64>> = []
     send: RateLane = RateLane {}
     receive: RateLane = RateLane {}
@@ -159,6 +160,8 @@ priv fn file_worker(
             if (try std.tasks.sleep(std.time.millis(15))).is_err() { break }
             continue
         }
+        job.stage_id = meter.stage_id.clone()
+        job.reuse_stage = job.reuse_stage || meter.reuse_stage
         let _ = pool.next.fetch_add(1, .Relaxed)
         let slot = row_meter(meter, job.row)
         if worker < meter.workers.len() { reset_counter(worker_counter(meter, worker)) }
@@ -219,7 +222,7 @@ priv fn file_worker(
                     },
                 }
                 let attempt = if attempts > 0 && opts.conflict is .Resume {
-                    EngineOptions { conflict: .Overwrite, ..opts }
+                    EngineOptions { conflict: .Overwrite, verify_sha256: true, ..opts }
                 } else { opts }
                 match (try standard_file(mut cli, job, slot, slots, current, pool.upload, attempt)) {
                     .Ok(skip) => {

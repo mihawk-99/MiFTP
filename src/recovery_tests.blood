@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "A restored sync only creates selected folders and retains verification and metadata guards" {
+    let s = fixture()
+    s.local.path = "/local"
+    s.remote.path = "/remote"
+    let job = new_job(s, .Upload)
+    job.folders_only = true
+    job.destination = "/remote"
+    job.stage_id = "123-456"
+    job.opts.verify_sha256 = true
+    for name in ["alpha", "beta"] {
+        job.guards.insert_str_view(name, Difference {
+            path: name.clone(), local: .Some(TreeItem { path: name.clone(), dir: true, size: 0, modified: "20261225000000" }),
+        })
+        job.paths.push("/local/$name")
+    }
+    s.queue.push_back(move job)
+    let text = queue_text(s)
+    let t = fixture()
+    t.connected = true
+    assert !restore_queue(mut t, text.replace("123-456", "../../unexpected"))
+    assert !restore_queue(mut t, text.replace("/remote/alpha", "/other/alpha"))
+    assert !restore_queue(mut t, text.replace("folders_only\":true", "folders_only\":false"))
+    assert restore_queue(mut t, text)
+    restore_connected_queue(mut t)
+    assert t.queue.len() == 1
+    let .Some(restored) = t.queue.get(0) else { assert false; return }
+    assert restored.paths.len() == 2 && restored.guards.len() == 2 && restored.approved
+    assert restored.folders_only && restored.opts.verify_sha256 && restored.stage_id == "123-456"
+    assert restored.local == "/local" && restored.remote == "/remote"
+    assert restored.guards.get_cloned_str("beta") is .Some(p) && p.local is .Some(v) && v.modified == "20261225000000"
+}
+
+test "Desktop work files use stable siblings unique to a batch, direction and both paths" {
+    provide { std.sys.Host } {
+        let move_file = FileJob { local_path: "/local/notes", remote_path: "/remote/notes", size: 100, stage_id: "123-456" }
+        let leaf = stage_leaf(move_file, true)
+        assert stage_job(move_file, true).remote_path == "/remote/$leaf"
+        assert stage_leaf(move_file, false) != leaf
+        move_file.reuse_stage = true
+        assert stage_leaf(move_file, true) == leaf
+        move_file.local_path = "/other/notes"
+        assert stage_leaf(move_file, true) != leaf
+        move_file.local_path = "/local/notes"
+        move_file.stage_id = "123-457"
+        assert stage_leaf(move_file, true) != leaf
+    }
+}
