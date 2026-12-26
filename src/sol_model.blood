@@ -38,6 +38,15 @@ priv struct TransferRow {
     remote: str
     host: str
     port: u16
+    user: str = ""
+    protocol: str = "ftp"
+    priority: u8 = 2
+    paused: bool = false
+    cancelled: bool = false
+    recovering: bool = false
+    children: Vec<ChildFile> = []
+    expanded: bool = false
+    rank: u64 = 0
     status: str = ""
     outcome: u8 = 0
     archived: bool = false
@@ -51,9 +60,11 @@ priv struct TransferRow {
 priv fn transfer_row(job: SolJob, i: u64) -> TransferRow {
     let upload = job.op is .Upload
     let path = job.paths[i]
-    let destination = std.path.join(job.destination, basename_of(path))
+    let destination = std.path.join(job.destination, transfer_name(job, path))
     TransferRow {
         op: job.op, host: job.cfg.host.clone(), port: job.cfg.port,
+        user: job.cfg.user.clone(), protocol: job.cfg.protocol.clone(),
+        priority: job.priority, paused: job.paused, recovering: job.recovering,
         local: if upload { path.clone() } else { destination.clone() },
         remote: if upload { destination.clone() } else { path.clone() },
         size: if i < job.sizes.len() { job.sizes[i] } else { 0 },
@@ -67,9 +78,14 @@ priv fn transfer_rows(job: SolJob) -> Vec<TransferRow> {
 }
 
 priv fn watch_rows(mut meter: TransferMeter, rows: Vec<TransferRow>, first: u64) {
+    for _ in 0..128 { meter.workers.push(std.sync.Atomic.new<u64>(0)) }
     for i in first..rows.len() {
         meter.indices.insert_str_view(rows[i].remote, i - first)
-        meter.rows.push(FileMeter {})
+        meter.rows.push(FileMeter {
+            paused: std.sync.Atomic.new<bool>(rows[i].paused),
+            priority: std.sync.Atomic.new<u8>(rows[i].priority),
+            rank: std.sync.Atomic.new<u64>(rows[i].rank),
+        })
     }
 }
 
@@ -90,6 +106,9 @@ priv fn apply_reading(mut row: TransferRow, part: FileReading, now: u64, complet
 
 priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter, now: u64, complete: bool) -> FileReading {
     let sum = read_meter(meter.batch)
+    sum.files = meter.discovered.load(.Acquire)
+    sum.finished = meter.completed.load(.Acquire)
+    sum.scanning = meter.scanning.load(.Acquire)
     for i in 0..meter.rows.len() {
         let index = first + i
         let part = read_meter(meter.rows[i])
@@ -104,6 +123,8 @@ priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter
 
 priv fn archive_row(mut s: SolState, move row: TransferRow, failed: bool, status: str) {
     if row.archived { return }
+    s.queue_dirty = true
+    if row.cancelled { row.status = "Cancelled"; row.paused = false; s.failed.push(move row); return }
     if row.outcome == FILE_FAILED || (failed && row.outcome == 0) {
         row.status = status.clone()
         s.failed.push(move row)
@@ -117,15 +138,25 @@ priv fn archive_row(mut s: SolState, move row: TransferRow, failed: bool, status
 // paths to history immediately and index just the rows still in the queue.
 priv fn sync_queue_rows(mut s: SolState) {
     s.pending_rows.clear()
+    let started = 0u64
     for i in 0..s.running.len() {
         if s.running[i].archived { continue }
-        if s.running[i].outcome == 0 { s.pending_rows.push(i); continue }
+        if s.running[i].started { started += 1 }
+        if s.running[i].outcome == 0 || !s.running[i].children.is_empty() { s.pending_rows.push(i); continue }
         let empty = TransferRow {
             op: s.running[i].op, outcome: s.running[i].outcome, archived: true,
             host: "", port: 0, local: "", remote: "",
         }
         let row = std.mem.replace(mut s.running[i], move empty)
         archive_row(mut s, move row, false, "Failed")
+    }
+    if s.live_started != started { s.queue_dirty = true; s.live_started = started }
+    if s.queue_sorted {
+        let ranks: Vec<u64> = []
+        for row in s.running { ranks.push(if row.rank == 0 { 500000000 } else { row.rank }) }
+        s.pending_rows.sort_by { a, b =>
+            if ranks[a] < ranks[b] { .Less } else if ranks[a] > ranks[b] { .Greater } else { .Equal }
+        }
     }
 }
 
@@ -137,7 +168,7 @@ priv fn archive_transfer(mut s: SolState, failed: bool, status: str) {
 }
 
 priv fn waiting_count(s: SolState) -> u64 {
-    let n = s.pending_rows.len()
+    let n = s.pending_rows.len() + s.offline.len()
     for i in 0..s.queue.len() {
         if s.queue.get(i) is .Some(job) { n += job.paths.len() }
     }
@@ -265,6 +296,7 @@ priv fn scroll_tree(mut tree: FolderTree, rows: u64, amount: f64) {
 }
 
 priv fn remove_waiting(mut s: SolState, row: u64) {
+    s.queue_dirty = true
     let offset = 0u64
     let n = s.queue.len()
     for _ in 0..n {
@@ -278,5 +310,6 @@ priv fn remove_waiting(mut s: SolState, row: u64) {
         if !job.paths.is_empty() { s.queue.push_back(move job) }
         offset = end
     }
+    if row >= offset && row - offset < s.offline.len() { let _ = try s.offline.remove(row - offset) }
     if s.queue_top > 0 { s.queue_top -= 1 }
 }

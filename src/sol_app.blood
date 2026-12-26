@@ -4,7 +4,7 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Field { None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode }
+priv enum Field { None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit }
 
 @derive(Copy, Eq)
 priv enum Menu { Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
@@ -43,6 +43,9 @@ priv enum Action {
     Tree { pane: ActivePane, index: u64, expand: bool }
     History { index: u64 }
     QueueTab { tab: TransferTab }
+    QueueItem { index: u64 }
+    RemoveItem { index: u64 }
+    Adjust { command: RowCommand }
     Pause
     RefreshAll
     ClearLog
@@ -66,6 +69,8 @@ priv enum Action {
     Transfer { op: Operation }
     Tune { msg: TuiMsg }
     Optimize
+    UploadTest
+    Notify
     Confirm
     Cancel
     Quit
@@ -123,6 +128,7 @@ priv struct SolState {
     prefs: Preferences = Preferences {}
     page: Page = .None
     optimize: bool = false
+    upload_test: bool = false
     measuring: bool = false
     stop_test: bool = false
     tuning_note: str = ""
@@ -136,6 +142,14 @@ priv struct SolState {
     failed: Vec<TransferRow> = []
     succeeded: Vec<TransferRow> = []
     paused: bool = false
+    offline: Vec<TransferRow> = []
+    queue_path: str = ""
+    queue_dirty: bool = false
+    queue_edits: bool = false
+    queue_sorted: bool = false
+    queue_choice: Option<RowChoice> = .None
+    queue_saved: u64 = 0
+    live_started: u64 = 0
     compare: bool = false
     synced: bool = false
     last_connection: Option<LastConnection> = .None
@@ -167,6 +181,8 @@ priv fn field_value(s: SolState, field: Field) -> str {
         .Password => s.cfg.pass.clone(),
         .Directory | .RemotePath => s.remote.path.clone(),
         .LocalPath => s.local.path.clone(),
+        .UpLimit => "${s.opts.upload_kib}",
+        .DownLimit => "${s.opts.download_kib}",
         .MaxTransfers => "${s.opts.max_workers}",
         .None | .ItemName | .Search | .Mode => "",
     }
@@ -179,6 +195,11 @@ priv fn blur(mut s: SolState) {
         .User => s.cfg.user = s.input.clone(),
         .Password => s.cfg.pass = s.input.clone(),
         .Directory => s.remote.path = s.input.trim(),
+        .UpLimit | .DownLimit => {
+            let value = std.num.min(100000000, (try std.num.parse_u64(s.input)).ok() ?? 0)
+            if s.field is .UpLimit { s.opts.upload_kib = value; s.prefs.upload_kib = value }
+            else { s.opts.download_kib = value; s.prefs.download_kib = value }
+        },
         .MaxTransfers => {
             if (try std.num.parse_u64(s.input)).ok() is .Some(n) { set_transfer_limit(mut s, n) }
         },
@@ -197,17 +218,17 @@ priv fn edit(mut s: SolState, field: Field) {
     s.field = field
     s.cursor = s.input.len()
     s.all_selected = !s.input.is_empty()
-    if !(field is .MaxTransfers) { s.active = if field is .LocalPath { .Local } else { .Remote } }
+    if !(field is .MaxTransfers | .UpLimit | .DownLimit) { s.active = if field is .LocalPath { .Local } else { .Remote } }
 }
 
 priv fn insert_text(mut s: SolState, text: str) {
     if s.field is .None || text.contains("\n") || text.contains("\r") || text.contains("\t") { return }
-    if s.field is .Port | .MaxTransfers {
+    if s.field is .Port | .MaxTransfers | .UpLimit | .DownLimit {
         let bytes: [u8] = text
         for b in bytes { if b < '0' || b > '9' { return } }
     }
     let limit: u64 = if s.field is .Port { 5 } else if s.field is .MaxTransfers { 3 }
-                     else if s.field is .Mode { 4 } else { 4096 }
+                     else if s.field is .UpLimit | .DownLimit { 9 } else if s.field is .Mode { 4 } else { 4096 }
     if s.all_selected {
         if text.len() > limit { return }
         s.input = text.clone()
@@ -267,6 +288,7 @@ priv fn batch_label(job: SolJob) -> str {
 priv fn begin_job(mut s: SolState, move job: SolJob) {
     s.typeahead = TypeAhead {}
     if copying(job.op) {
+        s.queue_dirty = true
         s.chosen_tab = .Waiting
         s.running = transfer_rows(job)
         sync_queue_rows(mut s)
@@ -403,6 +425,7 @@ priv fn open_item(mut s: SolState) {
 
 priv fn enqueue(mut s: SolState, op: Operation, move paths: Vec<str>, destination: str) {
     if !s.connected || paths.is_empty() { return }
+    s.queue_dirty = true
     let job = new_job(s, op)
     job.paths = move paths
     job.destination = destination.clone()
@@ -435,6 +458,7 @@ priv fn transfer(mut s: SolState, op: Operation) {
 }
 
 priv fn resolve_conflict(mut s: SolState, action: Action) {
+    s.queue_dirty = true
     s.confirm = .Idle
     s.hover = .None
     let pending = std.mem.replace(mut s.held, .None)
@@ -538,6 +562,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         replace_listing(mut s.remote, move pane, s.remote_rows)
         populate_tree(mut s.remote_tree, s.remote, true)
     }
+    if op is .Connect && s.connected && reply.error.is_empty() { restore_connected_queue(mut s) }
     if move reply.summary is .Some(summary) {
         let verb = if op is .Upload { "Uploaded" } else { "Downloaded" }
         let count = summary.completed_files - summary.skipped_files

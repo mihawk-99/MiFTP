@@ -8,6 +8,7 @@ import socketserver
 import subprocess
 import tempfile
 import time
+import threading
 from pathlib import Path
 
 BINARY = Path(__file__).resolve().parents[1] / "miftp"
@@ -29,7 +30,9 @@ class FTP(socketserver.StreamRequestHandler):
                     reply = "230 Ready"
                 elif cmd == "FEAT":
                     # Deliberately omit XSHA256. --verify must read back the file.
-                    reply = "211-Features\r\n SIZE\r\n211 End"
+                    reply = "211-Features\r\n SIZE\r\n MKDP\r\n211 End"
+                elif cmd == "MKDP" and arg.endswith("/slow"):
+                    s.overlapped = s.first.wait(3)
                 elif cmd == "PWD":
                     reply = '257 "/"'
                 elif cmd == "CWD":
@@ -54,6 +57,8 @@ class FTP(socketserver.StreamRequestHandler):
                         else:
                             assert arg != "/target", "STOR touched the live destination"
                             s.writes += 1
+                            if s.fault == 'scan':
+                                s.first.set()
                             s.files[arg] = conn.makefile("rb").read()
                             if s.fault == "corrupt":
                                 s.files[arg] = bytes(len(s.files[arg]))
@@ -104,9 +109,24 @@ def run(server, root, fault, direction="upload", *options):
     return elapsed
 
 
-def main():
-    import threading
+def check_streaming(server, root):
+    tree = root / "tree"
+    (tree / "slow").mkdir(parents=True)
+    (tree / "first").write_bytes(b"first")
+    (tree / "slow/last").write_bytes(b"last")
+    server.files = {}
+    server.fault = "scan"
+    server.overlapped = False
+    server.first = threading.Event()
+    cmd = [str(BINARY), "-q", "-H", "127.0.0.1", "-P", str(server.server_address[1]),
+           "upload", str(tree), "/"]
+    subprocess.run(cmd, capture_output=True, text=True, timeout=12, check=True)
+    assert server.overlapped, "No worker started until after the directory scan"
+    assert server.files == {"/tree/first": b"first", "/tree/slow/last": b"last"}
+    print("PASS first file starts before the scan finishes")
 
+
+def main():
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), FTP) as server, \
             tempfile.TemporaryDirectory(prefix="miftp-recovery-") as tmp:
         root = Path(tmp)
@@ -118,6 +138,7 @@ def main():
             run(server, root, "rename")
             run(server, root, "reset")
             run(server, root, "none", "download")
+            check_streaming(server, root)
         finally:
             server.shutdown()
             thread.join()

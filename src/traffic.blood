@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A single virtual clock per direction accounts for all workers, including
+// Turbo slices. A new limit resets future reservations, even during a pause.
+priv struct RateLane {
+    rate: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    next_ns: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+priv fn set_rate(lane: RateLane, kib: u64) {
+    let bytes = std.num.min(100000000, kib)*1024
+    if lane.rate.load(.Acquire) != bytes {
+        lane.next_ns.store(0, .Release)
+        lane.rate.store(bytes, .Release)
+    }
+}
+
+priv fn update_limits(slots: TransferSlots, opts: EngineOptions) {
+    set_rate(slots.send, opts.upload_kib)
+    set_rate(slots.receive, opts.download_kib)
+}
+
+priv fn io_chunk(lane: RateLane, maximum: u64) -> u64 {
+    let rate = lane.rate.load(.Relaxed)
+    if rate == 0 { return maximum }
+    std.num.min(maximum, std.num.max(64, rate/20))
+}
+
+priv fn wait_ready(slots: TransferSlots, slot: FileMeter) -> bool needs { std.tasks.Tasks } {
+    while slot.paused.load(.Acquire) || slots.limit.load(.Acquire) == 0 {
+        if slot.cancelled.load(.Acquire) || (try std.tasks.sleep(std.time.millis(30))).is_err() {
+            return false
+        }
+    }
+    !slot.cancelled.load(.Acquire)
+}
+
+priv fn throttle(slots: TransferSlots, slot: FileMeter, lane: RateLane, bytes: u64) -> bool
+    needs { std.tasks.Tasks }
+{
+    if !wait_ready(slots, slot) { return false }
+    let rate = lane.rate.load(.Acquire)
+    if bytes == 0 || rate == 0 { return true }
+    let cost = (bytes*1000000000 + rate - 1)/rate
+    loop {
+        let now = std.perf.now_ns()
+        let previous = lane.next_ns.load(.Acquire)
+        let until = std.num.max(previous, now) + cost
+        let (_, reserved) = lane.next_ns.compare_exchange(previous, until, .AcqRel, .Relaxed)
+        if !reserved { continue }
+        loop {
+            let clock = std.perf.now_ns()
+            if clock >= until || rate != lane.rate.load(.Acquire) { break }
+            let ms = std.num.min(35, (until - clock + 999999)/1000000)
+            if (try std.tasks.sleep(std.time.millis(ms.to_i64()))).is_err() || !wait_ready(slots, slot) {
+                return false
+            }
+        }
+        return true
+    }
+}

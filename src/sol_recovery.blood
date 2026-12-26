@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Store only file identities and operation flags. A password, a raw server
+// reply and the live ServerConfig must never reach the queue file.
+@derive(std.Json)
+priv struct SavedTransfer {
+    protocol: str
+    host: str
+    port: u16
+    user: str
+    upload: bool
+    local: str
+    remote: str
+    size: u64
+    outcome: u8
+    priority: u8
+    paused: bool
+    started: bool
+    children: Vec<ChildFile> = []
+}
+
+@derive(std.Json)
+priv struct SavedQueue {
+    version: u64 = 1
+    paused: bool = false
+    rows: Vec<SavedTransfer> = []
+}
+
+priv fn transfer_name(job: SolJob, source: str) -> str {
+    if job.paths.len() == 1 && !job.target_name.is_empty() { job.target_name.clone() }
+    else { basename_of(source) }
+}
+
+priv fn same_server(row: TransferRow, cfg: ServerConfig) -> bool {
+    row.host == cfg.host && row.port == cfg.port && row.protocol == cfg.protocol && row.user == cfg.user
+}
+
+priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
+    let children: Vec<ChildFile> = []
+    if outcome != 0 {
+        for child in row.children {
+            // Only retain a relative path and a result. Server messages may
+            // contain sensitive information.
+            children.push(ChildFile { name: child.name.clone(), size: child.size, transferred: child.transferred, outcome: child.outcome })
+        }
+    }
+    SavedTransfer {
+        children, protocol: row.protocol.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
+        upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
+        priority: row.priority, paused: row.paused, outcome, started: row.started || row.recovering,
+    }
+}
+
+priv fn queue_text(s: SolState) -> str {
+    let saved = SavedQueue { paused: s.paused }
+    for row in s.running {
+        if !row.archived && !row.cancelled { saved.rows.push(saved_row(row, row.outcome)) }
+    }
+    for i in 0..s.queue.len() {
+        let .Some(job) = s.queue.get(i) else { continue }
+        for j in 0..job.paths.len() { saved.rows.push(saved_row(transfer_row(job, j), 0)) }
+    }
+    for row in s.offline { saved.rows.push(saved_row(row, 0)) }
+    for row in s.failed { saved.rows.push(saved_row(row, FILE_FAILED)) }
+    for row in s.succeeded {
+        saved.rows.push(saved_row(row, if row.outcome == FILE_SKIPPED { FILE_SKIPPED } else { FILE_OK }))
+    }
+    std.json.encode(saved)
+}
+
+priv fn valid_queue_path(path: str) -> bool {
+    path.starts_with("/") && valid_setting(path) && std.path.normalize(path) == path && listing_name(basename_of(path))
+}
+
+priv fn restore_queue(mut s: SolState, text: str) -> bool {
+    let .Ok(saved) = move (try std.json.decode<SavedQueue>(text)) else { return false }
+    if saved.version != 1 { return false }
+    for r in saved.rows {
+        for child in r.children {
+            if child.name.starts_with("/") || !valid_queue_path("/${child.name}") { return false }
+        }
+        if !valid_queue_path(r.local) || !valid_queue_path(r.remote) ||
+            !valid_setting(r.user) || r.user.is_empty() || !valid_setting(r.host) || r.host.is_empty() ||
+            r.host.contains("/") || r.host.contains("@") || r.port == 0 ||
+            (r.protocol != "ftp" && r.protocol != "ftps" && r.protocol != "sftp") ||
+            r.priority < 1 || r.priority > 3 ||
+            (r.outcome != 0 && r.outcome != FILE_OK && r.outcome != FILE_SKIPPED && r.outcome != FILE_FAILED) {
+            return false
+        }
+    }
+    s.paused = saved.paused
+    for r in move saved.rows {
+        let row = TransferRow {
+            op: if r.upload { .Upload } else { .Download },
+            protocol: move r.protocol, host: move r.host, port: r.port, user: move r.user,
+            local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
+            children: move r.children, priority: r.priority, recovering: r.started, outcome: r.outcome,
+        }
+        if r.outcome == 0 { s.offline.push(move row) }
+        else { archive_row(mut s, move row, r.outcome == FILE_FAILED, "Failed") }
+    }
+    s.queue_dirty = false
+    true
+}
+
+priv fn load_queue(mut s: SolState, path: str) needs { std.sys.Fs } {
+    s.queue_path = path.clone()
+    if path.is_empty() || (try std.sys.Fs.exists(path)).ok() == .Some(false) { return }
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path, 268435456)).ok() is .Some(bytes) &&
+        restore_queue(mut s, (try bytes.to_str()).ok() ?? "") {
+        if !s.offline.is_empty() {
+            log_line(mut s, false, "Restored ${s.offline.len()} transfers. Connect to the original site to continue.")
+        }
+        return
+    }
+    // Keep an unreadable version intact for recovery.
+    s.queue_path = "$path.new"
+    log_line(mut s, true, "Could not restore $path. New transfers will be saved to $path.new.")
+}
+
+priv fn checkpoint_queue(mut s: SolState, force: bool) needs { std.sys.Fs } {
+    if !s.queue_dirty || s.queue_path.is_empty() { return }
+    let now = std.perf.now_ns()
+    if !force && s.queue_saved > 0 && now - s.queue_saved < 1500000000 { return }
+    s.queue_saved = now
+    if (try std.sys.Fs.make_dir_all(parent_remote_dir(s.queue_path))).is_ok() &&
+       (try std.sys.Fs.write_atomic(s.queue_path, queue_text(s))).is_ok() {
+        s.queue_dirty = false
+    } else { log_line(mut s, true, "Could not save the transfer queue.") }
+}
+
+priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
+    let job = new_job(s, row.op)
+    let upload = row.op is .Upload
+    let source = if upload { row.local.clone() } else { row.remote.clone() }
+    let dest = if upload { row.remote.clone() } else { row.local.clone() }
+    job.destination = parent_remote_dir(dest)
+    job.priority = row.priority
+    job.paused = row.paused
+    job.recovering = row.recovering
+    if basename_of(source) != basename_of(dest) { job.target_name = basename_of(dest) }
+    job.paths.push(move source)
+    job.sizes.push(row.size)
+    job
+}
+
+// Coalesce a restored multi-selection so 100,000 files in one directory
+// still share a single listing and the same pool of authenticated workers.
+priv fn restore_connected_queue(mut s: SolState) {
+    if s.offline.is_empty() || !s.connected { return }
+    let rows = std.mem.replace(mut s.offline, [])
+    let current: Option<SolJob> = .None
+    for row in move rows {
+        if !same_server(row, s.cfg) { s.offline.push(move row); continue }
+        let next = row_job(s, row)
+        if std.mem.replace(mut current, .None) is .Some(job) {
+            if job.op == next.op && job.destination == next.destination && job.paused == next.paused &&
+                job.priority == next.priority && job.recovering == next.recovering &&
+                job.target_name.is_empty() && next.target_name.is_empty() &&
+                parent_remote_dir(job.paths[0]) == parent_remote_dir(next.paths[0]) {
+                job.paths.push(next.paths[0].clone())
+                job.sizes.push(row.size)
+                current = .Some(move job)
+                continue
+            }
+            s.queue.push_back(move job)
+        }
+        current = .Some(move next)
+    }
+    if move current is .Some(job) { s.queue.push_back(move job) }
+    s.queue_dirty = true
+}

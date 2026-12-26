@@ -15,6 +15,7 @@ priv struct LiveBatch {
     id: u64
     first: u64
     count: u64
+    children: Vec<ChildSlot> = []
     meter: std.sync.Shared<TransferMeter>
 }
 
@@ -24,12 +25,12 @@ priv struct BatchResult {
     reply: SolReply
 }
 
-priv fn run_batch(inbox: std.sync.Channel<BatchWork>, replies: std.sync.Channel<BatchResult>, slots: TransferSlots)
+priv fn run_batch(inbox: std.sync.Channel<BatchWork>, replies: std.sync.Channel<BatchResult>, slots: TransferSlots, notices: std.sync.Mutex<Vec<ChildNotice>>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
 {
     let .Ok(work) = move (try inbox.recv()) else { return }
     let BatchWork { id, job, meter } = move work
-    let reply = meter.with { counter => execute_job(job, counter, slots) }
+    let reply = meter.with { counter => execute_job(job, counter, slots, notices) }
     std.sync.Shared.release(move meter)
     let _ = replies.try_send(BatchResult { id, job: move job, reply: move reply })
 }
@@ -51,10 +52,12 @@ priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.
         for row in move transfer_rows(job) { s.running.push(move row) }
         sync_queue_rows(mut s)
     }
-    let meter = TransferMeter {}
+    let meter = TransferMeter { id }
     watch_rows(mut meter, s.running, first)
     let handle = std.sync.Shared.new(move meter)
-    live.push_linear(LiveBatch { id, first, count: job.paths.len(), meter: handle.share() })
+    let children: Vec<ChildSlot> = []
+    for _ in 0..128 { children.push(ChildSlot {}) }
+    live.push_linear(LiveBatch { id, first, children, count: job.paths.len(), meter: handle.share() })
     let work = BatchWork { id, job: move job, meter: move handle }
     match move inbox.try_send(move work) {
         .Ok(_) => {},
@@ -127,7 +130,10 @@ priv fn collides(rows: Vec<TransferRow>, job: SolJob) -> bool {
 }
 
 priv fn refresh_batch(mut rows: Vec<TransferRow>, batch: LiveBatch, now: u64, complete: bool) -> FileReading {
-    batch.meter.with { meter => update_rows(mut rows, batch.first, meter, now, complete) }
+    batch.meter.with { meter =>
+        sample_children(mut rows, batch, meter)
+        update_rows(mut rows, batch.first, meter, now, complete)
+    }
 }
 
 @derive(Copy)
@@ -135,9 +141,15 @@ priv struct TransferTotals {
     total: u64 = 0
     done: u64 = 0
     existing: u64 = 0
+    files: u64 = 0
+    finished: u64 = 0
+    scanning: bool = false
 }
 
 priv fn add_reading(mut totals: TransferTotals, reading: FileReading) {
+    totals.files += reading.files
+    totals.finished += reading.finished
+    totals.scanning = totals.scanning || reading.scanning
     totals.total += reading.total
     totals.done += reading.done
     totals.existing += reading.existing
@@ -149,7 +161,7 @@ priv fn report_batches(mut s: SolState, live: Vec<LiveBatch>, slots: TransferSlo
         add_reading(mut totals, refresh_batch(mut s.running, live[i], now, false))
     }
     sync_queue_rows(mut s)
-    let TransferTotals { total, done, existing } = totals
+    let TransferTotals { total, done, existing, .. } = totals
     s.elapsed = (now - start)/1000000000
     s.progress = if total > 0 { std.f64.min(0.999, (done + existing).to_f64()/total.to_f64()) } else { 0.0 }
     if now > start { s.speed = short_speed(done, now - start) }
@@ -157,14 +169,18 @@ priv fn report_batches(mut s: SolState, live: Vec<LiveBatch>, slots: TransferSlo
     let state = if s.paused { "Queue paused" }
                 else if slots.waiting_for_port.load(.Relaxed) > 0 { "Waiting for available FTP ports" }
                 else if n == 0 { "Preparing transfers" } else { "Transferring" }
-    s.status = "$state   ·   $n of ${s.opts.max_workers} simultaneous transfers active"
+    let rate = (totals.finished.to_f64()*1000000000.0/std.num.max(1, now - start).to_f64()).to_u64()
+    let left = total - std.num.min(total, done + existing)
+    let eta = if totals.scanning { "Scanning…" } else if done == 0 || s.paused { "" }
+              else { eta_text(left, done, now - start) }
+    s.status = "$state  ·  $n/${s.opts.max_workers} active  ·  ${totals.finished}/${totals.files} files  ·  $rate files/s  ·  ${fmt_bytes(left)} left  $eta"
 }
 
 priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, move result: BatchResult) -> bool {
     let index = 0u64
     while index < live.len() && live[index].id != result.id { index += 1 }
     let .Ok(batch) = move (try live.swap_remove(index)) else { return false }
-    add_reading(mut finished, refresh_batch(mut s.running, batch, std.perf.now_ns(), result.reply.summary is .Some(_)))
+    add_reading(mut finished, refresh_batch(mut s.running, batch, std.perf.now_ns(), result.reply.summary is .Some(sum) && sum.failed_files == 0))
     let LiveBatch { first, count, meter, .. } = move batch
     std.sync.Shared.release(move meter)
     let others: Vec<TransferRow> = []
@@ -223,16 +239,23 @@ priv fn browse_while_copying(mut d: Desktop, mut s: SolState)
     s.speed = speed
     s.progress = progress
     s.elapsed = elapsed
+    checkpoint_queue(mut s, true)
     d.dirty = true
 }
 
 priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
 {
+    let failed_before = s.failed.len()
+    let completed_before = s.succeeded.len()
     let slots = transfer_slots(s.opts.max_workers)
+    update_limits(slots, s.opts)
+    let notices = std.sync.Mutex.new<Vec<ChildNotice>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
     let inbox = std.sync.Channel.unbounded<BatchWork>()
     let replies = std.sync.Channel.unbounded<BatchResult>()
     let live: Vec<LiveBatch> = Vec.new_linear()
+    checkpoint_queue(mut s, true)
     submit_batch(mut s, mut live, inbox, move initial, 0)
     let start = std.perf.now_ns()
     let finished = TransferTotals {}
@@ -241,11 +264,14 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     let blocked = false
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        let first = fork { run_batch(inbox, replies, slots) }
+        let first = fork { run_batch(inbox, replies, slots, notices) }
         tasks.push_linear(move first)
         while !live.is_empty() && !s.quit && !s.cancel {
+            apply_controls(mut s, live)
+            update_limits(slots, s.opts)
             slots.limit.store(if s.paused { 0 } else { s.opts.max_workers }, .Release)
             while replies.try_recv() is .Ok(result) {
+                collect_notices(mut s, mut live, notices)
                 if complete_batch(mut s, mut live, mut finished, move result) { hold = true }
                 blocked = false
                 last = 0
@@ -254,14 +280,14 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
             if live.is_empty() { break }
             if !s.paused && !hold && !blocked && !s.queue.is_empty() && live.len() < s.opts.max_workers &&
                 slots.active.load(.Acquire) < s.opts.max_workers {
-                if s.queue.pop_front() is .Some(job) {
+                if next_ready(mut s) is .Some(job) {
                     if collides(s.running, job) {
                         s.queue.push_front(move job)
                         blocked = true
                     } else {
                         job.opts = s.opts
                         submit_batch(mut s, mut live, inbox, move job, tasks.len())
-                        let task = fork { run_batch(inbox, replies, slots) }
+                        let task = fork { run_batch(inbox, replies, slots, notices) }
                         tasks.push_linear(move task)
                         d.dirty = true
                     }
@@ -269,6 +295,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
             }
             let now = std.perf.now_ns()
             if last == 0 || now - last >= 125000000 {
+                collect_notices(mut s, mut live, notices)
                 report_batches(mut s, live, slots, finished, start, now)
                 d.dirty = true
                 last = now
@@ -282,17 +309,38 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
             else { std.tasks.Task.join_ok(move task) }
         }
     }
+    collect_notices(mut s, mut live, notices)
     for batch in move live {
         let _ = refresh_batch(mut s.running, batch, std.perf.now_ns(), false)
         release_monitor(move batch)
     }
     std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
     std.sync.Channel.release(move replies)
-    if s.cancel || s.quit {
+    if s.quit {
+        // Shutdown interrupts workers, but unfinished rows are still jobs.
+        sync_queue_rows(mut s)
+        s.queue_dirty = true
+    } else if s.cancel {
         s.busy = .Idle
         archive_transfer(mut s, true, "Cancelled")
         problem(mut s, "Cancelled. Partial files may remain.")
         s.cancel = false
     }
+    checkpoint_queue(mut s, true)
+    if s.prefs.notify && !s.quit && s.confirm is .Idle && s.queue.is_empty() &&
+       (s.succeeded.len() > completed_before || s.failed.len() > failed_before) {
+        let cmd = std.sys.command("/usr/bin/notify-send")
+        cmd.args = ["--app-name=MiFTP", "--icon=io.github.mihawk99.MiFTP", "--", "MiFTP", s.status.clone()]
+        cmd.timeout_ns = 2000000000
+        cmd.stderr = .Null
+        if (try std.sys.Process.run_status(cmd)).is_err() { log_line(mut s, true, "Desktop notifications unavailable.") }
+    }
     d.dirty = true
+}
+
+priv fn eta_text(left: u64, bytes: u64, ns: u64) -> str {
+    if bytes == 0 || left == 0 { return "" }
+    let seconds = std.f64.ceil(left.to_f64()/bytes.to_f64()*(ns.to_f64()/1000000000.0)).to_u64()
+    if seconds >= 3600 { "ETA ${seconds/3600}h ${seconds/60%60}m" }
+    else if seconds >= 60 { "ETA ${seconds/60}m ${seconds%60}s" } else { "ETA ${seconds}s" }
 }

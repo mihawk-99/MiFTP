@@ -12,6 +12,8 @@ pub enum ConflictPolicy {
 
 @derive(Copy, Eq)
 pub struct EngineOptions {
+    pub upload_kib: u64 = 0
+    pub download_kib: u64 = 0
     pub max_workers: u64 = 16       // 1..128 simultaneous files, with reusable FTP sessions
     pub streams_per_file: u64 = 8   // 1..32 parallel PSTOR/PRETR streams per big file
     pub chunk_threshold: u64 = 8_388_608
@@ -28,12 +30,19 @@ pub struct FileJob {
     pub remote_path: str
     pub size: u64
     pub mtime_sec: i64 = 0
+    row: u64 = 0
+    child: str = ""
+    rank: u64 = 0
 }
 
 // A CLI batch uses one counter. The desktop supplies one counter for
 // each selected file or directory. Every stream of a Turbo file shares
 // that file's counter, never the counter of a waiting file.
 priv struct FileMeter {
+    paused: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    priority: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(2)
+    rank: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     done: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     existing: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     total: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
@@ -43,6 +52,13 @@ priv struct FileMeter {
 }
 
 priv struct TransferMeter {
+    id: u64 = 0
+    reorder: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    workers: Vec<std.sync.Atomic<u64>> = []
+    fallback: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    discovered: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    completed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    scanning: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     batch: FileMeter = FileMeter {}
     indices: std.Map<str, u64> = std.Map.new<str, u64>()
     rows: Vec<FileMeter> = []
@@ -100,6 +116,9 @@ priv struct FileReading {
     done: u64
     existing: u64
     outcome: u8
+    files: u64 = 0
+    finished: u64 = 0
+    scanning: bool = false
 }
 
 priv fn read_meter(slot: FileMeter) -> FileReading {
@@ -330,7 +349,7 @@ priv fn upload_single_turbo(
     feat: ServerFeatures,
     opts: EngineOptions,
     job: FileJob,
-    done_bytes: std.sync.Atomic<u64>,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
@@ -372,11 +391,11 @@ priv fn upload_single_turbo(
                 let last_err: str = ""
                 let attempt: u64 = 0
                 while attempt <= max_retries {
-                    if failed.load(std.sync.Ordering.Relaxed) { break }
+                    if failed.load(std.sync.Ordering.Relaxed) || slot.cancelled.load(.Acquire) { break }
                     let step = try {
                         let wcli = FtpClient.connect(cfg_ref, feat)?
                         defer FtpClient.close(move wcli)
-                        wcli.upload_slice_pstor(local_fd, remote_ref, sl.offset, sl.length, done_bytes)?
+                        wcli.upload_slice_pstor(local_fd, remote_ref, sl.offset, sl.length, slot, slots, current)?
                         true
                     } catch {
                         FtpError { msg } => {
@@ -428,7 +447,7 @@ priv fn download_single_turbo(
     feat: ServerFeatures,
     opts: EngineOptions,
     job: FileJob,
-    done_bytes: std.sync.Atomic<u64>,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
@@ -465,11 +484,11 @@ priv fn download_single_turbo(
                 let last_err: str = ""
                 let attempt: u64 = 0
                 while attempt <= max_retries {
-                    if failed.load(std.sync.Ordering.Relaxed) { break }
+                    if failed.load(std.sync.Ordering.Relaxed) || slot.cancelled.load(.Acquire) { break }
                     let step = try {
                         let wcli = FtpClient.connect(cfg_ref, feat)?
                         defer FtpClient.close(move wcli)
-                        wcli.download_slice_pretr(remote_ref, local_fd, sl.offset, sl.length, done_bytes)?
+                        wcli.download_slice_pretr(remote_ref, local_fd, sl.offset, sl.length, slot, slots, current)?
                         true
                     } catch {
                         FtpError { msg } => {

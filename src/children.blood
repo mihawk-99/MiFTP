@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv struct ChildNotice {
+    batch: u64
+    row: u64
+    worker: u64
+    name: str = ""
+    size: u64 = 0
+    outcome: u8 = 0
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct ChildFile {
+    name: str
+    size: u64
+    transferred: u64 = 0
+    outcome: u8 = 0
+    error: str = ""
+}
+
+priv fn post_notice(notices: std.sync.Mutex<Vec<ChildNotice>>, move notice: ChildNotice) {
+    notices.with { mut list => list.push(move notice) }
+}
+
+@derive(Copy)
+priv struct ChildSlot {
+    row: u64 = 0
+    index: u64 = 0
+    active: bool = false
+}
+
+// Only the event thread edits visible rows. Small files produce two
+// records, with no timer or task per file. A worker's byte counter supplies
+// intermediate progress for large files while its child is active.
+priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.sync.Mutex<Vec<ChildNotice>>) {
+    let updates = notices.with { mut list => std.mem.replace(mut list, []) }
+    for event in move updates {
+        let i = 0u64
+        while i < live.len() && live[i].id != event.batch { i += 1 }
+        if i >= live.len() || event.row >= live[i].count || event.worker >= live[i].children.len() { continue }
+        let row = live[i].first + event.row
+        if row >= s.running.len() || s.running[row].archived { continue }
+        if event.outcome == 0 {
+            let index = s.running[row].children.len()
+            live[i].children[event.worker] = ChildSlot { row: event.row, index, active: true }
+            s.running[row].children.push(ChildFile { name: move event.name, size: event.size })
+        } else {
+            let pos = live[i].children[event.worker]
+            live[i].children[event.worker].active = false
+            if !pos.active || pos.index >= s.running[row].children.len() { continue }
+            let size = s.running[row].children[pos.index].size
+            if event.outcome != FILE_FAILED { s.running[row].children[pos.index].transferred = size }
+            else { s.running[row].children[pos.index].error = move event.error }
+            s.running[row].children[pos.index].outcome = event.outcome
+        }
+    }
+}
+
+priv fn sampled_bytes(counter: std.sync.Atomic<u64>) -> u64 { counter.load(.Acquire) }
+
+priv fn sample_children(mut rows: Vec<TransferRow>, batch: LiveBatch, meter: TransferMeter) {
+    for i in 0..batch.children.len() {
+        let child = batch.children[i]
+        if !child.active { continue }
+        let row = batch.first + child.row
+        if row < rows.len() && child.index < rows[row].children.len() {
+            let done = sampled_bytes(worker_counter(meter, i))
+            rows[row].children[child.index].transferred = std.num.min(done, rows[row].children[child.index].size)
+        }
+    }
+}
+
+priv fn child_row(parent: TransferRow, file: ChildFile) -> TransferRow {
+    let status = if file.outcome == FILE_FAILED { file.error.clone() }
+                 else if file.outcome == FILE_SKIPPED { "Skipped" }
+                 else if file.outcome == FILE_OK { "Successful" } else { "" }
+    TransferRow {
+        op: parent.op, local: std.path.join(parent.local, file.name), remote: join_remote_path(parent.remote, file.name),
+        host: parent.host.clone(), user: parent.user.clone(), protocol: parent.protocol.clone(), port: parent.port,
+        priority: parent.priority, started: true, paused: parent.paused, size: file.size, status,
+        outcome: file.outcome, transferred: file.transferred,
+        progress: if file.size > 0 { file.transferred.to_f64()/file.size.to_f64() } else { 0.0 },
+    }
+}
+
+priv fn retry_children(mut s: SolState, row: TransferRow) -> bool {
+    let groups = std.Map.new<str, u64>()
+    let jobs: Vec<SolJob> = []
+    for file in row.children {
+        if file.outcome != FILE_FAILED { continue }
+        let leaf = child_row(row, file)
+        let job = row_job(s, leaf)
+        job.paused = false
+        if groups.get_cloned_str(job.destination) is .Some(i) {
+            jobs[i].paths.push(job.paths[0].clone())
+            jobs[i].sizes.push(file.size)
+        } else {
+            groups.insert_str_view(job.destination, jobs.len())
+            jobs.push(move job)
+        }
+    }
+    if jobs.is_empty() { return false }
+    for job in move jobs {
+        if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }
+        else { begin_job(mut s, move job) }
+    }
+    s.queue_dirty = true
+    true
+}

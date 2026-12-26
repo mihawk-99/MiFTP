@@ -7,6 +7,8 @@ namespace miftp
 // A file owns one slot for its whole lifetime, including retries and verification.
 // A lower limit lets already active files finish. Zero pauses new starts.
 priv struct TransferSlots {
+    send: RateLane = RateLane {}
+    receive: RateLane = RateLane {}
     limit: std.sync.Atomic<u64>
     active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     streams: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
@@ -86,14 +88,21 @@ priv fn wait_for_port(slots: TransferSlots, mut since: u64) -> bool needs { std.
     (try std.tasks.sleep(std.time.millis(delay.to_i64()))).is_ok()
 }
 
-// Claim the next index only after obtaining a slot. The vector stays immutable
-// and a large folder needs neither a second job list nor one task per file.
+// Each worker reuses its session and buffer for the lifetime of the feed.
 priv fn file_worker(
     token: std.tasks.CancelToken, slots: TransferSlots, pool: FilePool, meter: TransferMeter, cfg: ServerConfig,
-    feat: ServerFeatures, opts: EngineOptions, jobs: Vec<FileJob>, errors: std.sync.Mutex<Vec<str>>,
+    feat: ServerFeatures, opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, errors: std.sync.Mutex<Vec<str>>,
+    notices: std.sync.Mutex<Vec<ChildNotice>>, worker: u64,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let session: Option<FtpClient> = .None
-    while !token.is_cancelled() && pool.next.load(.Relaxed) < jobs.len() {
+    while !token.is_cancelled() {
+        let scanning = meter.scanning.load(.Acquire)
+        let count = meter.discovered.load(.Acquire)
+        if pool.next.load(.Relaxed) >= count {
+            if !scanning { break }
+            if (try std.tasks.sleep(std.time.millis(4))).is_err() { break }
+            continue
+        }
         if !take_slot(slots) {
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
@@ -101,25 +110,39 @@ priv fn file_worker(
             continue
         }
         defer release_slot(slots)
-        let index = pool.next.fetch_add(1, .Relaxed)
-        if index >= jobs.len() { break }
-        let job = jobs[index]
-        let slot = file_meter(meter, job.remote_path)
+        let item = claim_file(queue, meter)
+        let .Some(job) = move item else {
+            if (try std.tasks.sleep(std.time.millis(15))).is_err() { break }
+            continue
+        }
+        let _ = pool.next.fetch_add(1, .Relaxed)
+        let slot = row_meter(meter, job.row)
+        if worker < meter.workers.len() { reset_counter(worker_counter(meter, worker)) }
+        let current = worker_counter(meter, worker)
+        let child = !job.child.is_empty() && !meter.rows.is_empty()
+        if child {
+            post_notice(notices, ChildNotice {
+                batch: meter.id, row: job.row, worker, name: job.child.clone(), size: job.size,
+            })
+        }
         if !meter.rows.is_empty() { start_file(slot, std.perf.now_ns()) }
         let limit = slots.limit.load(.Acquire)
-        let wanted = file_streams(opts, feat, pool.upload, job.size, jobs.len(), limit)
+        let wanted = file_streams(opts, feat, pool.upload, job.size, count, limit)
         let extra = reserve_streams(slots, wanted - 1, limit)
         let ok = false
         let skipped = false
         let error = ""
-        if extra > 0 {
+        if file_cancelled(slot) {
+            let _ = slots.streams.fetch_sub(extra, .Release)
+            error = "Cancelled"
+        } else if extra > 0 {
             defer { let _ = slots.streams.fetch_sub(extra, .Release) }
             let streams = 1 + extra
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             let turbo = EngineOptions { streams_per_file: streams, max_workers: streams, ..opts }
             ok = try {
-                turbo_file(cfg, feat, job, slot, pool.upload, turbo)?
+                turbo_file(cfg, feat, job, slot, slots, current, pool.upload, turbo)?
                 true
             } catch {
                 FtpError { msg } => { error = msg; false }
@@ -128,6 +151,7 @@ priv fn file_worker(
             let since = 0u64
             let attempts = 0u64
             while attempts <= opts.max_retries && !token.is_cancelled() {
+                if !wait_ready(slots, slot) { error = "Cancelled"; break }
                 if attempts > 0 && !port_pressure(error) {
                     // Give a restarting server time to accept a fresh login.
                     // Backoff is cancellable, and a bad resume retries immediately.
@@ -153,7 +177,7 @@ priv fn file_worker(
                 let attempt = if attempts > 0 && opts.conflict is .Resume {
                     EngineOptions { conflict: .Overwrite, ..opts }
                 } else { opts }
-                match (try standard_file(mut cli, job, slot, pool.upload, attempt)) {
+                match (try standard_file(mut cli, job, slot, slots, current, pool.upload, attempt)) {
                     .Ok(skip) => {
                         session = .Some(move cli)
                         skipped = skip
@@ -174,7 +198,14 @@ priv fn file_worker(
                 }
             }
         }
+        if child {
+            post_notice(notices, ChildNotice {
+                batch: meter.id, row: job.row, worker, error: error.clone(),
+                outcome: if !ok { FILE_FAILED } else if skipped { FILE_SKIPPED } else { FILE_OK },
+            })
+        }
         if !meter.rows.is_empty() { finish_file(slot, ok, skipped) }
+        let _ = meter.completed.fetch_add(1, .Release)
         if ok {
             let _ = pool.completed.fetch_add(1, .Relaxed)
             if skipped { let _ = pool.skipped.fetch_add(1, .Relaxed) }
@@ -186,41 +217,42 @@ priv fn file_worker(
     if move session is .Some(cli) { FtpClient.close(move cli) }
 }
 
-priv fn run_file_pool(
-    slots: TransferSlots, meter: TransferMeter, cfg: ServerConfig, feat: ServerFeatures,
-    opts: EngineOptions, move jobs: Vec<FileJob>, upload: bool, started: u64,
+priv fn consume_files(
+    slots: TransferSlots, meter: TransferMeter, cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions,
+    queue: std.sync.Mutex<ReadyFiles>, upload: bool, started: u64, notices: std.sync.Mutex<Vec<ChildNotice>>,
 ) -> TransferSummary needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let total = measure_batch(meter, jobs)
     let pool = FilePool { upload }
     let errors = std.sync.Mutex.new<Vec<str>>([])
-    let count = jobs.len()
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         let token = std.tasks.scope_token()
         let last = started
         while !token.is_cancelled() {
+            let scanning = meter.scanning.load(.Acquire)
+            let count = meter.discovered.load(.Acquire)
+            let complete = meter.completed.load(.Acquire)
+            if !scanning && complete >= count { break }
             let wanted = std.num.min(count, std.num.min(128, slots.limit.load(.Acquire)))
             while tasks.len() < wanted {
+                let id = tasks.len()
                 let worker = fork {
-                    scope { file_worker(std.tasks.scope_token(), slots, pool, meter, cfg, feat, opts, jobs, errors) }
+                    scope { file_worker(std.tasks.scope_token(), slots, pool, meter, cfg, feat, opts, queue, errors, notices, id) }
                 }
                 tasks.push_linear(move worker)
             }
-            let complete = pool.completed.load(.Acquire)
-            if complete + pool.failed.load(.Acquire) >= count { break }
-            // With no more slots to add, join directly. Otherwise listen for
-            // live changes to the limit without delaying individual files.
-            if !opts.show_progress && (tasks.len() >= count || pool.next.load(.Relaxed) >= count || tasks.len() >= 128) { break }
+            if !scanning && !opts.show_progress && (tasks.len() >= count || pool.next.load(.Relaxed) >= count || tasks.len() >= 128) { break }
             let now = std.perf.now_ns()
             if opts.show_progress && now - last >= 150000000 {
                 print_progress(meter, started, slots.active.load(.Relaxed), complete, count)
                 last = now
             }
-            if (try std.tasks.sleep(std.time.millis(25))).is_err() { break }
+            let delay = if count == 0 { 2i64 } else { 15i64 }
+            if (try std.tasks.sleep(std.time.millis(delay))).is_err() { break }
         }
         for task in move tasks { std.tasks.Task.join_ok(move task) }
     }
     let completed = pool.completed.load(.Relaxed)
+    let count = meter.discovered.load(.Acquire)
     if opts.show_progress {
         print_progress(meter, started, 0, completed, count)
         let _ = try std.sys.Stdio.write_err_bytes("\n")
@@ -230,11 +262,52 @@ priv fn run_file_pool(
         completed_files: completed,
         skipped_files: pool.skipped.load(.Relaxed),
         failed_files: pool.failed.load(.Relaxed),
-        total_bytes: total,
+        total_bytes: meter.batch.total.load(.Acquire),
         transferred_bytes: batch_reading(meter).done,
         elapsed_ns: std.perf.now_ns() - started,
         errors: std.sync.Mutex.into_inner(move errors),
     }
+}
+
+priv fn stream_selection(job: SolJob, slots: TransferSlots, meter: TransferMeter, notices: std.sync.Mutex<Vec<ChildNotice>>)
+    -> TransferSummary needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let started = std.perf.now_ns()
+    let queue = std.sync.Mutex.new(ReadyFiles {})
+    meter.scanning.store(true, .Release)
+    let opts = if job.recovering { EngineOptions { conflict: .Resume, ..job.opts } } else { job.opts }
+    let summary = TransferSummary {}
+    scope {
+        let scan = fork {
+            let result = try { produce_files(job, queue, meter)?; "" } catch { FtpError { msg } => msg }
+            meter.scanning.store(false, .Release)
+            result
+        }
+        summary = consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices)
+        let reason = std.tasks.Task.join_ok(move scan)
+        if !reason.is_empty() {
+            summary.failed_files += 1
+            summary.errors.push(reason)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move queue)
+    summary
+}
+
+priv fn run_file_pool(
+    slots: TransferSlots, meter: TransferMeter, cfg: ServerConfig, feat: ServerFeatures,
+    opts: EngineOptions, move jobs: Vec<FileJob>, upload: bool, started: u64,
+) -> TransferSummary needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = measure_batch(meter, jobs)
+    meter.discovered.store(jobs.len(), .Release)
+    let ready = ReadyFiles {}
+    for job in move jobs { ready.files.push_back(move job) }
+    let queue = std.sync.Mutex.new(move ready)
+    let notices = std.sync.Mutex.new<Vec<ChildNotice>>([])
+    let summary = consume_files(slots, meter, cfg, feat, opts, queue, upload, started, notices)
+    let _ = std.sync.Mutex.into_inner(move queue)
+    let _ = std.sync.Mutex.into_inner(move notices)
+    summary
 }
 
 priv fn tracked_upload(
@@ -254,6 +327,7 @@ pub fn run_upload_batch(
     cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions, move jobs: Vec<FileJob>, move dirs: Vec<str>,
 ) -> TransferSummary needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let slots = transfer_slots(opts.max_workers)
+    update_limits(slots, opts)
     let meter = TransferMeter {}
     tracked_upload(slots, meter, cfg, feat, opts, move jobs, move dirs)?
 }
@@ -262,6 +336,7 @@ pub fn run_download_batch(
     cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions, move jobs: Vec<FileJob>,
 ) -> TransferSummary needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let slots = transfer_slots(opts.max_workers)
+    update_limits(slots, opts)
     let meter = TransferMeter {}
     run_file_pool(slots, meter, cfg, feat, opts, move jobs, false, std.perf.now_ns())
 }

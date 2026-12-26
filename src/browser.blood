@@ -267,6 +267,10 @@ priv struct SolJob {
     sizes: Vec<u64> = []
     destination: str = ""
     approved: bool = false
+    priority: u8 = 2
+    paused: bool = false
+    recovering: bool = false
+    target_name: str = ""
     side: ActivePane = .Local
     change: FileChange = FileChange {}
 }
@@ -314,7 +318,7 @@ priv fn preflight(job: SolJob, mut reply: SolReply)
         }
     }
     for path in job.paths {
-        let name = basename_of(path)
+        let name = transfer_name(job, path)
         if !listing_name(name) || path.contains("\n") || path.contains("\r") {
             fail FtpError { msg: "Unsupported name: $name" }
         }
@@ -330,7 +334,7 @@ priv fn preflight(job: SolJob, mut reply: SolReply)
                 found = true
             }
         }
-        if found && !job.approved && job.opts.conflict is .Overwrite {
+        if found && !job.approved && !job.recovering && job.opts.conflict is .Overwrite {
             reply.conflicts.push(name)
         }
     }
@@ -362,35 +366,7 @@ priv fn change_name(job: SolJob) needs { LocalFiles, std.sys.Net, std.sys.Dns, s
     }
 }
 
-// One fresh listing provides the sizes for a bulk download. Repeating
-// PWD, CWD and SIZE for every selected file serializes the whole selection
-// before the first worker can start, especially on higher-latency links.
-priv fn collect_downloads(mut ctrl: FtpClient, job: SolJob, mut jobs: Vec<FileJob>)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError }
-{
-    let files = std.Map.new<str, u64>()
-    let links = std.Set.new<str>()
-    if job.paths.len() > 1 {
-        let listing = (try ctrl.list_dir(job.remote)).ok() ?? []
-        for entry in listing {
-            if entry.is_symlink { let _ = links.insert(entry.name.clone()) }
-            else if !entry.is_dir { files.insert_str_view(entry.name, entry.size) }
-        }
-    }
-    for path in job.paths {
-        if parent_remote_dir(path) == job.remote {
-            let leaf = basename_of(path)
-            if links.contains_str(leaf) { fail FtpError { msg: "Cannot transfer a symbolic link: $leaf" } }
-            if files.get_cloned_str(leaf) is .Some(size) {
-                jobs.push(FileJob { local_path: std.path.join(job.destination, leaf), remote_path: path.clone(), size })
-                continue
-            }
-        }
-        scan_remote_download(mut ctrl, path, job.destination, mut jobs)?
-    }
-}
-
-priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots) -> SolReply
+priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, notices: std.sync.Mutex<Vec<ChildNotice>>) -> SolReply
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
 {
     let reply = SolReply {}
@@ -415,20 +391,7 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots) -> 
     let result = try {
         if copying(job.op) { preflight(job, mut reply)? }
         if !reply.conflicts.is_empty() { return reply }
-        if job.op is .Upload {
-            let jobs: Vec<FileJob> = []
-            let dirs: Vec<str> = []
-            for path in job.paths { scan_local_upload(path, job.destination, mut jobs, mut dirs)? }
-            reply.summary = .Some(tracked_upload(slots, meter, job.cfg, job.feat, job.opts, move jobs, move dirs)?)
-        } else if job.op is .Download {
-            let jobs: Vec<FileJob> = []
-            {
-                let ctrl = FtpClient.connect(job.cfg, job.feat)?
-                defer FtpClient.close(move ctrl)
-                collect_downloads(mut ctrl, job, mut jobs)?
-            }
-            reply.summary = .Some(run_file_pool(slots, meter, job.cfg, job.feat, job.opts, move jobs, false, std.perf.now_ns()))
-        }
+        if copying(job.op) { reply.summary = .Some(stream_selection(job, slots, meter, notices)) }
         let change = changing || job.op is .Create | .Rename | .Move
         if job.op is .Create | .Rename { change_name(job)? }
         if job.op is .Local | .ExpandLocal | .Refresh | .Download || (change && job.side is .Local) {

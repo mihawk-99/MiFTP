@@ -171,7 +171,7 @@ test "Sol loads the blue butterfly and renders the desktop offscreen" {
         s.speed = ""
         s.page = .Settings
         let settings = sample_frame(art, 1360, 810, s, "settings")
-        assert hit(settings, 492.0, 578.0).action == .Optimize
+        assert hit(settings, 492.0, 631.0).action == .Optimize
         s.page = .Shortcuts
         let _ = sample_frame(art, 1360, 810, s, "shortcuts")
         s.page = .None
@@ -685,6 +685,17 @@ test "Sol desktop window and file actions" {
             }
             assert reopened.succeeded.len() == 4 && reopened.failed.is_empty()
             assert reopened.running.is_empty() && reopened.queue.is_empty()
+            click_action(mut d, mut reopened, .Page(.Settings))
+            assert present(mut d, reopened)
+            click_action(mut d, mut reopened, .UploadTest)
+            assert reopened.upload_test && present(mut d, reopened)
+            click_action(mut d, mut reopened, .Optimize)
+            optimize_transfers(mut d, mut reopened)
+            assert reopened.tuning_note.starts_with("Small uploads")
+            assert reopened.opts.max_workers >= 1 && reopened.opts.max_workers <= 128
+            assert !reopened.upload_test && present(mut d, reopened)
+            click_action(mut d, mut reopened, .Cancel)
+            desktop_folder_retry(mut d, mut reopened, root)
             desktop_moves(mut d, mut reopened, .Remote, "$root/move-remote")
             desktop_file_changes(mut d, mut reopened, .Remote, "$root/actions-remote")
         }
@@ -1552,4 +1563,132 @@ test "Delete needs a confirmed selection and never acts on fields, root, parent 
             assert (try check_change(job)).is_err()
         }
     }
+}
+
+test "Persistent queue separates sites, resumes only started work and excludes secrets" {
+    let s = fixture()
+    s.connected = true
+    s.cfg.pass = "do-not-store"
+    enqueue(mut s, .Upload, ["/home/mihawk/notes.txt", "/home/mihawk/readme.md"], "/data")
+    s.running[0].started = true
+    s.running[0].priority = 3
+    enqueue(mut s, .Download, ["/data/one", "/data/two"], "/home/mihawk")
+    s.paused = true
+    let ok = s.running[1].clone()
+    ok.outcome = FILE_SKIPPED
+    s.succeeded.push(move ok)
+    let bad = s.running[0].clone()
+    bad.status = "Error: do-not-store"
+    s.failed.push(move bad)
+    let text = queue_text(s)
+    assert !text.contains("do-not-store") && !text.contains("pass")
+    let t = fixture()
+    assert !restore_queue(mut t, text.replace("/data/one", "/data/../one"))
+    assert t.offline.is_empty() && t.succeeded.is_empty()
+    assert restore_queue(mut t, text)
+    assert t.paused && t.offline.len() == 4 && waiting_count(t) == 4
+    assert t.succeeded.len() == 1 && t.succeeded[0].status == "Skipped" && t.failed.len() == 1
+    restore_connected_queue(mut t)
+    assert t.queue.is_empty()
+    t.connected = true
+    t.cfg.user = "another user"
+    restore_connected_queue(mut t)
+    assert t.queue.is_empty()
+    t.cfg = s.cfg.clone()
+    t.cfg.protocol = "sftp"
+    restore_connected_queue(mut t)
+    assert t.queue.is_empty()
+    t.cfg.protocol = "ftp"
+    t.cfg.pass = "new session"
+    restore_connected_queue(mut t)
+    assert t.offline.is_empty() && t.queue.len() == 3 && waiting_count(t) == 4
+    assert t.queue.get(0) is .Some(a) && a.recovering && a.priority == 3 && a.cfg.pass == "new session"
+    assert t.queue.get(1) is .Some(b) && !b.recovering
+    assert t.queue.get(2) is .Some(c) && c.paths.len() == 2 && c.destination == "/home/mihawk"
+    assert !queue_text(t).contains("new session")
+}
+
+test "Waiting and active queue controls keep a stable selection" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    enqueue(mut s, .Upload, ["/home/mihawk/a", "/home/mihawk/b", "/home/mihawk/c"], "/data")
+    adjust_waiting(mut s, 1, .High)
+    assert s.queue.len() == 2 && waiting_count(s) == 3
+    assert next_ready(mut s) is .Some(item) && item.paths[0] == "/home/mihawk/b" && item.priority == 3
+    adjust_waiting(mut s, 0, .Pause)
+    let .Some(job) = next_ready(mut s) else { assert false; return }
+    assert job.paths[0] == "/home/mihawk/c" && ready_job(s) is .None
+    begin_job(mut s, move job)
+    s.queue_choice = choose_waiting(s, 0)
+    adjust_chosen(mut s, .Pause)
+    assert s.running[0].paused && s.queue_edits
+    adjust_waiting(mut s, 0, .Cancel)
+    assert !s.cancel && s.running[0].cancelled && !s.running[0].paused
+    s.queue_choice = choose_waiting(s, 0)
+    s.running[0].outcome = FILE_FAILED
+    sync_queue_rows(mut s)
+    adjust_chosen(mut s, .Cancel)
+    assert waiting_count(s) == 1 && ready_job(s) is .None
+    assert s.failed.len() == 1 && s.failed[0].status == "Cancelled"
+}
+
+test "Worker feed honors live priority changes and suspended rows" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/home/mihawk/a", "/home/mihawk/b", "/home/mihawk/c"], "/data")
+    let meter = TransferMeter {}
+    watch_rows(mut meter, s.running, 0)
+    let data = ReadyFiles {}
+    for i in 0..3 {
+        data.files.push_back(FileJob { local_path: "l", remote_path: "r", size: 0, row: i })
+    }
+    let queue = std.sync.Mutex.new(move data)
+    adjust_waiting(mut s, 2, .High)
+    adjust_waiting(mut s, 0, .Pause)
+    for i in 0..3 { set_control(meter.rows[i], s.running[i]) }
+    meter.reorder.store(1, .Release)
+    assert claim_file(queue, meter) is .Some(a) && a.row == 2
+    assert claim_file(queue, meter) is .Some(b) && b.row == 1
+    assert claim_file(queue, meter) is .None
+    adjust_waiting(mut s, 0, .Pause)
+    set_control(meter.rows[0], s.running[0])
+    meter.reorder.store(2, .Release)
+    assert claim_file(queue, meter) is .Some(c) && c.row == 0
+    let _ = std.sync.Mutex.into_inner(move queue)
+    assert eta_text(600, 100, 10000000000) == "ETA 1m 0s"
+}
+
+priv fn desktop_folder_retry(mut d: Desktop, mut s: SolState, root: str)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    let old = s.opts
+    s.opts.max_retries = 0
+    s.opts.conflict = .Overwrite
+    let job = new_job(s, .Upload)
+    job.paths = ["$root/batch/files"]
+    job.destination = "$root/batch/target"
+    job.approved = true
+    begin_job(mut s, move job)
+    let .Some(work) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+    process_job(mut d, mut s, move work)
+    assert s.error && s.failed.len() == 1
+    assert s.failed[0].children.len() == 3
+    s.chosen_tab = .Failed
+    assert present(mut d, s)
+    click_action(mut d, mut s, .QueueItem(0))
+    assert s.failed[0].expanded && queue_lines(s) == 4
+    assert present(mut d, s)
+    let data = queue_text(s)
+    let restored = fixture()
+    assert restore_queue(mut restored, data) && restored.failed[0].children.len() == 3
+    let dir = "$root/batch/target/files/sub"
+    assert (try std.sys.Fs.remove_tree("$dir/bad.bin")).is_ok()
+    assert (try std.sys.Fs.write_atomic("$dir/good.bin", "keep")).is_ok()
+    retry_row(mut s, 0)
+    assert s.failed.is_empty() && s.pending is .Some(again) && again.paths.len() == 1
+    test_job(mut d, mut s)
+    assert (try std.sys.Fs.read_text("$dir/good.bin")).ok() == .Some("keep")
+    assert (try std.sys.Fs.read_text("$dir/bad.bin")).ok() == .Some("retry")
+    s.opts = old
 }

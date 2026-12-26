@@ -96,7 +96,7 @@ priv fn remove_staged_upload(cfg: ServerConfig, feat: ServerFeatures, path: str)
 // A verified skip and every resume require byte equality. A damaged prefix
 // fails verification and the worker's next attempt restarts at offset zero.
 priv fn standard_file(
-    mut cli: FtpClient, job: FileJob, slot: FileMeter, upload: bool, opts: EngineOptions,
+    mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool, opts: EngineOptions,
 ) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let stage = stage_job(job, upload)
     let offset = 0u64
@@ -134,9 +134,9 @@ priv fn standard_file(
     errdefer { let _ = slot.existing.fetch_sub(offset, .Relaxed) }
     writing = true
     if upload {
-        cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot.done)?
+        cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot, slots, current)?
     } else {
-        cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, slot.done)?
+        cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, slot, slots, current)?
     }
     errdefer { let _ = slot.done.fetch_sub(job.size - offset, .Relaxed) }
     if opts.verify_sha256 || offset > 0 {
@@ -144,6 +144,7 @@ priv fn standard_file(
             fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
         }
     }
+    if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
     if upload {
         if opts.preserve_mtime && cli.feat.mfmt && job.mtime_sec > 0 {
             cli.set_mtime(stage.remote_path, job.mtime_sec)
@@ -153,20 +154,22 @@ priv fn standard_file(
     false
 }
 
-priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: FileMeter,
+priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
                    upload: bool, opts: EngineOptions)
     needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let stage = stage_job(job, upload)
     if upload {
         errdefer { remove_staged_upload(cfg, feat, stage.remote_path) }
-        upload_single_turbo(cfg, feat, opts, stage, slot.done)?
+        upload_single_turbo(cfg, feat, opts, stage, slot, slots, current)?
+        if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
         publish_upload(mut cli, stage, job)?
     } else {
         errdefer { let _ = try std.sys.Fs.remove(stage.local_path) }
-        download_single_turbo(cfg, feat, opts, stage, slot.done)?
+        download_single_turbo(cfg, feat, opts, stage, slot, slots, current)?
+        if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         publish_download(stage, job)?
     }
 }

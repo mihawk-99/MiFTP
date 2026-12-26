@@ -1,0 +1,164 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum RowCommand { Pause, Cancel, First, Last, High, Normal, Low }
+
+priv struct RowChoice {
+    index: u64
+    local: str
+    remote: str
+    paused: bool
+    priority: u8
+}
+
+priv fn row_choice(row: TransferRow, index: u64) -> RowChoice {
+    RowChoice { index, local: row.local.clone(), remote: row.remote.clone(), paused: row.paused, priority: row.priority }
+}
+
+priv fn choose_waiting(s: SolState, index: u64) -> Option<RowChoice> {
+    if index < s.pending_rows.len() { return .Some(row_choice(s.running[s.pending_rows[index]], index)) }
+    let offset = s.pending_rows.len()
+    for j in 0..s.queue.len() {
+        let .Some(job) = s.queue.get(j) else { break }
+        if index < offset + job.paths.len() { return .Some(row_choice(transfer_row(job, index - offset), index)) }
+        offset += job.paths.len()
+    }
+    if index - offset < s.offline.len() { return .Some(row_choice(s.offline[index - offset], index)) }
+    .None
+}
+
+priv fn priority_name(priority: u8) -> str {
+    if priority == 3 { "High" } else if priority == 1 { "Low" } else { "Normal" }
+}
+
+priv fn new_priority(old: u8, command: RowCommand) -> u8 {
+    if command is .High { 3 } else if command is .Normal { 2 } else if command is .Low { 1 } else { old }
+}
+
+priv fn update_live_row(mut row: TransferRow, command: RowCommand) {
+    if command is .Pause { row.paused = !row.paused }
+    if command is .Cancel { row.cancelled = true; row.paused = false }
+    if command is .First { row.rank = 1 }
+    if command is .Last { row.rank = 999999999 }
+    row.priority = new_priority(row.priority, command)
+}
+
+priv fn adjust_waiting(mut s: SolState, index: u64, command: RowCommand) {
+    if index < s.pending_rows.len() {
+        let i = s.pending_rows[index]
+        if command is .First | .Last {
+            for n in s.pending_rows {
+                if s.running[n].rank == 1 { s.running[n].rank = 2 }
+                if s.running[n].rank == 999999999 { s.running[n].rank = 999999998 }
+            }
+            s.queue_sorted = true
+        }
+        update_live_row(mut s.running[i], command)
+        s.queue_edits = true
+        s.queue_dirty = true
+        return
+    }
+    let offset = s.pending_rows.len()
+    if command is .Cancel { remove_waiting(mut s, index - offset); return }
+    let moved: Option<SolJob> = .None
+    let n = s.queue.len()
+    for _ in 0..n {
+        let .Some(job) = s.queue.pop_front() else { break }
+        let end = offset + job.paths.len()
+        if index >= offset && index < end {
+            let i = index - offset
+            let one = row_job(s, transfer_row(job, i))
+            one.approved = job.approved
+            one.opts = job.opts
+            one.priority = new_priority(one.priority, command)
+            if command is .Pause { one.paused = !job.paused }
+            assert (try job.paths.remove(i)).is_ok()
+            if i < job.sizes.len() { assert (try job.sizes.remove(i)).is_ok() }
+            moved = .Some(move one)
+        }
+        if !job.paths.is_empty() { s.queue.push_back(move job) }
+        offset = end
+    }
+    if move moved is .Some(job) {
+        if command is .Last | .Low || job.paused { s.queue.push_back(move job) }
+        else { s.queue.push_front(move job) }
+    } else if index >= offset && index - offset < s.offline.len() {
+        let i = index - offset
+        update_live_row(mut s.offline[i], command)
+        if command is .First | .Last && (try s.offline.remove(i)).ok() is .Some(row) {
+            if command is .First { let _ = try s.offline.insert(0, move row) }
+            else { s.offline.push(move row) }
+        }
+    }
+    s.queue_dirty = true
+}
+
+priv fn adjust_chosen(mut s: SolState, command: RowCommand) {
+    let .Some(choice) = std.mem.replace(mut s.queue_choice, .None) else { return }
+    // A row may complete while its menu is open. Never apply an action to
+    // the file that has since taken its place.
+    if choose_waiting(s, choice.index) is .Some(now) && now.local == choice.local && now.remote == choice.remote {
+        adjust_waiting(mut s, choice.index, command)
+    } else { s.status = "The queue changed. Select the transfer again." }
+}
+
+priv fn ready_job(s: SolState) -> Option<u64> {
+    let best: Option<u64> = .None
+    let priority = 0u8
+    for i in 0..s.queue.len() {
+        if s.queue.get(i) is .Some(job) && !job.paused && job.priority > priority {
+            best = .Some(i)
+            priority = job.priority
+            if priority == 3 { break }
+        }
+    }
+    best
+}
+
+priv fn next_ready(mut s: SolState) -> Option<SolJob> {
+    let .Some(index) = ready_job(s) else { return .None }
+    if index == 0 { return s.queue.pop_front() }
+    let n = s.queue.len()
+    let chosen: Option<SolJob> = .None
+    for i in 0..n {
+        let .Some(job) = s.queue.pop_front() else { break }
+        if i == index { chosen = .Some(move job) }
+        else { s.queue.push_back(move job) }
+    }
+    move chosen
+}
+
+priv fn set_control(slot: FileMeter, row: TransferRow) {
+    slot.priority.store(row.priority, .Release)
+    slot.rank.store(row.rank, .Release)
+    slot.cancelled.store(row.cancelled, .Release)
+    slot.paused.store(row.paused, .Release)
+}
+
+priv fn apply_controls(mut s: SolState, live: Vec<LiveBatch>) {
+    if !s.queue_edits { return }
+    for i in 0..live.len() {
+        let first = live[i].first
+        live[i].meter.with { meter =>
+            for j in 0..meter.rows.len() {
+                if !s.running[first + j].archived { set_control(meter.rows[j], s.running[first + j]) }
+            }
+            let _ = meter.reorder.fetch_add(1, .Release)
+        }
+    }
+    s.queue_edits = false
+}
+
+priv fn expand_transfer(mut s: SolState, index: u64) {
+    if s.chosen_tab is .Waiting && index < s.pending_rows.len() {
+        let i = s.pending_rows[index]
+        s.running[i].expanded = !s.running[i].expanded
+    } else if s.chosen_tab is .Failed && index < s.failed.len() {
+        s.failed[index].expanded = !s.failed[index].expanded
+    } else if s.chosen_tab is .Successful && index < s.succeeded.len() {
+        s.succeeded[index].expanded = !s.succeeded[index].expanded
+    }
+}

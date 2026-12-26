@@ -19,8 +19,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
       -j, --workers <N>     Parallel persistent workers 1..128 (default: 16)
       -s, --streams <N>     Parallel PSTOR/PRETR streams per big file 1..32 (default: 8)
       -c, --chunk-mb <MB>   Min file size in MiB for multi-stream split (default: 8)
+      --upload-limit <N>    Total upload KiB/s (0 = unlimited)
+      --download-limit <N>  Total download KiB/s (0 = unlimited)
       --no-turbo            Force standard RFC 959 mode (disable PSTOR/PRETR)
-      --verify              Verify SHA-256 checksum after transfer (XSHA256)
+      --verify              Verify SHA-256 checksum after transfer (XSHA256 or readback)
       --skip                Skip existing files with matching size
       --resume              Resume partial files via REST
       -q, --quiet           Disable live progress line
@@ -191,6 +193,10 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             i += 1
             let mb = (try std.num.parse_u64(args[i])).ok() ?? 8
             opts.chunk_threshold = std.num.max(mb, 2) * 1024 * 1024
+        } else if (a == "--upload-limit" || a == "--download-limit") && i + 1 < args.len() {
+            i += 1
+            let rate = std.num.min(100000000, (try std.num.parse_u64(args[i])).ok() ?? 0)
+            if a == "--upload-limit" { opts.upload_kib = rate } else { opts.download_kib = rate }
         } else if a == "--no-turbo" {
             opts.prefer_turbo = false
         } else if a == "--verify" {
@@ -280,32 +286,25 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>) -> u8
             return 0u8
         }
 
-        if cmd == "upload" {
+        if cmd == "upload" || cmd == "download" {
+            let upload = cmd == "upload"
             if pos.len() < 3 {
-                fail FtpError { msg: "Usage: miftp upload <local_path> <remote_dir>" }
+                fail FtpError { msg: if upload { "Usage: miftp upload <local_path> <remote_dir>" }
+                    else { "Usage: miftp download <remote_path> <local_dir>" } }
             }
-            let jobs: Vec<FileJob> = []
-            let dirs: Vec<str> = []
-            scan_local_upload(pos[1], pos[2], mut jobs, mut dirs)?
-            println_out("Queued ${jobs.len()} file(s) for upload...")
-            let sum = run_upload_batch(cfg, feat, opts, move jobs, move dirs)?
-            print_summary("Upload", sum)
-            return if sum.failed_files == 0 { 0u8 } else { 1u8 }
-        }
-
-        if cmd == "download" {
-            if pos.len() < 3 {
-                fail FtpError { msg: "Usage: miftp download <remote_path> <local_dir>" }
+            let job = SolJob {
+                op: if upload { .Upload } else { .Download }, cfg: cfg.clone(), feat, opts,
+                local: if upload { parent_remote_dir(pos[1]) } else { pos[2].clone() },
+                remote: if upload { pos[2].clone() } else { parent_remote_dir(pos[1]) },
+                paths: [pos[1].clone()], destination: pos[2].clone(), approved: true,
             }
-            let jobs: Vec<FileJob> = []
-            {
-                let ctrl = FtpClient.connect(cfg, feat)?
-                defer FtpClient.close(move ctrl)
-                scan_remote_download(mut ctrl, pos[1], pos[2], mut jobs)?
-            }
-            println_out("Queued ${jobs.len()} file(s) for download...")
-            let sum = run_download_batch(cfg, feat, opts, move jobs)
-            print_summary("Download", sum)
+            let slots = transfer_slots(opts.max_workers)
+            update_limits(slots, opts)
+            let meter = TransferMeter {}
+            let notices = std.sync.Mutex.new<Vec<ChildNotice>>([])
+            let sum = stream_selection(job, slots, meter, notices)
+            let _ = std.sync.Mutex.into_inner(move notices)
+            print_summary(if upload { "Upload" } else { "Download" }, sum)
             return if sum.failed_files == 0 { 0u8 } else { 1u8 }
         }
 

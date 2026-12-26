@@ -578,8 +578,8 @@ pub fn FtpClient.upload_file_standard(
     remote_path: str,
     start_off: u64,
     total_size: u64,
-    done_counter: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let fd = try {
         std.sys.Fs.open(local_path, .Read)?
     } catch {
@@ -612,11 +612,11 @@ pub fn FtpClient.upload_file_standard(
     }
 
     let off: u64 = start_off
-    errdefer { let _ = done_counter.fetch_sub(off - start_off, .Relaxed) }
+    errdefer { undo_bytes(slot, current, off - start_off) }
     let send_err: str = ""
     while off < total_size {
         let rem = total_size - off
-        let want = if rem > DATA_CHUNK_BYTES { DATA_CHUNK_BYTES } else { rem }
+        let want = io_chunk(slots.send, std.num.min(DATA_CHUNK_BYTES, rem))
         cli.io_buf.clear()
         let got = try {
             std.sys.Fs.read_at(fd, off, want, mut cli.io_buf)?
@@ -631,6 +631,7 @@ pub fn FtpClient.upload_file_standard(
             send_err = "Unexpected EOF reading $local_path"
             break
         }
+        if !throttle(slots, slot, slots.send, got) { send_err = "Cancelled"; break }
         let sres = try {
             std.sys.Net.send(data_fd, cli.io_buf)?
             true
@@ -642,7 +643,7 @@ pub fn FtpClient.upload_file_standard(
         }
         if !sres { break }
         off += got
-        let _ = done_counter.fetch_add(got, std.sync.Ordering.Relaxed)
+        record_bytes(slot, current, got)
     }
 
     std.sys.Net.close_quiet(move data_fd)
@@ -663,8 +664,8 @@ pub fn FtpClient.download_file_standard(
     local_path: str,
     start_off: u64,
     expected: u64,
-    done_counter: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     if start_off > 0 {
         let rr = cli.send_command("REST $start_off")?
         if rr.code != 350 {
@@ -701,13 +702,13 @@ pub fn FtpClient.download_file_standard(
 
     let write_off: u64 = start_off
     let received = 0u64
-    errdefer { let _ = done_counter.fetch_sub(received, .Relaxed) }
+    errdefer { undo_bytes(slot, current, received) }
     let rx_err: str = ""
     cli.io_buf.clear()
     loop {
         let space = DATA_CHUNK_BYTES - cli.io_buf.len()
         let got = try {
-            std.sys.Net.recv_upto(data_fd, mut cli.io_buf, space)?
+            std.sys.Net.recv_upto(data_fd, mut cli.io_buf, io_chunk(slots.receive, space))?
         } catch {
             e => {
                 rx_err = "Data recv error: $e"
@@ -715,13 +716,14 @@ pub fn FtpClient.download_file_standard(
             }
         }
         if !rx_err.is_empty() { break }
+        if !throttle(slots, slot, slots.receive, got) { rx_err = "Cancelled"; break }
         if got > 0 {
             if got > expected - start_off - received {
                 rx_err = "Download exceeded the expected file size"
                 break
             }
             received += got
-            let _ = done_counter.fetch_add(got, std.sync.Ordering.Relaxed)
+            record_bytes(slot, current, got)
         }
         if got == 0 || cli.io_buf.len() >= DATA_CHUNK_BYTES {
             if cli.io_buf.len() > 0 {
@@ -764,8 +766,8 @@ pub fn FtpClient.upload_slice_pstor(
     remote_path: str,
     offset: u64,
     length: u64,
-    done_counter: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let data_fd = cli.open_data_socket()?
     let sr = try {
         cli.send_command("PSTOR $offset $length $remote_path")?
@@ -782,10 +784,10 @@ pub fn FtpClient.upload_slice_pstor(
 
     let cur_off: u64 = offset
     let remaining: u64 = length
-    errdefer { let _ = done_counter.fetch_sub(length - remaining, .Relaxed) }
+    errdefer { undo_bytes(slot, current, length - remaining) }
     let send_err: str = ""
     while remaining > 0 {
-        let want = if remaining > DATA_CHUNK_BYTES { DATA_CHUNK_BYTES } else { remaining }
+        let want = io_chunk(slots.send, std.num.min(DATA_CHUNK_BYTES, remaining))
         cli.io_buf.clear()
         let got = try {
             std.sys.Fs.read_at(local_fd, cur_off, want, mut cli.io_buf)?
@@ -800,6 +802,7 @@ pub fn FtpClient.upload_slice_pstor(
             send_err = "Unexpected EOF in PSTOR slice"
             break
         }
+        if !throttle(slots, slot, slots.send, got) { send_err = "Cancelled"; break }
         let sok = try {
             std.sys.Net.send(data_fd, cli.io_buf)?
             true
@@ -812,7 +815,7 @@ pub fn FtpClient.upload_slice_pstor(
         if !sok { break }
         cur_off += got
         remaining -= got
-        let _ = done_counter.fetch_add(got, std.sync.Ordering.Relaxed)
+        record_bytes(slot, current, got)
     }
 
     std.sys.Net.close_quiet(move data_fd)
@@ -833,8 +836,8 @@ pub fn FtpClient.download_slice_pretr(
     local_fd: std.os.Fd,
     offset: u64,
     length: u64,
-    done_counter: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let data_fd = cli.open_data_socket()?
     let rr = try {
         cli.send_command("PRETR $offset $length $remote_path")?
@@ -851,7 +854,7 @@ pub fn FtpClient.download_slice_pretr(
 
     let write_off: u64 = offset
     let remaining: u64 = length
-    errdefer { let _ = done_counter.fetch_sub(length - remaining, .Relaxed) }
+    errdefer { undo_bytes(slot, current, length - remaining) }
     let rx_err: str = ""
     cli.io_buf.clear()
 
@@ -859,7 +862,7 @@ pub fn FtpClient.download_slice_pretr(
         let space = DATA_CHUNK_BYTES - cli.io_buf.len()
         let cap = if remaining < space { remaining } else { space }
         let got = try {
-            std.sys.Net.recv_upto(data_fd, mut cli.io_buf, cap)?
+            std.sys.Net.recv_upto(data_fd, mut cli.io_buf, io_chunk(slots.receive, cap))?
         } catch {
             e => {
                 rx_err = "Slice recv error: $e"
@@ -867,12 +870,13 @@ pub fn FtpClient.download_slice_pretr(
             }
         }
         if !rx_err.is_empty() { break }
+        if !throttle(slots, slot, slots.receive, got) { rx_err = "Cancelled"; break }
         if got == 0 {
             rx_err = "Unexpected EOF in PRETR slice"
             break
         }
         remaining -= got
-        let _ = done_counter.fetch_add(got, std.sync.Ordering.Relaxed)
+        record_bytes(slot, current, got)
 
         if cli.io_buf.len() >= DATA_CHUNK_BYTES || remaining == 0 {
             let wlen = cli.io_buf.len()

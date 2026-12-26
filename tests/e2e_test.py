@@ -58,6 +58,24 @@ def run_miftp(port: int, *args: str) -> subprocess.CompletedProcess:
     return res
 
 
+def verify_bandwidth(port: int, root: Path) -> None:
+    src = root / "limited"
+    remote = root / "limited-up"
+    dst = root / "limited-down"
+    for path in (src, remote, dst):
+        path.mkdir()
+    for i in range(4):
+        (src / str(i)).write_bytes(bytes([i]) * 65536)
+    for direction, source, dest in (("upload", src, remote), ("download", remote / "limited", dst)):
+        start = time.monotonic()
+        run_miftp(port, "-j", "4", f"--{direction}-limit", "256", direction, str(source), str(dest))
+        elapsed = time.monotonic() - start
+        assert 0.95 < elapsed < 6, (direction, elapsed)
+        for path in src.iterdir():
+            assert path.read_bytes() == (dest / "limited" / path.name).read_bytes()
+        print(f"PASS shared {direction} cap across 4 workers in {elapsed:.2f}s")
+
+
 def verify_resume(port: int, root: Path) -> None:
     source = root / "resume-source" / "payload.bin"
     target = root / "resume-target" / source.name
@@ -114,6 +132,11 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
             (folder / "link").symlink_to(guard, target_is_directory=True)
         (tree / "a.tmp").write_bytes(b"delete this too")
         (tree / "survivor").write_bytes(b"keep this one")
+    (root / "batch/files/sub").mkdir(parents=True)
+    (root / "batch/target/files/sub/bad.bin").mkdir(parents=True)
+    (root / "batch/files/sub/bad.bin").write_text("retry")
+    (root / "batch/files/sub/good.bin").write_text("unchanged")
+    (root / "batch/files/other.bin").write_text("also pass")
     moved = {}
     for name in ("move-local", "move-remote"):
         parent = root / name
@@ -203,7 +226,8 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
     for filename in ("a.bin", "b.bin", "c.bin"):
         assert sha256_file(root / "multi" / filename) == sha256_file(root / "remote" / filename)
     assert sha256_file(root / "inbox" / "MiFTP test.bin") == sha256_file(source)
-    print("PASS desktop: offline, cancelled, empty-folder and read-only optimizer tests")
+    assert not list(root.rglob(".miftp-*.part"))
+    print("PASS desktop: failed-child retry, read-only and opt-in small upload tests, scratch cleanup")
     print("PASS desktop: restore Quickconnect, mixed upload/download drops and byte verification")
     print("PASS desktop: cancel stalled connection, connect, upload, cancel overwrite, download, skip and disconnect")
     print("PASS desktop: Shift/Ctrl selection, drag both ways, native file drop, skip conflicts, mkdir, rename and verify")
@@ -298,6 +322,7 @@ def main() -> int:
         print("PASS 2/5: Standard --no-turbo + --skip + --resume")
 
         verify_resume(port, work)
+        verify_bandwidth(port, work)
 
         # 4. 200-file nested tree with 32 persistent workers + MKDP
         tree_src = src_dir / "tree200"

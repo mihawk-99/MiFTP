@@ -73,6 +73,7 @@ priv fn efficient_width(samples: Vec<Trial>, cap: u64) -> u64 {
 }
 
 priv struct Tuning {
+    upload: bool = false
     files: u64 = 0
     streams: u64 = 1
     turbo: bool = false
@@ -114,14 +115,17 @@ priv fn apply_tuning(mut s: SolState, result: Tuning) {
         return
     }
     set_transfer_limit(mut s, result.files)
-    s.opts.streams_per_file = result.streams
-    s.opts.prefer_turbo = result.turbo
-    s.prefs.streams = result.streams
-    s.prefs.turbo = result.turbo
+    if !result.upload {
+        s.opts.streams_per_file = result.streams
+        s.opts.prefer_turbo = result.turbo
+        s.prefs.streams = result.streams
+        s.prefs.turbo = result.turbo
+    }
     let source = if result.tested == 0 { "Local estimate" } else if result.measured_data { "Read test" } else { "FTP response test" }
     let unit = if result.files == 1 { "file" } else { "files" }
     let streams = if result.turbo { "${result.streams} streams per file" } else { "standard FTP" }
-    s.tuning_note = "$source   ·   ${result.files} $unit   ·   $streams"
+    s.tuning_note = if result.upload { "Small uploads   ·   ${result.files} $unit   ·   tested up to ${result.tested} workers" }
+                    else { "$source   ·   ${result.files} $unit   ·   $streams" }
     log_line(mut s, false, s.tuning_note.clone())
 }
 
@@ -138,6 +142,19 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
     let cfg = s.cfg.clone()
     let feat = s.feat
     let sample = probe_sample(s.remote, feat)
+    let upload = s.upload_test
+    let local = std.path.join("/tmp", scratch_leaf("probe"))
+    let remote = join_remote_path(s.remote.path, scratch_leaf("probe"))
+    let created = std.sync.Atomic.new<bool>(false)
+    if upload {
+        let bytes = std.bytes.Bytes.with_capacity(4096)
+        for i in 0..4096 { bytes.push_byte((i%256).to_u8()) }
+        if (try std.sys.Fs.write_atomic(local, bytes)).is_err() {
+            s.tuning_note = "Could not create a local test file."
+            return
+        }
+    }
+    defer { if upload { let _ = try std.sys.Fs.remove(local) } }
     let level = std.sync.Atomic.new<u64>(1)
     let ready = std.sync.Atomic.new<bool>(false)
     let start = std.perf.now_ns()
@@ -145,7 +162,8 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
     s.stop_test = false
     scope {
         let task = fork {
-            let result = probe_server(cfg, feat, sample, level)
+            let result = if upload { probe_uploads(cfg, feat, local, remote, created, level) }
+                         else { probe_server(cfg, feat, sample, level) }
             ready.store(true, .Release)
             result
         }
@@ -166,7 +184,93 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
             s.tuning_note = if s.stop_test { "Test cancelled. Settings unchanged." } else { "Server test timed out. Settings unchanged." }
         }
     }
+    if created.load(.Acquire) && (try clear_upload_probe(cfg, feat, remote)).is_err() {
+        s.tuning_note = "Could not remove the test directory. See the message log."
+        log_line(mut s, true, "Check for remaining test files in $remote")
+    }
+    s.upload_test = false
     s.measuring = false
     s.stop_test = false
     d.dirty = true
+}
+
+// Upload measurements are opt-in. Each trial sends two small files per
+// worker to a new, exclusively created directory. No user path is reused.
+priv fn small_file_trial(cfg: ServerConfig, feat: ServerFeatures, local: str, folder: str, id: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let cli = FtpClient.connect(cfg, feat)?
+    defer FtpClient.close(move cli)
+    let slot = FileMeter {}
+    let slots = transfer_slots(1)
+    let counter = std.sync.Atomic.new<u64>(0)
+    for i in 0..2 {
+        let path = join_remote_path(folder, "probe-$id-$i")
+        cli.upload_file_standard(local, path, 0, 4096, slot, slots, counter)?
+        if feat.size && cli.file_size(path)? != 4096 { fail FtpError { msg: "Probe upload incomplete" } }
+        cli.remove_file(path)?
+    }
+}
+
+priv fn test_upload_width(cfg: ServerConfig, feat: ServerFeatures, local: str, remote: str, width: u64)
+    -> Trial needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+{
+    let start = std.perf.now_ns()
+    let ok = true
+    scope {
+        let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..width {
+            let task = fork { (try small_file_trial(cfg, feat, local, remote, i)).is_ok() }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { if !std.tasks.Task.join_ok(move task) { ok = false } }
+    }
+    let duration = std.num.max(1, std.perf.now_ns() - start)
+    Trial { width, rate: if !ok { 0.0 } else { 2000000000.0*width.to_f64()/duration.to_f64() } }
+}
+
+priv fn probe_uploads(cfg: ServerConfig, feat: ServerFeatures, local: str, remote: str,
+                      created: std.sync.Atomic<bool>, level: std.sync.Atomic<u64>) -> Tuning
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+{
+    let tuning = Tuning { upload: true }
+    {
+        let .Ok(cli) = move (try FtpClient.connect(cfg, feat)) else { return tuning }
+        defer FtpClient.close(move cli)
+        let .Ok(r) = try cli.send_command("MKD $remote") else { return tuning }
+        if r.code != 257 && r.code != 250 { return tuning }
+        created.store(true, .Release)
+    }
+    let trials: Vec<Trial> = []
+    let best = 0.0
+    let flat = 0u64
+    for n in [1u64, 2u64, 4u64, 8u64, 16u64, 32u64, 64u64, 128u64] {
+        level.store(n, .Release)
+        let trial = test_upload_width(cfg, feat, local, remote, n)
+        if trial.rate <= 0.0 { break }
+        if trial.rate > best*1.05 { best = trial.rate; flat = 0 } else { flat += 1 }
+        trials.push(trial)
+        tuning.tested = n
+        if flat >= 2 { break }
+    }
+    tuning.files = efficient_width(trials, 128)
+    tuning
+}
+
+priv fn clear_upload_probe(cfg: ServerConfig, feat: ServerFeatures, remote: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+{
+    let cli = FtpClient.connect(cfg, feat)?
+    defer FtpClient.close(move cli)
+    if (try cli.remove_dir(remote)).is_ok() { return }
+    // Cancellation may have left a partial probe. Do not recursively delete
+    // the directory if some other program put unrelated files in it.
+    let owned = std.Set.new<str>()
+    for i in 0..128 { for j in 0..2 { let _ = owned.insert("probe-$i-$j") } }
+    for e in cli.list_dir(remote)? {
+        if !e.is_dir && !e.is_symlink && owned.contains_str(e.name) {
+            cli.remove_file(join_remote_path(remote, e.name))?
+        }
+    }
+    cli.remove_dir(remote)?
 }

@@ -181,6 +181,8 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
     }
     if ev.kind == 0x401 && button == 3 {
         if interactive(s) && inside(v.queue, x, y) {
+            s.queue_choice = .None
+            if s.chosen_tab is .Waiting && a is .QueueItem(index) { s.queue_choice = choose_waiting(s, index) }
             s.menu = .Some(Popup { x, y, menu: .Queue })
         } else { context_menu(mut s, a, x, y) }
         d.dirty = true
@@ -268,7 +270,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
                 else { scroll_tree(mut s.remote_tree, n, step) }
                 d.dirty = true
             } else if s.prefs.queue && inside(d.layout.queue, x, y) && tab_count(s, s.chosen_tab) > 0 {
-                let count = tab_count(s, s.chosen_tab)
+                let count = queue_lines(s)
                 let slots = std.f64.floor((d.layout.queue.h - TAB_H - 32.0)/LINE_H).to_u64()
                 let limit = count - std.num.min(count, slots)
                 s.queue_top = std.f64.clamp(s.queue_top.to_f64() + step/3.0, 0.0, limit.to_f64()).to_u64()
@@ -296,6 +298,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
 }
 
 priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio } {
+    checkpoint_queue(mut s, false)
     if s.drag is .Some(drag) && drag.moving && !drag.external {
         let now = std.perf.now_ns()
         // Scroll past ordinary files even though they cannot receive a move.
@@ -342,6 +345,8 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
     if copying(job.op) { process_transfers(mut d, mut s, move job); return }
     let slots = transfer_slots(s.opts.max_workers)
     let meter = TransferMeter {}
+    let notices = std.sync.Mutex.new<Vec<ChildNotice>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
     let connection_file = d.connection_file.clone()
     let keyring = job.op is .Connect && use_keyring(s.last_connection, job.cfg)
     let ready = std.sync.Atomic.new<bool>(false)
@@ -349,7 +354,7 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
     scope {
         let task = fork {
             let result = if job.op is .Connect { open_connection(job, connection_file, keyring) }
-                         else { ConnectionResult { reply: execute_job(job, meter, slots) } }
+                         else { ConnectionResult { reply: execute_job(job, meter, slots, notices) } }
             ready.store(true, .Release)
             result
         }
@@ -460,10 +465,13 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     let config = config_file("desktop.json")
     d.connection_file = config_file("quickconnect.json")
     load_settings(mut s, config)
+    load_queue(mut s, config_file("queue.json"))
     if launch.workers_given { s.opts.max_workers = opts.max_workers }
     if launch.streams_given { s.opts.streams_per_file = opts.streams_per_file }
     if !opts.prefer_turbo { s.opts.prefer_turbo = false }
     if opts.verify_sha256 { s.opts.verify_sha256 = true }
+    if opts.upload_kib > 0 { s.opts.upload_kib = opts.upload_kib }
+    if opts.download_kib > 0 { s.opts.download_kib = opts.download_kib }
     let initial = s.prefs
     if std.sys.Env.var("MIFTP_REDUCED_MOTION") == .Some("1") { s.still = true }
     if !resize(mut d, mut s) { destroy_layers(d); return desktop_failure() }
@@ -483,8 +491,8 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
             if move pending is .Some(job) {
                 process_job(mut d, mut s, move job)
             }
-        } else if !s.paused && !s.queue.is_empty() && s.confirm is .Idle && s.naming is .Idle && s.page is .None {
-            if s.queue.pop_front() is .Some(next) {
+        } else if s.connected && !s.paused && ready_job(s) is .Some(_) && s.confirm is .Idle && s.naming is .Idle && s.page is .None {
+            if next_ready(mut s) is .Some(next) {
                 next.opts = s.opts
                 begin_job(mut s, move next)
                 d.dirty = true
@@ -496,6 +504,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
             pump(mut d, mut s)
         }
     }
+    checkpoint_queue(mut s, true)
     destroy_layers(d)
     if (s.prefs != initial || s.sites_changed) && !store_settings(s, config) {
         std.sys.Stdio.eprintln("Could not save MiFTP desktop settings to $config")

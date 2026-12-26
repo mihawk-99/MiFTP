@@ -82,9 +82,18 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
                 if !s.local.marked.is_empty() { menu_item(mut items, "Upload selected", "", .Transfer(.Upload)) }
                 if !s.remote.marked.is_empty() { menu_item(mut items, "Download selected", "", .Transfer(.Download)) }
             }
+            if menu is .Queue && s.queue_choice is .Some(row) {
+                menu_item(mut items, if row.paused { "Resume transfer" } else { "Pause transfer" }, "", .Adjust(.Pause))
+                menu_item(mut items, "Cancel this transfer", "", .Adjust(.Cancel))
+                menu_item(mut items, "Move to top", "", .Adjust(.First))
+                menu_item(mut items, "Move to bottom", "", .Adjust(.Last))
+                checked(mut items, "High priority", row.priority == 3, .Adjust(.High))
+                checked(mut items, "Normal priority", row.priority == 2, .Adjust(.Normal))
+                checked(mut items, "Low priority", row.priority == 1, .Adjust(.Low))
+            }
             checked(mut items, "Process queue", !s.paused, .Pause)
-            if copying(s.busy) { menu_item(mut items, "Cancel active transfer", "Esc", .Cancel) }
-            if !s.queue.is_empty() { menu_item(mut items, "Clear waiting transfers", "", .ClearQueue) }
+            if copying(s.busy) { menu_item(mut items, "Cancel all active transfers", "Esc", .Cancel) }
+            if !s.queue.is_empty() || !s.offline.is_empty() { menu_item(mut items, "Clear waiting transfers", "", .ClearQueue) }
             if !(s.chosen_tab is .Waiting) { menu_item(mut items, "Clear this history", "", .ClearHistory) }
             menu_item(mut items, "Transfer settings…", "", .Page(.Settings))
         },
@@ -163,6 +172,7 @@ priv fn view_action(mut s: SolState, part: ViewPart) {
         .Reset => p = Preferences {
             light: p.light, reduced_motion: p.reduced_motion, max_transfers: p.max_transfers,
             streams: p.streams, turbo: p.turbo, verify: p.verify,
+            upload_kib: p.upload_kib, download_kib: p.download_kib, notify: p.notify,
         },
     }
     s.prefs = p
@@ -244,12 +254,16 @@ priv fn search_next(mut s: SolState) {
 priv fn retry_row(mut s: SolState, i: u64) {
     if i >= s.failed.len() { return }
     let row = s.failed[i].clone()
-    if !s.connected || row.host != s.cfg.host || row.port != s.cfg.port {
+    if !s.connected || !same_server(row, s.cfg) {
         problem(mut s, "Reconnect to ${row.host}:${row.port} to retry.")
         return
     }
-    let path = if row.op is .Upload { row.local.clone() } else { row.remote.clone() }
-    let dest = if row.op is .Upload { parent_remote_dir(row.remote) } else { parent_remote_dir(row.local) }
-    enqueue(mut s, row.op, [path], dest)
+    if !retry_children(mut s, row) {
+        let job = row_job(s, row)
+        job.paused = false
+        if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }
+        else { begin_job(mut s, move job) }
+    }
+    s.queue_dirty = true
     assert (try s.failed.remove(i)).is_ok()
 }

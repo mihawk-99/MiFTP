@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A producer enumerates each tree while a fixed number of persistent
+// sessions drain it. Only a priority change needs to reorder existing work.
+priv struct ReadyFiles {
+    files: std.VecDeque<FileJob> = std.VecDeque.new<FileJob>()
+    paused: Vec<FileJob> = []
+    revision: u64 = 0
+}
+
+priv fn row_meter(meter: TransferMeter, row: u64) -> view FileMeter {
+    if row < meter.rows.len() { return meter.rows[row] }
+    meter.batch
+}
+
+priv fn worker_counter(meter: TransferMeter, index: u64) -> view std.sync.Atomic<u64> {
+    if index < meter.workers.len() { return meter.workers[index] }
+    meter.fallback
+}
+
+priv fn record_bytes(slot: FileMeter, current: std.sync.Atomic<u64>, n: u64) {
+    let _ = slot.done.fetch_add(n, .Relaxed)
+    let _ = current.fetch_add(n, .Relaxed)
+}
+
+priv fn undo_bytes(slot: FileMeter, current: std.sync.Atomic<u64>, n: u64) {
+    let _ = slot.done.fetch_sub(n, .Relaxed)
+    let _ = current.fetch_sub(n, .Relaxed)
+}
+
+priv fn file_rank(slot: FileMeter) -> u64 {
+    let value = slot.priority.load(.Relaxed)
+    let rank = slot.rank.load(.Relaxed)
+    (3 - value.to_u64())*1000000000 + if rank == 0 { 500000000 } else { rank }
+}
+
+priv fn reprioritize(mut ready: ReadyFiles, meter: TransferMeter) {
+    let revision = meter.reorder.load(.Acquire)
+    if revision == ready.revision { return }
+    ready.revision = revision
+    let items = std.mem.replace(mut ready.paused, [])
+    while ready.files.pop_front() is .Some(file) { items.push(move file) }
+    for i in 0..items.len() {
+        let row = items[i].row
+        items[i].rank = file_rank(row_meter(meter, row))
+    }
+    items.sort_by { a, b =>
+        if a.rank < b.rank { .Less } else if a.rank > b.rank { .Greater } else { .Equal }
+    }
+    for item in move items { ready.files.push_back(move item) }
+}
+
+priv fn deferred_file(slot: FileMeter) -> bool {
+    slot.paused.load(.Acquire) && !slot.cancelled.load(.Acquire)
+}
+
+priv fn file_cancelled(slot: FileMeter) -> bool { slot.cancelled.load(.Acquire) }
+
+priv fn claim_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter) -> Option<FileJob> {
+    queue.with { mut ready =>
+        reprioritize(mut ready, meter)
+        let selected: Option<FileJob> = .None
+        while ready.files.pop_front() is .Some(file) {
+            let slot = row_meter(meter, file.row)
+            if deferred_file(slot) {
+                ready.paused.push(move file)
+                continue
+            }
+            selected = .Some(move file)
+            break
+        }
+        move selected
+    }
+}
+
+priv fn feed_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, move file: FileJob)
+    needs { std.tasks.Tasks } fails { FtpError }
+{
+    let _ = meter.batch.total.fetch_add(file.size, .Relaxed)
+    if !meter.rows.is_empty() { expect_file(row_meter(meter, file.row), file.size) }
+    let queued = queue.with { mut ready =>
+        ready.files.push_back(move file)
+        ready.files.len()
+    }
+    let _ = meter.discovered.fetch_add(1, .Release)
+    if queued >= 4096 {
+        // Limit look-ahead on very large directories. Sleeping here yields
+        // to the consumers even on a single-core Blood task pool.
+        while (queue.with { mut ready => ready.files.len() }) >= 3072 {
+            if (try std.tasks.sleep(std.time.millis(5))).is_err() { fail FtpError { msg: "Scan interrupted" } }
+        }
+    }
+}
+
+priv struct ScanDir {
+    local: str
+    remote: str
+    relative: str = ""
+}
+
+priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
+                  upload: bool, row: u64, move root: ScanDir)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { FtpError }
+{
+    let stack: Vec<ScanDir> = []
+    stack.push(move root)
+    let slot = row_meter(meter, row)
+    // Hold the parent open while work can still arrive for this directory.
+    if !meter.rows.is_empty() { expect_file(slot, 0) }
+    let complete = false
+    defer { if !meter.rows.is_empty() { finish_file(slot, complete, false) } }
+    while (try stack.pop()).ok() is .Some(dir) {
+        if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+        if upload {
+            cli.mkdir_recursive(dir.remote)?
+            let entries = try { std.sys.Fs.list(dir.local)? }
+                          catch { e => fail FtpError { msg: "Cannot list ${dir.local} ($e)" } }
+            for ent in entries {
+                if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+                if !listing_name(ent.name) { fail FtpError { msg: "Unsupported filename in ${dir.local}" } }
+                let child = ScanDir {
+                    local: std.path.join(dir.local, ent.name), remote: join_remote_path(dir.remote, ent.name),
+                    relative: std.path.join(dir.relative, ent.name),
+                }
+                if ent.kind is .Dir { stack.push(move child); continue }
+                if !(ent.kind is .File) { continue }
+                let st = try { std.sys.Fs.lstat(child.local)? }
+                         catch { e => fail FtpError { msg: "Cannot stat ${child.local} ($e)" } }
+                if !(st.kind is .File) { fail FtpError { msg: "Source changed: ${child.local}" } }
+                feed_file(queue, meter, FileJob {
+                    local_path: move child.local, remote_path: move child.remote, size: st.len,
+                    mtime_sec: st.modified.ns/1000000000, row, child: move child.relative,
+                })?
+            }
+        } else {
+            ensure_download_dir(dir.local)?
+            for ent in cli.list_dir(dir.remote)? {
+                if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+                if ent.is_symlink || !listing_name(ent.name) { continue }
+                let child = ScanDir {
+                    local: std.path.join(dir.local, ent.name), remote: join_remote_path(dir.remote, ent.name),
+                    relative: std.path.join(dir.relative, ent.name),
+                }
+                if ent.is_dir { stack.push(move child); continue }
+                feed_file(queue, meter, FileJob {
+                    local_path: move child.local, remote_path: move child.remote, size: ent.size,
+                    row, child: move child.relative,
+                })?
+            }
+        }
+    }
+    complete = true
+}
+
+priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+{
+    let upload = job.op is .Upload
+    let cli = FtpClient.connect(job.cfg, job.feat)?
+    defer FtpClient.close(move cli)
+    let entries = std.Map.new<str, RemoteEntry>()
+    if upload { cli.mkdir_recursive(job.destination)? }
+    else {
+        ensure_download_dir(job.destination)?
+        if job.paths.len() > 1 {
+            for item in cli.list_dir(job.remote)? { entries.insert_str_view(item.name, item.clone()) }
+        }
+    }
+    for i in 0..job.paths.len() {
+        let path = job.paths[i]
+        let name = transfer_name(job, path)
+        let dir = false
+        let size = 0u64
+        let mtime = 0i64
+        if upload {
+            let st = try { std.sys.Fs.lstat(path)? }
+                     catch { e => fail FtpError { msg: "Cannot stat $path ($e)" } }
+            dir = st.kind is .Dir
+            if !dir && !(st.kind is .File) { fail FtpError { msg: "Unsupported source: $path" } }
+            size = st.len
+            mtime = st.modified.ns/1000000000
+        } else if parent_remote_dir(path) == job.remote && entries.get_cloned_str(basename_of(path)) is .Some(e) {
+            if e.is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $path" } }
+            dir = e.is_dir
+            size = e.size
+        } else {
+            let old = (try cli.pwd()).ok() ?? "/"
+            dir = (try cli.cwd(path)).is_ok()
+            if dir { cli.cwd(old)? } else { size = cli.file_size(path)? }
+        }
+        let local = if upload { path.clone() } else { std.path.join(job.destination, name) }
+        let remote = if upload { join_remote_path(job.destination, name) } else { path.clone() }
+        if dir {
+            scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote })?
+        } else {
+            feed_file(queue, meter, FileJob { local_path: local, remote_path: remote, size, mtime_sec: mtime, row: i })?
+        }
+    }
+}
+
+priv fn reset_counter(value: std.sync.Atomic<u64>) { value.store(0, .Release) }
