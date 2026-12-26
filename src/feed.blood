@@ -98,6 +98,7 @@ priv fn feed_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, move 
 }
 
 priv struct ScanReport {
+    exclude: Exclusions = Exclusions {}
     issues: Vec<str> = []
     ignored: u64 = 0
     restored: u64 = 0
@@ -199,6 +200,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
                 if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
                 if !listing_name(ent.name) { fail FtpError { msg: "Unsupported filename in ${dir.local}" } }
                 let name = std.path.join(relative, ent.name)
+                if excluded(report.exclude, name, ent.kind is .Dir) { report.ignored += 1; continue }
                 if ent.kind is .Dir { page.dirs.push(move name); continue }
                 if !(ent.kind is .File) { report.ignored += 1; continue }
                 let path = std.path.join(dir.local, ent.name)
@@ -213,6 +215,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
                 if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
                 if ent.is_symlink || !listing_name(ent.name) { report.ignored += 1; continue }
                 let name = std.path.join(relative, ent.name)
+                if excluded(report.exclude, name, ent.is_dir) { report.ignored += 1; continue }
                 if ent.is_dir { page.dirs.push(move name); continue }
                 let path = join_remote_path(dir.remote, ent.name)
                 page.files.push(ChildFile {
@@ -295,6 +298,14 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         let probe = scan_directory(mut cli, .Inspect, path, job.opts.max_retries, slots)?
         dir = probe[0].is_dir
         size = probe[0].size
+    }
+    if job.resume_tree is .None && excluded(report.exclude, basename_of(path), dir) {
+        report.ignored += 1
+        if !meter.rows.is_empty() {
+            expect_file(row_meter(meter, i), 0)
+            finish_file(row_meter(meter, i), true, true)
+        }
+        return
     }
     let local = if upload { path.clone() } else { std.path.join(job.destination, name) }
     let remote = if upload { join_remote_path(job.destination, name) } else { path.clone() }

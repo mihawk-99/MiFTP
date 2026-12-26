@@ -256,6 +256,7 @@ priv enum Operation { Idle, LaunchEditor, UploadEdit, Connect, Local, Remote, Re
 priv fn copying(op: Operation) -> bool { op is .Upload | .Download }
 
 priv struct SolJob {
+    filters: TransferFilters = TransferFilters {}
     stage_id: str = ""
     edit: Option<EditedFile> = .None
     tab_id: u64 = 0
@@ -323,6 +324,7 @@ priv fn fetch_remote(job: SolJob, mut reply: SolReply)
 priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio } fails { FtpError }
 {
+    let rules = compile_exclusions(job.filters)
     let seen = std.Set.new<str>()
     let existing = std.Set.new<str>()
     let links = std.Set.new<str>()
@@ -340,6 +342,8 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply)
         if !listing_name(name) || !listing_name(basename_of(path)) || path.contains("\n") || path.contains("\r") {
             fail FtpError { msg: "Unsupported name: $name" }
         }
+        if job.op is .Upload && has_exclusions(job.filters) && (try std.sys.Fs.lstat(path)).ok() is .Some(st)
+           && excluded(rules, basename_of(path), st.kind is .Dir) { continue }
         if !seen.insert(name.clone()) {
             fail FtpError { msg: "Two items use the same name: $name" }
         }

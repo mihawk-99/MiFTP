@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Exclusion globs honor names, rooted paths, case, Unicode and directory boundaries" {
+    let f = TransferFilters { files: "*.tmp; .DS_Store; logs/report-?.txt", folders: "cache; .git; build/temp" }
+    let r = compile_exclusions(f)
+    assert excluded(r, "nested/NAME.tmp", false)
+    assert excluded(r, "nested/.ds_store", false)
+    assert !excluded(r, "nested/.ds_store.old", false)
+    assert excluded(r, "logs/report-猫.txt", false)
+    assert !excluded(r, "other/logs/report-猫.txt", false)
+    assert !excluded(r, "cache", false) && excluded(r, "nested/cache", true)
+    assert excluded(r, "build/temp", true) && !excluded(r, "build/tempfile", true)
+    f.sensitive = true
+    assert !excluded(compile_exclusions(f), "FILE.TMP", false)
+    f.enabled = false
+    assert !excluded(compile_exclusions(f), "cache", true)
+}
+
+test "Transfer filters survive both settings and independent queue recovery" {
+    let s = fixture()
+    s.filters = TransferFilters { files: "*.temp", folders: ".git" }
+    let saved = settings_text(s)
+    let job = new_job(s, .Upload)
+    job.paths = ["/tmp/files"]
+    job.destination = "/data"
+    s.queue.push_back(move job)
+    let next = fixture()
+    assert restore_settings(mut next, saved) && next.filters == s.filters
+    next.filters = TransferFilters {}
+    assert restore_queue(mut next, queue_text(s))
+    assert next.offline.len() == 1 && row_job(next, next.offline[0]).filters == s.filters
+}

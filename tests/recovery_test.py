@@ -189,6 +189,18 @@ def check_streaming(server, root):
     assert (dest / "tree/slow/last").read_bytes() == b"last"
     assert not (dest / "tree/slow/bogus").exists()
     print("PASS wait for passive ports, reconnect during folder creation and discard partial listings")
+    server.listings.clear()
+    dest = root / "filtered"
+    subprocess.run(cmd[:-3] + ["--exclude-dirs", "slow", "download", "/tree", str(dest)],
+                   capture_output=True, text=True, timeout=12, check=True)
+    assert server.listings == ["/tree"]
+    assert list((dest / "tree").iterdir()) == [dest / "tree/first"]
+    (tree / "foo.TMP").write_bytes(b"excluded")
+    server.files = {}
+    subprocess.run(cmd[:-3] + ["--exclude-dirs", "SLOW", "--exclude", "*.tmp;file", *cmd[-3:]],
+                   capture_output=True, text=True, timeout=12, check=True)
+    assert server.files == {"/tree/first": b"first"}, server.files
+    print("PASS upload and download exclusions prune subtrees before listing")
 
 
 def check_newer(server, root):

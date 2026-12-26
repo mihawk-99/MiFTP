@@ -40,6 +40,7 @@ priv fn valid_plan(r: SavedTransfer) -> bool {
 // reply and the live ServerConfig must never reach the queue file.
 @derive(std.Json)
 priv struct SavedTransfer {
+    filters: Option<TransferFilters> = .None
     parts: Vec<str> = []
     reason: str = ""
     incomplete_scan: bool = false
@@ -117,6 +118,7 @@ priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
 
 priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
     SavedTransfer {
+        filters: row.filters.clone(),
         reason: if row.incomplete_scan { "Folder scan incomplete" }
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
         incomplete_scan: row.incomplete_scan, verify: row.verify, plan: row.plan.clone(), stage_id: if outcome == 0 { row.stage_id.clone() } else { "" },
@@ -160,6 +162,7 @@ priv fn restore_queue(mut s: SolState, text: str) -> bool {
 priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
     if saved.version != 1 || !saved.pages.is_empty() { return false }
     for r in saved.rows {
+        if r.filters is .Some(f) && (!valid_setting(f.files) || !valid_setting(f.folders)) { return false }
         if !r.parts.is_empty() { return false }
         if r.scanned && (!r.started || r.outcome != 0 || r.plan is .Some(_)) { return false }
         if !r.scanned && !r.remaining_dirs.is_empty() { return false }
@@ -183,6 +186,7 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
     s.paused = saved.paused
     for r in move saved.rows {
         let row = TransferRow {
+            filters: move r.filters,
             status: if r.outcome == FILE_FAILED { failure_hint(r.reason) } else { "" },
             op: if r.upload { .Upload } else { .Download },
             protocol: move r.protocol, host: move r.host, port: r.port, user: move r.user,
@@ -231,6 +235,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     let source = if upload { row.local.clone() } else { row.remote.clone() }
     let dest = if upload { row.remote.clone() } else { row.local.clone() }
     job.destination = parent_remote_dir(dest)
+    job.filters = row.filters.clone() ?? TransferFilters {}
     job.priority = row.priority
     job.opts.conflict = row.policy
     job.opts.verify_sha256 = job.opts.verify_sha256 || row.verify
@@ -266,7 +271,7 @@ priv fn restore_connected_queue(mut s: SolState) {
         if !same_server(row, s.cfg) { s.offline.push(move row); continue }
         let next = row_job(s, row)
         if std.mem.replace(mut current, .None) is .Some(job) {
-            if job.resume_tree is .None && next.resume_tree is .None && job.op == next.op && job.opts.conflict == next.opts.conflict && job.destination == next.destination && job.paused == next.paused &&
+            if job.resume_tree is .None && next.resume_tree is .None && job.op == next.op && job.filters == next.filters && job.opts.conflict == next.opts.conflict && job.destination == next.destination && job.paused == next.paused &&
                 job.stage_id == next.stage_id && job.opts.verify_sha256 == next.opts.verify_sha256 &&
                 job.guards.is_empty() == next.guards.is_empty() && job.folders_only == next.folders_only &&
                 job.local == next.local && job.remote == next.remote &&

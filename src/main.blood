@@ -28,6 +28,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
       --download-limit <N>  Total download KiB/s (0 = unlimited)
       --upload-workers <N>  Cap simultaneous uploads (0 = inherit)
       --download-workers <N> Cap simultaneous downloads (0 = inherit)
+      --exclude GLOBS       Skip files matching semicolon-separated globs
+      --exclude-dirs GLOBS  Skip matching folders and their contents
+      --match-case          Respect case in exclusion patterns
       --fixed-workers       Disable adaptive backoff during transfers
       --no-turbo            Disable parallel FTP ranges (PSTOR/PRETR)
       --verify              Verify SHA-256 checksum after transfer (XSHA256 or readback)
@@ -145,6 +148,7 @@ priv fn run_bench(
 }
 
 priv struct Launch {
+    filters: TransferFilters = TransferFilters {}
     cfg: ServerConfig
     opts: EngineOptions
     pos: Vec<str>
@@ -167,6 +171,7 @@ priv fn connection_mode(cfg: ServerConfig, feat: ServerFeatures, opts: EngineOpt
 }
 
 priv fn parse_options(args: Vec<str>) -> Launch {
+    let filters = TransferFilters {}
     let requested_ssh = false
     let requested_tls = false
     let port_given = false
@@ -237,6 +242,12 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             i += 1
             let n = std.num.min(128, (try std.num.parse_u64(args[i])).ok() ?? 0)
             if a == "--upload-workers" { opts.upload_workers = n } else { opts.download_workers = n }
+        } else if (a == "--exclude" || a == "--exclude-dirs") && i + 1 < args.len() {
+            i += 1
+            if a == "--exclude" { filters.files = args[i].clone() }
+            else { filters.folders = args[i].clone() }
+        } else if a == "--match-case" {
+            filters.sensitive = true
         } else if a == "--fixed-workers" {
             opts.adaptive = false
         } else if a == "--no-turbo" {
@@ -264,10 +275,10 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     if !pass_given && (requested_ssh || cfg.user != "anonymous") { cfg.pass = "" }
     let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { "" }
     if !port_given { cfg.port = protocol_port(cfg.protocol) }
-    Launch { cfg, opts, pos, error, host_given, workers_given, streams_given, login_given, help }
+    Launch { cfg, filters, opts, pos, error, host_given, workers_given, streams_given, login_given, help }
 }
 
-priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>) -> u8
+priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: TransferFilters) -> u8
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     let cmd = pos[0]
@@ -342,7 +353,7 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>) -> u8
                     else { "Usage: miftp download <remote_path> <local_dir>" } }
             }
             let job = SolJob {
-                op: if upload { .Upload } else { .Download }, cfg: cfg.clone(), feat, opts,
+                filters: filters.clone(), op: if upload { .Upload } else { .Download }, cfg: cfg.clone(), feat, opts,
                 local: if upload { parent_remote_dir(pos[1]) } else { pos[2].clone() },
                 remote: if upload { pos[2].clone() } else { parent_remote_dir(pos[1]) },
                 paths: [pos[1].clone()], destination: pos[2].clone(), approved: true,
@@ -410,6 +421,6 @@ pub fn main() -> u8 {
             if cmd == "tui" { return run_tui_with(launch.cfg, launch.opts, dir) }
             return run_sol(launch, dir)
         }
-        run_cli(launch.cfg, launch.opts, launch.pos)
+        run_cli(launch.cfg, launch.opts, launch.pos, launch.filters)
     }
 }

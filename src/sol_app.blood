@@ -4,7 +4,7 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Field { Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
+priv enum Field { ExcludeFiles, ExcludeFolders, Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
 
 @derive(Copy, Eq)
 priv enum Menu { Transport, Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
@@ -91,6 +91,8 @@ priv enum Action {
     UploadTest
     Notify
     Adaptive
+    ToggleFilters
+    MatchCase
     SettingsTab { tab: SettingsTab }
     ResetProfile
     Confirm
@@ -122,6 +124,7 @@ priv struct Drag {
 }
 
 priv struct SolState {
+    filters: TransferFilters = TransferFilters {}
     settings_tab: SettingsTab = .General
     profiles: Vec<TransferProfile> = []
     editor: EditWatch = EditWatch {}
@@ -218,6 +221,8 @@ priv struct SolState {
 priv fn field_value(s: SolState, field: Field) -> str {
     if field == s.field { return s.input.clone() }
     match field {
+        .ExcludeFiles => s.filters.files.clone(),
+        .ExcludeFolders => s.filters.folders.clone(),
         .Limit(f) => "${limit_value(s, f)}",
         .Site(key) => site_value(s.manager, key),
         .Host => s.cfg.host.clone(),
@@ -238,6 +243,11 @@ priv fn field_value(s: SolState, field: Field) -> str {
 
 priv fn blur(mut s: SolState) {
     match s.field {
+        .ExcludeFiles | .ExcludeFolders => {
+            if s.field is .ExcludeFiles { s.filters.files = s.input.trim() }
+            else { s.filters.folders = s.input.trim() }
+            s.sites_changed = true
+        },
         .Limit(f) => commit_limit(mut s, f),
         .Site(key) => change_site_value(mut s.manager, key, s.input),
         .Host => s.cfg.host = s.input.trim(),
@@ -271,7 +281,7 @@ priv fn edit(mut s: SolState, field: Field) {
     s.field = field
     s.cursor = s.input.len()
     s.all_selected = !s.input.is_empty()
-    if !(field is .Site(_) | .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
+    if !(field is .ExcludeFiles | .ExcludeFolders | .Site(_) | .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
 }
 
 priv fn insert_text(mut s: SolState, text: str) {
@@ -327,7 +337,7 @@ priv fn problem(mut s: SolState, message: str) {
 
 priv fn new_job(s: SolState, op: Operation) -> SolJob {
     SolJob {
-        op, cfg: s.cfg.clone(), feat: s.feat, opts: s.opts, tab_id: s.tab_id,
+        filters: s.filters.clone(), op, cfg: s.cfg.clone(), feat: s.feat, opts: s.opts, tab_id: s.tab_id,
         quota: s.quota, save_secret: s.save_secret, site_local: s.site_local.clone(),
         local: s.local.path.clone(), remote: s.remote.path.clone(),
         hidden: s.hidden, side: s.active,

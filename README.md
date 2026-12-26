@@ -83,6 +83,12 @@ Open **Transfer → [Transfer settings](docs/settings.png)** or use the sliders 
 | Upload and Download | Shared rate limits in KiB/s. Set either to `0` for unlimited throughput in that direction. |
 | Desktop notifications | Opt in to notifications when the queue finishes. Requires `notify-send`. |
 
+### [Exclusion filters](docs/filters.png)
+
+Use **Transfer settings → Filters** to skip files and entire folders during uploads, downloads and synchronization. Separate names or patterns with semicolons. For example, use `*.tmp; .DS_Store; logs/*.txt` for files and `.git; node_modules` for folders. A pattern matches the entire name at any depth. A slash makes it relative to the selected folder. Use `*` for any number of characters and `?` for one. Matching ignores case unless **Match case** is on.
+
+The queue keeps the filters that applied when each job was added. If a cut skips anything, MiFTP keeps the original. For the CLI use `--exclude '*.tmp;*.bak' --exclude-dirs '.git;cache'` and optionally `--match-case`.
+
 ### Find optimized settings
 
 Connect to the destination, open the folder you expect to use and wait for any current transfers to finish. Click **Find optimized settings**. MiFTP applies the smallest worker count within 10% of the best rate in the test. A site limit also caps every trial.

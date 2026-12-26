@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Compile once per scan. A bare glob matches the whole name at any
+// depth. A slash anchors it to the folder being transferred or compared.
+@derive(Eq, std.Json)
+priv struct TransferFilters {
+    enabled: bool = true
+    sensitive: bool = false
+    files: str = ""
+    folders: str = ""
+}
+
+priv struct Exclusions {
+    sensitive: bool = false
+    files: Vec<str> = []
+    folders: Vec<str> = []
+}
+
+priv fn has_exclusions(f: TransferFilters) -> bool {
+    f.enabled && (!f.files.is_empty() || !f.folders.is_empty())
+}
+
+priv fn exclusion_globs(value: str, sensitive: bool) -> Vec<str> {
+    let items: Vec<str> = []
+    for raw in value.split(";") {
+        let glob = raw.trim()
+        if !glob.is_empty() { items.push(if sensitive { glob.clone() } else { std.text.lower(glob) }) }
+    }
+    items
+}
+
+priv fn compile_exclusions(f: TransferFilters) -> Exclusions {
+    if !has_exclusions(f) { return Exclusions {} }
+    Exclusions { sensitive: f.sensitive, files: exclusion_globs(f.files, f.sensitive),
+                 folders: exclusion_globs(f.folders, f.sensitive) }
+}
+
+priv fn excluded(rules: Exclusions, path: str, folder: bool) -> bool {
+    let globs = if folder { rules.folders } else { rules.files }
+    if globs.is_empty() { return false }
+    let relative = if rules.sensitive { path.clone() } else { std.text.lower(path) }
+    let name = basename_of(relative)
+    for glob in globs {
+        if glob.contains("/") {
+            if wildcard(glob, relative) { return true }
+        } else if wildcard(glob, name) { return true }
+    }
+    false
+}
