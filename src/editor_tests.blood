@@ -1,0 +1,81 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn desktop_edit(mut d: Desktop, mut s: SolState, root: str)
+    needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+{
+    let folder = "$root/edit-server"
+    let remote = "$folder/project notes.txt"
+    let index = "$root/edits.json"
+    let cache = "$root/private"
+    load_edits(mut s, index, cache)
+    navigate(mut s, .Remote, folder)
+    test_job(mut d, mut s)
+    s.active = .Remote
+    select_row(mut s.remote, 0, s.remote_rows)
+    handle_key(mut s, 'e', 0x40, false)
+    assert s.pending is .Some(editing) && editing.op is .LaunchEditor
+    test_job(mut d, mut s)
+    assert s.editor.files.len() == 1
+    let file = s.editor.files[0].local.clone()
+    let start = std.perf.now_ns()
+    while (try std.sys.Fs.exists("$root/editor-opened")).ok() != .Some(true) {
+        assert std.perf.now_ns() - start < 3000000000
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+    assert (try std.sys.Fs.write_atomic(file, "editor revision")).is_ok()
+    assert !poll_edits(mut s)
+    s.editor.checked = 0
+    s.editor.files[0].since = 0
+    assert poll_edits(mut s) && s.page is .Editors && s.pending is .None
+    d.dirty = true
+    assert present(mut d, s)
+    click_action(mut d, mut s, .Editor(.Automatic))
+    click_action(mut d, mut s, .Editor(.Upload))
+    test_job(mut d, mut s)
+    assert (try compute_local_sha256(file)).ok() == (try compute_local_sha256(remote)).ok()
+    assert !s.editor.files[0].changed && s.editor.files[0].automatic
+    save_edits(mut s)
+    let restored = SolState {}
+    load_edits(mut restored, index, cache)
+    assert restored.editor.files.len() == 1 && !restored.editor.files[0].automatic
+    assert (try std.sys.Fs.write_atomic(remote, "server change")).is_ok()
+    let other = (try compute_local_sha256(remote)).ok()
+    assert (try std.sys.Fs.write_atomic(file, "local change")).is_ok()
+    s.editor.checked = 0
+    assert !poll_edits(mut s)
+    s.editor.checked = 0
+    s.editor.files[0].since = 0
+    assert poll_edits(mut s) && s.pending is .Some(save) && save.op is .UploadEdit
+    let .Some(job) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+    process_job(mut d, mut s, move job)
+    assert s.error && s.page is .Editors && s.editor.note.contains("remote file changed")
+    assert other == (try compute_local_sha256(remote)).ok()
+    assert !s.editor.files[0].automatic && (try std.sys.Fs.exists(file)).ok() == .Some(true)
+    editor_action(mut s, .Editor(.Stop))
+    assert s.editor.files.is_empty()
+    editor_action(mut s, .Cancel)
+}
+
+test "Edited copies are bound to their account and require a stable save" {
+    provide { std.sys.Host, Sol } {
+        let s = fixture()
+        let item = EditedFile {
+            local: "/cache/edit-1/notes.txt", remote: "/games/notes.txt", host: "console.test",
+            user: "Editor", port: 22, protocol: "sftp", base: "base", size: 44, stamp: 1,
+        }
+        let cfg = ServerConfig { host: "console.test", user: "Editor", port: 22, protocol: "sftp" }
+        assert editor_matches(item, cfg)
+        assert !editor_matches(item, ServerConfig { protocol: "ftp", ..cfg.clone() })
+        assert !editor_matches(item, ServerConfig { user: "Other", ..cfg.clone() })
+        s.editor.files.push(move item)
+        show_edits(mut s)
+        editor_action(mut s, .Editor(.Upload))
+        assert s.pending is .None && s.editor.note.contains("Connect")
+        let art = load_art()
+        defer drop_art(art)
+        let _ = sample_frame(art, 1100, 690, s, "edited")
+    }
+}

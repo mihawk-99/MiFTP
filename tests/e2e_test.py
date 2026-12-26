@@ -194,6 +194,19 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
     source.write_bytes(bytes(range(256)) * 40960)
     # A second endpoint accepts TCP but sends no greeting. Escape must cancel
     # a connection, a settings probe and a move without losing the site.
+    # Give GIO an isolated text/plain handler which copies the opened
+    # file to a marker. Never start the user's editor from this test.
+    (root / "edit-server").mkdir()
+    (root / "edit-server" / "project notes.txt").write_text("before")
+    apps = root / "xdg/applications"
+    apps.mkdir(parents=True, exist_ok=True)
+    config = root / "config"
+    config.mkdir(exist_ok=True)
+    (apps / "miftp-test-editor.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Test text editor\n"
+        f'Exec=/usr/bin/cp -- %f "{root}/editor-opened"\nMimeType=text/plain;\n'
+    )
+    (config / "mimeapps.list").write_text("[Default Applications]\ntext/plain=miftp-test-editor.desktop;\n")
     ready = root / "ready"
     os.mkfifo(ready)
     with socket.socket() as stall, ready.open("r+b", buffering=0) as signal:
@@ -208,6 +221,11 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
                 "BLOOD_NO_VERDICT_CACHE": "1",
                 "MIFTP_TEST_ROOT": str(root),
                 "XDG_DATA_HOME": str(root / "xdg"),
+                "XDG_CONFIG_HOME": str(config),
+                "XDG_CONFIG_DIRS": str(config),
+                "XDG_DATA_DIRS": str(root / "xdg"),
+                "GIO_USE_VFS": "local",
+                "MIFTP_TEST_EDITOR": "isolated",
                 "MIFTP_TEST_PORT": str(port),
                 "MIFTP_TEST_STALL": str(stall.getsockname()[1]),
             },
@@ -250,6 +268,9 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
         assert (guard / "sentinel").read_bytes() == b"untouched"
     assert (root / "xdg/Trash/files/a.tmp").read_bytes() == b"delete this too"
     assert (root / "xdg/Trash/files/Trash/.hidden").read_bytes() == b"contents"
+    assert (root / "editor-opened").read_text() == "before"
+    assert (root / "edit-server" / "project notes.txt").read_text() == "server change"
+    print("PASS desktop: View/Edit launch, guarded re-upload, automatic saves and remote conflict")
     print("PASS desktop: confirmed Trash, remote deletion, current folder and recursive file/folder modes, hidden files and link safety on both sides")
     for path, original in moved.items():
         assert (path.stat().st_ino, sha256_file(path)) == original, path

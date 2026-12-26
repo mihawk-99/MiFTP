@@ -1,0 +1,414 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// GIO launches the default text editor with one local GFile. Never pass
+// the filename through a shell or dispatch it by executable MIME type.
+@repr(C)
+priv struct GList {
+    data: u64
+    next: u64 = 0
+    prev: u64 = 0
+}
+
+priv fn launch_editor(path: str) needs { LocalFiles, std.sys.Fs } fails { FtpError } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { fail FtpError { msg: "Cannot open $path" } }
+    if !(st.kind is .File) { fail FtpError { msg: "Only regular files can be edited." } }
+    let app = LocalFiles.editor(c"text/plain", 0)
+    if app == 0 { fail FtpError { msg: "Set a default text editor in your desktop settings." } }
+    defer LocalFiles.release(app)
+    let file = LocalFiles.file(terminated(path))
+    if file == 0 { fail FtpError { msg: "Cannot open $path" } }
+    defer LocalFiles.release(file)
+    let list = GList { data: file }
+    if LocalFiles.open_editor(app, mut list, 0, 0) == 0 {
+        fail FtpError { msg: "The desktop could not launch its default text editor." }
+    }
+}
+
+@derive(std.Json)
+priv struct EditedFile {
+    local: str
+    remote: str
+    protocol: str
+    host: str
+    user: str
+    port: u16
+    base: str
+    stamp: i64
+    size: u64
+    changed: bool = false
+    notified: bool = false
+    automatic: bool = false
+    since: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum EditorAction { Reopen, Upload, Automatic, Stop, Copy, Previous, Next }
+
+priv struct EditWatch {
+    root: str = ""
+    index: str = ""
+    files: Vec<EditedFile> = []
+    selected: u64 = 0
+    top: u64 = 0
+    checked: u64 = 0
+    dirty: bool = false
+    note: str = ""
+}
+
+priv fn edits_folder(home: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if base.starts_with("/") { return std.path.join(base, "miftp/edits") }
+    std.path.join(home, ".cache/miftp/edits")
+}
+
+priv fn load_edits(mut s: SolState, index: str, root: str) needs { std.sys.Fs } {
+    s.editor.root = root.clone()
+    s.editor.index = index.clone()
+    if index.is_empty() { return }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(index, 8388608) else { return }
+    let .Ok(files) = try std.json.decode<Vec<EditedFile>>((try data.to_str()).ok() ?? "") else { return }
+    for item in move files {
+        let dir = parent_remote_dir(item.local)
+        if !valid_queue_path(item.local) || !valid_queue_path(item.remote) ||
+           !valid_protocol(item.protocol) || !valid_setting(item.host) || !valid_setting(item.user) ||
+           parent_remote_dir(dir) != root || !basename_of(dir).starts_with("edit-") ||
+           basename_of(item.local) != basename_of(item.remote) || item.base.len() != 64 { continue }
+        let .Ok(folder) = try std.sys.Fs.lstat(dir) else { continue }
+        let .Ok(st) = try std.sys.Fs.lstat(item.local) else { continue }
+        if !(folder.kind is .Dir) || !(st.kind is .File) { continue }
+        // Reopening a workspace never grants permission to publish a copy.
+        item.automatic = false
+        item.notified = false
+        item.since = 0
+        s.editor.files.push(move item)
+    }
+}
+
+priv fn save_edits(mut s: SolState) needs { std.sys.Fs } {
+    if !s.editor.dirty || s.editor.index.is_empty() { return }
+    if (try std.sys.Fs.make_dir_all(parent_remote_dir(s.editor.index))).is_ok() &&
+       (try std.sys.Fs.write_atomic(s.editor.index, std.json.encode(s.editor.files))).is_ok() {
+        s.editor.dirty = false
+    } else {
+        s.editor.dirty = false
+        log_line(mut s, true, "Could not save the list of edited files. Local copies remain in ${s.editor.root}.")
+    }
+}
+
+priv fn editor_matches(item: EditedFile, cfg: ServerConfig) -> bool {
+    item.protocol == cfg.protocol && item.host == cfg.host && item.user == cfg.user && item.port == cfg.port
+}
+
+priv fn editable_selection(s: SolState) -> bool {
+    if selected_count(s, s.active) != 1 { return false }
+    if s.active is .Local {
+        for e in s.local.items { if s.local.marked.contains_str(e.name) { return !e.is_dir && !e.is_symlink } }
+    } else if s.connected {
+        for e in s.remote.items { if s.remote.marked.contains_str(e.name) { return !e.is_dir && !e.is_symlink } }
+    }
+    false
+}
+
+priv fn start_edit(mut s: SolState) {
+    if !(s.busy is .Idle) || !editable_selection(s) { problem(mut s, "Select one regular file to edit."); return }
+    let job = new_job(s, .LaunchEditor)
+    job.paths = active_paths(s)
+    if job.paths.len() != 1 { return }
+    if paths_in_use(s, job) { problem(mut s, "A transfer is using this file."); return }
+    if s.active is .Remote {
+        for i in 0..s.editor.files.len() {
+            if editor_matches(s.editor.files[i], s.cfg) && s.editor.files[i].remote == job.paths[0] {
+                s.editor.selected = i
+                show_edits(mut s)
+                return
+            }
+        }
+        job.destination = s.editor.root.clone()
+    }
+    begin_job(mut s, move job)
+}
+
+priv fn download_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> EditedFile
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if job.paths.len() != 1 || !valid_queue_path(job.paths[0]) || !job.destination.starts_with("/") {
+        fail FtpError { msg: "Choose a remote file and a local cache folder." }
+    }
+    let path = job.paths[0]
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let dir = std.path.join(job.destination, "edit-$pid-$nonce")
+    try {
+        std.sys.Fs.make_dir_all(job.destination)?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    } catch { e => fail FtpError { msg: "Cannot create a private editing folder: $e" } }
+    errdefer { let _ = try std.sys.Fs.remove(dir) }
+    let local = std.path.join(dir, basename_of(path))
+    let cli = FtpClient.connect(job.cfg, job.feat)?
+    defer FtpClient.close(move cli)
+    let size = cli.file_size(path)?
+    let file = FileJob { local_path: local.clone(), remote_path: path.clone(), size }
+    let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
+    let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, false, opts)?
+    let .Ok(st) = try std.sys.Fs.lstat(local) else { fail FtpError { msg: "Cannot read working copy" } }
+    EditedFile {
+        local: local.clone(), remote: path.clone(), protocol: job.cfg.protocol.clone(),
+        host: job.cfg.host.clone(), port: job.cfg.port, user: job.cfg.user.clone(),
+        base: compute_local_sha256(local)?, size, stamp: st.modified.ns,
+    }
+}
+
+// Check immediately before RNTO/posix-rename. A deletion, link, missing
+// permission or a changed remote file leaves both copies untouched.
+priv fn check_edit_target(mut cli: FtpClient, path: str, base: str, stage: str)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let existed = false
+    let mode = ""
+    let staged = ""
+    for e in cli.list_dir(parent_remote_dir(path))? {
+        if e.name == basename_of(path) {
+            existed = !e.is_symlink && !e.is_dir
+            mode = entry_mode(e.mode)
+        }
+        if e.name == basename_of(stage) { staged = entry_mode(e.mode) }
+    }
+    if !existed { fail FtpError { msg: "The original remote file was moved or removed. Your local copy is safe." } }
+    if !mode.is_empty() && mode != staged {
+        if cli.sftp != 0 {
+            let attrs = SftpAttrs { flags: 4, permissions: (parse_mode(mode) ?? 0u32).to_u64() }
+            sftp_stat(cli.sftp, stage, 2, mut attrs)?
+        } else {
+            if !cli.send_command("SITE CHMOD $mode $stage")?.ok() {
+                fail FtpError { msg: "Cannot preserve the remote file’s permissions. Your local copy is safe." }
+            }
+        }
+    }
+    if cli.remote_sha256(path)? != base {
+        fail FtpError { msg: "The remote file changed. Your local copy was kept. Neither version was overwritten." }
+    }
+}
+
+priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> EditedFile
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let .Some(saved) = job.edit else { fail FtpError { msg: "No edited file selected" } }
+    if !editor_matches(saved, job.cfg) { fail FtpError { msg: "Reconnect to the original site to upload this edit." } }
+    let .Ok(st) = try std.sys.Fs.lstat(saved.local) else { fail FtpError { msg: "Cannot read the working copy." } }
+    if !(st.kind is .File) { fail FtpError { msg: "Working copy is no longer a regular file." } }
+    let digest = compute_local_sha256(saved.local)?
+    if saved.base != digest {
+        let cli = FtpClient.connect(job.cfg, job.feat)?
+        defer FtpClient.close(move cli)
+        let file = FileJob {
+            local_path: saved.local.clone(), remote_path: saved.remote.clone(), size: st.len,
+            mtime_sec: st.modified.ns/1000000000, previous_hash: saved.base.clone(),
+        }
+        let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
+        let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, true, opts)?
+    }
+    EditedFile { base: digest, stamp: st.modified.ns, size: st.len, changed: false, notified: false, since: 0, ..saved.clone() }
+}
+
+priv fn edit_worker(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> SolReply
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
+{
+    let reply = SolReply {}
+    let _ = try {
+        if job.op is .UploadEdit {
+            reply.edit = .Some(upload_edit(job, slots, meter)?)
+            let _ = try fetch_remote(job, mut reply)
+        } else if job.side is .Remote {
+            let item = download_edit(job, slots, meter)?
+            reply.edit = .Some(item.clone())
+            launch_editor(item.local)?
+        } else { launch_editor(job.paths[0])? }
+        true
+    } catch { FtpError { msg } => { reply.error = msg; false } }
+    reply
+}
+
+priv const EDIT_ROWS: u64 = 5
+
+priv fn show_edits(mut s: SolState) {
+    blur(mut s)
+    s.page = .Editors
+    s.editor.note = ""
+    let count = s.editor.files.len()
+    if count == 0 { s.editor.selected = 0; s.editor.top = 0; return }
+    s.editor.selected = std.num.min(count - 1, s.editor.selected)
+    if s.editor.selected < s.editor.top { s.editor.top = s.editor.selected }
+    if s.editor.selected >= s.editor.top + EDIT_ROWS { s.editor.top = s.editor.selected + 1 - EDIT_ROWS }
+    s.editor.top = std.num.min(s.editor.top, count - std.num.min(count, EDIT_ROWS))
+}
+
+priv fn finish_edit(mut s: SolState, op: Operation, move reply: SolReply) {
+    let uploaded = op is .UploadEdit
+    if move reply.edit is .Some(file) {
+        if uploaded && s.editor.selected < s.editor.files.len() {
+            s.editor.files[s.editor.selected] = move file
+        } else {
+            s.editor.selected = s.editor.files.len()
+            s.editor.files.push(move file)
+        }
+        s.editor.dirty = true
+    }
+    if move reply.remote is .Some(pane) && pane.path == s.remote.path {
+        replace_listing(mut s.remote, move pane, s.remote_rows)
+        populate_tree(mut s.remote_tree, s.remote, true)
+    }
+    if !reply.error.is_empty() {
+        problem(mut s, reply.error)
+        if uploaded && s.editor.selected < s.editor.files.len() {
+            s.editor.files[s.editor.selected].automatic = false
+            s.editor.files[s.editor.selected].notified = true
+            show_edits(mut s)
+            s.editor.note = reply.error.clone()
+        }
+    } else {
+        s.status = if uploaded { "Saved changes verified on the server" } else { "Opened in the default text editor" }
+        log_line(mut s, false, s.status.clone())
+    }
+}
+
+priv fn editor_action(mut s: SolState, action: Action) needs { Sol } {
+    let n = s.editor.files.len()
+    if action is .Cancel { s.page = .None; s.hover = .None; return }
+    if n == 0 { return }
+    let i = s.editor.selected
+    if action is .Edited(index) && index < n {
+        s.editor.selected = index
+        show_edits(mut s)
+        return
+    }
+    let .Editor(command) = action else { return }
+    if command is .Previous | .Next {
+        if command is .Previous { s.editor.selected = i - std.num.min(1, i) }
+        else { s.editor.selected = std.num.min(n - 1, i + 1) }
+        show_edits(mut s)
+        return
+    }
+    if i >= n { return }
+    let file = s.editor.files[i].clone()
+    if command is .Copy {
+        if Sol.set_clipboard(terminated(file.local)) { s.editor.note = "Working copy path copied." }
+        return
+    }
+    if command is .Stop {
+        let _ = try s.editor.files.remove(i)
+        s.editor.dirty = true
+        show_edits(mut s)
+        s.editor.note = "Stopped watching. Kept the local copy in ${parent_remote_dir(file.local)}."
+        log_line(mut s, false, "Stopped watching ${file.local}")
+        return
+    }
+    if command is .Automatic {
+        s.editor.files[i].automatic = !file.automatic
+        if !file.automatic && file.changed { s.editor.files[i].notified = false }
+        s.editor.dirty = true
+        return
+    }
+    if !(s.busy is .Idle) { s.editor.note = "Wait for the current transfer to finish."; return }
+    if command is .Reopen {
+        let job = new_job(s, .LaunchEditor)
+        job.side = .Local
+        job.paths = [file.local.clone()]
+        s.page = .None
+        begin_job(mut s, move job)
+        return
+    }
+    if !s.connected || !editor_matches(file, s.cfg) {
+        s.editor.note = "Connect to ${file.user}@${file.host}:${file.port} before uploading."
+        return
+    }
+    let job = new_job(s, .UploadEdit)
+    job.side = .Remote
+    job.paths = [file.remote.clone()]
+    if paths_in_use(s, job) { s.editor.note = "A queued transfer is using this file."; return }
+    job.edit = .Some(move file)
+    s.editor.files[i].notified = true
+    s.page = .None
+    begin_job(mut s, move job)
+}
+
+priv fn changed_edit(mut file: EditedFile, now: u64) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(file.local) else { return false }
+    if !(st.kind is .File) { return false }
+    if st.modified.ns != file.stamp || st.len != file.size {
+        file.stamp = st.modified.ns
+        file.size = st.len
+        file.since = now
+        file.changed = true
+        file.notified = false
+        return false
+    }
+    file.changed && !file.notified && (file.since == 0 || now - file.since >= 750000000)
+}
+
+// Debounce atomic editor saves. No stored credential is consulted by the
+// watcher, and a disconnected or different endpoint can never receive it.
+priv fn poll_edits(mut s: SolState) -> bool needs { std.sys.Fs, Sol } {
+    save_edits(mut s)
+    if s.editor.files.is_empty() || !s.connected || !interactive(s) || !(s.busy is .Idle) ||
+       !(s.field is .None) || s.drag is .Some(_) || s.menu is .Some(_) || s.pending is .Some(_) { return false }
+    let now = std.perf.now_ns()
+    if now - s.editor.checked < 450000000 { return false }
+    s.editor.checked = now
+    for i in 0..s.editor.files.len() {
+        if !editor_matches(s.editor.files[i], s.cfg) { continue }
+        if !changed_edit(mut s.editor.files[i], now) { continue }
+        s.editor.selected = i
+        s.editor.files[i].notified = true
+        show_edits(mut s)
+        s.editor.note = "Saved changes detected. Upload this version to the server?"
+        if s.editor.files[i].automatic { editor_action(mut s, .Editor(.Upload)) }
+        return true
+    }
+    false
+}
+
+priv fn draw_edits(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    let r = tool_surface(c, v, s, "Files being edited", 768.0, 432.0)
+    let p = palette(s)
+    let x = r.x + 20.0
+    let y = r.y + 57.0
+    let n = s.editor.files.len()
+    let index = s.editor.selected
+    let list = box(x, y, 728.0, 160.0)
+    fill(c.cr, list, 2.0, p.body, 1.0)
+    if n == 0 {
+        ui_text(c, "Use View/Edit on a remote file to watch for changes.", list, p.muted, .Center)
+    }
+    for i in s.editor.top..std.num.min(n, s.editor.top + EDIT_ROWS) {
+        let f = s.editor.files[i]
+        let row = box(x, y + (i - s.editor.top).to_f64()*32.0, list.w, 32.0)
+        let a = Action.Edited(i)
+        if i == index || s.hover == a {
+            fill(c.cr, row, 0.0, if i == index { p.selected } else { p.hovered }, 1.0)
+        }
+        ui_text(c, "${f.user}@${f.host}:${f.port}", box(x + 8.0, row.y, 195.0, 32.0), p.text, .Left)
+        ui_text(c, f.remote, box(x + 211.0, row.y, 379.0, 32.0), p.text, .Path)
+        ui_text(c, if f.changed { "Changed" } else { "Watching" }, box(x + 593.0, row.y, 124.0, 32.0),
+                if f.changed { p.accent } else { p.muted }, .Right)
+        target(mut hits, row, a)
+    }
+    if index < n {
+        let f = s.editor.files[index]
+        ui_text(c, f.local, box(x, y + 167.0, 646.0, 25.0), p.muted, .Path)
+        if n > EDIT_ROWS {
+            button(c, s, mut hits, box(x + 660.0, y + 168.0, 30.0, 25.0), "↑", .Editor(.Previous), false)
+            button(c, s, mut hits, box(x + 698.0, y + 168.0, 30.0, 25.0), "↓", .Editor(.Next), false)
+        }
+        button(c, s, mut hits, box(x, y + 205.0, 264.0, 32.0), if f.automatic { "✓  Upload automatically on save" } else { "Upload automatically on save" }, .Editor(.Automatic), f.automatic)
+        button(c, s, mut hits, box(x + 271.0, y + 205.0, 134.0, 32.0), "Copy local path", .Editor(.Copy), false)
+        button(c, s, mut hits, box(x + 412.0, y + 205.0, 122.0, 32.0), "Open in editor", .Editor(.Reopen), false)
+        button(c, s, mut hits, box(x + 541.0, y + 205.0, 187.0, 32.0), "Stop watching", .Editor(.Stop), false)
+        button(c, s, mut hits, box(x + 547.0, y + 320.0, 181.0, 34.0), "Upload changes", .Editor(.Upload), true)
+    }
+    let note = if !s.editor.note.is_empty() { s.editor.note.clone() }
+               else { "Upload checks the server copy first. Stopping keeps your local working copy." }
+    ui_text(c, note, box(x, y + 248.0, 728.0, 43.0), p.accent, .Left)
+    button(c, s, mut hits, box(x + if n == 0 { 610.0 } else { 416.0 }, y + 320.0, 118.0, 34.0), "Close", .Cancel, false)
+}

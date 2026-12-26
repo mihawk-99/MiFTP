@@ -474,12 +474,13 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     let s = SolState {
         default_hosts: std.path.join(home, ".ssh/known_hosts"),
         cfg: cfg.clone(), port: "${cfg.port}", opts: EngineOptions { show_progress: false, ..opts },
-        local: Browser { path: home },
+        local: Browser { path: home.clone() },
         remote: Browser { path: remote.clone() },
     }
     let config = config_file("desktop.json")
     d.connection_file = config_file("quickconnect.json")
     load_settings(mut s, config)
+    load_edits(mut s, config_file("edited-files.json"), edits_folder(home))
     load_queue(mut s, config_file("queue.json"))
     if launch.workers_given { s.opts.max_workers = opts.max_workers }
     if launch.streams_given { s.opts.streams_per_file = opts.streams_per_file }
@@ -500,6 +501,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     request(mut s, .Local, s.local.path.clone())
     let connect = auto_connect
     while !s.quit {
+        if poll_edits(mut s) { d.dirty = true }
         if s.sites_changed && store_settings(s, config) { s.sites_changed = false }
         if std.mem.replace(mut s.secret_pending, .None) is .Some(secret) {
             if !store_secret(secret) { problem(mut s, "Site saved. The keyring could not store the password.") }
@@ -527,6 +529,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
         }
     }
     checkpoint_queue(mut s, true)
+    save_edits(mut s)
     destroy_layers(d)
     if (s.prefs != initial || s.sites_changed) && !store_settings(s, config) {
         std.sys.Stdio.eprintln("Could not save MiFTP desktop settings to $config")

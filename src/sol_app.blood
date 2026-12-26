@@ -13,7 +13,7 @@ priv enum Menu { Transport, Context, File, Edit, View, Transfer, Server, Bookmar
 priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, Reset }
 
 @derive(Copy, Eq)
-priv enum Page { Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
+priv enum Page { Editors, Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
 
 @derive(Copy, Eq)
 priv enum TransferTab { Waiting, Failed, Successful }
@@ -27,6 +27,9 @@ priv enum Action {
     Scroll { pane: ActivePane }
     Sort { pane: ActivePane, column: Column }
     Open
+    ViewEdit
+    Editor { cmd: EditorAction }
+    Edited { index: u64 }
     SelectAll
     CopyPath
     CutItems
@@ -117,6 +120,7 @@ priv struct Drag {
 }
 
 priv struct SolState {
+    editor: EditWatch = EditWatch {}
     manager: Manager = Manager {}
     secret_pending: Option<ServerConfig> = .None
     tabs: Vec<SiteTab> = []
@@ -345,6 +349,8 @@ priv fn begin_job(mut s: SolState, move job: SolJob) {
     s.drag = .None
     s.menu = .None
     s.status = match job.op {
+        .LaunchEditor => "Opening in the text editor…",
+        .UploadEdit => "Checking and uploading saved changes…",
         .Connect => "Connecting to ${s.cfg.host}:${s.cfg.port}…",
         .Remote | .Refresh | .ExpandRemote => "Retrieving directory listing of ${job.remote}…",
         .Upload => "Uploading ${batch_label(job)}",
@@ -543,6 +549,10 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     s.hover = .None
     s.speed = ""
     s.error = false
+    if op is .LaunchEditor | .UploadEdit {
+        finish_edit(mut s, op, move reply)
+        return
+    }
     if op is .FindTree | .CompareTree {
         finish_scan(mut s, move reply)
         return
