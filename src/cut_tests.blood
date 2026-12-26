@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Only a complete cut with an inventory can prompt to remove the source" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.cut = true
+    let sum = TransferSummary { total_files: 2, completed_files: 2 }
+    confirm_cut(mut s, job, SolReply { summary: .Some(sum.clone()) })
+    assert s.after_cut is .None
+    sum.receipt.push(CutItem { local: "/a", remote: "/b" })
+    sum.skipped_files = 1
+    confirm_cut(mut s, job, SolReply { summary: .Some(sum.clone()) })
+    assert s.after_cut is .None
+    sum.skipped_files = 0
+    sum.completed_files = 1
+    confirm_cut(mut s, job, SolReply { summary: .Some(sum.clone()) })
+    assert s.after_cut is .None
+    sum.completed_files = 2
+    confirm_cut(mut s, job, SolReply { summary: .Some(move sum) })
+    assert s.after_cut is .Some(cut) && cut.receipt.len() == 1 && !cut.approved
+}
+
+priv fn desktop_cut_test(s: SolState, root: str)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
+{
+    for side in [ActivePane.Remote, ActivePane.Local] {
+        let dir = if side is .Local { "$root/cut-local" } else { "$root/cut-remote" }
+        let job = new_job(s, if side is .Local { .Upload } else { .Download })
+        job.side = side
+        job.local = if side is .Local { dir.clone() } else { "$dir/out" }
+        job.remote = if side is .Remote { dir.clone() } else { "$dir/out" }
+        job.paths = ["$dir/folder"]
+        job.source_parent = dir.clone()
+        job.destination = "$dir/out"
+        job.cut = true
+        job.approved = true
+        let _ = job.change.folders.insert("$dir/folder")
+        let slots = transfer_slots(2)
+        let notices = std.sync.Mutex.new<Vec<ChildNotice>>([])
+        let first = stream_selection(job, slots, TransferMeter {}, notices)
+        assert first.skipped_files == 1 && first.failed_files == 0 && first.completed_files == 2
+        let state = fixture()
+        confirm_cut(mut state, job, SolReply { summary: .Some(move first) })
+        assert state.after_cut is .None
+        assert (try std.sys.Fs.remove("$dir/folder/inner/link")).is_ok()
+        let next = stream_selection(job, slots, TransferMeter {}, notices)
+        let _ = std.sync.Mutex.into_inner(move notices)
+        assert next.skipped_files == 0 && next.failed_files == 0 && next.receipt.len() == 3
+        confirm_cut(mut state, job, SolReply { summary: .Some(move next) })
+        let .Some(removal) = move state.after_cut else { assert false; return }
+        removal.approved = true
+        let reply = SolReply {}
+        let file = "$dir/folder/inner/data"
+        assert (try std.sys.Fs.write_atomic(file, "edit")).is_ok()
+        assert (try change_files(removal, mut reply)).is_err() && reply.changed == 0
+        assert (try std.sys.Fs.write_atomic(file, "data")).is_ok()
+        assert (try std.sys.Fs.write_atomic("$dir/folder/added", "late")).is_ok()
+        assert (try change_files(removal, mut reply)).is_err() && reply.changed == 0
+        assert (try std.sys.Fs.remove("$dir/folder/added")).is_ok()
+        assert (try change_files(removal, mut reply)).is_ok() && reply.changed > 0
+        assert (try std.sys.Fs.exists("$dir/folder")).ok() == .Some(false)
+        assert (try std.sys.Fs.read_text("$dir/out/folder/inner/data")).ok() == .Some("data")
+    }
+}

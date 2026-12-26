@@ -149,6 +149,11 @@ def run_desktop_roundtrip(work: Path, port: int) -> None:
             (plan / "remote.txt").write_text("remote")
         (root / f"clip-{side}/Folder").mkdir(parents=True)
         (root / f"clip-{side}/test.txt").write_text("clipboard")
+        source = root / f"cut-{side}/folder/inner"
+        source.mkdir(parents=True)
+        (source / "data").write_text("data")
+        (source / "link").symlink_to("data")
+        (root / f"cut-{side}/out").mkdir()
         guard.mkdir(mode=0o700)
         (guard / "sentinel").write_bytes(b"untouched")
         (guard / "sentinel").chmod(0o600)
