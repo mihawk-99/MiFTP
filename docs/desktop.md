@@ -24,9 +24,10 @@ Open [Site Manager](manager.png) with **Ctrl+S** to create, duplicate, edit or r
 |---|---:|---|
 | FTP | 21 | Plain FTP for compatible servers on a trusted network. |
 | FTPS | 21 | Explicit TLS for the control and data connections. Use the system trust store or supply a CA bundle. The certificate must match the hostname or IP address. |
-| SFTP | 22 | Supply a username and choose a password, a private key or [Use SSH agent](agent.png). Agent mode uses keys loaded via `SSH_AUTH_SOCK` after host verification. For an encrypted key, enter its passphrase in the password field. The host key must match a verified OpenSSH `known_hosts` entry. |
+| Implicit FTPS | 990 | TLS begins before the server greeting. Choose **Browse** to select a trusted CA bundle if your administrator supplied one. |
+| SFTP | 22 | Supply a username and choose a password, a private key or [Use SSH agent](agent.png). Agent mode uses keys loaded via `SSH_AUTH_SOCK` after host verification. For an encrypted key, enter its passphrase in the password field. Use a verified OpenSSH entry or confirm the server’s fingerprint when prompted. |
 
-Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/known_hosts`. Nonstandard ports use an entry for `[host]:port`. Unknown or changed keys and invalid TLS certificates stop the connection. MiFTP never retries an encrypted connection over plain FTP.
+Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/known_hosts`. Nonstandard ports use an entry for `[host]:port`. For a new host with the default key file, obtain the SHA-256 fingerprint independently from the administrator. Paste it into the prompt to confirm a match. MiFTP saves that fingerprint in its private configuration folder and leaves `known_hosts` alone. Changed keys, revoked entries and invalid TLS certificates stop the connection. A custom key file must already contain the verified key. The message log shows the verified TLS certificate fingerprint and expiry. MiFTP never retries an encrypted connection over plain FTP.
 
 ### Filename encoding
 
@@ -34,7 +35,7 @@ Leave **Encoding** on **UTF-8** for modern servers. If an older FTP or FTPS serv
 
 ### Import and export sites
 
-In Site Manager, [Import](import-sites.png) reads MiFTP JSON, FileZilla’s `sitemanager.xml`, or an exported FileZilla XML file. Browse, paste a path or drop the file in the dialog. Review the preview before importing. MiFTP keeps your profiles, skips exact duplicates and numbers name conflicts. FileZilla folder groups are folded into names. Plain FTP, explicit FTPS and SFTP sites with Unix remote paths are supported. Optional TLS becomes required FTPS. Implicit FTPS and unsupported entries are counted as skipped. Check key paths, proxy and trust settings before connecting.
+In Site Manager, [Import](import-sites.png) reads MiFTP JSON, FileZilla’s `sitemanager.xml`, or an exported FileZilla XML file. Browse, paste a path or drop the file in the dialog. Review the preview before importing. MiFTP keeps your profiles, skips exact duplicates and numbers name conflicts. FileZilla folder groups are folded into names. Plain FTP, explicit or implicit FTPS and SFTP sites with Unix remote paths are supported. Optional TLS becomes required FTPS. Unsupported entries are counted as skipped. Check key paths, proxy and trust settings before connecting.
 
 [Export](export-sites.png) writes one selected saved site or all saved sites to a new file. Choose MiFTP JSON to retain route, agent and certificate settings, or FileZilla XML to exchange common fields. Neither format includes passwords or grants keyring access. Existing files are never replaced.
 
@@ -91,6 +92,8 @@ FTP and FTPS require server support for `SITE CHMOD`. SFTP uses file attributes.
 - **View/Edit** uses the system text editor. Local files open directly. Remote files get private working copies. In **Edit → [Files being edited](edited.png)**, reopen the copy, upload manually or enable automatic uploads on save. MiFTP checks for remote changes before replacing the original. A conflict keeps the local copy. Automatic uploads turn off on restart. **Stop watching** keeps the working copy.
 
 ## Transfer settings
+
+**Preserve file modification times** starts on. MiFTP uses reliable server dates for downloads and sets dates on staged uploads when supported. If a server advertises timestamp updates and then refuses them, MiFTP leaves the existing file in place. Check permissions or turn the setting off before starting a new transfer.
 
 Open **Transfer → [Transfer settings](settings.png)** or use the sliders on the toolbar.
 

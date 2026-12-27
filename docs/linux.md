@@ -53,21 +53,26 @@ Replace the sample server names, ports and paths with the ones for your account.
 
 # Open the desktop with explicit FTPS or list a directory with SSH key authentication
 ./miftp --ftps --ca-file /path/to/ca.pem gui /
+./miftp --ftps-implicit -H files.example.org -v ls
 ./miftp --ssh-agent -H files.example.org -u alice ls /
 ./miftp --sftp -H files.example.org -u alice --identity "$HOME/.ssh/id_ed25519" ls /
 ```
 
 Run `./miftp --help` for all options. Use `--upload-workers` and `--download-workers` for direction caps or `--fixed-workers` to disable adaptive backoff. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
 
+Use `--no-preserve-time` to skip modification time updates. With FTPS, `-v` shows the verified certificate fingerprint and expiry. SFTP in the terminal requires an existing verified OpenSSH host key.
+
 Host accepts DNS names, IPv4 and bare or bracketed IPv6 addresses. For example, run `./miftp -H ::1 -P 2121 ls /`. IPv6 uses `EPSV` even when the server omits it from its feature list.
 
 For legacy FTP filenames use `--encoding NAME`. Supported names include `UTF-8`, `ISO-8859-1`, `WINDOWS-1252`, `WINDOWS-1251`, `CP437`, `CP850`, `SHIFT_JIS`, `EUC-JP`, `GB18030`, `BIG5`, `EUC-KR` and `CP949`. This setting applies to paths and server replies. It leaves file contents and login credentials untouched.
 
-FTP and explicit FTPS use passive `EPSV` or `PASV` by default. For a server that requires active connections, switch **Data mode** in Site Manager or use `--active`. MiFTP listens on the control connection’s local interface, advertises `PORT` on IPv4 or `EPRT` on IPv6 and accepts only the server’s IP. Your firewall and router must allow that inbound connection.
+FTP and both forms of FTPS use passive `EPSV` or `PASV` by default. For a server that requires active connections, switch **Data mode** in Site Manager or use `--active`. MiFTP listens on the control connection’s local interface, advertises `PORT` on IPv4 or `EPRT` on IPv6 and accepts only the server’s IP. Your firewall and router must allow that inbound connection.
 
 FTP uses `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On compatible servers Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. The default transfer buffer is 2 MiB. Use `--no-turbo` to disable ranged transfers.
 
 ## Test
+
+See [the listing compatibility checks](compatibility.md), [desktop transfers compared with FileZilla](benchmarks.md), [large queue measurements](scale.md) and [packaging and signature checks](packaging.md).
 
 Run the local checks from the project folder.
 
