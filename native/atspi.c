@@ -28,7 +28,8 @@
 
 // Protocol AtspiRole values, without a build or runtime libatspi dependency.
 enum role {
-    DIALOG = 16, DIRECTORY = 17, FRAME_ROLE = 23, LIST = 31, ITEM = 32, MENU = 33,
+    CHECK_BOX = 7, DIALOG = 16, DIRECTORY = 17, FRAME_ROLE = 23, LIST = 31, ITEM = 32,
+    MENU = 33, MENU_ENTRY = 35,
     TAB = 37, TABS = 38, PANEL_ROLE = 39, PASSWORD = 40, BUTTON = 43, TOOLBAR = 63,
     APP_ROLE = 75, ENTRY = 79
 };
@@ -39,14 +40,16 @@ static const struct { const char *en, *fr; } roles[] = {
     [BUTTON] = {"push button", "bouton"}, [DIRECTORY] = {"directory pane", "volet de dossier"},
     [LIST] = {"list", "liste"}, [ITEM] = {"list item", "élément de liste"},
     [TABS] = {"page tab list", "liste d’onglets"}, [TAB] = {"page tab", "onglet"},
-    [MENU] = {"menu", "menu"}, [DIALOG] = {"dialog", "boîte de dialogue"}
+    [MENU] = {"menu", "menu"}, [MENU_ENTRY] = {"menu item", "élément de menu"},
+    [CHECK_BOX] = {"check box", "case à cocher"}, [DIALOG] = {"dialog", "boîte de dialogue"}
 };
 
 // Stable object paths also identify controls to Blood. Queries and the
 // initial libatspi cache use exactly this same topology and child order.
 enum node {
     APP, WINDOW, VIEW, QUICK, LOCAL, REMOTE, QUEUE, LOCAL_PATH, LOCAL_FILES,
-    REMOTE_PATH, REMOTE_FILES, QUEUE_TABS, QUEUE_FILES, QUEUE_ITEM
+    REMOTE_PATH, REMOTE_FILES, QUEUE_TABS, QUEUE_FILES, QUEUE_ITEM,
+    MENU_NODE, DIALOG_NODE, MENU_ITEM, DIALOG_BUTTON
 };
 static const struct { const char *path; enum node parent; enum role role; } nodes[] = {
     [APP] = {ROOT, APP, APP_ROLE},
@@ -63,6 +66,13 @@ static const struct { const char *path; enum node parent; enum role role; } node
     [QUEUE_TABS] = {BASE "queue_tabs", QUEUE, TABS},
     [QUEUE_FILES] = {BASE "queue_files", QUEUE, LIST},
     [QUEUE_ITEM] = {BASE "queue_item", QUEUE_FILES, ITEM},
+    [MENU_NODE] = {BASE "menu", VIEW, MENU},
+    [DIALOG_NODE] = {BASE "dialog", VIEW, DIALOG},
+    [MENU_ITEM] = {BASE "menu_item", MENU_NODE, MENU_ENTRY},
+    [DIALOG_BUTTON] = {BASE "dialog_button", DIALOG_NODE, BUTTON},
+    {BASE "dialog_input", DIALOG_NODE, ENTRY},
+    {BASE "dialog_password", DIALOG_NODE, PASSWORD},
+    {BASE "dialog_check", DIALOG_NODE, CHECK_BOX},
     {BASE "host", QUICK, ENTRY},
     {BASE "user", QUICK, ENTRY},
     {BASE "password", QUICK, PASSWORD},
@@ -76,8 +86,6 @@ static const struct { const char *path; enum node parent; enum role role; } node
     {BASE "failed", QUEUE_TABS, TAB},
     {BASE "successful", QUEUE_TABS, TAB},
     {BASE "queue_search", QUEUE, ENTRY},
-    {BASE "menu", VIEW, MENU},
-    {BASE "dialog", VIEW, DIALOG}
 };
 #define COUNT SDL_arraysize(nodes)
 
@@ -145,7 +153,7 @@ static const char *name_of(const struct snapshot *s, enum node node)
 
 // AtspiStateType bits. Every change is reflected in the worker's events.
 enum state {
-    ACTIVE = 1u<<1, ENABLED = 1u<<8, FOCUSABLE = 1u<<11, FOCUSED = 1u<<12,
+    ACTIVE = 1u<<1, CHECKED = 1u<<4, ENABLED = 1u<<8, FOCUSABLE = 1u<<11, FOCUSED = 1u<<12,
     MODAL = 1u<<16, MULTISELECTABLE = 1u<<18, SELECTABLE = 1u<<22, SELECTED = 1u<<23,
     SENSITIVE = 1u<<24, SHOWING = 1u<<25, VISIBLE = 1u<<30
 };
@@ -164,6 +172,7 @@ static uint32_t states(const struct snapshot *s, enum node node)
     uint32_t bits = VISIBLE | SHOWING;
     if (c->enabled) bits |= ENABLED | SENSITIVE;
     if (nodes[node].role == DIALOG) bits |= MODAL;
+    if (nodes[node].role == CHECK_BOX && c->selected) bits |= CHECKED;
     if (nodes[node].role == LIST) bits |= MULTISELECTABLE;
     // A newly attached reader may have missed the last descendant event.
     // Identify the active list even if its caret is on an unselected row.
@@ -298,7 +307,7 @@ static void publish(struct bridge *b)
     static const struct { uint32_t bit; const char *name; } changes[] = {
         {VISIBLE, "visible"}, {SHOWING, "showing"}, {ENABLED, "enabled"}, {SENSITIVE, "sensitive"},
         {MODAL, "modal"}, {MULTISELECTABLE, "multiselectable"}, {SELECTABLE, "selectable"},
-        {SELECTED, "selected"}, {ACTIVE, "active"}, {FOCUSED, "focused"}
+        {SELECTED, "selected"}, {CHECKED, "checked"}, {ACTIVE, "active"}, {FOCUSED, "focused"}
     };
     for (size_t i = APP; i < COUNT; ++i) {
         const char *path = nodes[i].path;
@@ -313,11 +322,10 @@ static void publish(struct bridge *b)
                                    changes[j].name, !!(bits & changes[j].bit), 0, "i", 0, 0u);
         }
     }
-    // Signal only after the cache reflects the new target. Row proxies are
-    // reused as the caret moves, so their names can change in place.
+    // Rows, menu items and dialog fields share stable paths within each
+    // role. A new caption can signal keyboard movement within one path.
     enum node target = s->active;
-    if (target > VIEW && (target != previous.active ||
-        (nodes[target].role == ITEM && strcmp(name_of(s, target), name_of(&previous, target))))) {
+    if (target > VIEW && (target != previous.active || strcmp(name_of(s, target), name_of(&previous, target)))) {
         sd_bus_emit_signal(b->bus, PANEL, OBJECT, "ActiveDescendantChanged", "siiva{sv}",
                            "", index_in_parent(target), 0, "(so)", b->name, nodes[target].path, 0u);
     }
@@ -438,8 +446,16 @@ void miftp_atspi_set(struct bridge *b, const char *summary, bool showing, bool f
         memset(s, 0, sizeof *s);
     } else {
         size_t n = SDL_utf8strlcpy(s->summary, summary, sizeof s->summary);
+        // The renderer already resolved the focused public caption. Reuse
+        // it for the child, keeping the parent title and one announcement.
+        if (b->label[0] && (s->active == MENU_NODE || s->active == DIALOG_NODE)) {
+            s->active = s->active == MENU_NODE ? MENU_ITEM : DIALOG_BUTTON;
+            struct control *child = &s->controls[s->active];
+            SDL_utf8strlcpy(child->name, b->label, sizeof child->name);
+            child->enabled = true;
+        }
         if (b->label[0] && n + 3 < sizeof s->summary) {
-            s->summary[n++] = '.';
+            if (n && s->summary[n-1] != '.') s->summary[n++] = '.';
             s->summary[n++] = ' ';
             SDL_utf8strlcpy(s->summary + n, b->label, sizeof s->summary - n);
         }

@@ -112,12 +112,50 @@ priv fn reader_tab(tab: TransferTab) -> str {
     match tab { .Waiting => "Queued files", .Failed => "Failed transfers", .Successful => "Successful transfers" }
 }
 
+priv fn reader_permission(s: SolState, bit: u32) -> str {
+    let who = tr(s, if bit >= 64 { "Owner" } else if bit >= 8 { "Group" } else { "Others" })
+    let what = tr(s, if (bit & 0o444) != 0 { "Read" } else if (bit & 0o222) != 0 { "Write" } else { "Execute" })
+    "$who, $what"
+}
+
+priv fn reader_title(s: SolState) -> str {
+    if s.page is .Manager {
+        if s.manager.files.mode is .Import { return tr(s, "Import sites") }
+        if s.manager.files.mode is .Export { return tr(s, "Export sites") }
+        if s.manager.charset is .Some(_) { return tr(s, "Filename encoding") }
+    }
+    dialog_title(s)
+}
+
+// Other notes can contain profile names, paths and external error text.
+// Read only the fixed warnings associated with the current action.
+priv fn reader_site_warning(s: SolState) -> str {
+    if !(s.manager.files.mode is .Closed) || wants_text(s) || s.manager.note.is_empty() { return "" }
+    if s.dialog_focus is .Manage(.Delete) && s.manager.removing {
+        return tr(s, "Select Remove again to delete this saved profile.")
+    }
+    if s.dialog_focus is .None | .Manage(.Save) | .Manage(.Connect) {
+        for key in ["Use a folder path like Work/Clients, without empty, . or .. parts.",
+                    "Check proxy host, port and username. A password requires a username.",
+                    "Use absolute paths for certificates and SSH keys in Site Manager.",
+                    "Check the host, username, port, absolute folders and transfer limit (0–128)."] {
+            let notice = tr(s, key)
+            if notice == s.manager.note { return notice }
+        }
+    }
+    ""
+}
+
 priv fn panel_focus(s: SolState) -> str {
     if modal_open(s) {
-        let title = dialog_title(s)
+        let title = reader_title(s)
         if s.page is .Manager && s.manager.charset is .Some(index) {
             let names = ftp_encodings()
-            if index < names.len() { return "${tr(s, "Filename encoding")}. ${names[index]}" }
+            if index < names.len() { return "$title. ${names[index]}" }
+        }
+        if s.page is .Manager {
+            let warning = reader_site_warning(s)
+            if !warning.is_empty() { return "$title. $warning" }
         }
         if s.page is .SshHost && wants_text(s) && ssh_match(s) {
             return "$title. ${tr(s, "Match. MiFTP will remember this key for this server and port.")}"
@@ -157,11 +195,9 @@ priv fn panel_focus(s: SolState) -> str {
             return "$title ${tr(s, "Delete")}"
         }
         if s.dialog_focus is .PermissionBit(bit) {
-            let who = tr(s, if bit >= 64 { "Owner" } else if bit >= 8 { "Group" } else { "Others" })
-            let what = tr(s, if (bit & 0o444) != 0 { "Read" } else if (bit & 0o222) != 0 { "Write" } else { "Execute" })
             let state = if parse_mode(s.input) is .Some(mode) { if (mode & bit) == 0 { "Off" } else { "On" } }
                         else { "Mixed or unknown. Enter a mode." }
-            return "$title. $who, $what, ${tr(s, state)}"
+            return "$title. ${reader_permission(s, bit)}, ${tr(s, state)}"
         }
         return title
     }
@@ -199,8 +235,9 @@ priv fn panel_summary(s: SolState) -> str {
     // Surface the pending deletion before unrelated errors. The queue
     // warning returns as soon as the confirmation closes.
     if s.page is .Delete { return panel_focus(s) }
-    if s.queue_save_error { return tr(s, "Queue not saved. Check free space and permissions.") }
     let focus = panel_focus(s)
+    // A failed checkpoint may persist across many keyboard actions.
+    if s.queue_save_error { return "${tr(s, "Queue not saved. Check free space and permissions.")} $focus" }
     if s.error || (!(s.naming is .Idle) && !s.naming_error.is_empty()) { return "${tr(s, "Error:")} $focus" }
     if s.paused { return "${tr(s, "Queue paused")}. $focus" }
     let state = match s.busy {
@@ -278,13 +315,35 @@ priv fn reader_queue(handle: u64, s: SolState, hits: Vec<Target>) needs { Sol } 
     }
 }
 
+// Buttons drawn by button() already provide a public caption. Expose the
+// focused field or custom control that is actually present in this dialog.
+priv fn reader_dialog(handle: u64, s: SolState, hits: Vec<Target>) needs { Sol } {
+    reader_control(handle, "dialog", reader_title(s), true, true, false)
+    let focus = if wants_text(s) { Action.Edit(s.field) } else { s.dialog_focus }
+    if focus is .None { return }
+    for hit in hits {
+        if hit.action != focus { continue }
+        if focus is .Edit(field) {
+            let key = if secret_field(field) { "dialog_password" } else { "dialog_input" }
+            reader_control(handle, key, field_label(s), true, true, false)
+        } else if s.page is .Delete && focus is .Confirm && s.held is .Some(job) && job.change.permanent {
+            reader_control(handle, "dialog_button", tr(s, "Delete"), true, true, false)
+        } else if focus is .PermissionBit(bit) && parse_mode(s.input) is .Some(mode) {
+            reader_control(handle, "dialog_check", reader_permission(s, bit), true, true, (mode & bit) != 0)
+        } else if focus is .ToggleRecursion && s.held is .Some(job) {
+            reader_control(handle, "dialog_check", tr(s, "Recurse into subdirectories"), true, true, !(job.change.apply_to is .Selected))
+        }
+        return
+    }
+}
+
 // Called only on a dirty, foreground frame with the optional bridge enabled.
 // Keep the dashboard inaccessible during overlays, including saved-site menus.
 priv fn reader_frame(handle: u64, s: SolState, v: Layout, hits: Vec<Target>) -> str needs { Sol } {
     let summary = panel_summary(s)
     if !s.queue_notice.is_empty() { return summary }
     if modal_open(s) {
-        reader_control(handle, "dialog", dialog_title(s), true, true, false)
+        reader_dialog(handle, s, hits)
     } else if s.menu is .Some(_) {
         reader_control(handle, "menu", panel_focus(s), true, true, false)
     } else {
