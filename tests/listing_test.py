@@ -197,6 +197,13 @@ class ListingTest(unittest.TestCase):
                 (unix, b"2026-05-21 15:17:00.000000000 -0400"),
                 (unix, b"2026-05-21 15:17  +05:30"),
                 (unix, b"2026-05-21 15:17 GMT"),
+                (unix, b"2026-05-21 15:17 EDT"),
+                (unix, b"2026-05-21 15:17 CEST"),
+                (unix, b"2026-05-21 15:17 UTC+02:00"),
+                (unix, b"2026-05-21 15:17 GMT-4"),
+                (unix, b"2026-05-21 15:17 Z"),
+                (unix, b"2026-05-21 15:17 +02"),
+                (unix, b"2026-05-21 15:17 +01:00:00"),
                 (unix, b"May 21 03:17 PM"),
                 (unix, b"21-May-2026 15:17"),
                 (unix, b"2026.05.21 15:17"),
@@ -223,8 +230,25 @@ class ListingTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result)
                 self.assertFalse(any(cmd == "STOR" for cmd, _ in self.events))
 
+    def test_zone_column_blocks_folder_download(self):
+        folder = self.remote / "reports"
+        folder.mkdir()
+        (folder / "plain.txt").write_bytes(b"my text")
+        (folder / "notes").write_bytes(b"")
+        for zone in (b"PDT", b"-03", b"+05:30:00", b"UTC+05:30"):
+            with self.subTest(zone=zone):
+                self.listings[folder] = UNIX + b"-rw-r--r-- 1 test test 0 May 21 15:17 " + zone + b" notes\r\n"
+                result = self.cli("--newer", "download", "/reports", self.local)
+                self.assertIn(("LIST", folder), self.events)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertRegex(result.stderr, "(?i)directory listing")
+                self.assertEqual(contents(self.local), {})
+
     def test_unix_date_like_names(self):
-        for name in (" 2014 invoices ", "2026-05-21 report", " 15:17 notes ", "UTC.txt", "-0400.txt"):
+        for name in (" 2014 invoices ", "2026-05-21 report", " 15:17 notes ", "UTC.txt", "-0400.txt",
+                     "EDT-notes.txt", "CEST.txt", "EST", "+02", "UTC+02:00.txt", "GMT-4.txt", "USB photos",
+                     "West coast", "Cat pictures", "ESTimates soon", "夏休み 旅行", "Éé vacances",
+                     "+aéz études", " summer PDT notes "):
             with self.subTest(name=name):
                 data = UNIX.replace(b"plain.txt", name.encode())
                 self.assertEqual(self.classify("LIST", data, ("FILE", 7, name)), ("matched", ""))

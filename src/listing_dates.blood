@@ -85,23 +85,52 @@ priv fn labeled_date(year: str, month: str, day: str) -> bool {
                                 listing_uint(day[0..(day.len()-3)]) ?? 0)
 }
 
-// A second clock after a date or a separate offset after a clock
-// could be part of the timestamp or the start of the name. Guessing
-// wrong can make an existing destination appear absent on upload.
+// A zone is a separate token. Never strip a prefix from a name such as
+// "EDT-notes.txt". Match standard zone abbreviations in their usual case
+// so ordinary names like "West coast" and "Cat pictures" remain usable.
+priv fn listing_zone(word: str) -> bool {
+    let n = word.len()
+    if n == 0 || n > 12 || !std.text.is_ascii(word) { return false }
+    if n <= 4 {
+        match word {
+            "Z" | "ACDT" | "ACST" | "ADT" | "AEDT" | "AEST" | "AKDT" | "AKST" | "AST" | "AWST" |
+            "BST" | "CAT" | "CDT" | "CEST" | "CET" | "CST" | "ChST" | "EAT" | "EDT" | "EEST" |
+            "EET" | "EST" | "HDT" | "HKT" | "HST" | "IDT" | "IST" | "JST" | "KST" | "MDT" |
+            "MSK" | "MST" | "NDT" | "NST" | "NZDT" | "NZST" | "PDT" | "PKT" | "PST" | "SAST" |
+            "SST" | "WAT" | "WEST" | "WET" | "WIB" | "WIT" | "WITA" => return true,
+            _ => {},
+        }
+    }
+    // Numeric offsets include %z, %:z, %::z and %:::z, optionally
+    // prefixed with UTC or GMT. A complete token must match.
+    let start = 0u64
+    if word.byte(0) != '+' && word.byte(0) != '-' {
+        if n < 3 { return false }
+        let tag = to_upper_ascii(word[0..3].clone())
+        if tag != "GMT" && tag != "UTC" { return false }
+        if n == 3 { return true }
+        if word.byte(3) != '+' && word.byte(3) != '-' { return false }
+        start = 3
+    }
+    let length = n-start
+    if length == 2 && start == 3 { return listing_uint(word[(start+1)..]) is .Some(_) }
+    if length == 3 || length == 5 || length == 7 { return listing_uint(word[(start+1)..]) is .Some(_) }
+    if length != 6 && length != 9 { return false }
+    if word.byte(start+3) != ':' || listing_uint(word[(start+1)..(start+3)]) is .None ||
+       listing_uint(word[(start+4)..(start+6)]) is .None { return false }
+    length == 6 || (word.byte(start+6) == ':' && listing_uint(word[(start+7)..]) is .Some(_))
+}
+
+// A second clock, zone or separate AM/PM can hide the real filename.
 // Keep year-like names after a clock (e.g. "2014 Invoices") intact.
 priv fn ambiguous_time_tail(f: Vec<str>, last: u64) -> bool {
     if last+2 >= f.len() { return false }
     let word: view str = f[last+1]
+    if listing_zone(word) { return true }
     if !f[last].contains(":") { return listing_clock(word) }
-    if word.len() == 2 || word.len() == 3 {
-        let tag = to_upper_ascii(f[last+1])
-        return tag == "AM" || tag == "PM" || tag == "UTC" || tag == "GMT"
-    }
-    let n = word.len()
-    if !(n == 5 || (n == 6 && word.byte(3) == ':')) || (word.byte(0) != '+' && word.byte(0) != '-') {
-        return false
-    }
-    listing_uint(word[1..3]) is .Some(_) && listing_uint(word[(n-2)..]) is .Some(_)
+    if word.len() != 2 { return false }
+    let tag = to_upper_ascii(f[last+1])
+    tag == "AM" || tag == "PM"
 }
 
 // Return the number of fields consumed, never guessing a missing year.
