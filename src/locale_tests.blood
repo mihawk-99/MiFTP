@@ -42,3 +42,123 @@ test "Language changes leave identically named sites, paths, server messages and
     }
     assert found && s.input == "Close" && s.status == "Failed"
 }
+
+test "Retrying while disconnected leaves a visible localized result" {
+    for fr in [false, true] {
+        let s = fixture()
+        s.prefs.french = fr
+        let job = new_job(s, .Upload)
+        job.paths = ["/tmp/Delete"]
+        job.destination = "/data"
+        s.failed = transfer_rows(job)
+        retry_failed(mut s, false)
+        assert s.offline.len() == 1 && s.offline[0].local == "/tmp/Delete"
+        assert s.status == s.last_result && !s.status.is_empty()
+        assert !s.log.is_empty() && s.log[0].text == s.status
+        if fr { assert s.status.contains("1 transfert") && s.status.contains("en attente de connexion") }
+        else { assert s.status.contains("Requeued 1 transfer ") && s.status.contains("waiting for a connection") }
+    }
+}
+
+test "A restored queue names the reconnect step in the selected language" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-locale") { root =>
+            let s = fixture()
+            s.connected = true
+            s.paused = true
+            enqueue(mut s, .Upload, ["/tmp/Delete", "/tmp/Queued"], "/data")
+            let path = "$root/queue.json"
+            assert (try std.sys.Fs.write_atomic(path, queue_text(s))).is_ok()
+            for fr in [false, true] {
+                let t = fixture()
+                t.prefs.french = fr
+                load_queue(mut t, path)
+                assert t.offline.len() == 2 && !t.log.is_empty()
+                let note = t.log[0].text
+                if fr { assert note.contains("2 transferts") && note.contains("Reconnectez-vous") }
+                else { assert note.contains("Restored 2 transfers.") && note.contains("Connect") }
+            }
+        }).is_ok()
+    }
+}
+
+test "Sync confirms the queue count and the absence of deletions in French" {
+    let s = fixture()
+    s.connected = true
+    s.prefs.french = true
+    s.remote.path = "/remote"
+    open_scan(mut s, true)
+    let local = TreeItem { path: "Delete", dir: false, size: 12, modified: "20250101120000" }
+    s.scan.report.differences = [Difference { path: "Delete", local: .Some(local) }]
+    sync_choices(mut s.scan, .Upload)
+    schedule_sync(mut s)
+    assert waiting_count(s) == 1 && s.page is .None
+    assert s.status.contains("1 élément") && s.status.contains("Aucune suppression")
+}
+
+test "Remaining time uses the chosen language for the queue and each file" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 480, 60)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let s = fixture()
+        let job = new_job(s, .Upload)
+        job.paths = ["/tmp/file"]
+        job.destination = "/data"
+        begin_job(mut s, move job)
+        s.running[0].size = 1300
+        s.running[0].started = true
+        s.running[0].progress = 0.1
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        let totals = TransferTotals { total: 1300, done: 100, files: 1 }
+        for fr in [false, true] {
+            s.prefs.french = fr
+            report_batches(mut s, live, transfer_slots(1), totals, 0, 1000000000)
+            let eta = if fr { "Fin dans 12 s" } else { "ETA 12s" }
+            assert s.status.contains(eta)
+            s.active_rates = [ScreenRate { batch: 1, row: 0, index: 0, child: .None,
+                                          started: 1, elapsed: 1000000000, done: 100, left: 1200 }]
+            assert detailed_status(c, s, s.running[0], 0, .None, 450.0).contains(eta)
+        }
+        for batch in move live { release_monitor(move batch) }
+    }
+}
+
+test "The French connection warnings explain how to recover" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 960, 636)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let s = fixture()
+        s.prefs.french = true
+        for label in [
+            "Keyring unavailable. Enter the password to connect.",
+            "Keyring unavailable. Quickconnect will need your password next time.",
+            "Keyring unavailable. Enter your proxy password in Site Manager next time.",
+            "Could not save the last Quickconnect site.",
+            "Cannot open the site's local folder. Kept the current folder.",
+        ] {
+            assert tr(s, label) != label
+            assert ui_width(c, tr(s, label)) <= 960.0 - 371.0
+        }
+    }
+}
+
+test "A translated connection notice never replaces server text" {
+    let s = fixture()
+    s.prefs.french = true
+    s.busy = .Connect
+    finish_desktop_job(mut s, ConnectionResult { reply: SolReply {}, keyring_missing: true }, true)
+    assert s.error && s.status.contains("Trousseau indisponible") && s.field is .Password
+    let raw = "Keyring unavailable. Enter the password to connect."
+    s.busy = .Connect
+    finish_desktop_job(mut s, ConnectionResult { reply: SolReply { error: raw.clone() }, warning: "Could not save the last Quickconnect site." }, true)
+    assert s.error && s.status == raw
+    assert s.log[s.log.len()-1].text.contains("Impossible d’enregistrer")
+}

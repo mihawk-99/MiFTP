@@ -435,6 +435,21 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
 }
 
 
+priv fn finish_desktop_job(mut s: SolState, move result: ConnectionResult, keyring: bool) {
+    if move result.last is .Some(last) {
+        s.last_connection = .Some(move last)
+        s.cfg.pass = move result.secret
+        s.cfg.proxy_pass = move result.proxy_secret
+    }
+    // Translate only app-owned notices. Protocol and server text stay verbatim.
+    if result.keyring_missing {
+        result.reply.error = tr(s, "Keyring unavailable. Enter the password to connect.")
+    }
+    finish_job(mut s, move result.reply)
+    if !result.warning.is_empty() { log_line(mut s, true, tr(s, result.warning)) }
+    if keyring && s.error && s.prefs.quick { edit(mut s, .Password) }
+}
+
 // Listing and directory operations keep the event loop responsive too.
 priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
     needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
@@ -473,15 +488,7 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
             pump(mut d, mut s)
         }
         if ready.load(.Acquire) {
-            let result = std.tasks.Task.join_ok(move task)
-            if move result.last is .Some(last) {
-                s.last_connection = .Some(move last)
-                s.cfg.pass = move result.secret
-                s.cfg.proxy_pass = move result.proxy_secret
-            }
-            finish_job(mut s, move result.reply)
-            if !result.warning.is_empty() { log_line(mut s, true, result.warning) }
-            if keyring && s.error && s.prefs.quick { edit(mut s, .Password) }
+            finish_desktop_job(mut s, std.tasks.Task.join_ok(move task), keyring)
         } else {
             std.tasks.Task.cancel(move task)
             if job.op is .CompareTree { s.repeats.active = .None }
