@@ -224,6 +224,32 @@ priv struct AttemptGuard {
     local: Option<Option<std.sys.Stat>> = .None
     remote: str = ""
     unconfirmed_target: bool = false
+    written: bool = false
+    partial: Option<RemoteEntry> = .None
+}
+
+// An interrupted data connection can still have a completion reply
+// pending. Inspect the partial on a fresh session after closing it.
+priv fn paused_upload_info(cfg: ServerConfig, feat: ServerFeatures, path: str) -> Option<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
+{
+    let .Ok(cli) = try FtpClient.connect(cfg, feat) else { return .None }
+    defer FtpClient.close(move cli)
+    (try upload_info(mut cli, path)).ok() ?? .None
+}
+
+priv fn discard_paused_upload(cfg: ServerConfig, feat: ServerFeatures, path: str, saved: Option<RemoteEntry>)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
+{
+    let .Some(entry) = saved else { return }
+    if entry.modify.is_empty() { return }
+    let .Ok(cli) = try FtpClient.connect(cfg, feat) else { return }
+    defer FtpClient.close(move cli)
+    if (try upload_info(mut cli, path)) is .Ok(current) && current == saved {
+        if (try cli.remove_file(path)).is_err() && cfg.verbose {
+            std.sys.Stdio.eprintln("Could not discard paused upload: $path")
+        }
+    }
 }
 
 priv fn attempt_local_guard(job: FileJob, upload: bool, slots: TransferSlots, mut first: AttemptGuard)
@@ -313,7 +339,7 @@ priv fn transfer_checked_batch(
         if upload { guard.digest = move digest }
         else { guard.source_digest = move digest }
     }
-    checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first.remote)?
+    checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first)?
 }
 
 priv fn standard_file(
@@ -321,7 +347,7 @@ priv fn standard_file(
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let before = local_guard(job, upload)?
     let guard = if upload { remote_guard(job) } else { download_guard(job, before is .Some(_), opts.conflict) }
-    let first = ""
+    let first = AttemptGuard {}
     checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first)?
 }
 
@@ -355,7 +381,7 @@ priv fn check_verified_source(mut cli: FtpClient, job: FileJob, slots: TransferS
 
 priv fn checked_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-    upload: bool, opts: EngineOptions, before: Option<std.sys.Stat>, guard: RemoteGuard, mut first_remote: str,
+    upload: bool, opts: EngineOptions, before: Option<std.sys.Stat>, guard: RemoteGuard, mut first: AttemptGuard,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     validate_ftp_path(cli.cfg, job.remote_path)?
     if !job.comparison.is_empty() { check_sync_file(mut cli, job, upload, false, slots, slot)? }
@@ -368,6 +394,7 @@ priv fn checked_file(
     errdefer {
         let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
                    (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
+        if writing && upload && keep { first.written = true }
         if writing && !keep { discard_partial(mut cli, job, stage, upload) }
     }
     // A new destination has no approved bytes to reuse. A late file
@@ -391,7 +418,7 @@ priv fn checked_file(
                     let remote = if !guard.digest.is_empty() { guard.digest.clone() }
                                  else if !guard.source_digest.is_empty() { guard.source_digest.clone() }
                                  else { hash_remote_size(mut cli, job.remote_path, .Some(job.size), slots, slot)? }
-                    if pin_download && first_remote.is_empty() { first_remote = remote.clone() }
+                    if pin_download && first.remote.is_empty() { first.remote = remote.clone() }
                     skip = hash_local(job.local_path, slot)? == remote
                 }
                 if skip {
@@ -442,11 +469,11 @@ priv fn checked_file(
         // On plain FTP/SFTP, start the download immediately. Keep the
         // first complete stream's digest even if a later readback fails.
         // A resumed prefix might be damaged, so trust only the full read.
-        if pin_download && offset == 0 && first_remote.is_empty() { first_remote = digest.clone() }
+        if pin_download && offset == 0 && first.remote.is_empty() { first.remote = digest.clone() }
         if guard.source_digest.is_empty() || cli.feat.xsha256 {
             let remote = hash_remote_size(mut cli, stage.remote_path, .Some(job.size), slots, slot)?
-            if pin_download && first_remote.is_empty() { first_remote = remote.clone() }
-            if digest != remote || (pin_download && first_remote != digest) {
+            if pin_download && first.remote.is_empty() { first.remote = remote.clone() }
+            if digest != remote || (pin_download && first.remote != digest) {
                 fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
             }
         }
