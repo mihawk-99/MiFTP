@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import tempfile
 
@@ -27,7 +28,7 @@ async def wait(test, timeout=6):
     raise AssertionError(f"Timed out waiting for {test!r}")
 
 
-async def test(root, env):
+async def test(root, env, listener):
     key = asyncssh.generate_private_key("ssh-ed25519")
     other = asyncssh.generate_private_key("ssh-ed25519")
     fingerprint = key.get_fingerprint("sha256")
@@ -52,9 +53,11 @@ async def test(root, env):
         def validate_password(self, username, value):
             return username == "bench" and value == password
 
-    def listen(hostkey, port=0):
-        return asyncssh.create_server(Server, HOST, port, server_host_keys=[hostkey],
-                                      sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=os.fsencode(root)))
+    def listen(hostkey):
+        # Keep the same loopback port reserved during host-key rotation.
+        # Each server closes only its own duplicate of the socket.
+        return asyncssh.listen(sock=listener.dup(), server_factory=Server, server_host_keys=[hostkey],
+                               sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=os.fsencode(root)))
 
     def mouse(*args):
         subprocess.run(["xdotool", *args], env=env, check=True, timeout=4)
@@ -142,7 +145,7 @@ async def test(root, env):
             assert not attempts, "MiFTP pin overrode a changed OpenSSH key"
         hosts.unlink()
 
-    async with await listen(other, port):
+    async with await listen(other):
         async with desktop():
             enter(other.get_fingerprint("sha256"))
             await asyncio.sleep(.3)
@@ -171,7 +174,8 @@ def main():
                 raise AssertionError("Private X display did not start")
             except subprocess.TimeoutExpired:
                 try:
-                    asyncio.run(test(root, env))
+                    with socket.create_server((HOST, 0)) as listener:
+                        asyncio.run(test(root, env, listener))
                 finally:
                     xvfb.terminate()
 
