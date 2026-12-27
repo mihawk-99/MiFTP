@@ -61,7 +61,11 @@ Replace the sample server names, ports and paths with the ones for your account.
 ./miftp --sftp -H files.example.org -u alice --identity "$HOME/.ssh/id_ed25519" ls /
 ```
 
-Run `./miftp --help` for all options. Use `--upload-workers` and `--download-workers` for direction caps or `--fixed-workers` to disable adaptive backoff. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
+Run `./miftp --version` to check your build or `./miftp --help` to see all options. Both work offline. Put `--` before a path that starts with a dash, as in `./miftp -H ftp.example.org ls -- -archive`. MiFTP checks the command and number of paths before connecting.
+
+The `bench` command writes a temporary file in a writable folder on the server. It downloads the file and compares its contents with the generated data. Before cleanup MiFTP checks the remote file again. Servers without XSHA256 require one more download, which uses your download limit and can increase data charges. This check runs outside the reported transfer times. If the file changed or MiFTP cannot confirm it belongs to the test, the command reports its path and leaves it for inspection.
+
+Use `--upload-workers` and `--download-workers` for direction caps or `--fixed-workers` to disable adaptive backoff. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
 
 Use `--verify` to compare SHA-256 values for transferred files. If the server offers XSHA256, MiFTP also compares the original remote file before and after a verified replacement. Otherwise a verified upload reads the staged file back. A verified download can use a second read of the source. The first complete download pins the expected contents for automatic retries.
 

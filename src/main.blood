@@ -92,6 +92,70 @@ priv fn print_summary(label: str, s: TransferSummary) needs { std.sys.Stdio } {
     }
 }
 
+priv fn write_bench_file(cfg: ServerConfig, path: str, size_mb: u64) -> (std.sys.Stat, str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { FtpError }
+{
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        errdefer discard_owned_download(cfg, path, (try std.sys.Fs.stat_fd(fd)).ok())
+        let hash = std.crypto.Sha256.new()
+        let block = std.bytes.Bytes.with_capacity(1024 * 1024)
+        for i in 0..(1024u64 * 1024u64) {
+            block.push_byte(((i * 131 + 17) & 255).to_u8())
+        }
+        for m in 0..size_mb {
+            let mut_s = block.slice_mut(0, 1)
+            mut_s[0] = (m & 255).to_u8()
+            if std.sys.Fs.write_at(fd, m * 1024 * 1024, block)? != 1024 * 1024 {
+                fail FtpError { msg: "Incomplete benchmark payload: $path" }
+            }
+            hash.update(block.view_of())
+        }
+        (std.sys.Fs.stat_fd(fd)?, hex_of_digest(hash.finish()))
+    } catch {
+        std.sys.IoError { kind, .. } => fail FtpError { msg: "Cannot write benchmark payload: $path ($kind)" },
+        FtpError { msg } => fail FtpError { msg },
+    }
+}
+
+// Reject links and retain any server-provided file identity. A read
+// may finish on an old handle after the name was reassigned.
+priv fn bench_remote_file(mut cli: FtpClient, path: str, size: u64) -> RemoteEntry
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    require_remote_folder(mut cli, parent_remote_dir(path))?
+    let error = FtpError { msg: "Cannot identify the benchmark file: $path" }
+    let .Some(entry) = move remote_child(mut cli, path, false)? else { fail error }
+    if entry.is_symlink || entry.is_dir || !entry.size_known || entry.size != size { fail error }
+    // A server may implement MLST with Unique while only supporting
+    // LIST for directories. Keep the link check from the parent listing.
+    if cli.sftp == 0 && cli.feat.mlst && entry.stamp is .Missing {
+        let .Some(facts) = move upload_info(mut cli, path)? else { fail error }
+        if facts.size != size { fail error }
+        entry.stamp = move facts.stamp
+    }
+    move entry
+}
+
+priv fn clean_bench_remote(cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions, path: str,
+                           saved: RemoteEntry, digest: str)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let cli = FtpClient.connect(cfg, feat)?
+    defer FtpClient.close(move cli)
+    let slots = transfer_slots(1)
+    update_limits(slots, opts)
+    // Matching size, time and even a stable Unique do not exclude
+    // in-place edits. Check the bytes outside the measured transfer.
+    if bench_remote_file(mut cli, path, saved.size)? != saved ||
+       hash_remote_size(mut cli, path, .Some(saved.size), slots, FileMeter {})? != digest ||
+       bench_remote_file(mut cli, path, saved.size)? != saved {
+        fail FtpError { msg: "Remote benchmark file changed. Left unchanged: $path" }
+    }
+    cli.remove_file(path)?
+}
+
 priv fn run_bench(
     cfg: ServerConfig,
     feat: ServerFeatures,
@@ -99,73 +163,72 @@ priv fn run_bench(
     remote_dir: str,
     size_mb: u64,
 ) -> u8
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks }
     fails { FtpError }
 {
     let total_bytes: u64 = size_mb * 1024 * 1024
-    let tmp_up = std.path.join("/tmp", scratch_leaf("bench-up"))
-    let tmp_dn = std.path.join("/tmp", scratch_leaf("bench-down"))
+    let temp = std.sys.temp_dir()
+    let tmp_up = std.path.join(temp, scratch_leaf("bench-up"))
+    let tmp_dn = std.path.join(temp, scratch_leaf("bench-down"))
     let rfile = join_remote_path(remote_dir, scratch_leaf("bench-remote"))
-    defer {
-        let _ = try std.sys.Fs.remove(tmp_up)
-        let _ = try std.sys.Fs.remove(tmp_dn)
-    }
+    let parent = transfer_parent(tmp_up, .None)?
 
     println_out("Generating $size_mb MiB benchmark payload...")
-    {
-        let fd = try {
-            std.sys.Fs.open(tmp_up, .ReadWriteCreateNew)?
-        } catch {
-            e => fail FtpError { msg: "Create temp bench file failed: $e" }
-        }
-        defer { let _ = try std.sys.Fs.close(move fd) }
-
-        let block = std.bytes.Bytes.with_capacity(1024 * 1024)
-        for i in 0..(1024u64 * 1024u64) {
-            block.push_byte(((i * 131 + 17) & 255).to_u8())
-        }
-        let off: u64 = 0
-        for m in 0..size_mb {
-            let mut_s = block.slice_mut(0, 1)
-            mut_s[0] = (m & 255).to_u8()
-            try {
-                let _ = std.sys.Fs.write_at(fd, off, block)?
-            } catch {
-                e => fail FtpError { msg: "Write bench payload failed: $e" }
-            }
-            off += 1024 * 1024
-        }
-    }
+    let (source, digest) = write_bench_file(cfg, tmp_up, size_mb)?
+    defer discard_owned_download(cfg, tmp_up, .Some(source))
+    let _ = transfer_parent(tmp_up, .Some(parent))?
+    check_local_guard(tmp_up, .Some(source))?
 
     let up_jobs: Vec<FileJob> = [FileJob {
         local_path: tmp_up.clone(),
         remote_path: rfile.clone(),
-        size: total_bytes,
+        size: total_bytes, must_create: true, source_ns: .Some(source.modified.ns),
     }]
     let up_dirs: Vec<str> = [remote_dir.clone()]
 
     println_out("\n--- Upload Benchmark ($size_mb MiB) ---")
     let up_sum = run_upload_batch(cfg, feat, opts, move up_jobs, move up_dirs)?
     print_summary("Upload", up_sum)
-    if up_sum.failed_files != 0 { return 1 }
-    defer remove_staged_upload(cfg, feat, rfile)
+    if up_sum.failed_files != 0 || up_sum.completed_files != 1 { return 1 }
+    let remote = try {
+        let cli = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move cli)
+        bench_remote_file(mut cli, rfile, total_bytes)?
+    } catch {
+        FtpError { msg } => fail FtpError { msg: "Cannot verify benchmark upload. Check $rfile. $msg" }
+    }
 
     let dn_jobs: Vec<FileJob> = [FileJob {
         local_path: tmp_dn.clone(),
         remote_path: rfile.clone(),
-        size: total_bytes,
+        size: total_bytes, must_create: true,
     }]
     println_out("\n--- Download Benchmark ($size_mb MiB) ---")
     let dn_sum = run_download_batch(cfg, feat, opts, move dn_jobs)
+    let complete = dn_sum.failed_files == 0 && dn_sum.completed_files == 1
+    let downloaded: Option<std.sys.Stat> = .None
+    if complete && (try transfer_parent(tmp_dn, .Some(parent))).is_ok() {
+        downloaded = (try local_snapshot(tmp_dn)).ok() ?? .None
+    }
     print_summary("Download", dn_sum)
-    if dn_sum.failed_files != 0 { return 1 }
+    let match_ok = downloaded is .Some(file) && file.len == total_bytes && file.nlink == 1 &&
+                   (try compute_local_sha256(tmp_dn)) is .Ok(actual) && actual == digest
+    defer {
+        if match_ok { discard_owned_download(cfg, tmp_dn, downloaded) }
+    }
 
-    let h1 = compute_local_sha256(tmp_up)?
-    let h2 = compute_local_sha256(tmp_dn)?
-    let match_ok = h1 == h2 && h1.len() == 64
+    if complete && !match_ok { std.sys.Stdio.eprintln("Unable to verify benchmark download. Check $tmp_dn.") }
+    if !feat.xsha256 { println_out("Reading back the remote file to verify it before cleanup...") }
+    if (try clean_bench_remote(cfg, feat, opts, rfile, remote, digest)) is .Err(FtpError { msg }) {
+        std.sys.Stdio.eprintln("Cannot safely clean up the benchmark upload. Check $rfile. $msg")
+        return 1
+    }
+    if !complete { return 1 }
+    let _ = transfer_parent(tmp_dn, .Some(parent))?
+    check_local_guard(tmp_up, .Some(source))?
+    check_local_guard(tmp_dn, downloaded)?
     let verdict = if match_ok { "PASS" } else { "FAIL" }
-    println_out("\nBit-exact SHA-256 check: $verdict (${h1[0..16]}...)")
-
+    println_out("\nBit-exact SHA-256 check: $verdict (${digest[0..16]}...)")
     if match_ok { 0 } else { 1 }
 }
 
@@ -430,7 +493,7 @@ priv fn parse_command(args: Vec<str>) -> Launch {
 }
 
 priv fn run_cli(launch: Launch) -> u8
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Env, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     let cfg = launch.cfg
     let opts = launch.opts
@@ -509,8 +572,15 @@ priv fn run_cli(launch: Launch) -> u8
             return if sum.failed_files == 0 { 0u8 } else { 1u8 }
         }
 
+        if cmd == "bench" {
+            let folder = {
+                let ctrl = move first
+                defer FtpClient.close(move ctrl)
+                server_path(mut ctrl, pos[1])?
+            }
+            return run_bench(cfg, feat, opts, folder, launch.bench_mb)?
+        }
         FtpClient.close(move first)
-        if cmd == "bench" { return run_bench(cfg, feat, opts, pos[1], launch.bench_mb)? }
         fail FtpError { msg: "Unknown command. Try --help." }
     } catch {
         FtpError { msg } => {
