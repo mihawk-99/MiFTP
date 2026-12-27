@@ -11,6 +11,10 @@ priv fn has_display() -> bool needs { std.sys.Env } {
 }
 
 priv struct Desktop {
+    // SDL may have read the Shift/Ctrl release before we process the
+    // preceding click. Apply modifier changes in event order.
+    modifiers: u16 = 0
+    pressed_row: str = ""
     window: u64
     renderer: u64
     art: SolArt
@@ -180,6 +184,9 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
         s.menu = .Some(Popup { menu, x: target.bounds.x, y: 26.0 })
         d.dirty = true
     }
+    if ev.kind == 0x401 && (button != 1 || !(a is .Row { .. }) || s.menu is .Some(_)) {
+        d.pressed_row = ""
+    }
     if ev.kind == 0x401 && button == 2 && a is .SwitchTab(index) && interactive(s) {
         close_tab(mut s, index)
         d.dirty = true
@@ -221,13 +228,21 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
             d.divider = .Some(divider)
             blur(mut s)
         } else if a is .QueueItem(index) && interactive(s) {
-            let mods = Sol.modifiers()
+            let mods = d.modifiers
             select_queue(mut s, index, (mods & 0xc0) != 0, (mods & 3) != 0)
             if (mods & 0xc3) == 0 && !double { expand_transfer(mut s, index) }
         } else if a is .Row { pane, index } && interactive(s) {
-            let mods = Sol.modifiers()
-            if double && (mods & 0xc3) == 0 { activate(mut s, a, true) }
-            else { begin_drag(mut s, pane, index, x, y, mods) }
+            let mods = d.modifiers
+            // SDL counts nearby clicks across adjacent rows. Only two
+            // ordinary clicks on the same item should ever transfer a file.
+            let id = if (mods & 0xc3) == 0 { clicked_file(s, pane, index) } else { "" }
+            if double && !id.is_empty() && id == d.pressed_row {
+                d.pressed_row = ""
+                activate(mut s, a, true)
+            } else {
+                d.pressed_row = move id
+                begin_drag(mut s, pane, index, x, y, mods)
+            }
         } else if a is .Scroll(side) && interactive(s) {
             scroll_to(mut d, mut s, side, y, true)
         } else if a is .Edit(field) && field == s.field {
@@ -245,9 +260,12 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         0x206 | 0x207 | 0x214 => {
             if !resize(mut d, mut s) { s.quit = true }
         },
-        0x204 | 0x20b | 0x20e => d.dirty = true,
+        0x204 | 0x20b => d.dirty = true,
+        0x20e => { d.modifiers = Sol.modifiers(); d.dirty = true },
         0x20d => { s.hover = .None; d.dirty = true },
         0x20f => {
+            d.pressed_row = ""
+            d.modifiers = 0
             s.typeahead = TypeAhead {}
             s.hover = .None
             d.dragging = .None
@@ -257,7 +275,9 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
             s.menu = .None
             d.dirty = true
         },
+        0x301 => d.modifiers = (ev.c & 65535).to_u16(),
         0x300 => {
+            d.modifiers = (ev.c & 65535).to_u16()
             handle_key(mut s, ev.b, ev.c & 65535, (ev.d & 0xff00) != 0)
             d.dirty = true
         },
