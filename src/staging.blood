@@ -122,14 +122,22 @@ priv fn discard_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<s
                             slots: TransferSlots, slot: FileMeter) -> bool
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
+    let folder = parent_remote_dir(stage.remote_path)
+    let local = (try std.path.parent(stage.local_path)).ok() ?? "."
+    require_remote_folder(mut cli, folder)?
     let .Some(saved) = failed_upload_snapshot(mut cli, stage.remote_path)? else { return false }
     let size = saved.entry.size
     if size > DATA_CHUNK_BYTES || size > stage.size || (size == 0 && stage.size != 0) { return false }
     check_local_guard(stage.local_path, before)?
     let remote = hash_remote_size(mut cli, stage.remote_path, .Some(size), slots, slot)?
+    // The file can retain every attribute if a parent is moved and the
+    // original path becomes a link to it during either read.
+    walk_local_folder(local, false)?
     if hash_local_bytes(stage.local_path, slot, .Some(size))? != remote { return false }
-    check_local_guard(stage.local_path, before)?
+    require_remote_folder(mut cli, folder)?
     if failed_upload_snapshot(mut cli, stage.remote_path)? != .Some(saved) { return false }
+    walk_local_folder(local, false)?
+    check_local_guard(stage.local_path, before)?
     cli.remove_file(stage.remote_path)?
     true
 }

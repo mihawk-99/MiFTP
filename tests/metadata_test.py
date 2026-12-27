@@ -139,6 +139,40 @@ def failed_metadata(tmp, step, replacement):
     print("PASS", step, "preserves replacement" if replacement else "retries unchanged upload")
 
 
+def refused_through_link(tmp, local_link):
+    """A moved folder can keep the same child, size, time and MLST Unique."""
+    root = tmp / ("redirect-local" if local_link else "redirect-remote")
+    local, remote = root / "local", root / "server"
+    folder = remote / "folder"
+    local.mkdir(parents=True)
+    folder.mkdir(parents=True)
+    src, target = local / "report", folder / "report"
+    write(src, b"client", MIDDLE)
+    write(target, b"server", LATE)
+    stages = []
+
+    class Handler(FTPHandler):
+        def ftp_MFMT(self, path, timeval):
+            stages.append(Path(path))
+            self.respond("451 Cannot update timestamp.")
+
+        def ftp_RETR(self, path):
+            data = Path(path).read_bytes()
+            parent = local if local_link else folder
+            moved = parent.with_name("moved")
+            parent.rename(moved)
+            parent.symlink_to(moved, target_is_directory=True)
+            self.push_dtp_data(data, isproducer=False, cmd="RETR")
+
+    with server(remote, Handler) as run:
+        result = run("upload", src, "/folder")
+    assert result.returncode and len(stages) == 1, result
+    assert (local if local_link else folder).is_symlink()
+    assert target.read_bytes() == b"server"
+    assert stages[0].exists() and stages[0].read_bytes() == b"client", result
+    print("PASS declined cleanup after", "local" if local_link else "remote", "folder redirection")
+
+
 if __name__ == "__main__":
     config_logging(level=logging.ERROR)
     errors = []
@@ -157,4 +191,10 @@ if __name__ == "__main__":
                 except AssertionError as exc:
                     errors.append((step, replacement))
                     print("FAIL", step, replacement, exc)
+        for local_link in (False, True):
+            try:
+                refused_through_link(Path(tmp), local_link)
+            except AssertionError as exc:
+                errors.append(("redirect", local_link))
+                print("FAIL redirect", local_link, exc)
     assert not errors, errors
