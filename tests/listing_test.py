@@ -186,7 +186,7 @@ class ListingTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertRegex(result.stderr, "(?i)modification time|unchanged|timestamp")
 
-    def test_newer_rejects_ambiguous_unix_time_columns(self):
+    def test_newer_rejects_ambiguous_time_columns(self):
         remote = self.remote / "report.txt"
         local = self.local / remote.name
         local.write_bytes(b"old local")
@@ -202,14 +202,17 @@ class ListingTest(unittest.TestCase):
                 (unix, b"2026.05.21 15:17"),
                 (unix, b"May 21 2026 15:17"),
                 (connect, b"May 21 2026 15:17"),
-                (connect, b"May 21 15:17 UTC")):
+                (connect, b"May 21 15:17 UTC"),
+                (b"", b"May-21-2026 15:17:00 -0400"),
+                (b"", b"May 21, 2026 15:17 +05:30"),
+                (b"", b"A 05-21-26 03:17 PM")):
             with self.subTest(prefix=prefix, stamp=stamp):
                 remote.write_bytes(b"new server version")
                 os.utime(remote, (1779405420, 1779405420))
 
                 # Include any temporary upload in the server's final inventory.
                 def listing():
-                    return b"".join(prefix + b"%d %s %s\r\n" %
+                    return b"".join((prefix if p == remote else unix) + b"%d %s %s\r\n" %
                                     (p.stat().st_size, stamp if p == remote else b"Dec 26 15:17",
                                      p.name.encode()) for p in self.remote.iterdir())
 
@@ -315,6 +318,58 @@ class ListingTest(unittest.TestCase):
             return "wrong size", repr(rows)
         return "matched", ""
 
+    def test_conflicting_mlsd_modes(self):
+        for facts in (b"type=file;unix.mode=120777", b"type=dir;unix.mode=0120777",
+                      b"type=cdir;unix.mode=100644", b"type=file;unix.mode=040755",
+                      b"type=dir;unix.mode=0o100644", b"type=file;unix.mode=060644"):
+            with self.subTest(facts=facts):
+                result, _ = self.listing("MLSD", b"type=file;size=7; plain.txt\r\n" +
+                                         facts + b";size=4; entry\r\n")
+                self.assertEqual(result.returncode, 1, result)
+
+        for facts, tag in ((b"type=file;unix.mode=0100644", "FILE"),
+                           (b"type=dir;unix.mode=40755", "DIR"),
+                           (b"type=OS.unix=slink;unix.mode=120777", "LNK"),
+                           (b"type=file;unix.mode=04755", "FILE")):
+            with self.subTest(facts=facts):
+                data = facts + b";size=4; entry\r\n"
+                self.assertEqual(self.classify("MLSD", data, (tag, 4, "entry")), ("matched", ""))
+
+    def test_eplf_mode_type(self):
+        for facts in (b"r,s4,up120777", b"/,up100644"):
+            with self.subTest(facts=facts):
+                result, _ = self.listing("LIST", UNIX + b"+" + facts + b",\tentry\r\n")
+                self.assertEqual(result.returncode, 1, result)
+        data = b"+r,s4,up100644,\tentry\r\n"
+        self.assertEqual(self.classify("LIST", data, ("FILE", 4, "entry")), ("matched", ""))
+
+    def test_conflicting_mlsd_type_stops_download(self):
+        self.mlsd = True
+        folder = self.remote / "reports"
+        folder.mkdir()
+        (folder / "entry").write_bytes(b"data")
+        self.listings[self.remote] = b"type=dir; reports\r\n"
+        self.listings[folder] = b"type=file;size=4;unix.mode=120777; entry\r\n"
+        result = self.cli("download", "/reports", self.local)
+        self.assertIn(("MLSD", folder), self.events)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(contents(self.local), {})
+
+    def test_malformed_directory_aliases(self):
+        folder = self.remote / "reports"
+        folder.mkdir()
+        (folder / "child").mkdir()
+        (folder / "child" / "file").write_bytes(b"data")
+        for row in (b"VOL100 3390 **NONE** 1 2 NONE 0 0 PO-E .",
+                    b"VOL100 3390 **NONE** 1 2 NONE 0 0 PO ..",
+                    b"..DIR;1 1 21-JUL-2025 13:23", b"...DIR;1 1 21-JUL-2025 13:23"):
+            with self.subTest(row=row):
+                self.listings[folder] = row + b"\r\n"
+                result = self.cli("download", "/reports", self.local)
+                self.assertIn(("LIST", folder), self.events)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(contents(self.local), {})
+
     def test_formats(self):
         cases = [
             ("LIST", UNIX, ("FILE", 7, "plain.txt")),
@@ -331,6 +386,7 @@ class ListingTest(unittest.TestCase):
         examples = [
             (b"docs.txt 906 01/02/24 Tue. 23:10:00", ("FILE", 906, "docs.txt")),
             (b"512 Mar-27-2000 08:09:10   Work notes <DIR>", ("DIR", 512, "Work notes")),
+            (b"512 Mar-27-2000 08:09:10   UTC <DIR>", ("DIR", 512, "UTC")),
             (b"456 Mar-27-2000 08:09:10   Work notes", ("FILE", 456, "Work notes")),
             (b"11.8 99/03/30 0930 d-ewrewr 998 1357 Test folder", ("DIR", 1357, "Test folder")),
             (b"5.5 14/01/02 1000 ----re-r 74 98 Data.bin", ("FILE", 98, "Data.bin")),

@@ -81,6 +81,23 @@ priv fn listing_octal(value: str) -> bool {
     true
 }
 
+// UNIX.mode and EPLF up usually contain just permissions. When a
+// server sends the full octal mode, its file type must agree with the
+// explicit type fact. Never follow a link reported as a regular file.
+priv fn listing_mode_matches(entry: RemoteEntry) -> bool {
+    if entry.mode.len() <= 4 { return true }
+    let bits = 0u32
+    for i in 0..entry.mode.len() {
+        bits = bits*8 + (entry.mode.byte(i) - '0').to_u32()
+    }
+    if bits > 0o177777 { return false }
+    let kind = bits & 0o170000
+    if kind == 0 { return true }
+    if entry.is_symlink { return kind == 0o120000 }
+    if entry.is_dir { return kind == 0o040000 }
+    kind == 0o100000
+}
+
 /// Parse one RFC 3659 MLSD record and omit the directory markers.
 priv fn parse_mlsd_line(raw: str) -> Option<RemoteEntry> {
     let folder_mode = ""
@@ -144,6 +161,7 @@ priv fn mlsd_row(raw: str) -> Option<RemoteEntry> {
     else if kind == "SYMLINK" || kind == "SLINK" || kind == "OS.UNIX=SYMLINK" || kind == "OS.UNIX=SLINK" ||
         kind.starts_with("OS.UNIX=SYMLINK:") || kind.starts_with("OS.UNIX=SLINK:") { entry.is_symlink = true }
     else if kind != "FILE" { return .None }
+    if !listing_mode_matches(entry) { return .None }
     .Some(move entry)
 }
 
