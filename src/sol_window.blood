@@ -479,6 +479,7 @@ priv enum QueueStep {
     Connect { result: ConnectionResult, keyring: bool }
     Begin { job: SolJob }
     Stage { job: SolJob, id: u64 }
+    Finish { result: BatchResult }
 }
 
 priv struct PendingQueue {
@@ -511,6 +512,10 @@ priv fn apply_queue_step(mut item: PendingQueue) needs { std.sys.Fs } {
         .Connect { result, keyring } => finish_desktop_job(mut item.state, move result, keyring),
         .Begin { job } => begin_job(mut item.state, move job),
         .Stage { job, id } => item.batch = prepare_batch(mut item.state, move job, id),
+        .Finish { result } => {
+            let _ = finish_batch(mut item.state, move result, false)
+            checkpoint_queue(mut item.state, true)
+        },
     }
 }
 
@@ -526,7 +531,7 @@ priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep
         .Load { .. } => "Restoring the transfer queue…",
         .Connect { .. } => "Matching saved transfers…",
         .Begin { .. } => "Preparing transfers…",
-        .Stage { .. } => "Saving the transfer queue…",
+        .Stage { .. } | .Finish { .. } => "Saving the transfer queue…",
     }
     let loading = SolState {
         queue_notice: tr(s, label), prefs: s.prefs, still: true,

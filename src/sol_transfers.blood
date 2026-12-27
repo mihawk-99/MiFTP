@@ -248,7 +248,22 @@ priv fn collides(rows: Vec<TransferRow>, job: SolJob) -> bool {
 priv fn refresh_batch(mut rows: Vec<TransferRow>, batch: LiveBatch, now: u64, complete: bool) -> FileReading {
     batch.meter.with { meter =>
         sample_children(mut rows, batch, meter)
-        update_rows(mut rows, batch.first, meter, now, complete)
+        let sample: view BatchSamples = batch.samples
+        if sample.seen == 0 { update_rows(mut rows, batch.first, meter, now, complete) }
+        else {
+            // Settled rows cannot change. Reconcile all remaining meters,
+            // including any that finished before the scanner exposed them.
+            let sum = batch_totals(meter)
+            sum.done += sample.done
+            sum.existing += sample.existing
+            for i in sample.pending {
+                include_reading(mut sum, mut rows[batch.first+i], row_reading(meter, i), now, complete)
+            }
+            for i in sample.seen..meter.rows.len() {
+                include_reading(mut sum, mut rows[batch.first+i], row_reading(meter, i), now, complete)
+            }
+            sum
+        }
     }
 }
 
@@ -321,13 +336,18 @@ priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: Transfe
     s.status = if s.prefs.french { "$state  ·  $n/$limit actifs  ·  ${totals.finished}/${totals.files} fichiers$rate  ·  Reste : ${fmt_bytes(left)}  $eta" } else { "$state  ·  $n/$limit active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta" }
 }
 
-priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, move result: BatchResult) -> bool {
+priv fn settle_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, result: BatchResult) -> Option<(u64, u64)> {
     let index = 0u64
     while index < live.len() && live[index].id != result.id { index += 1 }
-    let .Ok(batch) = move (try live.swap_remove(index)) else { return false }
+    let .Ok(batch) = move (try live.swap_remove(index)) else { return .None }
     add_reading(mut finished, refresh_batch(mut s.running, batch, std.perf.now_ns(), result.reply.summary is .Some(sum) && sum.failed_files == 0))
     let LiveBatch { first, count, meter, .. } = move batch
     std.sync.Shared.release(move meter)
+    .Some((first, count))
+}
+
+priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, move result: BatchResult) -> bool {
+    let .Some((first, count)) = settle_batch(mut s, mut live, mut finished, result) else { return false }
     let others: Vec<TransferRow> = []
     if !live.is_empty() {
         let rows = std.mem.replace(mut s.running, [])
@@ -341,12 +361,23 @@ priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: 
             if live[j].first > first { live[j].first -= count }
         }
     }
+    let conflict = finish_batch(mut s, move result, !live.is_empty())
+    if !live.is_empty() {
+        s.running = move others
+        sync_queue_rows(mut s)
+        s.busy = s.running[0].op
+        s.error = false
+    }
+    conflict
+}
+
+priv fn finish_batch(mut s: SolState, move result: BatchResult, parallel: bool) -> bool {
     let conflict = !result.reply.conflicts.is_empty()
     if conflict && (modal_open(s) || changed_preflight(s, result.job)) {
         // A new overwrite prompt must not take over another dialog's
         // held selection or focused button. Recheck after that dialog closes.
         defer_edited_conflict(mut s, move result.job)
-    } else if conflict && !live.is_empty() {
+    } else if conflict && parallel {
         // Defer this prompt until the other drops finish. Recheck against
         // the final directory listing before asking about replacements.
         s.queue.push_front(move result.job)
@@ -369,12 +400,22 @@ priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: 
             blur(mut s)
         }
     }
-    if !live.is_empty() {
-        s.running = move others
-        sync_queue_rows(mut s)
-        s.busy = s.running[0].op
-        s.error = false
+    conflict
+}
+
+// Only the last reply owns the entire running table. Once all its
+// notices and meters have settled, a worker can finalize the listing,
+// archive the batch and publish its checkpoint without blocking SDL.
+priv fn complete_desktop_batch(mut d: Desktop, mut s: SolState, mut live: Vec<LiveBatch>,
+                               mut finished: TransferTotals, move result: BatchResult) -> bool
+    needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    if live.len() != 1 || !large_offline_queue(s.running) {
+        return complete_batch(mut s, mut live, mut finished, move result)
     }
+    if settle_batch(mut s, mut live, mut finished, result) is .None { return false }
+    let conflict = !result.reply.conflicts.is_empty()
+    let _ = desktop_queue_step(mut d, mut s, .Finish { result: move result })
     conflict
 }
 
@@ -462,7 +503,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
             slots.limit.store(if s.paused { 0 } else { s.opts.max_workers }, .Release)
             while replies.try_recv() is .Ok(result) {
                 collect_notices(mut s, mut live, notices)
-                if complete_batch(mut s, mut live, mut finished, move result) { hold = true }
+                if complete_desktop_batch(mut d, mut s, mut live, mut finished, move result) { hold = true }
                 check_after = 0
                 last = 0
                 d.dirty = true
@@ -518,7 +559,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
     std.sync.Channel.release(move replies)
     let cancelled = s.cancel
-    if s.quit {
+    if s.quit && !s.running.is_empty() {
         // Cancellation can be observed as a worker/scan failure while we
         // join tasks. Keep these interrupted rows pending on normal exit.
         for i in 0..s.running.len() {

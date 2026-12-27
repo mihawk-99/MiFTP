@@ -1,0 +1,200 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn flat_finish(root: str, count: u64, late: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let s = SolState { queue_path: "$root/queue.json", connected: true,
+        cfg: ServerConfig { host: "127.0.0.1", user: "anonymous", pass: "" },
+        remote: Browser { path: "/remote" } }
+    let job = new_job(s, .Upload)
+    job.destination = "/remote"
+    job.paths.reserve(count)
+    let next = Browser { path: "/remote" }
+    next.items.reserve(count)
+    for i in 0..count {
+        job.paths.push("/source/file-$i.txt")
+        next.items.push(RemoteEntry { name: "file-$i.txt", size: 10 })
+    }
+    let meter = TransferMeter {}
+    s.busy = job.op
+    s.running = transfer_rows(job)
+    watch_ordered_rows(mut meter, s.running, 0)
+    sync_queue_rows(mut s)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count, meter: std.sync.Shared.new(move meter) })
+    let settled = count-late
+    live[0].meter.with { m =>
+        m.batch.total.store(10*count, .Release)
+        m.exposed.store(count, .Release)
+        m.discovered.store(count, .Release)
+        m.completed.store(settled, .Release)
+        for i in 0..settled {
+            expect_file(m.rows[i], 10)
+            start_file(m.rows[i], 1000)
+            test_bytes(m.rows[i], 10)
+            finish_file(m.rows[i], true, false)
+        }
+    }
+    let changes = RowChanges {}
+    let _ = sample_batch(mut s.running, mut live[0], mut changes, 1000000000)
+    update_pending_rows(mut s, move changes)
+    assert s.succeeded.len() == settled && s.pending_rows.len() == late
+    queue_changed(mut s)
+    checkpoint_queue(mut s, true)
+    assert !s.queue_dirty
+    live[0].meter.with { m =>
+        m.completed.store(count, .Release)
+        for i in settled..count {
+            expect_file(m.rows[i], 10)
+            start_file(m.rows[i], 1000)
+            test_bytes(m.rows[i], 10)
+            finish_file(m.rows[i], true, false)
+        }
+    }
+    let reply = SolReply { remote: .Some(move next), summary: .Some(TransferSummary {
+        total_files: count, completed_files: count, transferred_bytes: count*10,
+    }) }
+    let result = BatchResult { id: 0, job: move job, reply: move reply }
+    let totals = TransferTotals {}
+    let start = std.perf.now_ns()
+    assert !complete_batch(mut s, mut live, mut totals, move result)
+    let finished = std.perf.now_ns()
+    checkpoint_queue(mut s, true)
+    let saved = std.perf.now_ns()
+    for batch in move live { release_monitor(move batch) }
+    assert totals.files == count && totals.total == 10*count && totals.done == 10*count && totals.finished == count
+    assert s.remote.items.len() == count && s.remote.file_count == count && !s.error
+    assert s.running.is_empty() && s.pending_rows.is_empty() && s.failed.is_empty()
+    assert !s.queue_dirty && s.succeeded.len() == count
+    for i in 0..count {
+        assert s.succeeded[i].local == "/source/file-$i.txt" && s.succeeded[i].transferred == 10
+    }
+    if count > 10000 {
+        std.sys.Stdio.eprintln("Flat $count, last $late rows, complete ${(finished-start)/1000} us, save ${(saved-finished)/1000} us, total ${(saved-start)/1000} us")
+    }
+}
+
+test "Flat batch completion retains archived and unsampled rows across the final save" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 2048u64 }
+        for late in [1023u64, n] {
+            assert (try std.test.with_temp_dir_in(root, "miftp-finish") { path => flat_finish(path, n, late) }).is_ok()
+        }
+    }
+}
+
+test "A queued close during large batch completion is honored before the next dispatch" {
+    provide { Sol, SolTest, TestEvents, std.sys.Host, std.tasks.PoolTasks } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let art = load_art()
+        defer drop_art(art)
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-finish-close") { path =>
+            let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+            let s = SolState { queue_path: "$path/queue.json", busy: .Download,
+                cfg: ServerConfig { host: "127.0.0.1", user: "anonymous", pass: "" } }
+            let job = new_job(s, .Download)
+            job.destination = "/local"
+            for i in 0..BACKGROUND_ROWS { job.paths.push("/remote/file-$i") }
+            s.running = transfer_rows(job)
+            let meter = TransferMeter {}
+            watch_ordered_rows(mut meter, s.running, 0)
+            let live: Vec<LiveBatch> = Vec.new_linear()
+            live.push_linear(LiveBatch { id: 0, first: 0, count: BACKGROUND_ROWS, meter: std.sync.Shared.new(move meter) })
+            let reply = SolReply { summary: .Some(TransferSummary { total_files: BACKGROUND_ROWS, completed_files: BACKGROUND_ROWS }) }
+            let result = BatchResult { id: 0, job: move job, reply: move reply }
+            let close: SdlEvent = std.Default.default()
+            close.kind = 0x100
+            assert TestEvents.push(mut close)
+            let totals = TransferTotals {}
+            assert !complete_desktop_batch(mut d, mut s, mut live, mut totals, move result)
+            checkpoint_queue(mut s, true)
+            for batch in move live { release_monitor(move batch) }
+            assert s.quit && s.busy is .Idle && s.running.is_empty()
+            assert !s.queue_dirty && !s.queue_save_error
+            let restored = SolState {}
+            load_queue(mut restored, s.queue_path)
+            assert restored.succeeded.len() == BACKGROUND_ROWS && restored.offline.is_empty()
+            assert restored.succeeded[BACKGROUND_ROWS-1].remote == "/remote/file-${BACKGROUND_ROWS-1}"
+        }).is_ok()
+    }
+}
+
+test "History checkpoints follow removals and retries across pages and retain child pages" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        for failed in [false, true] {
+            assert (try std.test.with_temp_dir_in(root, "miftp-history") { path =>
+                let s = SolState { queue_path: "$path/queue.json",
+                    cfg: ServerConfig { host: "127.0.0.1", user: "anonymous", pass: "" } }
+                let job = new_job(s, .Upload)
+                job.destination = "/remote"
+                for i in 0..2*PAGE_ROWS { job.paths.push("/local/file-$i") }
+                s.running = transfer_rows(job)
+                s.running[3].selected = true
+                for i in 0..PAGE_ROWS+1 {
+                    s.running[PAGE_ROWS+7].children.push(ChildFile { name: "part$i", size: 1, outcome: FILE_OK })
+                }
+                archive_transfer(mut s, failed, "Connection lost")
+                for i in 0..2 {
+                    s.paused = !s.paused
+                    queue_changed(mut s)
+                    checkpoint_queue(mut s, true)
+                    assert !s.queue_dirty && s.queue_parts.len() == 4
+                }
+                if failed {
+                    assert !s.failed[3].selected && s.failed[3].completed_in == s.queue_run
+                    retry_row(mut s, 3)
+                } else {
+                    assert !s.succeeded[3].selected && s.succeeded[3].completed_in == s.queue_run
+                    s.chosen_tab = .Successful
+                    s.succeeded[3].selected = true
+                    remove_selected(mut s)
+                }
+                job.paths = ["/local/new"]
+                archive_row(mut s, transfer_row(job, 0), failed, "Connection lost")
+                checkpoint_queue(mut s, true)
+                assert !s.queue_dirty
+                let restored = SolState {}
+                load_queue(mut restored, s.queue_path)
+                assert queue_text(restored) == queue_text(s)
+            }).is_ok()
+        }
+    }
+}
+
+test "Final sampling counts settled bytes once and includes late and undiscovered rows" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.paths = ["/first", "/pending", "/skipped", "/late"]
+    job.destination = "/dest"
+    s.running = transfer_rows(job)
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    meter.exposed.store(3, .Release)
+    for i in 0..4 { expect_file(meter.rows[i], 10) }
+    test_bytes(meter.rows[0], 10)
+    finish_file(meter.rows[0], true, false)
+    credit_existing(meter.rows[2], 10)
+    finish_file(meter.rows[2], true, true)
+    let batch = LiveBatch { id: 0, first: 0, count: 4, meter: std.sync.Shared.new(move meter) }
+    let changes = RowChanges {}
+    let _ = sample_batch(mut s.running, mut batch, mut changes, 1)
+    assert batch.samples.pending == [1u64]
+    batch.meter.with { m =>
+        test_bytes(m.rows[1], 4)
+        finish_file(m.rows[1], false, false)
+        test_bytes(m.rows[3], 10)
+        finish_file(m.rows[3], true, false)
+    }
+    let full = refresh_batch(mut s.running, batch, 2, false)
+    release_monitor(move batch)
+    assert full.done == 24 && full.existing == 10
+    assert s.running[1].outcome == FILE_FAILED && s.running[2].outcome == FILE_SKIPPED
+    assert s.running[3].outcome == FILE_OK && s.running[3].transferred == 10
+}

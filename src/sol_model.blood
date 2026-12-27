@@ -194,8 +194,8 @@ priv fn include_reading(mut sum: FileReading, mut row: TransferRow, part: FileRe
     }
 }
 
-// At shutdown and batch completion always reconcile all meters, even
-// after a failed scan or cancellation before the first progress sample.
+// A failed scan or cancellation can precede the first progress sample.
+// In that case all meters still need reconciliation.
 priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter, now: u64, complete: bool) -> FileReading {
     let sum = batch_totals(meter)
     for i in 0..meter.rows.len() {
@@ -204,22 +204,30 @@ priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter
     sum
 }
 
-priv fn archive_row(mut s: SolState, move row: TransferRow, failed: bool, status: str) {
-    if row.archived { return }
-    record_desktop_copy(mut s.delivery, row, failed && row.outcome == 0)
+priv fn archive_failed(row: TransferRow, failed: bool) -> bool {
+    row.cancelled || row.outcome == FILE_FAILED || (failed && row.outcome == 0)
+}
+
+priv fn archive_details(mut copy: DesktopCopy, mut row: TransferRow, failed: bool, status: str) {
+    record_desktop_copy(mut copy, row, failed && row.outcome == 0)
     row.selected = false
-    queue_changed(mut s)
     // A reconnect can fail before the scanner runs. Remember undiscovered
     // folders before the history writer drops the live traversal stack.
     if !row.remaining_dirs.is_empty() { row.incomplete_scan = true }
-    if row.cancelled { row.status = "Cancelled"; row.paused = false; s.failed.push(move row); return }
-    if row.outcome == FILE_FAILED || (failed && row.outcome == 0) {
+    if row.cancelled { row.status = "Cancelled"; row.paused = false }
+    else if archive_failed(row, failed) {
         if row.status.is_empty() { row.status = status.clone() }
-        s.failed.push(move row)
     } else {
         row.status = if row.outcome == FILE_SKIPPED { "Skipped" } else { "Successful" }
-        s.succeeded.push(move row)
     }
+}
+
+priv fn archive_row(mut s: SolState, move row: TransferRow, failed: bool, status: str) {
+    if row.archived { return }
+    archive_details(mut s.delivery, mut row, failed, status)
+    queue_changed(mut s)
+    if archive_failed(row, failed) { s.failed.push(move row) }
+    else { s.succeeded.push(move row) }
 }
 
 // Keep the offset stable while the worker still owns this batch.
@@ -252,11 +260,33 @@ priv fn sync_queue_rows(mut s: SolState) {
     }
 }
 
+// A single result may arrive before the first progress sample. If its
+// whole table belongs in one empty history, keep that allocation intact.
+priv fn whole_history(s: SolState, failed: bool) -> Option<TransferTab> {
+    if s.running.len() < PAGE_ROWS { return .None }
+    let errors = archive_failed(s.running[0], failed)
+    if (errors && !s.failed.is_empty()) || (!errors && !s.succeeded.is_empty()) { return .None }
+    for row in s.running {
+        if row.archived || archive_failed(row, failed) != errors { return .None }
+    }
+    .Some(if errors { .Failed } else { .Successful })
+}
+
 priv fn archive_transfer(mut s: SolState, failed: bool, status: str) {
+    let whole = whole_history(s, failed)
     let rows = std.mem.replace(mut s.running, [])
-    for row in move rows {
-        row.completed_in = s.queue_run
-        archive_row(mut s, move row, failed, status)
+    if whole is .Some(tab) {
+        for row in mut rows {
+            row.completed_in = s.queue_run
+            archive_details(mut s.delivery, mut row, failed, status)
+        }
+        if tab is .Failed { s.failed = move rows } else { s.succeeded = move rows }
+        queue_changed(mut s)
+    } else {
+        for row in move rows {
+            row.completed_in = s.queue_run
+            archive_row(mut s, move row, failed, status)
+        }
     }
     s.pending_rows.clear()
     s.queue_top = 0

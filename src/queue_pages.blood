@@ -213,7 +213,12 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
         }
         let key = rows[first].checkpoint.page.clone()
         let same = out.paged && out.available.contains_str(key) && rows[first].checkpoint.count == end - first
-        if same {
+        // History only grows at the end. A removal anywhere in this
+        // page shifts its last member or replaces it with a new row.
+        if same && section >= 3 {
+            same = rows[first].checkpoint.tag == .Some(row_tag(rows[first], first, section)) &&
+                   rows[end-1].checkpoint.tag == .Some(row_tag(rows[end-1], end-1, section))
+        } else if same {
             for i in first..end {
                 if rows[i].checkpoint.tag != .Some(row_tag(rows[i], i, section)) || rows[i].scanned ||
                    !rows[i].children.is_empty() { same = false; break }
@@ -225,8 +230,10 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
         } else {
             rows[first].checkpoint.page = ""
             let page = Vec.with_capacity<SavedTransfer>(if out.paged { end-first } else { 0u64 })
+            let reusable = true
             for i in first..end {
                 let tag = row_tag(rows[i], i, section)
+                if rows[i].scanned || !rows[i].children.is_empty() { reusable = false }
                 if !tag.omitted {
                     let item = save_large_row(mut out, mut rows[i], tag.outcome)?
                     if out.paged { page.push(move item) } else { out.manifest.rows.push(move item) }
@@ -236,7 +243,8 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             if out.paged && !page.is_empty() {
                 let id = write_file_page(mut out, page)?
                 rows[first].checkpoint.page = id.clone()
-                rows[first].checkpoint.count = end - first
+                // A folder page must also register its child pages.
+                rows[first].checkpoint.count = if reusable { end - first } else { 0u64 }
                 out.manifest.pages.push(move id)
             } else { rows[first].checkpoint.page = "" }
         }
