@@ -465,6 +465,13 @@ class DesktopQueue(unittest.TestCase):
         self.assertFalse(stage.exists())
 
     def test_recovered_folder_checks_each_missing_partial_name(self):
+        self.check_missing_siblings()
+
+    def test_recovered_folder_falls_back_to_parent_for_ambiguous_list(self):
+        self.folder_list_only = True
+        self.check_missing_siblings()
+
+    def check_missing_siblings(self):
         self.workers = 1
         (self.local / "folder").mkdir()
         (self.remote / "folder").mkdir()

@@ -391,21 +391,21 @@ priv fn confirm_ftp_stage(mut cli: FtpClient, path: str, size: Option<u64>) -> b
     // Even a sibling reported missing at discovery can now be a dangling
     // link. Probe the saved name itself, never cache another name's result.
     let mode = ""
-    let rows = move ftp_listing(mut cli, path, false, true, mut mode)?
+    let policy: ListingPolicy = if size is .None { .MissingCheckpoint } else { .Optional }
+    let rows = move ftp_listing(mut cli, path, false, policy, mut mode)?
     if cli.list_unsupported { return false }
     if size is .None {
-        if rows is .Some(visible) {
-            if !visible.is_empty() { return false }
-        }
-        return true
+        if rows is .Some(visible) { return visible.is_empty() }
     }
-    if rows is .None { rows = move ftp_listing(mut cli, folder, false, false, mut mode)? }
+    if rows is .None { rows = move ftp_listing(mut cli, folder, false, .Required, mut mode)? }
     let .Some(entries) = move rows else { return false }
     let name = basename_of(path)
     for e in entries {
-        if e.name == name { return !e.is_symlink && !e.is_dir && (!e.size_known || size == .Some(e.size)) }
+        if e.name == name {
+            return size is .Some(_) && !e.is_symlink && !e.is_dir && (!e.size_known || size == .Some(e.size))
+        }
     }
-    false
+    size is .None
 }
 
 // Destination checks and free-space probes can run after the first
