@@ -208,6 +208,10 @@ class ListingTest(unittest.TestCase):
                 (unix, b"21-May-2026 15:17"),
                 (unix, b"2026.05.21 15:17"),
                 (unix, b"May 21 2026 15:17"),
+                (unix, b"May 21 2026 CDT"),
+                (unix, b"2026-05-21 EDT"),
+                (unix, b"2026.05.21 CET"),
+                (unix, b"May 21 2026 +05:00"),
                 (connect, b"May 21 2026 15:17"),
                 (connect, b"May 21 15:17 UTC"),
                 (b"", b"May-21-2026 15:17:00 -0400"),
@@ -251,6 +255,12 @@ class ListingTest(unittest.TestCase):
                      "+aéz études", " summer PDT notes "):
             with self.subTest(name=name):
                 data = UNIX.replace(b"plain.txt", name.encode())
+                self.assertEqual(self.classify("LIST", data, ("FILE", 7, name)), ("matched", ""))
+
+    def test_year_only_name(self):
+        for name in ("CDT-report.txt", "EST", "EDT.txt report", "+05:00-notes", "Cat photos", "2014 Invoices"):
+            with self.subTest(name=name):
+                data = UNIX.replace(b"Jun 06 17:21 plain.txt", b"May 21 2026 " + name.encode())
                 self.assertEqual(self.classify("LIST", data, ("FILE", 7, name)), ("matched", ""))
 
     def test_cli_newer(self):
@@ -393,6 +403,36 @@ class ListingTest(unittest.TestCase):
                 self.assertIn(("LIST", folder), self.events)
                 self.assertEqual(result.returncode, 1, result)
                 self.assertEqual(contents(self.local), {})
+
+    def test_french_folder(self):
+        folder = self.remote / "reports"
+        child = folder / "Été"
+        child.mkdir(parents=True)
+        self.listings[folder] = "drwxr-xr-x 2 test test 512 28 févr. 2024 Été\r\n".encode()
+        self.listings[child] = b""
+        for month in ("avril", "aoû", "FÉVR.", "déc.", "janvier", "février", "mars", "mai", "juin",
+                      "juillet", "août", "septembre", "octobre", "novembre", "décembre"):
+            name = month + " coût.txt"
+            (child / name).write_bytes(b"texte")
+            self.listings[child] += f"-rw-r--r-- 1 test test 5 14 {month} 15:17 {name}\r\n".encode()
+        result = self.cli("--verify", "download", "/reports", self.local)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn(("LIST", child), self.events)
+        self.assertEqual(contents(self.local / "reports"), contents(folder))
+
+    def test_french_dates_latin1(self):
+        self.cmd += ["--encoding", "ISO-8859-1"]
+        for date in ("29 févr. 2024", "avril 30 15:21", "23 aoû 15:17"):
+            with self.subTest(date=date):
+                raw = f"-rw-r--r-- 1 test test 5 {date} résumé.txt\r\n".encode("latin1")
+                result, rows = self.listing("LIST", raw)
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(rows, [f"FILE  5  {date}  résumé.txt"])
+        for date in ("29 févr. 2025", "avril 31 15:21", "23 aoûx 15:17"):
+            with self.subTest(date=date):
+                raw = f"-rw-r--r-- 1 test test 5 {date} résumé.txt\r\n".encode("latin1")
+                result, _ = self.listing("LIST", UNIX + raw)
+                self.assertEqual(result.returncode, 1, result)
 
     def test_formats(self):
         cases = [
