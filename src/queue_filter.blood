@@ -57,6 +57,8 @@ priv fn reset_path_caches(mut job: SolJob) {
     job.search = PathMatches {}
 }
 
+priv const INTERACTIVE_HISTORY_ROWS: u64 = 65536
+
 // Logical parent indices are dense. During each progress update, keep
 // membership in one bit per possible parent instead of rebuilding a hash
 // table with up to a million entries. Children share their parent's bit.
@@ -420,6 +422,16 @@ priv fn refresh_matches(mut s: SolState) {
         else { append_history(mut s.queue_search, mut s.succeeded) }
         return
     }
+    // Switching histories during a search starts a fresh prefix. The
+    // original indices belong to the previous tab.
+    if s.queue_search.scanning && !(s.chosen_tab is .Waiting) &&
+       tab_count(s, s.chosen_tab) >= INTERACTIVE_HISTORY_ROWS {
+        s.queue_search = QueueSearch {
+            revision: s.queue_search.revision, phrase: s.queue_search.phrase.clone(), mode: s.queue_search.mode,
+            history: .Some(s.chosen_tab), dirty: true, scanning: true,
+        }
+        return
+    }
     let next = queue_projection(mut s)
     s.queue_search = move next
     // Do not let a status transition leave an invisible selection behind.
@@ -452,7 +464,7 @@ priv fn apply_query(mut s: SolState, text: str, mode: QueueScope) {
     if !(s.chosen_tab is .Waiting) && filtering(next) {
         let count = tab_count(s, s.chosen_tab)
         refine_history(mut next, mut s.queue_search, s.chosen_tab, count)
-        if s.field is .QueueSearch && count >= 65536 {
+        if s.field is .QueueSearch && count >= INTERACTIVE_HISTORY_ROWS {
             next.scanning = true
             next.history = .Some(s.chosen_tab)
         }
