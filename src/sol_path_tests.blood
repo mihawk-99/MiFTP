@@ -264,3 +264,30 @@ test "Windows synchronized browsing rejects drive changes and backslash names on
     navigate(mut s, .Remote, "one\\two", .Windows)
     assert s.pending is .Some(job) && job.remote == "/files/one\\two"
 }
+
+test "Windows local moves accept drive roots and reject aliases of the selection" {
+    let pane = Browser { path: "C:/", items: [RemoteEntry { name: "Étude", is_dir: true }] }
+    select_row(mut pane, 0, 4)
+    assert move_target(pane, "C:/other")
+    assert !move_target(pane, "C:/Étude/nested")
+    assert !move_target(pane, "/srv")
+    pane.path = "C:/users"
+    assert move_target(pane, "C:/")
+    let job = new_job(SolState {}, .Move)
+    job.side = .Local
+    job.paths = ["C:/Étude"]
+    job.destination = "C:/other"
+    assert (try check_move_paths(job, "C:/", .Windows)) is .Ok(false)
+    for dest in ["c:/", "C:/ÉTUDE/inside", "C:/other/../Étude", "C:relative", "/tmp", "//host/share"] {
+        job.destination = dest.clone()
+        assert (try check_move_paths(job, "C:/", .Windows)).is_err()
+    }
+    job.op = .CopyItems
+    job.destination = "C:/"
+    assert (try check_move_paths(job, "C:/", .Windows)) is .Ok(true)
+    job.side = .Remote
+    assert (try check_move_paths(job, "C:/", .Windows)).is_err()
+    job.destination = "/ÉTUDE"
+    job.paths = ["/Étude"]
+    assert (try check_move_paths(job, "/", .Windows)) is .Ok(false)
+}

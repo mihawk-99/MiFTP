@@ -120,7 +120,9 @@ priv fn stage_local_copy(source: str, stage: str, moving: bool) -> Vec<MoveEntry
                 continue
             }
             std.sys.Fs.set_times_nofollow(dst, .Omit, .At { value: st.modified })?
-            if !(st.kind is .Symlink) {
+            // A Windows copy inherits access rights from the destination.
+            // Cross-volume moves still require metadata preservation.
+            if !(st.kind is .Symlink) && (moving || !(std.os.target() is .Windows)) {
                 let mode = st.mode.to_u32() & 0o777
                 if (try LocalFiles.permissions(terminated(dst), mode)) is .Err(err) {
                     fail FtpError { msg: "Cannot preserve permissions on $dst (${err.message()})" }
@@ -194,7 +196,7 @@ priv fn move_between_volumes(source: str, target: str)
 priv fn publish_local_copy(source: str, target: str, moving: bool)
     needs { LocalFiles, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
-    let parent = parent_remote_dir(target)
+    let parent = browser_parent(target)
     let (pid, seed) = std.sys.Fs.temp_seed(target)
     let tmp = std.path.join(parent, ".miftp-move-$pid-$seed")
     let stage = std.path.join(tmp, "copy")

@@ -33,14 +33,24 @@ priv fn move_remote(mut cli: FtpClient, source: str, target: str)
     if next.code != 250 { fail FtpError { msg: "Cannot move ${basename_of(source)} (${next.text})" } }
 }
 
+// Desktop drive paths are canonical and slash-separated. A drive root
+// can be a folder but cannot be a selected item.
+priv fn move_folder(path: str, drive: bool) -> bool {
+    if !drive { return path.starts_with("/") }
+    if path.len() == 3 { return path.ends_with("/") && absolute_local(.Windows, path) }
+    valid_local_queue_path(.Windows, path)
+}
+
 // Reject blank space, the current folder, and any point below a selected
 // folder. Work up the target path instead of scanning a large selection
 // on every mouse motion.
 priv fn move_target(pane: Browser, destination: str) -> bool {
-    if destination == pane.path || pane.marked.is_empty() || !destination.starts_with("/") { return false }
+    let drive = !pane.path.starts_with("/") && absolute_local(.Windows, pane.path)
+    if destination == pane.path || pane.marked.is_empty() || !move_folder(destination, drive) { return false }
     let child = destination.clone()
-    while child != "/" {
-        let parent = parent_remote_dir(child)
+    while true {
+        let parent = browser_parent(child)
+        if parent == child { break }
         if parent == pane.path { return !pane.marked.contains_str(basename_of(child)) }
         child = parent
     }
@@ -179,6 +189,33 @@ priv fn paste_collision(mut reply: SolReply, name: str) -> FtpError {
     FtpError { msg: "Already exists: $name" }
 }
 
+priv fn move_inside(item: str, destination: str) -> bool {
+    item.len() <= destination.len() && overlapping_path(item, destination)
+}
+
+// A normalized drive path can still refer to the same folder after the
+// user edits the spelling in the path box. Keep remote names case-sensitive.
+priv fn check_move_paths(job: SolJob, source: str, os: std.os.Os = std.os.target()) -> bool fails { FtpError } {
+    let drive = job.side is .Local && os is .Windows
+    let destination = if drive { std.text.upper(job.destination) } else { job.destination.clone() }
+    let same = if drive { destination == std.text.upper(source) } else { job.destination == source }
+    if (!(job.op is .CopyItems) && same) || !move_folder(job.destination, drive) || !valid_setting(job.destination) {
+        fail FtpError { msg: "Choose a different destination folder." }
+    }
+    for path in job.paths {
+        if !listing_name(basename_of(path)) || browser_parent(path) != source || !valid_setting(path) ||
+           (drive && !valid_local_queue_path(.Windows, path)) {
+            fail FtpError { msg: "Invalid source path." }
+        }
+        let inside = if drive { move_inside(std.text.upper(path), destination) }
+                     else { move_inside(path, destination) }
+        if inside {
+            fail FtpError { msg: if job.op is .CopyItems { "A folder cannot be copied into itself." } else { "A folder cannot be moved into itself." } }
+        }
+    }
+    same
+}
+
 // Validate the entire selection before the first rename. RNFR and RNTO
 // must be adjacent on the same authenticated FTP control connection.
 priv fn move_selection(job: SolJob, mut reply: SolReply)
@@ -188,19 +225,8 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
     let source = if !job.source_parent.is_empty() { job.source_parent.clone() }
                  else if job.side is .Local { job.local.clone() } else { job.remote.clone() }
     let copying = job.op is .CopyItems
-    let duplicate = copying && job.destination == source
+    let duplicate = check_move_paths(job, source)?
     let names = std.Map.new<str, str>()
-    if (!duplicate && job.destination == source) || !job.destination.starts_with("/") || !valid_setting(job.destination) {
-        fail FtpError { msg: "Choose a different destination folder." }
-    }
-    for path in job.paths {
-        if !listing_name(basename_of(path)) || parent_remote_dir(path) != source || !valid_setting(path) {
-            fail FtpError { msg: "Invalid source path." }
-        }
-        if path.len() <= job.destination.len() && overlapping_path(path, job.destination) {
-            fail FtpError { msg: if copying { "A folder cannot be copied into itself." } else { "A folder cannot be moved into itself." } }
-        }
-    }
     if job.side is .Local {
         let originals: Vec<std.sys.Stat> = []
         walk_local_folder(source, false)?
