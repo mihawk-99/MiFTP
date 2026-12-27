@@ -55,6 +55,7 @@ def integration(root):
     for directory in (local, remote, queue.parent):
         directory.mkdir(parents=True)
     offsets = []
+    profile = ""
     listings, reads, published = [], [], []
     auth = DummyAuthorizer()
     with warnings.catch_warnings():
@@ -63,6 +64,17 @@ def integration(root):
 
     class Handler(FTPHandler):
         authorizer = auth
+
+        def ftp_FEAT(self, line):
+            if profile:
+                extra = " MLST type*;size*;modify*;\r\n" if profile == "mlst" else ""
+                return self.respond(f"211-Features\r\n REST STREAM\r\n MDTM\r\n MFMT\r\n{extra}211 End")
+            return super().ftp_FEAT(line)
+
+        def ftp_SIZE(self, path):
+            if profile:
+                return self.respond("502 SIZE unavailable.")
+            return super().ftp_SIZE(path)
 
         def ftp_MLSD(self, path):
             listings.append(Path(path))
@@ -193,7 +205,9 @@ def integration(root):
                 assert (target / "linked").is_symlink()
             print("PASS", name, "restores missing files and preserves changed files")
 
-        for mode in ("edited", "clean", "corrupt"):
+        resumed = {}
+        for mode in ("edited", "clean", "corrupt", "mlst", "list"):
+            profile = mode if mode in ("mlst", "list") else ""
             (local / "up").write_bytes(os.urandom(SIZE))
             (remote / "down").write_bytes(os.urandom(SIZE))
             # The old versions really are older than the sources.
@@ -242,12 +256,14 @@ def integration(root):
                          "both transfers in successful history")
             finally:
                 stop(child)
-            assert sorted(offsets) == sorted(lengths), (offsets, lengths)
+            resumed[mode] = (sorted(offsets), sorted(lengths))
             assert not partial(local) and not partial(remote)
             for name in ("up", "down"):
                 assert (local / name).read_bytes() == (remote / name).read_bytes()
-            print("PASS", "damaged prefixes detected and replaced" if mode == "corrupt" else
-                  "resumed both directions from persisted offsets", lengths)
+        profile = ""
+        for mode, (actual, expected) in resumed.items():
+            assert actual == expected, resumed
+            print("PASS", mode, "resumed both directions from persisted offsets", expected)
         # A second desktop in the same account must never resume a live
         # window's queue or touch its in-progress staging files.
         primary = remote / "first-window"

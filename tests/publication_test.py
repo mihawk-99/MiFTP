@@ -623,6 +623,49 @@ class PublicationTest(unittest.TestCase):
                     self.assertEqual(result.returncode, int(not ok), result)
                     self.assertEqual(list(self.remote.iterdir()), [self.target])
 
+    def test_resume_checks_the_copied_prefix_without_size(self):
+        write(self.client, b"client", MIDDLE)
+        for profile in ("list", "mlst"):
+            for short in (False, True):
+                with self.subTest(profile=profile, short=short):
+                    write(self.target, b"cli", EARLY)
+                    offsets = []
+                    copies = []
+
+                    class Handler(FTPHandler):
+                        proto_cmds = {**FTPHandler.proto_cmds,
+                                      "SITE CPFR": FTPHandler.proto_cmds["RETR"],
+                                      "SITE CPTO": FTPHandler.proto_cmds["STOR"]}
+
+                        def ftp_FEAT(self, line):
+                            extra = " MLST type*;size*;modify*;\r\n" if profile == "mlst" else ""
+                            self.respond(f"211-Features\r\n REST STREAM\r\n SITE CPTO\r\n{extra}211 End")
+
+                        def ftp_SIZE(self, path):
+                            self.respond("502 SIZE unsupported.")
+
+                        def ftp_SITE_CPFR(self, path):
+                            self.source = Path(path)
+                            self.respond("350 Ready to copy.")
+
+                        def ftp_SITE_CPTO(self, path):
+                            copies.append(Path(path))
+                            data = self.source.read_bytes()
+                            Path(path).write_bytes(data[:2] if short else data)
+                            self.respond("250 Copied.")
+
+                        def ftp_REST(self, arg):
+                            offsets.append(int(arg))
+                            return super().ftp_REST(arg)
+
+                    with server(self.remote, Handler) as run:
+                        result = run("--resume", "upload", self.client, "/")
+                    self.assertEqual(len(copies), 1, result)
+                    self.assertEqual(result.returncode, int(short), result)
+                    self.assertEqual(offsets, [] if short else [3])
+                    self.assertEqual(self.target.read_bytes(), b"cli" if short else b"client")
+                    self.assertEqual(list(self.remote.iterdir()), [self.target])
+
     def test_upload_without_advertised_size_or_mlst(self):
         write(self.client, b"client", MIDDLE)
         target = self.target

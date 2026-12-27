@@ -129,6 +129,19 @@ priv fn copy_remote(mut cli: FtpClient, source: str, target: str)
     }
 }
 
+// A previous process or a server-side copy can leave a usable
+// prefix even when SIZE is absent. Propagate ambiguous probe errors
+// instead of treating a failed lookup as permission to truncate it.
+priv fn upload_prefix_size(mut cli: FtpClient, path: str) -> Option<u64>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.sftp == 0 && !cli.feat.mlst {
+        if optional_size(mut cli, path)? is .Some(size) { return .Some(size) }
+    }
+    if upload_info(mut cli, path)? is .Some(entry) { return .Some(entry.size) }
+    .None
+}
+
 priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, size: u64, mut writing: bool)
     -> u64 needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
@@ -137,7 +150,7 @@ priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bo
         if !cli.feat.site_copy { return 0 }
         copy_remote(mut cli, job.remote_path, stage.remote_path)?
         writing = true
-        if cli.file_size(stage.remote_path)? != size {
+        if upload_prefix_size(mut cli, stage.remote_path)? != .Some(size) {
             fail FtpError { msg: "Cannot resume from incomplete remote copy" }
         }
     } else {
@@ -168,7 +181,7 @@ priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload:
     if job.stage_id.is_empty() || !job.reuse_stage { return 0 }
     let size = 0u64
     if upload {
-        let .Ok(length) = try cli.file_size(stage.remote_path) else { return 0 }
+        let .Some(length) = upload_prefix_size(mut cli, stage.remote_path)? else { return 0 }
         size = length
     } else {
         let .Ok(st) = try std.sys.Fs.lstat(stage.local_path) else { return 0 }
