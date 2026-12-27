@@ -130,7 +130,9 @@ The workflow publishes nothing. Before distribution, review the bundled library 
 
 ## Windows and macOS readiness
 
-Linux is the only supported desktop target. After the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It checks socket and file declarations in the generated LLVM modules, compiles every module for both targets and checks object headers. These checks stop before linking.
+Linux is the only supported desktop target. After the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It checks socket, file, libssh2 and OpenSSL declarations in the generated LLVM modules, compiles every module for both targets and checks object headers. These checks stop before linking.
+
+The target check also inspects the SFTP records passed to libssh2. On 64-bit Windows, C `long` is 32 bits and `LIBSSH2_SFTP_ATTRIBUTES` occupies 40 bytes. On 64-bit Linux and macOS the record occupies 56 bytes. File sizes, seek offsets and all eleven `LIBSSH2_SFTP_STATVFS` fields stay 64 bits on each target. Run `blood --frozen test -k "Windows SFTP"` to test the attribute conversions on Linux.
 
 Run `python3 tests/platform_test.py` to exercise the native file and socket functions locally. On Linux, `python3 tests/platform_test.py --wine` also builds the Windows probe using MinGW-w64 and runs it in a temporary prefix. It requires `x86_64-w64-mingw32-gcc`, Wine, wineserver, Bubblewrap and unprivileged user namespaces. The probe has a private home and no external network. It checks Unicode names, exclusive rename, volume space, permission support and socket timeouts.
 

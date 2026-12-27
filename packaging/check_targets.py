@@ -28,34 +28,72 @@ def compile_object(source, target):
             raise ValueError(f"Unexpected object format for {source.name}")
 
 
+def sftp_layouts(ir):
+    # LLVM uses opaque pointers. Follow the last argument to its local
+    # allocation so an unrelated struct cannot satisfy a layout check.
+    for call in re.finditer(rb"@libssh2_sftp_(readdir_ex|stat_ex|statvfs)\(.*ptr noalias (%\w+)\)", ir):
+        function = ir[ir.rfind(b"\ndefine ", 0, call.start()):call.start()]
+        slot = re.search(rb" " + call[2] + rb" = alloca (%\w+), align 8", function)
+        if slot:
+            fields = re.search(rb"^" + slot[1] + rb" = type \{ (.*) \}", ir, re.M)
+            if fields:
+                yield call[1].decode(), fields[1].decode()
+
+
 def check_imports(sources, target):
-    # Clang accepts differing declarations in separate modules. A Windows
-    # SOCKET is pointer-sized, including the parameter passed to libssh2.
-    socket = "i64" if "windows" in target else "i32"
+    # A Windows SOCKET is pointer-sized. C long remains 32 bits on Win64.
+    windows = "windows" in target
+    socket = "i64" if windows else "i32"
+    c_long = "i32" if windows else "i64"
     expected = {
-        "getsockname": f"{socket}, ptr, ptr",
-        "getpeername": f"{socket}, ptr, ptr",
-        "shutdown": f"{socket}, i32",
-        "libssh2_session_block_directions": "i64",
-        "setsockopt": f"{socket}, i32, i32, ptr, i32",
-        "libssh2_session_handshake": f"i64, {socket}",
-        "SSL_set_fd": "i64, i32",
-        "miftp_data_timeout": "i64, i8",
-        "miftp_rename_new": "ptr, ptr",
-        "miftp_set_mode": "ptr, i32",
-        "miftp_local_space": "ptr, ptr, ptr, ptr",
+        "getsockname": f"i32 ({socket}, ptr, ptr)",
+        "getpeername": f"i32 ({socket}, ptr, ptr)",
+        "shutdown": f"i32 ({socket}, i32)",
+        "setsockopt": f"i32 ({socket}, i32, i32, ptr, i32)",
+        "libssh2_session_block_directions": "i32 (i64)",
+        "libssh2_session_handshake": f"i32 (i64, {socket})",
+        "libssh2_session_set_timeout": f"void (i64, {c_long})",
+        "libssh2_sftp_last_error": f"{c_long} (i64)",
+        "libssh2_sftp_open_ex": f"i64 (i64, ptr, i32, {c_long}, {c_long}, i32)",
+        "libssh2_sftp_mkdir_ex": f"i32 (i64, ptr, i32, {c_long})",
+        "libssh2_sftp_rename_ex": f"i32 (i64, ptr, i32, ptr, i32, {c_long})",
+        "libssh2_sftp_stat_ex": "i32 (i64, ptr, i32, i32, ptr)",
+        "libssh2_sftp_readdir_ex": "i32 (i64, ptr, i64, i64, i64, ptr)",
+        "libssh2_sftp_statvfs": "i32 (i64, ptr, i64, ptr)",
+        "libssh2_sftp_seek64": "void (i64, i64)",
+        "libssh2_sftp_read": "i64 (i64, ptr, i64)",
+        "libssh2_sftp_write": "i64 (i64, ptr, i64)",
+        "SSL_set_fd": "i32 (i64, i32)",
+        "SSL_ctrl": f"{c_long} (i64, i32, {c_long}, ptr)",
+        "SSL_CTX_ctrl": f"{c_long} (i64, i32, {c_long}, i64)",
+        "SSL_get_verify_result": f"{c_long} (i64)",
+        "miftp_data_timeout": "i32 (i64, i8)",
+        "miftp_rename_new": "i32 (ptr, ptr)",
+        "miftp_set_mode": "i32 (ptr, i32)",
+        "miftp_local_space": "i32 (ptr, ptr, ptr, ptr)",
     }
+    attrs = ", ".join([c_long, "i64"] + [c_long] * 5)
+    layouts = {"readdir_ex": attrs, "statvfs": ", ".join(["i64"] * 11)}
+    # On LP64 stat_ex forwards the same SftpAttrs as readdir_ex by reference.
+    if windows:
+        layouts["stat_ex"] = attrs
     imports = {}
+    records = {}
     for source in sources:
-        for name, args in re.findall(rb"^declare [^\n@]+@(\w+)\(([^)\n]*)\)",
-                                     source.read_bytes(), re.M):
+        ir = source.read_bytes()
+        for result, name, args in re.findall(rb"^declare [^\n@]*?(\w+) @(\w+)\(([^)\n]*)\)", ir, re.M):
             # Ignore ABI attributes such as arm64 zeroext on byte arguments.
             types = ", ".join(arg.partition(" ")[0] for arg in args.decode().split(", "))
-            imports.setdefault(name.decode(), set()).add(types)
+            imports.setdefault(name.decode(), set()).add(f"{result.decode()} ({types})")
+        for name, fields in sftp_layouts(ir):
+            records.setdefault(name, set()).add(fields)
     errors = []
-    for name, args in expected.items():
-        if imports.get(name) != {args}:
-            errors.append(f"{name} expected ({args}), got {sorted(imports.get(name, []))}")
+    for name, signature in expected.items():
+        if imports.get(name) != {signature}:
+            errors.append(f"{name} expected {signature}, got {sorted(imports.get(name, []))}")
+    for name, fields in layouts.items():
+        if records.get(name) != {fields}:
+            errors.append(f"{name} struct expected ({fields}), got {sorted(records.get(name, []))}")
     for name in ("renameat2", "statvfs", "fchmodat"):
         if name in imports:
             errors.append(f"unexpected direct binding {name}")

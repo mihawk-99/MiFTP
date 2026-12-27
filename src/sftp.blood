@@ -3,7 +3,7 @@
 
 namespace miftp
 
-// libssh2's LIBSSH2_SFTP_ATTRIBUTES on 64-bit Linux.
+// Shared representation, also the native LIBSSH2_SFTP_ATTRIBUTES on LP64.
 @repr(C) @derive(Default)
 priv struct SftpAttrs {
     flags: u64 = 0
@@ -13,6 +13,29 @@ priv struct SftpAttrs {
     permissions: u64 = 0
     atime: u64 = 0
     mtime: u64 = 0
+}
+
+// Windows uses 32-bit unsigned long even on x64. Only filesize is 64-bit.
+// Blood's target-sized C integers are for scalar FFI arguments and results.
+@repr(C)
+priv struct WinSftpAttrs {
+    flags: u32 = 0
+    filesize: u64 = 0
+    uid: u32 = 0
+    gid: u32 = 0
+    permissions: u32 = 0
+    atime: u32 = 0
+    mtime: u32 = 0
+}
+
+priv fn sftp_from_windows(a: WinSftpAttrs) -> SftpAttrs {
+    SftpAttrs { flags: a.flags.to_u64(), filesize: a.filesize, uid: a.uid.to_u64(), gid: a.gid.to_u64(),
+                permissions: a.permissions.to_u64(), atime: a.atime.to_u64(), mtime: a.mtime.to_u64() }
+}
+
+priv fn sftp_to_windows(a: SftpAttrs) -> WinSftpAttrs {
+    WinSftpAttrs { flags: a.flags.to_u32(), filesize: a.filesize, uid: a.uid.to_u32(), gid: a.gid.to_u32(),
+                   permissions: a.permissions.to_u32(), atime: a.atime.to_u32(), mtime: a.mtime.to_u32() }
 }
 
 priv const SSH_AGAIN: i32 = -37
@@ -190,7 +213,7 @@ priv fn start_sftp(mut cli: FtpClient, mut prompt: Option<SshHostPin>)
 
 priv fn stop_sftp(ssh: u64, sftp: u64) needs { SecureIO } {
     if ssh == 0 { return }
-    SecureIO.timeout(ssh, 300)
+    SecureIO.timeout(ssh, std.ffi.CLong.from_i64(300))
     SecureIO.blocking(ssh, 1)
     if sftp != 0 { let _ = SecureIO.sftp_shutdown(sftp) }
     let _ = SecureIO.ssh_disconnect(ssh, 11, terminated("Done"), terminated(""))
@@ -198,7 +221,7 @@ priv fn stop_sftp(ssh: u64, sftp: u64) needs { SecureIO } {
 }
 
 priv fn sftp_message(sftp: u64, action: str, path: str) -> str needs { SecureIO } {
-    let code = SecureIO.sftp_error(sftp)
+    let code = SecureIO.sftp_error(sftp).to_u64()
     let reason = if code == 2 { "no such file" } else if code == 3 { "permission denied" }
                  else if code == 8 { "unsupported operation" } else { "status $code" }
     "SFTP $action failed for $path ($reason)"
@@ -211,7 +234,12 @@ priv fn sftp_stat(cli: FtpClient, path: str, op: i32, mut attrs: SftpAttrs)
     let start = std.perf.now_ns()
     let name = terminated(path)
     loop {
-        let rc = SecureIO.stat(cli.sftp, name, path.len().to_u32(), op, mut attrs)
+        let rc = if std.os.target() is .Windows {
+            let native = sftp_to_windows(attrs)
+            let status = SecureIO.win_stat(cli.sftp, name, path.len().to_u32(), op, mut native)
+            if status == 0 { attrs = sftp_from_windows(native) }
+            status
+        } else { SecureIO.stat(cli.sftp, name, path.len().to_u32(), op, mut attrs) }
         if rc == 0 { return }
         if rc != SSH_AGAIN { fail FtpError { msg: sftp_message(cli.sftp, "file attributes", path) } }
         await_sftp(cli, start)?
@@ -248,7 +276,7 @@ priv fn sftp_change(cli: FtpClient, path: str, action: SftpAction)
     let size = path.len().to_u32()
     loop {
         let rc = match action {
-            .CreateDir => SecureIO.mkdir(cli.sftp, name, size, 0o755),
+            .CreateDir => SecureIO.mkdir(cli.sftp, name, size, std.ffi.CLong.from_i64(0o755)),
             .DeleteDir => SecureIO.rmdir(cli.sftp, name, size),
             .DeleteFile => SecureIO.unlink(cli.sftp, name, size),
         }
@@ -269,13 +297,13 @@ priv fn sftp_move(cli: FtpClient, src: str, dst: str, replace: bool)
         let rc = if posix {
             SecureIO.posix_rename(cli.sftp, a, src.len(), b, dst.len())
         } else {
-            SecureIO.rename(cli.sftp, a, src.len().to_u32(), b, dst.len().to_u32(), 0)
+            SecureIO.rename(cli.sftp, a, src.len().to_u32(), b, dst.len().to_u32(), std.ffi.CLong.from_i64(0))
         }
         if rc == 0 { return }
         if rc == SSH_AGAIN { await_sftp(cli, start)?; continue }
         // Without posix-rename, fall back to a non-replacing rename.
         // Never delete an existing destination to work around a refusal.
-        if posix && (rc == -33 || (rc == -31 && SecureIO.sftp_error(cli.sftp) == 8)) {
+        if posix && (rc == -33 || (rc == -31 && SecureIO.sftp_error(cli.sftp).to_u64() == 8)) {
             posix = false
             continue
         }
@@ -292,7 +320,8 @@ priv fn sftp_open(cli: FtpClient, path: str, dir: bool, write: bool, resume: boo
     let flags: u64 = if dir { 0 } else if write && resume { 2 } else if write { 42 } else { 1 }
     let kind: i32 = if dir { 1 } else { 0 }
     loop {
-        let h = SecureIO.open(cli.sftp, name, path.len().to_u32(), flags, 0o644, kind)
+        let h = SecureIO.open(cli.sftp, name, path.len().to_u32(), std.ffi.CULong.from_u64(flags),
+                              std.ffi.CLong.from_i64(0o644), kind)
         if h != 0 { return h }
         if SecureIO.ssh_error(cli.ssh) != SSH_AGAIN {
             fail FtpError { msg: sftp_message(cli.sftp, "open", path) }
@@ -353,7 +382,12 @@ priv fn sftp_entries(cli: FtpClient, h: u64, folder: str, mut folder_mode: str) 
     let start = std.perf.now_ns()
     loop {
         let attrs = SftpAttrs {}
-        let rc = SecureIO.readdir(h, mut name.slice_mut(0, 8192), 8192, 0, 0, mut attrs)
+        let rc = if std.os.target() is .Windows {
+            let native = WinSftpAttrs {}
+            let status = SecureIO.win_readdir(h, mut name.slice_mut(0, 8192), 8192, 0, 0, mut native)
+            if status > 0 { attrs = sftp_from_windows(native) }
+            status
+        } else { SecureIO.readdir(h, mut name.slice_mut(0, 8192), 8192, 0, 0, mut attrs) }
         if rc == 0 { break }
         if rc == SSH_AGAIN { await_sftp(cli, start)?; continue }
         if rc < 0 || rc >= 8192 { fail FtpError { msg: sftp_message(cli.sftp, "directory listing", folder) } }
