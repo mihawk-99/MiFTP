@@ -33,6 +33,18 @@ def run(root):
         (base / "chain/dir").mkdir(parents=True)
         (base / "chain/dir/first").write_bytes(b"first")
         (base / "chain/second").write_bytes(b"second")
+    acknowledged = ("ack-short", "ack-child", "ack-empty", "ack-clean")
+    for name in acknowledged:
+        folder = remote / name
+        (folder / "src").mkdir(parents=True)
+        (folder / "dst").mkdir()
+        item = folder / "src/item"
+        if name == "ack-short":
+            item.write_bytes(b"keep")
+        else:
+            (item / "nested/empty").mkdir(parents=True)
+            (item / "nested/.hidden").write_bytes(b"keep")
+            (item / "nested/水").touch()
     changed_sources = ("save-move", "save-copy", "save-relay")
     for name in ("paste-copy", "paste-move", "clean-copy", *changed_sources):
         folder = remote / name
@@ -254,8 +266,20 @@ def run(root):
             self.respond("350 Ready to copy.")
 
         def ftp_SITE_CPTO(self, path):
-            Path(path).write_bytes(self.source.read_bytes())
-            self.saved_during_paste(path)
+            target = Path(path)
+            name = target.parent.parent.name
+            if name == "ack-short":
+                target.write_bytes(b"ke")
+            elif name in acknowledged:
+                (target / "nested").mkdir(parents=True)
+                (target / "nested/水").touch()
+                if name != "ack-empty":
+                    (target / "nested/empty").mkdir()
+                if name != "ack-child":
+                    (target / "nested/.hidden").write_bytes(b"keep")
+            else:
+                target.write_bytes(self.source.read_bytes())
+                self.saved_during_paste(path)
             self.respond("250 Copied.")
 
         def ftp_RNTO(self, path):
@@ -355,6 +379,16 @@ def run(root):
             else:
                 assert (folder / "src/second").read_text() == "edited"
         assert (remote / "clean-copy/dst/second").read_text() == "second"
+        for name in acknowledged:
+            item = remote / name / "src/item"
+            if name == "ack-short":
+                assert item.read_bytes() == b"keep"
+            else:
+                assert (item / "nested/.hidden").read_bytes() == b"keep"
+                assert (item / "nested/empty").is_dir()
+        assert (remote / "ack-clean/dst/item/nested/.hidden").read_bytes() == b"keep"
+        assert (remote / "ack-clean/dst/item/nested/empty").is_dir()
+        assert (remote / "ack-clean/dst/item/nested/水").read_bytes() == b""
         assert not damaged, damaged
         assert (remote / "rename/changed").read_bytes() == b"replacement"
         assert not (remote / "rename/result").exists()
