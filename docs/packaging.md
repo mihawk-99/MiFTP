@@ -32,7 +32,29 @@ python3 packaging/build.py appimage
 python3 packaging/verify.py build/packaging/*.AppImage
 ~~~
 
-The package includes MiFTP’s shared libraries except the system loader and glibc family. Build on the oldest distribution you plan to support. A build made on a rolling distribution can require a newer glibc than another computer provides. Test on every intended distribution. The build checks startup using extract-and-run, so FUSE is optional for this check.
+The package includes MiFTP’s shared libraries except the system loader and glibc family. Build on the oldest distribution you plan to support. A build made on a rolling distribution can require a newer glibc than another computer provides. The CachyOS test package required glibc 2.43 and failed with 2.41. Test on every intended distribution. Packaging refuses unresolved dependencies, absolute library references and unexpected host libraries. The build checks startup using extract-and-run, so FUSE is optional for this check.
+
+### Check the packaged desktop on a second computer
+
+Copy the AppImage to another Linux installation with a matching source checkout. Install Binutils for `readelf`, Xvfb, xauth, xdotool and Python with Pillow. You can run each check separately.
+
+~~~bash
+python3 packaging/verify.py --glibc --desktop /path/to/MiFTP-1.0.0-x86_64.AppImage
+~~~
+
+`--glibc` reports the highest numeric glibc symbol version and named glibc requirements across the executable and all bundled libraries. Compare these with the target loader. `--desktop` runs the extracted application on a private display, opens menus with the keyboard, switches to French, selects SFTP and checks that MiFTP saved the language preference.
+
+A Debian 13.8 build required `GLIBC_2.39` and `GLIBC_ABI_DT_RELR`. The AppImage started with the Ubuntu 24.04 loader and glibc 2.39 in an isolated filesystem. A CachyOS build of the same sources required `GLIBC_2.43` and failed on that runtime. Test the desktop and transfers on each supported distribution.
+
+### FTPS on other distributions
+
+OpenSSL in a Debian-built AppImage looks for the system trust store under `/usr/lib/ssl`. If both compiled locations are absent, MiFTP tries the first available system bundle at `/etc/ssl/cert.pem`, `/etc/ssl/certs/ca-certificates.crt` or `/etc/pki/tls/certs/ca-bundle.crt`. An existing trust location, `SSL_CERT_FILE` or `SSL_CERT_DIR` keeps OpenSSL’s usual lookup rules. An explicit CA file in Site Manager or `--ca-file` takes precedence. A failed certificate check ends the connection.
+
+On Linux with OpenSSL, Bubblewrap and user namespaces, run the following check against the Debian-built image. It mounts disposable trust stores in a private filesystem and checks that MiFTP only sends a username to a trusted loopback server with a matching name.
+
+~~~bash
+python3 packaging/ftps_test.py build/packaging/*.AppImage
+~~~
 
 ## Flatpak
 
@@ -43,6 +65,10 @@ flatpak info org.kde.Platform//6.11
 python3 packaging/build.py flatpak
 python3 packaging/verify.py build/packaging/*.flatpak
 ~~~
+
+For **Remember in desktop keyring**, install a C compiler (`cc`), `pkg-config` and the libsecret development files on the build machine. The runtime must include `libsecret-1.so.0`. The builder includes a small helper that uses the desktop Secret portal. It needs no direct access to the host Secret Service. If the build requirements are missing, the builder prints a warning and the package prompts for passwords instead.
+
+To check password storage, install the Python bindings for D-Bus and GObject (`dbus-python` and PyGObject) and run `python3 packaging/portal_test.py build/packaging/*.flatpak`. This check uses a temporary home, a private session bus and a simulated portal. It leaves your desktop keyring alone.
 
 The builder resolves dependencies against the installed runtime, includes missing libraries and checks dynamic linking. The [Flatpak exporter](https://docs.flatpak.org/en/latest/flatpak-command-reference.html) validates the icons in a sandbox. Verification imports the bundle into a temporary OSTree repository and runs MiFTP’s help command in the runtime with networking disabled.
 
@@ -98,17 +124,19 @@ The release directory contains `update.json`, `update.json.sig` and `MiFTP-<vers
 
 ## Continuous integration and release checks
 
-The [Linux workflow](../.github/workflows/linux.yml) builds on Debian 13 with a checksum-pinned compiler. It checks the lockfile, runs Blood tests and lint, exercises the installer, desktop recovery and loopback FTP, FTPS and SFTP servers, and checks the AppImage. The FileZilla replay runs only when the optional source archive is present. Run the Flatpak checks on a host with the runtime and user namespaces available.
+The [Linux workflow](../.github/workflows/linux.yml) builds on Debian 13 with a checksum-pinned compiler. It checks the lockfile, runs debug and release Blood tests and lint, tests the optimized CLI and terminal, exercises desktop recovery and loopback FTP, FTPS and SFTP servers, and checks the installer and packaged desktop. It builds the AppImage twice and compares the files byte for byte. The FileZilla replay runs only when the optional source archive is present. Run the Flatpak checks on a host with the runtime and user namespaces available.
 
 The workflow publishes nothing. Before distribution, review the bundled library inventory and license notices, provide corresponding sources where required, check desktop interactions and real transfers on clean target systems, sign the release and verify the published checksums. Rebuild bundles when included libraries receive security fixes.
 
 ## Windows and macOS readiness
 
-After the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It compiles every generated LLVM module for both target triples and checks the resulting object headers. Linking the native adapters, installing and running on those systems remain unverified. Linux is the only supported desktop target.
+Linux is the only supported desktop target. After the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It checks socket and file declarations in the generated LLVM modules, compiles every module for both targets and checks object headers. These checks stop before linking.
+
+Run `python3 tests/platform_test.py` to exercise the native file and socket functions locally. On Linux, `python3 tests/platform_test.py --wine` also builds the Windows probe using MinGW-w64 and runs it in a temporary prefix. It requires `x86_64-w64-mingw32-gcc`, Wine, wineserver, Bubblewrap and unprivileged user namespaces. The probe has a private home and no external network. It checks Unicode names, exclusive rename, volume space, permission support and socket timeouts.
 
 | Target | Verified on the Linux build host | Remaining work |
 |---|---|---|
-| Windows x86-64 | Blood code generation and AMD64 COFF objects | Windows SDK and MSVC libraries, native file replacement and volume checks, Winsock handles, platform paths, shell integration, signing and installer |
-| macOS Apple silicon | Blood code generation and arm64 Mach-O objects | Apple SDK and linker, native file replacement and volume checks, socket settings, Finder integration, app bundle, signing and notarization |
+| Windows x86-64 | AMD64 COFF objects and a MinGW adapter test under Wine | Native desktop link, Windows path handling, permissions and ACLs, shell integration, signing and installer |
+| macOS Apple silicon | arm64 Mach-O objects | Apple SDK, native adapter compilation and testing, desktop link, Finder integration, app bundle, signing and notarization |
 
-The package currently declares a Linux link configuration. Both ports need the native libraries, SDL file dialogs, secure storage, notifications and drag adapters for the target desktop. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
+The Windows adapter reports unsupported POSIX permission changes. Both ports still need the native desktop libraries, file dialogs, secure storage, notifications and drag integration. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.

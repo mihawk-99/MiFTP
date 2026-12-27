@@ -6,7 +6,9 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
 
 from build import APP, ARCH, ROOT, check_help, libraries, sha256
@@ -30,7 +32,7 @@ def check_desktop(app, prefix):
             raise RuntimeError(f"Missing or changed desktop file: {path.relative_to(app)}")
 
 
-def verify(package, work):
+def verify(package, work, *, glibc=False, desktop=False):
     env = dict(os.environ, HOME=str(work), XDG_CONFIG_HOME=str(work / "config"),
                XDG_DATA_HOME=str(work / "data"), XDG_CACHE_HOME=str(work / "cache"),
                XDG_RUNTIME_DIR=str(work / "runtime"), DBUS_SESSION_BUS_ADDRESS="disabled:")
@@ -74,9 +76,12 @@ def verify(package, work):
     else:
         raise ValueError(f"Unsupported package: {package}")
     check_help(help_text)
-    for name in ("butterfly.png", "miftp.png", "tide.png"):
-        if sha256(prefix / "bin/assets/sol" / name) != sha256(ROOT / "assets/sol" / name):
-            raise RuntimeError(f"Changed artwork: {name}")
+    assets = {prefix / "bin/assets/sol" / name: ROOT / "assets/sol" / name
+              for name in ("butterfly.png", "miftp.png", "tide.png", "README.md")}
+    assets[prefix / "share/licenses/miftp/LICENSE"] = ROOT / "LICENSE"
+    for path, source in assets.items():
+        if not path.is_file() or sha256(path) != sha256(source):
+            raise RuntimeError(f"Missing or changed package asset: {path.relative_to(prefix)}")
     check_desktop(app, prefix)
     run("desktop-file-validate", prefix / "share/applications" / f"{APP}.desktop")
     inventory = set()
@@ -89,12 +94,43 @@ def verify(package, work):
         raise RuntimeError("Packaged libraries differ from the library inventory")
     if bundled is not None and (not bundled or set(bundled) != inventory):
         raise RuntimeError("AppImage dependencies differ from the library inventory")
+    if glibc:
+        report_glibc(app)
+    if desktop:
+        check_first_launch(app)
     print(f"PASS {package.name}  {sha256(package)}")
+
+
+def report_glibc(app):
+    # Inspect the whole dependency tree. A bundled library can need a newer
+    # glibc than MiFTP. Launch on each target to check actual compatibility.
+    files = [app / "usr/bin/miftp", *sorted((app / "usr/lib").iterdir())]
+    output = subprocess.check_output(["readelf", "--version-info", "--wide", *files],
+                                     env=dict(os.environ, LC_ALL="C"), text=True, timeout=60)
+    versions = re.findall(r"\bName: GLIBC_([0-9]+(?:\.[0-9]+)+)\b", output)
+    if not versions:
+        raise RuntimeError("No numeric GLIBC symbol requirements found")
+    latest = max(versions, key=lambda version: tuple(map(int, version.split("."))))
+    print(f"Highest required numeric glibc symbol version: GLIBC_{latest}")
+    tags = sorted(set(re.findall(r"\bName: (GLIBC_[A-Z][A-Z0-9_]+)\b", output)))
+    if tags:
+        print("Additional glibc tags: " + ", ".join(tags))
+
+
+def check_first_launch(app):
+    env = dict(os.environ, MIFTP_BIN=str(app / "AppRun"))
+    subprocess.run([sys.executable, ROOT / "tests/first_launch_test.py",
+                    "FirstLaunchTest.test_menus"], env=env, cwd=app, check=True, timeout=90)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packages", nargs="+", type=Path)
-    for path in parser.parse_args().packages:
+    parser.add_argument("--glibc", action="store_true", help="Report AppImage glibc symbols with readelf")
+    parser.add_argument("--desktop", action="store_true", help="Exercise the AppImage in Xvfb")
+    args = parser.parse_args()
+    for path in args.packages:
+        if (args.glibc or args.desktop) and path.suffix != ".AppImage":
+            parser.error("--glibc and --desktop require an AppImage")
         with tempfile.TemporaryDirectory(prefix="miftp-smoke-") as directory:
-            verify(path.resolve(strict=True), Path(directory))
+            verify(path.resolve(strict=True), Path(directory), glibc=args.glibc, desktop=args.desktop)

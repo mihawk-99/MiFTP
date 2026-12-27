@@ -163,6 +163,27 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "inventory"):
             self.check()
 
+    def test_require_project_license(self):
+        (self.prefix / "share/licenses/miftp/LICENSE").unlink()
+        with self.assertRaisesRegex(RuntimeError, "LICENSE"):
+            self.check()
+
+    def test_require_artwork_credits(self):
+        self.flatpak()
+        (self.prefix / "bin/assets/sol/README.md").write_text("obsolete")
+        with self.assertRaisesRegex(RuntimeError, "README.md"):
+            self.check()
+
+    def test_report_numeric_and_named_glibc_requirements(self):
+        info = "Name: GLIBC_2.9\nName: GLIBC_2.39\nName: GLIBC_ABI_DT_RELR\n"
+        with patch("subprocess.check_output", return_value=info) as readelf, \
+                patch("builtins.print") as output:
+            verify.report_glibc(self.prefix.parent)
+        self.assertIn(self.library, readelf.call_args.args[0])
+        self.assertIn(self.prefix / "bin/miftp", readelf.call_args.args[0])
+        self.assertIn("GLIBC_2.39", str(output.call_args_list))
+        self.assertIn("GLIBC_ABI_DT_RELR", str(output.call_args_list))
+
     def test_refuse_stale_binary(self):
         self.help = self.help.replace(f"v{build.VERSION}", "v0.0.0")
         with self.assertRaisesRegex(RuntimeError, "version"):
