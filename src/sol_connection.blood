@@ -8,6 +8,7 @@ namespace miftp
 @derive(std.Json)
 priv struct LastConnection {
     proxy: ProxySettings = ProxySettings {}
+    agent: bool = false
     active: bool = false
     protocol: str = "ftp"
     ca_file: str = ""
@@ -31,7 +32,8 @@ priv struct ConnectionResult {
 }
 
 priv fn valid_connection(last: LastConnection) -> bool {
-    valid_proxy(last.proxy) && !(last.active && last.proxy.kind != "direct") &&
+    (!last.agent || (last.protocol == "sftp" && last.identity.is_empty())) &&
+        valid_proxy(last.proxy) && !(last.active && last.proxy.kind != "direct") &&
         valid_protocol(last.protocol) && last.maximum <= 128 && valid_setting(last.ca_file) &&
         valid_setting(last.identity) && valid_setting(last.known_hosts) &&
         !last.host.is_empty() && !last.host.contains("@") && !last.host.contains("/") &&
@@ -46,6 +48,7 @@ priv fn load_connection(mut s: SolState, path: str, explicit_folder: bool) needs
     let .Some(last) = (try std.json.decode<LastConnection>(text)).ok() else { return }
     if !valid_connection(last) { return }
     blur(mut s)
+    s.cfg.agent = last.agent
     s.cfg.proxy = last.proxy.clone()
     s.cfg.proxy_pass = ""
     s.cfg.protocol = last.protocol.clone()
@@ -73,7 +76,7 @@ priv fn save_connection(path: str, last: LastConnection) -> bool needs { std.sys
 
 priv fn use_keyring(last: Option<LastConnection>, cfg: ServerConfig) -> bool {
     if last is .Some(c) {
-        return c.keyring && c.proxy == cfg.proxy && c.protocol == cfg.protocol && c.identity == cfg.identity &&
+        return !cfg.agent && !c.agent && c.keyring && c.proxy == cfg.proxy && c.protocol == cfg.protocol && c.identity == cfg.identity &&
                cfg.pass.is_empty() && c.host == cfg.host && c.port == cfg.port && c.user == cfg.user
     }
     false
@@ -138,7 +141,7 @@ priv fn store_profile_secrets(cfg: ServerConfig) -> bool needs { std.sys.Process
 // A profile can request the keyring before a secret has ever been saved.
 // Only anonymous FTP and a user-selected SSH key have a passwordless path.
 priv fn passwordless_login(mut cfg: ServerConfig) -> bool {
-    if cfg.protocol == "sftp" { return !cfg.identity.is_empty() }
+    if cfg.protocol == "sftp" { return cfg.agent || !cfg.identity.is_empty() }
     let defaults = ServerConfig {}
     if cfg.user != defaults.user { return false }
     cfg.pass = defaults.pass
@@ -157,7 +160,8 @@ priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResu
         }
     }
     let retrieved = false
-    if keyring {
+    if job.cfg.agent { request.cfg.pass = "" }
+    else if keyring {
         if lookup_secret(job.cfg) is .Some(secret) {
             request.cfg.pass = move secret
             retrieved = true
@@ -176,7 +180,7 @@ priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResu
     let last = LastConnection {
         protocol: cfg.protocol.clone(), ca_file: cfg.ca_file.clone(), identity: cfg.identity.clone(),
         known_hosts: if cfg.protocol == "sftp" { cfg.known_hosts.clone() } else { "" },
-        proxy: cfg.proxy.clone(), active: cfg.active, maximum: job.quota.maximum, remember: job.save_secret,
+        proxy: cfg.proxy.clone(), agent: cfg.agent, active: cfg.active, maximum: job.quota.maximum, remember: job.save_secret,
         host: cfg.host.clone(), user: cfg.user.clone(), port: cfg.port, remote: request.remote.clone(), keyring: retrieved,
     }
     let warning = ""

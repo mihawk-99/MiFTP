@@ -56,3 +56,29 @@ test "Invalid proxies never fall back to direct transfers" {
     assert !parse_options(["--proxy-user", "a", "ls"]).error.is_empty()
     assert !parse_options(["--proxy", "http://a:80", "--active", "ls"]).error.is_empty()
 }
+
+test "SSH agent mode is explicit and separate from saved password and key logins" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.cfg.user = "tester"
+        s.cfg.host = "files.test"
+        open_manager(mut s, true)
+        manager_action(mut s, .Protocol(.Sftp))
+        manager_action(mut s, .Edit(.Site(.Identity)))
+        insert_text(mut s, "/tmp/some-key")
+        manager_action(mut s, .Edit(.Site(.Secret)))
+        insert_text(mut s, "old-secret")
+        manager_action(mut s, .Manage(.Agent))
+        assert s.manager.draft.agent && s.manager.secret.is_empty() && s.manager.draft.identity.is_empty()
+        let art = load_art()
+        defer drop_art(art)
+        let _ = sample_frame(art, 920, 580, s, "agent")
+        manager_action(mut s, .Manage(.Connect))
+        assert s.cfg.agent && s.cfg.pass.is_empty() && !use_keyring(s.last_connection, s.cfg)
+        let t = fixture()
+        assert restore_settings(mut t, settings_text(s))
+        assert t.sites[0].agent
+        assert parse_options(["--ssh-agent", "ls"]).cfg.protocol == "sftp"
+        assert !parse_options(["--ssh-agent", "--identity", "/tmp/key", "ls"]).error.is_empty()
+    }
+}

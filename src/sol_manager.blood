@@ -8,7 +8,7 @@ priv enum Transport { Ftp, Ftps, Sftp }
 @derive(Copy, Eq)
 priv enum SiteField { Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity, ProxyHost, ProxyPort, ProxyUser, ProxySecret }
 @derive(Copy, Eq)
-priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Network, Direct, Http, Socks, Previous, Next }
+priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Direct, Http, Socks, Previous, Next }
 
 priv const SITE_ROWS: u64 = 8
 
@@ -78,7 +78,7 @@ priv fn change_site_value(mut m: Manager, key: SiteField, value: str) {
 priv fn site_config(site: Site, secret: str, known_hosts: str, verbose: bool) -> ServerConfig {
     let port = (try std.num.parse_u64(site.port)).ok() ?? 0
     ServerConfig {
-        proxy: site.proxy.clone(), protocol: site.protocol.clone(), host: host_name(site.host), user: site.user.clone(),
+        agent: site.agent, proxy: site.proxy.clone(), protocol: site.protocol.clone(), host: host_name(site.host), user: site.user.clone(),
         port: port.to_u16(), pass: secret.clone(), verbose, active: site.active && site.protocol != "sftp",
         ca_file: if site.protocol == "ftps" { site.ca_file.clone() } else { "" },
         identity: if site.protocol == "sftp" { site.identity.clone() } else { "" },
@@ -95,7 +95,7 @@ priv fn current_site(s: SolState) -> Site {
         local: s.local.path.clone(), remote: protocol_folder(protocol, s.remote.path),
         ca_file: s.cfg.ca_file.clone(), identity: s.cfg.identity.clone(),
         known_hosts: if protocol == "sftp" && s.cfg.known_hosts != s.default_hosts { s.cfg.known_hosts.clone() } else { "" },
-        proxy: s.cfg.proxy.clone(), maximum: s.quota.maximum, active: s.cfg.active,
+        agent: s.cfg.agent, proxy: s.cfg.proxy.clone(), maximum: s.quota.maximum, active: s.cfg.active,
         keyring: use_keyring(s.last_connection, ServerConfig { pass: "", ..s.cfg.clone() }),
     }
 }
@@ -114,7 +114,7 @@ priv fn use_site(mut s: SolState, site: Site, secret: str, proxy_secret: str, co
     s.quota = SiteQuota { maximum: site.maximum }
     s.last_connection = .Some(LastConnection {
         host: host_name(site.host), user: site.user.clone(), port: s.cfg.port, remote: site.remote.clone(),
-        proxy: site.proxy.clone(), protocol: site.protocol.clone(), active: s.cfg.active, keyring: site.keyring, identity: site.identity.clone(),
+        agent: site.agent, proxy: site.proxy.clone(), protocol: site.protocol.clone(), active: s.cfg.active, keyring: site.keyring, identity: site.identity.clone(),
     })
     s.prefs.quick = true
     if connect { connect_server(mut s) } else { edit(mut s, .Password) }
@@ -133,6 +133,7 @@ priv fn choose_protocol(mut s: SolState, kind: Transport) {
         if value == "sftp" && s.manager.draft.user == "anonymous" { s.manager.draft.user = "" }
         if value != "sftp" && s.manager.draft.user.is_empty() { s.manager.draft.user = "anonymous" }
         s.manager.secret = ""
+        s.manager.draft.agent = false
         if value == "sftp" { s.manager.draft.active = false }
         s.manager.draft.protocol = value
         s.manager.note = ""
@@ -141,6 +142,7 @@ priv fn choose_protocol(mut s: SolState, kind: Transport) {
         if s.port.is_empty() || s.port == "${protocol_port(s.cfg.protocol)}" { s.port = "${protocol_port(value)}" }
         if s.remote.path == protocol_folder(s.cfg.protocol, "") { s.remote.path = "" }
         if value == "sftp" { s.cfg.active = false }
+        s.cfg.agent = false
         s.cfg.protocol = value
         s.cfg.pass = ""
         if s.cfg.user == "anonymous" { s.cfg.user = "" }
@@ -264,6 +266,13 @@ priv fn manager_action(mut s: SolState, action: Action) {
         .Connect => save_profile(mut s, true),
         .Previous => scroll_sites(mut s, -SITE_ROWS.to_f64()),
         .Next => scroll_sites(mut s, SITE_ROWS.to_f64()),
+        .Agent => {
+            if s.manager.draft.protocol != "sftp" { return }
+            s.manager.draft.agent = !s.manager.draft.agent
+            s.manager.secret = ""
+            s.manager.draft.identity = ""
+            s.manager.note = ""
+        },
         .Network => { s.manager.network = !s.manager.network; s.manager.note = "" },
         .Direct | .Socks | .Http => {
             let kind = if command is .Direct { "direct" } else if command is .Socks { "socks5" } else { "http" }
@@ -292,9 +301,15 @@ priv fn manager_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: b
     else if enter { save_profile(mut s, true) }
     else if ctrl && key == 's' { save_profile(mut s, false) }
     else if key == 9 {
-        let fields: Vec<SiteField> = [.Name, .Host, .Port, .User, .Secret, .Local, .Remote]
+        let fields: Vec<SiteField> = [.Name, .Host, .Port, .User]
+        if !s.manager.draft.agent { fields.push(.Secret) }
+        fields.push(.Local)
+        fields.push(.Remote)
         if s.manager.draft.protocol == "ftps" { fields.push(.Ca) }
-        if s.manager.draft.protocol == "sftp" { fields.push(.Identity); fields.push(.Hosts) }
+        if s.manager.draft.protocol == "sftp" {
+            if !s.manager.draft.agent { fields.push(.Identity) }
+            fields.push(.Hosts)
+        }
         fields.push(.Limit)
         if s.manager.network {
             if s.manager.draft.proxy.kind == "direct" { return }
@@ -383,7 +398,12 @@ priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, t
     manager_field(c, s, mut hits, x + 466.0, y, 111.0, .Port, "Port")
     y += 62.0
     manager_field(c, s, mut hits, x, y, 243.0, .User, "Username")
-    manager_field(c, s, mut hits, x + 257.0, y, 320.0, .Secret, if proto == "sftp" { "Password or key passphrase" } else { "Password" })
+    if s.manager.draft.agent {
+        ui_text(c, "Authentication", box(x + 257.0, y, 320.0, 20.0), p.text, .Left)
+        ui_text(c, "SSH agent   ·   No password needed", box(x + 257.0, y + 22.0, 320.0, 31.0), p.accent, .Left)
+    } else {
+        manager_field(c, s, mut hits, x + 257.0, y, 320.0, .Secret, if proto == "sftp" { "Password or key passphrase" } else { "Password" })
+    }
     y += 62.0
     manager_field(c, s, mut hits, x, y, 282.0, .Local, "Default local folder")
     manager_field(c, s, mut hits, x + 296.0, y, 281.0, .Remote, "Default remote folder")
@@ -391,7 +411,12 @@ priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, t
     if proto == "ftps" {
         manager_field(c, s, mut hits, x, y, 577.0, .Ca, "CA certificate bundle   ·   Leave blank for system trust")
     } else if proto == "sftp" {
-        manager_field(c, s, mut hits, x, y, 282.0, .Identity, "Private key file   ·   Optional")
+        if s.manager.draft.agent {
+            ui_text(c, "Key source", box(x, y, 282.0, 20.0), p.text, .Left)
+            ui_text(c, "SSH_AUTH_SOCK", box(x, y + 22.0, 282.0, 31.0), p.muted, .Left)
+        } else {
+            manager_field(c, s, mut hits, x, y, 282.0, .Identity, "Private key file   ·   Optional")
+        }
         manager_field(c, s, mut hits, x + 296.0, y, 281.0, .Hosts, "Host keys   ·   ~/.ssh/known_hosts")
     } else {
         fill(c.cr, box(x, y + 7.0, 577.0, 44.0), 4.0, p.body, 1.0)
@@ -403,9 +428,13 @@ priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, t
            if s.manager.draft.keyring { "✓  Remember in desktop keyring" } else { "Remember in desktop keyring" },
            .Manage(.Remember), s.manager.draft.keyring)
     ui_text(c, "0 uses the global transfer limit.", box(x, y + 57.0, 410.0, 25.0), p.muted, .Left)
-    if proto != "sftp" && s.manager.draft.proxy.kind != "direct" {
+    if proto == "sftp" {
+        button(c, s, mut hits, box(x + 257.0, y + 60.0, 320.0, 28.0),
+               if s.manager.draft.agent { "✓  Use SSH agent" } else { "Use SSH agent" },
+               .Manage(.Agent), s.manager.draft.agent)
+    } else if s.manager.draft.proxy.kind != "direct" {
         ui_text(c, "Passive data via proxy", box(x + 257.0, y + 60.0, 320.0, 28.0), p.muted, .Center)
-    } else if proto != "sftp" {
+    } else {
         button(c, s, mut hits, box(x + 257.0, y + 60.0, 320.0, 28.0),
                if s.manager.draft.active { "Data mode   ·   Active" } else { "Data mode   ·   Passive" },
                .Manage(.Active), s.manager.draft.active)

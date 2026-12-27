@@ -19,7 +19,7 @@ Open [Site Manager](docs/manager.png) with **Ctrl+S** to create, duplicate, edit
 |---|---:|---|
 | FTP | 2121 | Plain FTP for compatible servers on a trusted network. Use port 21 for a server listening there. |
 | FTPS | 21 | Explicit TLS for the control and data connections. Use the system trust store or supply a CA bundle. The certificate must match the hostname or IP address. |
-| SFTP | 22 | Supply a username and a password or SSH private key. For an encrypted key, enter its passphrase in the password field. The host key must match a verified OpenSSH `known_hosts` entry. |
+| SFTP | 22 | Supply a username and choose a password, a private key or [Use SSH agent](docs/agent.png). Agent mode uses keys loaded via `SSH_AUTH_SOCK` after host verification. For an encrypted key, enter its passphrase in the password field. The host key must match a verified OpenSSH `known_hosts` entry. |
 
 Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/known_hosts`. Nonstandard ports use an entry for `[host]:port`. Unknown or changed keys and invalid TLS certificates stop the connection. MiFTP never retries an encrypted connection over plain FTP.
 
@@ -144,6 +144,7 @@ Run `./miftp tui` for the dual-pane terminal commander. Type a name to select, p
 
 # Open the desktop with explicit FTPS or list a directory with SSH key authentication
 ./miftp --ftps --ca-file /path/to/ca.pem gui /
+./miftp --ssh-agent -H files.example.org -u alice ls /
 ./miftp --sftp -H files.example.org -u alice --identity "$HOME/.ssh/id_ed25519" ls /
 ```
 
@@ -172,7 +173,7 @@ Keep [assets/sol](assets/sol) next to the executable. The installer registers th
 
 ## Test
 
-The integration tests use temporary files and loopback endpoints. For the PS5-compatible tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl` and `ssh-keygen` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`.
+The integration tests use temporary files and loopback endpoints. For the PS5-compatible tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl`, `ssh-keygen`, `ssh-agent` and `ssh-add` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`.
 
 ```bash
 export FTPSRV_BIN=/path/to/ftpsrv-posix.elf

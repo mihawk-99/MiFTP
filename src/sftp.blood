@@ -42,6 +42,40 @@ priv fn verify_ssh_host(ssh: u64, cfg: ServerConfig)
     if check != 0 { fail FtpError { msg: "Unknown SSH host $name. Verify its key in known_hosts." } }
 }
 
+// The agent signs locally. Use it only when explicitly selected, and
+// only after the remote host key has passed known_hosts verification.
+priv fn authenticate_agent(ssh: u64, cfg: ServerConfig)
+    needs { std.tasks.Tasks, SecureIO } fails { FtpError }
+{
+    let agent = SecureIO.agent_init(ssh)
+    if agent == 0 { fail FtpError { msg: "Cannot initialize SSH agent" } }
+    defer SecureIO.agent_free(agent)
+    if SecureIO.agent_connect(agent) != 0 {
+        fail FtpError { msg: "Cannot reach SSH agent. Check SSH_AUTH_SOCK." }
+    }
+    defer { let _ = SecureIO.agent_disconnect(agent) }
+    if SecureIO.agent_list(agent) != 0 { fail FtpError { msg: "Cannot read SSH agent identities" } }
+    let prev = 0u64
+    let user = terminated(cfg.user)
+    let start = std.perf.now_ns()
+    loop {
+        let identity = 0u64
+        let status = SecureIO.agent_next(agent, mut identity, prev)
+        if status == 1 {
+            if prev == 0 { fail FtpError { msg: "SSH agent has no keys. Load one with ssh-add." } }
+            fail FtpError { msg: "SSH agent authentication failed for ${cfg.user}" }
+        }
+        if status != 0 || identity == 0 { fail FtpError { msg: "Cannot read SSH agent key" } }
+        loop {
+            let rc = SecureIO.agent_auth(agent, user, identity)
+            if rc == 0 { return }
+            if rc != SSH_AGAIN { break }
+            await_socket(start, cfg.timeout)?
+        }
+        prev = identity
+    }
+}
+
 priv fn start_sftp(mut cli: FtpClient)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO } fails { FtpError }
 {
@@ -63,19 +97,23 @@ priv fn start_sftp(mut cli: FtpClient)
         await_socket(start, cli.cfg.timeout)?
     }
     verify_ssh_host(ssh, cfg)?
-    let user = terminated(cfg.user)
-    let secret = terminated(cfg.pass)
-    let key = terminated(cfg.identity)
-    start = std.perf.now_ns()
-    loop {
-        let rc = if cfg.identity.is_empty() {
-            SecureIO.ssh_password(ssh, user, cfg.user.len().to_u32(), secret, cfg.pass.len().to_u32(), 0)
-        } else {
-            SecureIO.ssh_key(ssh, user, cfg.user.len().to_u32(), 0, key, secret)
+    if cfg.agent {
+        authenticate_agent(ssh, cfg)?
+    } else {
+        let user = terminated(cfg.user)
+        let secret = terminated(cfg.pass)
+        let key = terminated(cfg.identity)
+        start = std.perf.now_ns()
+        loop {
+            let rc = if cfg.identity.is_empty() {
+                SecureIO.ssh_password(ssh, user, cfg.user.len().to_u32(), secret, cfg.pass.len().to_u32(), 0)
+            } else {
+                SecureIO.ssh_key(ssh, user, cfg.user.len().to_u32(), 0, key, secret)
+            }
+            if rc == 0 { break }
+            if rc != SSH_AGAIN { fail FtpError { msg: "SSH authentication failed for ${cfg.user} ($rc)" } }
+            await_socket(start, cli.cfg.timeout)?
         }
-        if rc == 0 { break }
-        if rc != SSH_AGAIN { fail FtpError { msg: "SSH authentication failed for ${cfg.user} ($rc)" } }
-        await_socket(start, cli.cfg.timeout)?
     }
     start = std.perf.now_ns()
     loop {

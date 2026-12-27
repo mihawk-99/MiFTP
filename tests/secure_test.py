@@ -28,11 +28,11 @@ USER = "test"
 PASSWORD = "loopback-only"
 
 
-async def client(port, args, *command, host=HOST, failure=None, password=True):
+async def client(port, args, *command, host=HOST, failure=None, password=True, env=None):
     p = await asyncio.create_subprocess_exec(
         BINARY, "-H", host, "-P", str(port), "-u", USER, *(["-p", PASSWORD] if password else []),
         "-j", "4", "-q", "-v", *args, *command,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
         out, err = await asyncio.wait_for(p.communicate(), timeout=25)
@@ -83,9 +83,12 @@ async def roundtrip(port, args, root):
     print(f"PASS {args[0]} encrypted listings, nested uploads, verification, replacement, resume and removal")
 
 
-async def desktop(port, args, root):
+async def desktop(port, args, root, *, sock=None):
     """No access to the user's session, keyring, desktop or saved settings."""
     protocol = args[0][2:]
+    server = root / "server"
+    if sock:
+        root = root / "agent-ui"
     config = root / "config/miftp"
     config.mkdir(parents=True)
     (root / "runtime").mkdir(mode=0o700)
@@ -96,8 +99,10 @@ async def desktop(port, args, root):
                DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-session-bus")
     if "--proxy-user" in args:
         env["MIFTP_PROXY_PASSWORD"] = PROXY_SECRET
+    if sock:
+        env["SSH_AUTH_SOCK"] = str(sock)
     local = root / "local"
-    server = root / "server"
+    local.mkdir(exist_ok=True)
     (local / "desktop-up.txt").write_bytes(os.urandom(131072))
     (server / "desktop-down.txt").write_bytes(os.urandom(131074))
 
@@ -111,7 +116,7 @@ async def desktop(port, args, root):
             row(False, "wrong-user", account="other"), row(True, "wrong-protocol", transport="ftp")]
     journal.write_text(json.dumps(dict(version=1, paused=False, rows=rows)))
     child = await asyncio.create_subprocess_exec(
-        BINARY, "-H", HOST, "-P", str(port), "-u", USER, "-p", PASSWORD, "-j", "3",
+        BINARY, "-H", HOST, "-P", str(port), "-u", USER, *([] if sock else ["-p", PASSWORD]), "-j", "3",
         *args, "gui", "/", env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         for _ in range(250):
@@ -144,6 +149,8 @@ async def desktop(port, args, root):
         assert PROXY_SECRET.encode() not in b"".join(output)
     if protocol == "ftps":
         assert quick["ca_file"] == str(args[2]) and quick["active"]
+    elif sock:
+        assert quick["agent"] and not quick["identity"] and quick["known_hosts"] == str(args[2])
     else:
         assert quick["known_hosts"] == str(args[2]) and quick["identity"] == str(args[4])
     for name in ("desktop-up.txt", "desktop-down.txt"):
@@ -216,6 +223,41 @@ async def refuse_tls():
         print("PASS FTPS never falls back to plain FTP")
 
 
+async def agent_login(port, args, root, key):
+    # Never reach the user's own agent or add anything to their keychain.
+    sock = root / "test-agent.sock"
+    env = dict(os.environ, HOME=str(root), SSH_AUTH_SOCK=str(sock), SSH_ASKPASS_REQUIRE="never")
+    flags = [*args, "--ssh-agent"]
+    await client(port, flags, "ls", "/", password=False, env=env, failure="Cannot reach SSH agent")
+    agent = subprocess.Popen(["ssh-agent", "-D", "-a", sock], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            if sock.exists():
+                break
+            assert agent.poll() is None
+            await asyncio.sleep(.02)
+        assert sock.exists()
+        await client(port, flags, "ls", "/", password=False, env=env, failure="SSH agent has no keys")
+        bad = root / "unused"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", bad], env=env, check=True)
+        subprocess.run(["ssh-add", "-q", bad], env=env, check=True)
+        await client(port, flags, "ls", "/", password=False, env=env, failure="agent authentication failed")
+        subprocess.run(["ssh-add", "-q", key], env=env, check=True)
+        folder = root / "agent-upload"
+        folder.mkdir()
+        for i in range(8):
+            (folder / str(i)).write_bytes(os.urandom(4100))
+        await client(port, flags, "--verify", "upload", folder, "/", password=False, env=env)
+        for f in folder.iterdir():
+            assert f.read_bytes() == (root / "server" / folder.name / f.name).read_bytes()
+        await desktop(port, flags, root, sock=sock)
+        print("PASS SSH agent missing, empty, rejected and second key accepted across parallel transfers")
+    finally:
+        agent.terminate()
+        agent.wait(timeout=5)
+
+
 async def ssh(root):
     server_root = root / "server"
     server_root.mkdir(parents=True)
@@ -264,6 +306,7 @@ async def ssh(root):
         await client(port, [*args, "--identity", key], "ls", "/")
         await client(port, [*args, "--identity", plain], "ls", "/", password=False)
         print("PASS SSH key authentication with and without a passphrase")
+        await agent_login(port, args, root, plain)
         with proxy("socks5", auth=False, expected=HOST, ports=[port]) as (url, seen):
             await client(port, [*args, "--proxy", url], "ls", "/")
             assert port in seen
