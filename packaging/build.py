@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Build local Linux packages without modifying the desktop or installing runtimes."""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = "io.github.mihawk99.MiFTP"
+PLATFORM = "org.kde.Platform"
+BRANCH = "6.11"
+ARCH = "x86_64"
+RUNTIME = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
+RUNTIME_SHA256 = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+VERSION = re.search(r'version: "([0-9.]+)"', (ROOT / "package.blood").read_text())[1]
+NAME = f"MiFTP-{VERSION}-{ARCH}"
+
+
+def copy(source, target, mode=0o644):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+    target.chmod(mode)
+
+
+def sha256(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def stage(prefix, binary):
+    copy(binary, prefix / "bin/miftp", 0o755)
+    for asset in ("butterfly.png", "miftp.png", "tide.png", "README.md"):
+        copy(ROOT / "assets/sol" / asset, prefix / "bin/assets/sol" / asset)
+    copy(ROOT / "LICENSE", prefix / "share/licenses/miftp/LICENSE")
+    entry = prefix / "share/applications" / f"{APP}.desktop"
+    copy(ROOT / "packaging" / entry.name, entry)
+    subprocess.run(["desktop-file-validate", entry], check=True)
+    for size, ext in (("256x256", "png"), ("scalable", "svg")):
+        copy(ROOT / f"assets/sol/miftp.{ext}",
+             prefix / f"share/icons/hicolor/{size}/apps/{APP}.{ext}")
+
+
+def libraries(binary):
+    # Inspect a trusted local build. Keep the loader and its glibc family on
+    # the target system, where they match the host's DNS and account modules.
+    listing = subprocess.check_output(["ldd", binary], text=True)
+    if "not found" in listing:
+        raise SystemExit(listing)
+    for name, path in re.findall(r"^\s*(lib[\w.+-]+) => (/\S+) \(", listing, re.M):
+        if not re.fullmatch(r"lib(c|dl|m|mvec|pthread|resolv|rt|util|anl)\.so\.\d+", name):
+            yield name, Path(path)
+
+
+def include_libs(prefix, libs):
+    manifest = []
+    for name, source in sorted(libs.items()):
+        lib = prefix / "lib" / name
+        copy(source, lib)
+        manifest.append(f"{sha256(lib)}  {name}\n")
+        if shutil.which("dpkg-query"):
+            info = subprocess.run(["dpkg-query", "-S", source.resolve()],
+                                  text=True, capture_output=True)
+            package = info.stdout.partition(":")[0]
+            notice = Path("/usr/share/doc") / package / "copyright"
+            if package and notice.is_file():
+                copy(notice, prefix / "share/licenses" / package / "copyright")
+        elif shutil.which("pacman"):
+            package = subprocess.check_output(["pacman", "-Qqo", source], text=True).strip()
+            for notice in (Path("/usr/share/licenses") / package).glob("*"):
+                if notice.is_file():
+                    copy(notice, prefix / "share/licenses" / package / notice.name)
+    (prefix / "share/licenses/miftp/libraries.sha256").write_text("".join(manifest))
+
+
+def appimage(work, binary, epoch, runtime):
+    if not runtime.is_file() or sha256(runtime) != RUNTIME_SHA256:
+        raise SystemExit(f"Expected {runtime} with SHA-256 {RUNTIME_SHA256}\nDownload from {RUNTIME}")
+    app = work / "MiFTP.AppDir"
+    prefix = app / "usr"
+    stage(prefix, binary)
+    include_libs(prefix, dict(libraries(binary)))
+    # The RPATH applies only to this executable and its dependencies. Helper
+    # applications launched by MiFTP keep their original library search path.
+    subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/../lib",
+                    prefix / "bin/miftp"], check=True)
+    (app / "AppRun").symlink_to("usr/bin/miftp")
+    (app / f"{APP}.desktop").symlink_to(f"usr/share/applications/{APP}.desktop")
+    (app / f"{APP}.png").symlink_to(f"usr/share/icons/hicolor/256x256/apps/{APP}.png")
+    (app / ".DirIcon").symlink_to(f"{APP}.png")
+    image = work / f"{NAME}.AppImage"
+    squash = work / "app.squashfs"
+    # Older squashfs-tools rejects explicit times together with SOURCE_DATE_EPOCH.
+    env = os.environ.copy()
+    env.pop("SOURCE_DATE_EPOCH", None)
+    subprocess.run(["mksquashfs", app, squash, "-noappend", "-all-root", "-no-xattrs",
+                    "-mkfs-time", epoch, "-all-time", epoch, "-comp", "zstd",
+                    "-processors", "2", "-no-progress", "-quiet"], check=True, env=env)
+    with image.open("wb") as output:
+        for source in (runtime, squash):
+            with source.open("rb") as file:
+                shutil.copyfileobj(file, output)
+    image.chmod(0o755)
+    subprocess.run([image, "--appimage-extract-and-run", "--help"], cwd=work,
+                   check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, LD_BIND_NOW="1"))
+    return image
+
+
+def flatpak(work, binary, epoch):
+    # Use a read-only installed runtime. Add only libraries absent from it,
+    # then resolve all symbols under its loader before exporting anything.
+    location = subprocess.check_output(
+        ["flatpak", "info", "--show-location", f"{PLATFORM}//{BRANCH}"], text=True).strip()
+    runtime = Path(location) / "files/lib/x86_64-linux-gnu"
+    app = work / "flatpak"
+    prefix = app / "files"
+    stage(prefix, binary)
+    host = dict(libraries(binary))
+    needed = {}
+    pending = [binary]
+    while pending:
+        dependencies = subprocess.check_output(["patchelf", "--print-needed", pending.pop()],
+                                               text=True)
+        for name in dependencies.splitlines():
+            if name not in needed and not (runtime / name).exists():
+                if name not in host:
+                    raise SystemExit(f"Unresolved library: {name}")
+                needed[name] = host[name]
+                pending.append(host[name])
+    include_libs(prefix, needed)
+    subprocess.run([runtime / "ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path",
+                    f"{prefix}/lib:{runtime}", prefix / "bin/miftp", "--help"],
+                   cwd=work, env=dict(os.environ, LD_BIND_NOW="1"), stdout=subprocess.DEVNULL,
+                   check=True)
+    (app / "metadata").write_text(f"[Application]\nname={APP}\nruntime={PLATFORM}/{ARCH}/{BRANCH}\n"
+                                  f"sdk=org.kde.Sdk/{ARCH}/{BRANCH}\n")
+    repo = work / "repo"
+    bundle = work / f"{NAME}.flatpak"
+    subprocess.run(["flatpak", "build-finish", "--command=miftp", "--no-inherit-permissions",
+                    "--share=network", "--share=ipc",
+                    "--socket=wayland", "--socket=fallback-x11", "--device=dri",
+                    "--filesystem=xdg-download", "--filesystem=xdg-documents", app], check=True)
+    subprocess.run(["flatpak", "build-export", f"--timestamp=@{epoch}", repo, app, "stable"], check=True)
+    # OSTree stamps the delta header independently of build-export's timestamp.
+    # Set the clock only for this local bundle writer, never for MiFTP or TLS.
+    stamp = datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    env = dict(os.environ, TZ="UTC", FAKETIME_DONT_FAKE_MONOTONIC="1")
+    if lib := os.getenv("MIFTP_LIBFAKETIME"):
+        command = []
+        env.update(LD_PRELOAD=str(Path(lib).resolve(strict=True)), FAKETIME=stamp)
+    else:
+        command = ["faketime", "-f", stamp]
+    subprocess.run([*command, "flatpak", "build-bundle", repo, bundle, APP, "stable"],
+                   env=env, check=True)
+    return bundle
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("format", choices=("appimage", "flatpak", "both"))
+    parser.add_argument("--binary", type=Path, default=ROOT / "miftp")
+    parser.add_argument("--output", type=Path, default=ROOT / "build/packaging")
+    parser.add_argument("--runtime", type=Path, default=ROOT / "build/packaging/runtime-x86_64")
+    args = parser.parse_args()
+    if platform.system() != "Linux" or platform.machine() != ARCH:
+        parser.error("Packaging currently targets x86-64 Linux")
+    epoch = os.getenv("SOURCE_DATE_EPOCH", "1767225600")
+    if not epoch.isdecimal() or int(epoch) > 0xffffffff:
+        parser.error("SOURCE_DATE_EPOCH must be an unsigned 32-bit Unix timestamp")
+    os.umask(0o022)
+    for key in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"):
+        os.environ.pop(key, None)
+    os.environ["LC_ALL"] = "C.UTF-8"
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    binary = args.binary.resolve(strict=True)
+    # Blood scans the workspace for symlinks, including ignored build outputs.
+    # Keep the AppDir, OSTree repository and other intermediates outside it.
+    with tempfile.TemporaryDirectory(prefix="miftp-package-") as tmp:
+        work = Path(tmp)
+        artifacts = []
+        if args.format in ("appimage", "both"):
+            artifacts.append(appimage(work, binary, epoch, args.runtime))
+        if args.format in ("flatpak", "both"):
+            artifacts.append(flatpak(work, binary, epoch))
+        for artifact in artifacts:
+            with tempfile.TemporaryDirectory(dir=output) as staging:
+                staged = Path(staging) / artifact.name
+                shutil.copy2(artifact, staged)
+                staged.replace(output / artifact.name)
+            print(f"{sha256(output / artifact.name)}  {artifact.name}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+name: Linux
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: debian:13-slim
+    timeout-minutes: 30
+    env:
+      BLOOD_CPU: generic
+      BLOOD_NO_VERDICT_CACHE: "1"
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates clang build-essential git curl desktop-file-utils \
+            libsdl3-dev libcairo2-dev libpango1.0-dev libglib2.0-dev libfontconfig-dev \
+            libxml2-dev libxcb1-dev libwayland-dev libsystemd-dev libssl-dev libssh2-1-dev \
+            fonts-dejavu-core openssl openssh-client python3 python3-pyftpdlib \
+            python3-asyncssh python3-openssl patchelf squashfs-tools
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify and unpack Blood 0.0.23
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o blood.tar.gz
+          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tar.gz" | sha256sum -c -
+          mkdir compiler
+          tar -xzf blood.tar.gz -C compiler
+          echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+      - name: Verify locked dependencies and build optimized executable
+        run: |
+          cp package.lock "$RUNNER_TEMP/package.lock"
+          blood pkg fetch
+          blood check
+          cmp package.lock "$RUNNER_TEMP/package.lock"
+          blood --frozen build --opt 3 -o miftp
+          ./miftp --help
+      - name: Run Blood tests
+        run: blood --frozen test
+      - name: Run installer, desktop and loopback protocol tests
+        run: |
+          export HOME="$RUNNER_TEMP/test-home"
+          mkdir -p "$HOME"
+          for suite in installer listing integrity recovery restart network proxy secure; do
+            python3 "tests/${suite}_test.py"
+          done
+      - name: Check the AppImage on a host without FUSE
+        run: |
+          mkdir -p build/packaging
+          curl -fsSL --retry 3 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 -o build/packaging/runtime-x86_64
+          python3 packaging/build.py appimage
+          python3 packaging/verify.py build/packaging/*.AppImage
+      - name: Lint Blood sources
+        run: blood --frozen lint
