@@ -187,3 +187,57 @@ test "Saved inventory redraws at the tail borrow only visible files" {
         }
     }
 }
+
+test "Saved inventory keeps redacted child failures in copied diagnostics after reconnect" {
+    let s = fixture()
+    s.cfg.host = "private.host"
+    s.cfg.user = "private"
+    s.cfg.pass = "private"
+    let row = recovered_inventory(s)
+    row.children.push(ChildFile { name: "private/failed.bin", size: 1, outcome: FILE_FAILED,
+                                  error: "RETR rejected: private message" })
+    row.selected = true
+    s.offline.push(move row)
+    let offline = queue_details(s)
+    assert offline.contains("failed.bin") && offline.contains("Server refused the operation") && !offline.contains("private")
+    s.connected = true
+    restore_connected_queue(mut s)
+    let waiting = queue_details(s)
+    assert waiting.contains("failed.bin") && waiting.contains("Server refused the operation") && !waiting.contains("private")
+    assert !waiting.contains("photo.png") && !waiting.contains("report.TXT")
+    s.prefs.french = true
+    assert queue_details(s).contains("Le serveur a refusé l’opération")
+}
+
+test "Saved inventory search ignores stale activity and keeps the caret on the selected folder" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/remote/live.txt", "/remote/survivor.txt"], "/tmp")
+    s.running[0].started = true
+    let folder = recovered_inventory(s)
+    folder.children[2].active = true
+    s.queue.push_back(row_job(s, folder))
+    folder.remote = "/remote/offline"
+    s.offline.push(move folder)
+    apply_query(mut s, "", .Active)
+    assert s.queue_search.order == [0u64] && queue_lines(s) == 1
+    queue_key(mut s, 'a', true, false, false)
+    assert queue_marked(s) == 1 && queue_selected(s, 0)
+    apply_query(mut s, "report", .All)
+    assert s.queue_search.order == [2u64, 3u64]
+    select_queue(mut s, 2, false, false)
+    select_queue(mut s, 3, true, false)
+    assert queue_marked(s) == 2 && s.queue_caret == .Some(3)
+    s.running[0].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [0] })
+    refresh_matches(mut s)
+    assert s.queue_search.order == [1u64, 2u64] && queue_lines(s) == 4
+    assert s.queue_search.lines[1].job == .Some(0) && s.queue_search.lines[3].offline
+    assert s.queue_caret == .Some(2) && queue_selected(s, 2) && queue_marked(s) == 2
+    queue_key(mut s, 32, true, false, false)
+    assert s.queue_caret == .Some(2) && !queue_selected(s, 2) && queue_marked(s) == 1
+    queue_key(mut s, KEY_UP, false, false, false)
+    assert s.queue_caret == .Some(1) && queue_selected(s, 1) && !s.offline[0].selected
+    apply_query(mut s, "", .Active)
+    assert queue_lines(s) == 0 && s.queue_caret is .None && queue_marked(s) == 0
+}
