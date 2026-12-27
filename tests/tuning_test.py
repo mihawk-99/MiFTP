@@ -32,7 +32,10 @@ class FTP(socketserver.StreamRequestHandler):
             self.wfile.write(b"220 Ready\r\n")
             for line in self.rfile:
                 cmd, _, args = line.decode().strip().partition(" ")
-                if cmd == "USER":
+                if cmd == "USER" and args == "no-session":
+                    server.refused += 1
+                    reply = "421 No session available"
+                elif cmd == "USER":
                     reply = "230 Ready"
                 elif cmd == "TYPE":
                     reply = "200 Binary"
@@ -65,7 +68,7 @@ class FTP(socketserver.StreamRequestHandler):
 
 def run():
     with Server(("127.0.0.1", 0), FTP) as server:
-        server.logins = 0
+        server.logins = server.refused = 0
         server.reads = defaultdict(list)
         server.unexpected = []
         server.gates = {k: threading.Semaphore(1 if k == "serial" else 8)
@@ -89,7 +92,8 @@ def run():
     print("logins", server.logins, "bytes", {k: sum(n for _, _, n in v) for k, v in server.reads.items()})
     assert not server.unexpected, server.unexpected
     assert set(server.reads) == set(server.gates)
-    assert server.logins <= 24, "connections must be reused across widths"
+    assert server.refused == 1, f"refused connection attempted {server.refused} times"
+    assert server.logins - server.refused <= 24, "connections must be reused across widths"
     assert len(set(name for name, _, _ in server.reads["mixed"])) > 1
     assert all(name.startswith("file-") for name, _, _ in server.reads["mixed"])
     assert len(set(offset for _, offset, _ in server.reads["large"])) > 1

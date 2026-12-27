@@ -29,6 +29,10 @@ test "Optimizer loopback measurements distinguish small and large workloads" {
             std.sys.Stdio.eprintln("probe $kind workers=${result.files} streams=${result.streams} tested=${result.tested} time=$ms ms")
             assert result.files > 0 && result.files <= 8 && result.measured_data
         }
+        // A refused connection cannot provide a control-channel benchmark.
+        cfg.user = "no-session"
+        let failed = probe_server(cfg, feat, probe_fixture("large", feat), level, 8)
+        assert failed.files == 0 && failed.tested == 0
     }
 }
 
@@ -261,4 +265,20 @@ test "Worker pools stop growing at the batch profile even when global capacity g
         slots.limit.store(128, .Release)
     }
     assert worker_ceiling(slots, SiteQuota {}) == 128
+}
+
+test "Failed upload cleanup keeps the old profile and logs the test folder" {
+    for fr in [false, true] {
+        let s = SolState { connected: true }
+        s.prefs.french = fr
+        save_transfer_profile(mut s, true, 7, 0, true)
+        let before = settings_text(s)
+        let result = Tuning { upload: true, files: 2, tested: 4, rate: 123 }
+        finish_tuning(mut s, .Some(result.clone()), .Some("/test/path"))
+        assert settings_text(s) == before
+        assert s.log.len() == 1 && s.log[0].error && s.log[0].text.contains("/test/path")
+        assert s.tuning_note.contains(if fr { "inchangés" } else { "unchanged" })
+        finish_tuning(mut s, .Some(result), .None)
+        assert profile_workers(s, true) == 2
+    }
 }

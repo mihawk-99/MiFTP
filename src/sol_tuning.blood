@@ -118,7 +118,7 @@ priv fn run_probe(pool: std.sync.Channel<FtpClient>, sample: ProbeSample, id: u6
 }
 
 priv fn measure_width(pool: std.sync.Channel<FtpClient>, cfg: ServerConfig, feat: ServerFeatures,
-                      sample: ProbeSample, local: str, remote: str, previous: u64, width: u64) -> Trial
+                      sample: ProbeSample, local: str, remote: str, previous: u64, width: u64) -> Option<Trial>
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
     let passed = true
@@ -130,7 +130,8 @@ priv fn measure_width(pool: std.sync.Channel<FtpClient>, cfg: ServerConfig, feat
         }
         for t in move sessions { if !std.tasks.Task.join_ok(move t) { passed = false } }
     }
-    if !passed { return Trial { width, rate: 0.0 } }
+    // A failed login cannot provide even a control-channel measurement.
+    if !passed || std.tasks.scope_cancelled() { return .None }
     let start = std.perf.now_ns()
     scope {
         let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
@@ -142,7 +143,7 @@ priv fn measure_width(pool: std.sync.Channel<FtpClient>, cfg: ServerConfig, feat
     }
     let duration = std.num.max(1, std.perf.now_ns() - start)
     let ops = if local.is_empty() && sample.length == 0 { 4.0 } else { 2.0 }
-    Trial { width, rate: if passed { ops*width.to_f64()*1000000000.0/duration.to_f64() } else { 0.0 } }
+    .Some(Trial { width, rate: if passed { ops*width.to_f64()*1000000000.0/duration.to_f64() } else { 0.0 } })
 }
 
 // Prefer the smallest setting close to peak throughput. Avoid doubling
@@ -191,13 +192,16 @@ priv fn probe_workload(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSam
     defer std.sync.Channel.close_drain(move pool) { move cli => FtpClient.close(move cli) }
     let start = std.perf.now_ns()
     for width in probe_widths(limit, ceiling) {
+        if std.tasks.scope_cancelled() { break }
         let began = std.perf.now_ns()
         level.store(width, .Release)
-        let trial = measure_width(pool, cfg, feat, selected, local, remote, measured.tested, width)
+        let .Some(trial) = measure_width(pool, cfg, feat, selected, local, remote, measured.tested, width) else { break }
+        if std.tasks.scope_cancelled() { break }
         if width == 1 && selected.length > 0 && trial.rate == 0.0 {
             // A listing can be readable even when files cannot be opened.
             selected = ProbeSample {}
-            trial = measure_width(pool, cfg, feat, selected, local, remote, 0, width)
+            let .Some(response) = measure_width(pool, cfg, feat, selected, local, remote, 0, width) else { break }
+            trial = response
         }
         if trial.rate <= 0.0 { break }
         measured.tested = width
@@ -310,6 +314,7 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
     let start = std.perf.now_ns()
     s.measuring = true
     s.stop_test = false
+    let measured: Option<Tuning> = .None
     scope {
         let task = fork {
             let result = if upload { probe_uploads(cfg, feat, local, remote, created, level, limit) }
@@ -328,20 +333,26 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
             pump(mut d, mut s)
         }
         if !s.quit && !s.stop_test && ready.load(.Acquire) {
-            apply_tuning(mut s, std.tasks.Task.join_ok(move task))
+            measured = .Some(std.tasks.Task.join_ok(move task))
         } else {
             std.tasks.Task.cancel(move task)
             s.tuning_note = if s.stop_test { tr(s, "Test cancelled. Settings unchanged.") } else { tr(s, "Server test timed out. Settings unchanged.") }
         }
     }
-    if created.load(.Acquire) && (try clear_upload_probe(cfg, feat, remote)).is_err() {
-        s.tuning_note = tr(s, "Could not remove the test directory. See the message log.")
-        log_line(mut s, true, tr_value(s, "Check for remaining test files in %1", remote))
-    }
+    let leftover = created.load(.Acquire) && (try clear_upload_probe(cfg, feat, remote)).is_err()
+    finish_tuning(mut s, measured, if leftover { .Some(move remote) } else { .None })
     s.upload_test = false
     s.measuring = false
     s.stop_test = false
     d.dirty = true
+}
+
+// Apply an upload recommendation only after its temporary folder is gone.
+priv fn finish_tuning(mut s: SolState, measured: Option<Tuning>, leftover: Option<str>) {
+    if leftover is .Some(remote) {
+        s.tuning_note = tr(s, "Test folder cleanup failed. Settings unchanged. See log.")
+        log_line(mut s, true, tr_value(s, "Check for remaining test files in %1", remote))
+    } else if measured is .Some(result) { apply_tuning(mut s, result) }
 }
 
 // Upload measurements are opt-in. Each trial sends two small files per
