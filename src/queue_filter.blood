@@ -104,10 +104,18 @@ priv fn queue_match(term: str, name: str) -> bool {
     matches_pattern(term, name)
 }
 
+// Filename globs such as "report-?.txt" also apply to the leaf name.
+// A leading star already covers the directory prefix of an ASCII path.
+priv fn queue_path_match(term: str, path: str) -> bool {
+    if queue_match(term, path) { return true }
+    if term.starts_with("*") && !path.ends_with("/") && std.text.is_ascii(path) { return false }
+    !term.contains("/") && (term.contains("*") || term.contains("?")) && queue_match(term, basename_of(path))
+}
+
 priv fn match_parent(mut row: TransferRow, term: str, revision: u64) -> bool {
     if term.is_empty() { return true }
     if row.search.revision != revision {
-        let parent = queue_match(term, row.local) || queue_match(term, row.remote) ||
+        let parent = queue_path_match(term, row.local) || queue_path_match(term, row.remote) ||
                      queue_match(term, row.host) || queue_match(term, row.user)
         row.search = PathMatches { revision, parent }
     }
@@ -130,7 +138,7 @@ priv fn match_transfer(mut out: QueueSearch, term: str, mut row: TransferRow, in
     // A live scan only appends children. Their ordinals remain stable.
     if !matched && !term.is_empty() {
         for i in row.search.names.len()..row.children.len() {
-            row.search.names.push(queue_match(term, row.children[i].name))
+            row.search.names.push(queue_path_match(term, row.children[i].name))
         }
     }
     for i in 0..row.children.len() {
@@ -157,7 +165,7 @@ priv fn match_inventory(mut out: QueueSearch, term: str, hit: QueueHit, in_scope
         if !expanded { return }
     }
     if !matched {
-        for i in cache.names.len()..files.len() { cache.names.push(queue_match(term, files[i].name)) }
+        for i in cache.names.len()..files.len() { cache.names.push(queue_path_match(term, files[i].name)) }
     }
     let state = out.mode is .Paused | .Queued
     for i in 0..files.len() {
@@ -196,16 +204,18 @@ priv fn match_waiting(mut out: QueueSearch, term: str, mut job: SolJob, j: u64, 
     }
     if !in_scope { return }
     if job.search.revision != out.revision {
+        let glob = term.contains("*") || term.contains("?")
         let parent = term.is_empty() || matches_pattern(term, job.cfg.host) || matches_pattern(term, job.cfg.user) ||
-                     matches_pattern(term, job.destination)
+                     (!glob && matches_pattern(term, job.destination))
         job.search = PathMatches { revision: out.revision, parent }
         if !parent {
-            // A leading star already covers every prefix of an unchanged
-            // filename. Renamed destinations still need their own match.
-            let target = !term.starts_with("*") || !job.target_name.is_empty() || !job.aliases.is_empty()
+            // Match the same two paths as offline and live rows. A suffix
+            // like "*.log" must not select an entire directory named logs.log.
+            let suffix = term.starts_with("*") && !term[1..].contains("*") && !term.contains("?")
+            let target = term.contains("/") || (glob && !suffix) || !job.target_name.is_empty() || !job.aliases.is_empty()
             for path in job.paths {
-                let hit = queue_match(term, path) || ((target || path.ends_with("/") || !std.text.is_ascii(path)) &&
-                                                      queue_match(term, transfer_name(job, path)))
+                let hit = queue_path_match(term, path) ||
+                          (target && queue_path_match(term, std.path.join(job.destination, transfer_name(job, path))))
                 job.search.names.push(hit)
             }
         }

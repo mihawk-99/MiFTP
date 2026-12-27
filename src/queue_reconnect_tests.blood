@@ -109,3 +109,68 @@ test "Reconnect long paths in either direction without copying each source and d
         }
     }
 }
+
+test "Reconnect preserves full destination searches and selected files" {
+    let s = fixture()
+    for name in ["a.txt", "b.log"] {
+        s.offline.push(transfer_row(queue_test_job(s, .Download, "/server/$name", "/target", 2), 0))
+    }
+    apply_query(mut s, "/target/a.txt", .All)
+    assert s.queue_search.order == [0u64]
+    queue_key(mut s, KEY_HOME, false, false, false)
+    assert queue_marked(s) == 1
+    s.connected = true
+    restore_connected_queue(mut s)
+    refresh_matches(mut s)
+    assert s.queue_search.order == [0u64] && queue_marked(s) == 1
+    apply_query(mut s, "/target/*.log", .All)
+    assert s.queue_search.order == [1u64]
+}
+
+test "Reconnect keeps file globs from selecting a whole destination folder" {
+    let s = fixture()
+    for name in ["a.txt", "b.log"] {
+        s.offline.push(transfer_row(queue_test_job(s, .Upload, "/source/$name", "/folder.log", 2), 0))
+    }
+    apply_query(mut s, "*.log", .All)
+    assert s.queue_search.order == [1u64]
+    s.connected = true
+    restore_connected_queue(mut s)
+    refresh_matches(mut s)
+    assert s.queue_search.order == [1u64]
+    queue_key(mut s, 'a', true, false, false)
+    assert queue_marked(s) == 1 && queue_selected(s, 1)
+}
+
+test "Reconnect and dispatch keep filename globs on renamed files" {
+    let s = fixture()
+    let row = transfer_row(queue_test_job(s, .Upload, "/source/client.txt", "/target", 2), 0)
+    row.remote = "/target/report.txt"
+    s.offline.push(move row)
+    for i in 0..3 {
+        apply_query(mut s, "client.*", .All)
+        assert s.queue_search.order == [0u64]
+        apply_query(mut s, "report.?xt", .All)
+        assert s.queue_search.order == [0u64]
+        if i == 0 { s.connected = true; restore_connected_queue(mut s) }
+        if i == 1 {
+            let .Some(job) = next_ready(mut s) else { assert false; return }
+            begin_job(mut s, move job)
+        }
+    }
+}
+
+test "Reconnect keeps nested filename globs through folder dispatch" {
+    let s = fixture()
+    s.offline.push(recovered_inventory(s))
+    apply_query(mut s, "report.*", .All)
+    assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(0)
+    s.connected = true
+    restore_connected_queue(mut s)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(0)
+    let .Some(job) = next_ready(mut s) else { assert false; return }
+    begin_job(mut s, move job)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(0)
+}
