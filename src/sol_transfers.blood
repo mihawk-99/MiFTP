@@ -228,17 +228,18 @@ priv fn report_batches(mut s: SolState, live: Vec<LiveBatch>, slots: TransferSlo
     s.recent_rate = if s.paused { RateWindow { since: now, base: done, last: done } }
                     else { next_rate(s.recent_rate, start, now, done) }
     let n = slots.active.load(.Acquire)
-    let state = if s.paused { "Queue paused" }
-                else if slots.waiting_for_port.load(.Relaxed) > 0 { "Waiting for available FTP ports" }
-                else if n == 0 { "Preparing transfers" } else { "Transferring" }
+    let state = if s.paused { tr(s, "Queue paused") }
+                else if slots.waiting_for_port.load(.Relaxed) > 0 { tr(s, "Waiting for available FTP ports") }
+                else if n == 0 { tr(s, "Preparing transfers") } else { tr(s, "Transferring") }
     let rate = file_rate_text(totals.finished - totals.restored, now - start)
+    if s.prefs.french { rate = rate.replace("files/s", "fichiers/s") }
     let left = total - std.num.min(total, done + existing)
-    let eta = if totals.scanning { "Scanning…" } else if done == 0 || s.paused { "" }
+    let eta = if totals.scanning { tr(s, "Scanning…") } else if done == 0 || s.paused { "" }
               else if s.prefs.live_speed { eta_text(left, s.recent_rate.bytes, s.recent_rate.duration) }
               else { eta_text(left, done, now - start) }
     let limit = if live.len() == 1 && !s.paused { flow_limit(slots, live[0].quota, live[0].upload) }
                 else { s.opts.max_workers }
-    s.status = "$state  ·  $n/$limit active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta"
+    s.status = if s.prefs.french { "$state  ·  $n/$limit actifs  ·  ${totals.finished}/${totals.files} fichiers$rate  ·  Reste : ${fmt_bytes(left)}  $eta" } else { "$state  ·  $n/$limit active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta" }
 }
 
 priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, move result: BatchResult) -> bool {
@@ -444,7 +445,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
         cmd.args = ["--app-name=MiFTP", "--icon=io.github.mihawk99.MiFTP", "--", "MiFTP", s.status.clone()]
         cmd.timeout_ns = 2000000000
         cmd.stderr = .Null
-        if (try std.sys.Process.run_status(cmd)).is_err() { log_line(mut s, true, "Desktop notifications unavailable.") }
+        if (try std.sys.Process.run_status(cmd)).is_err() { log_line(mut s, true, tr(s, "Desktop notifications unavailable.")) }
     }
     d.dirty = true
 }

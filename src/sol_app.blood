@@ -380,9 +380,9 @@ priv fn new_job(s: SolState, op: Operation) -> SolJob {
     }
 }
 
-priv fn batch_label(job: SolJob) -> str {
+priv fn batch_label(s: SolState, job: SolJob) -> str {
     if job.paths.len() == 1 { basename_of(job.paths[0]) }
-    else { "${job.paths.len()} items" }
+    else { tr_value(s, "%1 items", "${job.paths.len()}") }
 }
 
 priv fn begin_job(mut s: SolState, move job: SolJob) {
@@ -402,21 +402,21 @@ priv fn begin_job(mut s: SolState, move job: SolJob) {
     s.drag = .None
     s.menu = .None
     s.status = match job.op {
-        .LaunchEditor => "Opening in the text editor…",
-        .UploadEdit => "Checking and uploading saved changes…",
-        .Connect => "Connecting to ${endpoint(s.cfg.host, s.cfg.port)}…",
-        .Remote | .Refresh | .ExpandRemote => "Retrieving directory listing of ${job.remote}…",
-        .Upload => "Uploading ${batch_label(job)}",
-        .Download => "Downloading ${batch_label(job)}",
-        .Create => "Creating folder…",
-        .Rename => "Renaming item…",
-        .FindTree => "Searching files…",
-        .CompareTree => "Comparing folders…",
-        .CopyItems => "Copying ${batch_label(job)} to ${job.destination}…",
-        .Move => "Moving ${batch_label(job)} to ${job.destination}…",
-        .Delete => "Deleting ${batch_label(job)}…",
-        .Permissions => "Changing permissions on ${batch_label(job)}…",
-        _ => "Reading folder…",
+        .LaunchEditor => tr(s, "Opening in the text editor…"),
+        .UploadEdit => tr(s, "Checking and uploading saved changes…"),
+        .Connect => tr_value(s, "Connecting to %1…", endpoint(s.cfg.host, s.cfg.port)),
+        .Remote | .Refresh | .ExpandRemote => tr_value(s, "Retrieving directory listing of %1…", job.remote),
+        .Upload => tr_value(s, "Uploading %1", batch_label(s, job)),
+        .Download => tr_value(s, "Downloading %1", batch_label(s, job)),
+        .Create => tr(s, "Creating folder…"),
+        .Rename => tr(s, "Renaming item…"),
+        .FindTree => tr(s, "Searching files…"),
+        .CompareTree => tr(s, "Comparing folders…"),
+        .CopyItems => if s.prefs.french { "Copie de ${batch_label(s, job)} vers ${job.destination}…" } else { "Copying ${batch_label(s, job)} to ${job.destination}…" },
+        .Move => if s.prefs.french { "Déplacement de ${batch_label(s, job)} vers ${job.destination}…" } else { "Moving ${batch_label(s, job)} to ${job.destination}…" },
+        .Delete => tr_value(s, "Deleting %1…", batch_label(s, job)),
+        .Permissions => tr_value(s, "Changing permissions on %1…", batch_label(s, job)),
+        _ => tr(s, "Reading folder…"),
     }
     s.error = false
     s.speed = ""
@@ -456,13 +456,13 @@ priv fn connect_server(mut s: SolState) {
     if s.port.is_empty() { s.port = "${protocol_port(s.cfg.protocol)}" }
     let port = (try std.num.parse_u64(s.port)).ok() ?? 0
     if s.cfg.host.is_empty() {
-        problem(mut s, "Enter a hostname, IPv4 or IPv6 address.")
+        problem(mut s, tr(s, "Enter a hostname, IPv4 or IPv6 address."))
         edit(mut s, .Host)
     } else if s.cfg.protocol == "sftp" && s.cfg.user.is_empty() {
-        problem(mut s, "Enter an SSH username.")
+        problem(mut s, tr(s, "Enter an SSH username."))
         edit(mut s, .User)
     } else if port < 1 || port > 65535 {
-        problem(mut s, "Port must be between 1 and 65535.")
+        problem(mut s, tr(s, "Port must be between 1 and 65535."))
         edit(mut s, .Port)
     } else {
         if s.cfg.user.is_empty() { s.cfg.user = defaults.user.clone() }
@@ -493,7 +493,7 @@ priv fn navigate(mut s: SolState, pane: ActivePane, path: str) {
     let peer = if local { s.remote.path.clone() } else { s.local.path.clone() }
     let other = std.path.normalize(std.path.join(peer, relative))
     if std.path.relative(peer, other) != relative {
-        problem(mut s, "Cannot follow this path. Turn off synchronized browsing to move one side.")
+        problem(mut s, tr(s, "Cannot follow this path. Turn off synchronized browsing to move one side."))
         return
     }
     let job = new_job(s, .Refresh)
@@ -551,7 +551,7 @@ priv fn enqueue(mut s: SolState, op: Operation, move paths: Vec<str>, destinatio
 priv fn send_selection(mut s: SolState, op: Operation, destination: str) {
     let local = op is .Upload
     if (local && selected_link(s.local)) || (!local && selected_link(s.remote)) {
-        problem(mut s, "Remove symbolic links from the selection.")
+        problem(mut s, tr(s, "Remove symbolic links from the selection."))
         return
     }
     let paths = if local { selected_paths(s.local) } else { selected_paths(s.remote) }
@@ -567,7 +567,7 @@ priv fn transfer(mut s: SolState, op: Operation) {
 
 priv fn prompt_name(mut s: SolState, op: Operation) {
     if !(s.busy is .Idle) || (s.active is .Remote && !s.connected) { return }
-    let name = "New folder"
+    let name = tr(s, "New folder")
     if op is .Rename {
         let paths = active_paths(s)
         if paths.len() != 1 { return }
@@ -583,7 +583,7 @@ priv fn prompt_name(mut s: SolState, op: Operation) {
 
 priv fn apply_name(mut s: SolState) {
     if !listing_name(s.input) {
-        s.naming_error = "Use a single file or folder name."
+        s.naming_error = tr(s, "Use a single file or folder name.")
         return
     }
     let job = new_job(s, s.naming)
@@ -604,7 +604,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     if op is .Connect && reply.ssh_prompt is .Some(_) {
         s.page = .SshHost
         s.ssh_prompt = move reply.ssh_prompt
-        s.status = "Verify the SSH host fingerprint before signing in"
+        s.status = tr(s, "Verify the SSH host fingerprint before signing in")
         edit(mut s, .Fingerprint)
         return
     }
@@ -617,7 +617,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         return
     }
     if s.synced && op is .Refresh && !reply.error.is_empty() {
-        problem(mut s, "Synchronized browsing failed. ${reply.error}")
+        problem(mut s, tr_value(s, "Synchronized browsing failed. %1", reply.error))
         return
     }
     if !reply.conflicts.is_empty() {
@@ -626,14 +626,14 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         s.alternatives = move reply.alternatives
         s.apply_all = true
         s.confirm = op
-        s.status = "Waiting for your choice"
+        s.status = tr(s, "Waiting for your choice")
         return
     }
     if op is .ExpandLocal | .ExpandRemote {
         if move reply.local is .Some(pane) { populate_tree(mut s.local_tree, pane, false) }
         if move reply.remote is .Some(pane) { populate_tree(mut s.remote_tree, pane, false) }
         if !reply.error.is_empty() { problem(mut s, reply.error) }
-        else { s.status = "Ready" }
+        else { s.status = tr(s, "Ready") }
         return
     }
     if move reply.local is .Some(pane) && (!copying(op) || pane.path == s.local.path) {
@@ -665,47 +665,53 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     }
     if op is .Connect && s.connected && reply.error.is_empty() { restore_connected_queue(mut s) }
     if move reply.summary is .Some(summary) {
-        let verb = if op is .Upload { "Uploaded" } else { "Downloaded" }
+        let verb = if op is .Upload { tr(s, "Uploaded") } else { tr(s, "Downloaded") }
         let count = summary.completed_files - summary.skipped_files
-        let unit = if count == 1 { "file" } else { "files" }
+        let unit = if count == 1 { tr(s, "file") } else { tr(s, "files") }
         s.status = "$verb $count $unit  ·  ${fmt_bytes(summary.transferred_bytes)}"
-        if summary.skipped_files > 0 { s.status.push("  ·  ${summary.skipped_files} skipped") }
+        if summary.skipped_files > 0 { s.status.push(tr_value(s, "  ·  %1 skipped", "${summary.skipped_files}")) }
         if summary.transferred_bytes > 0 { s.speed = short_speed(summary.transferred_bytes, summary.elapsed_ns) }
         if summary.failed_files > 0 {
-            let reason = if summary.errors.is_empty() { "Transfer failed" } else { summary.errors[0].clone() }
-            problem(mut s, "${summary.failed_files} failed  ·  $reason")
+            let reason = if summary.errors.is_empty() { tr(s, "Transfer failed") } else { summary.errors[0].clone() }
+            problem(mut s, if s.prefs.french { "Échecs : ${summary.failed_files}  ·  $reason" } else { "${summary.failed_files} failed  ·  $reason" })
         } else { s.progress = 1.0 }
         s.last_result = s.status.clone()
     } else if op is .Delete | .Permissions {
-        s.status = if reply.trashed { "Moved ${reply.changed} items to Trash" } else { change_summary(op, reply.changed, reply.skipped_links) }
+        s.status = if reply.trashed { tr_value(s, "Moved %1 items to Trash", "${reply.changed}") } else if s.prefs.french {
+            let count = reply.changed
+            let unit = if count == 1 { "élément" } else { "éléments" }
+            let text = if op is .Delete { "Suppression : $count $unit" } else { "Droits modifiés : $count $unit" }
+            if reply.skipped_links > 0 { text.push("  ·  Liens ignorés : ${reply.skipped_links}") }
+            text
+        } else { change_summary(op, reply.changed, reply.skipped_links) }
         if reply.error.is_empty() { s.last_result = s.status.clone() }
     } else if op is .Move | .CopyItems {
-        let verb = if op is .Move { "Moved" } else { "Copied" }
-        let unit = if reply.moved == 1 { "item" } else { "items" }
-        s.status = "$verb ${reply.moved} $unit to ${s.destination}"
+        let verb = if op is .Move { tr(s, "Moved") } else { tr(s, "Copied") }
+        let unit = if reply.moved == 1 { tr(s, "item") } else { tr(s, "items") }
+        s.status = if s.prefs.french { "$verb ${reply.moved} $unit vers ${s.destination}" } else { "$verb ${reply.moved} $unit to ${s.destination}" }
         if reply.error.is_empty() { s.last_result = s.status.clone() }
     } else {
-        s.status = if op is .Connect { "Connected to ${endpoint(s.cfg.host, s.cfg.port)}" }
-                   else if op is .Rename { "Renamed successfully" } else if op is .Create { "Folder created" }
-                   else if s.connected { "Ready to transfer" } else { "Ready to connect" }
+        s.status = if op is .Connect { tr_value(s, "Connected to %1", endpoint(s.cfg.host, s.cfg.port)) }
+                   else if op is .Rename { tr(s, "Renamed successfully") } else if op is .Create { tr(s, "Folder created") }
+                   else if s.connected { tr(s, "Ready to transfer") } else { tr(s, "Ready to connect") }
     }
     if !reply.error.is_empty() && !s.error {
         if op is .Connect { s.active = .Remote }
         if s.progress == 1.0 && op is .Upload | .Download {
-            s.status.push("  ·  Refresh failed")
+            s.status.push(tr(s, "  ·  Refresh failed"))
             s.error = true
         } else { problem(mut s, reply.error) }
     }
     if !s.error && !(op is .Local) {
-        let message = if op is .Remote | .Refresh { "Directory listing of ${s.remote.path} successful" } else { s.status.clone() }
+        let message = if op is .Remote | .Refresh { tr_value(s, "Directory listing of %1 successful", s.remote.path) } else { s.status.clone() }
         log_line(mut s, false, message)
         if op is .Connect && !reply.certificate.is_empty() {
-            log_line(mut s, false, "Verified certificate   ·   Protocol, cipher and expiry   ·   ${reply.certificate}")
+            log_line(mut s, false, tr_value(s, "Verified certificate   ·   Protocol, cipher and expiry   ·   %1", reply.certificate))
         }
-        if op is .Connect { log_line(mut s, false, "Directory listing of ${s.remote.path} successful") }
+        if op is .Connect { log_line(mut s, false, tr_value(s, "Directory listing of %1 successful", s.remote.path)) }
     }
     if copying(op) {
-        let result = if s.error { s.status.clone() } else { "Successful" }
+        let result = if s.error { s.status.clone() } else { tr(s, "Successful") }
         let failed = s.error && s.progress != 1.0
         archive_transfer(mut s, failed, result)
     }
