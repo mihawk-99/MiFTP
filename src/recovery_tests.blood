@@ -345,3 +345,82 @@ test "Reset layout preserves connection, capacity and direction preferences and 
     assert t.opts.upload_kib == 123 && t.opts.max_retries == 0 && !t.opts.adaptive
     assert t.prefs.timeout == 105 && t.prefs.port_wait == 8
 }
+
+priv fn waiting_checkpoint_test(root: str, count: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    s.queue_path = "$root/waiting.json"
+    let paths: Vec<str> = []
+    for i in 0..count { paths.push("/home/mihawk/selection/item-$i") }
+    enqueue(mut s, .Upload, move paths, "/data")
+    enqueue(mut s, .Download, ["/data/second"], "/home/mihawk")
+    let start = std.perf.now_ns()
+    checkpoint_queue(mut s, true)
+    let first = std.perf.now_ns()
+    assert !s.queue_dirty && s.queue_parts.len() >= count/PAGE_ROWS
+    for i in 0..3 {
+        s.paused = !s.paused
+        queue_changed(mut s)
+        checkpoint_queue(mut s, true)
+        assert !s.queue_dirty
+    }
+    let next = std.perf.now_ns()
+    if count > 10000 {
+        std.sys.Stdio.eprintln("Waiting $count files, first ${(first-start)/1000} us, three repeats ${(next-first)/1000} us")
+    }
+    adjust_waiting(mut s, count-1, .High)
+    checkpoint_queue(mut s, true)
+    assert !s.queue_dirty
+    let t = fixture()
+    load_queue(mut t, s.queue_path)
+    assert t.offline.len() == count + 1 && t.offline[0].priority == 3
+    assert t.offline[0].remote == "/data/item-${count-1}" && t.offline[count].remote == "/data/second"
+    assert t.offline[1].remote == "/data/item-0" && t.offline[count-1].remote == "/data/item-${count-2}"
+}
+
+test "Waiting batches retain exact order and changed priorities across repeated checkpoints" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1500u64 }
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-pending") { root => waiting_checkpoint_test(root, n) }).is_ok()
+    }
+}
+
+priv fn waiting_write_failure(root: str) needs { std.sys.Fs } {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    s.queue_path = "$root/blocked.json"
+    enqueue(mut s, .Download, ["/data/a"], "/tmp")
+    let job = new_job(s, .Download)
+    job.paths = ["/data/b"]
+    job.destination = "/tmp"
+    job.recovering = true
+    let tree = FolderResume { files: [], dirs: ["last"] }
+    for i in 0..1025 { tree.files.push(ChildFile { name: "f$i", size: i }) }
+    job.resume_tree = .Some(move tree)
+    s.queue.push_back(move job)
+    enqueue(mut s, .Download, ["/data/c"], "/tmp")
+    let blocker = "${s.queue_path}.parts"
+    assert (try std.sys.Fs.write_atomic(blocker, "not a directory")).is_ok()
+    checkpoint_queue(mut s, true)
+    assert s.queue_dirty && s.queue.len() == 3
+    assert s.queue.get(0) is .Some(a) && a.paths == ["/data/a"]
+    assert s.queue.get(1) is .Some(b) && b.paths == ["/data/b"]
+    assert s.queue.get(2) is .Some(c) && c.paths == ["/data/c"]
+    assert (try std.sys.Fs.remove(blocker)).is_ok()
+    checkpoint_queue(mut s, true)
+    assert !s.queue_dirty && s.queue.get(1) is .Some(again) && again.waiting_pages.children.len() == 3
+    remove_waiting(mut s, 0)
+    checkpoint_queue(mut s, true)
+    let restored = fixture()
+    load_queue(mut restored, s.queue_path)
+    assert restored.offline.len() == 2 && restored.offline[0].remote == "/data/b" && restored.offline[1].remote == "/data/c"
+    assert restored.offline[0].children.len() == 1025 && restored.offline[0].remaining_dirs == ["last"]
+}
+
+test "A blocked checkpoint leaves every waiting job in order and retries all child pages" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-queue") { root => waiting_write_failure(root) }).is_ok()
+    }
+}

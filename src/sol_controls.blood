@@ -48,6 +48,28 @@ priv fn update_live_row(mut row: TransferRow, command: RowCommand) {
     row.priority = new_priority(row.priority, command)
 }
 
+priv fn detach_path(mut job: SolJob, index: u64) -> SolJob {
+    let paths = std.mem.replace(mut job.paths, [])
+    let sizes = std.mem.replace(mut job.sizes, [])
+    let picks = std.mem.replace(mut job.picks, std.Set.new<str>())
+    let guards = std.mem.replace(mut job.guards, std.Map.new<str, Difference>())
+    let aliases = std.mem.replace(mut job.aliases, std.Map.new<str, str>())
+    job.waiting_pages = WaitingPages {}
+    let one = job.clone()
+    let name = basename_of(paths[index])
+    if guards.remove(name.clone()) is .Some(pair) { one.guards.insert_str_view(name, move pair) }
+    if aliases.remove(name.clone()) is .Some(alias) { one.aliases.insert_str_view(name, move alias) }
+    if picks.remove(paths[index].clone()) { let _ = one.picks.insert(paths[index].clone()) }
+    if (try paths.remove(index)) is .Ok(path) { one.paths.push(move path) }
+    if index < sizes.len() && (try sizes.remove(index)) is .Ok(size) { one.sizes.push(size) }
+    job.paths = move paths
+    job.sizes = move sizes
+    job.picks = move picks
+    job.guards = move guards
+    job.aliases = move aliases
+    move one
+}
+
 priv fn adjust_waiting(mut s: SolState, index: u64, command: RowCommand) {
     if index < s.pending_rows.len() {
         let i = s.pending_rows[index]
@@ -72,17 +94,18 @@ priv fn adjust_waiting(mut s: SolState, index: u64, command: RowCommand) {
         let end = offset + job.paths.len()
         if index >= offset && index < end {
             let i = index - offset
-            // A queue operation may be performed from a different tab.
-            // Carry the original credentials, guards and quota with the row.
-            let one = job.clone()
-            one.picks.clear()
-            if job.picks.remove(job.paths[i].clone()) { let _ = one.picks.insert(job.paths[i].clone()) }
-            one.paths = [job.paths[i].clone()]
-            one.sizes = if i < job.sizes.len() { [job.sizes[i]] } else { [] }
+            // Keep the endpoint, policy, guards and quota from the original
+            // tab without cloning every other path in a large selection.
+            if job.paths.len() == 1 {
+                job.priority = new_priority(job.priority, command)
+                if command is .Pause { job.paused = !job.paused }
+                moved = .Some(move job)
+                offset = end
+                continue
+            }
+            let one = detach_path(mut job, i)
             one.priority = new_priority(one.priority, command)
             if command is .Pause { one.paused = !job.paused }
-            assert (try job.paths.remove(i)).is_ok()
-            if i < job.sizes.len() { assert (try job.sizes.remove(i)).is_ok() }
             moved = .Some(move one)
         }
         if !job.paths.is_empty() { s.queue.push_back(move job) }

@@ -133,25 +133,99 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
     }
 }
 
+// A waiting job owns its paths until dispatch. Queue commands can only
+// remove/split paths or change pause and priority. Selection and order do
+// not affect the serialized payload of the job.
+priv struct WaitingPages {
+    count: u64 = 0
+    priority: u8 = 0
+    paused: bool = false
+    headers: Vec<str> = []
+    children: Vec<str> = []
+}
+
+priv fn large_waiter(job: SolJob) -> bool {
+    job.paths.len() >= PAGE_ROWS || (job.resume_tree is .Some(tree) && tree.files.len() > PAGE_ROWS)
+}
+
+priv fn reuse_waiting(out: QueueWriter, job: SolJob) -> bool {
+    let cache: view WaitingPages = job.waiting_pages
+    if cache.count != job.paths.len() || cache.paused != job.paused || cache.priority != job.priority ||
+       cache.headers.is_empty() { return false }
+    for id in cache.headers { if !out.previous.contains_str(id) { return false } }
+    for id in cache.children { if !out.previous.contains_str(id) { return false } }
+    true
+}
+
+priv fn store_waiting(mut out: QueueWriter, mut small: Vec<TransferRow>, mut job: SolJob)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    if !out.paged || !large_waiter(job) {
+        for j in 0..job.paths.len() {
+            small.push(transfer_row(job, j))
+            if small.len() == PAGE_ROWS { store_rows(mut out, mut small, 2)?; small.clear() }
+        }
+        return
+    }
+    // Keep this batch on page boundaries even when another job in front
+    // finishes, so a changed queue offset never requires re-encoding it.
+    store_rows(mut out, mut small, 2)?
+    small.clear()
+    if reuse_waiting(out, job) {
+        for id in job.waiting_pages.headers {
+            let _ = out.parts.insert(id.clone())
+            out.manifest.pages.push(id.clone())
+        }
+        for id in job.waiting_pages.children { let _ = out.parts.insert(id.clone()) }
+        return
+    }
+    let cache = WaitingPages { count: job.paths.len(), priority: job.priority, paused: job.paused }
+    let page: Vec<SavedTransfer> = []
+    for i in 0..job.paths.len() {
+        let row = transfer_row(job, i)
+        let item = save_large_row(mut out, mut row, 0)?
+        for id in item.parts { cache.children.push(id.clone()) }
+        page.push(move item)
+        if page.len() == PAGE_ROWS || i + 1 == job.paths.len() {
+            let id = write_part(mut out, std.json.encode(page))?
+            cache.headers.push(id.clone())
+            out.manifest.pages.push(move id)
+            page.clear()
+        }
+    }
+    job.waiting_pages = move cache
+}
+
+priv fn store_backlog(mut out: QueueWriter, mut jobs: std.VecDeque<SolJob>)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let small: Vec<TransferRow> = []
+    let count = jobs.len()
+    let failed = false
+    for _ in 0..count {
+        let .Some(job) = jobs.pop_front() else { break }
+        if !failed { failed = (try store_waiting(mut out, mut small, mut job)).is_err() }
+        // Always restore the full deque in order, even on an I/O error.
+        jobs.push_back(move job)
+    }
+    if failed { fail FtpError { msg: "Cannot write the waiting queue" } }
+    store_rows(mut out, mut small, 2)?
+}
+
 priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } {
     let count = s.running.len() + s.offline.len() + s.failed.len() + s.succeeded.len()
     for i in 0..s.queue.len() {
-        if s.queue.get(i) is .Some(job) { count += job.paths.len() }
+        if s.queue.get(i) is .Some(job) {
+            count += job.paths.len()
+            if large_waiter(job) { count = PAGE_ROWS + 1; break }
+        }
     }
     let writer = QueueWriter {
         path: s.queue_path.clone(), paged: count > PAGE_ROWS, previous: s.queue_parts.clone(),
         manifest: SavedQueue { paused: s.paused },
     }
     store_rows(mut writer, mut s.running, 1)?
-    let pending: Vec<TransferRow> = []
-    for i in 0..s.queue.len() {
-        let .Some(job) = s.queue.get(i) else { continue }
-        for j in 0..job.paths.len() {
-            pending.push(transfer_row(job, j))
-            if pending.len() == PAGE_ROWS { store_rows(mut writer, mut pending, 2)?; pending.clear() }
-        }
-    }
-    store_rows(mut writer, mut pending, 2)?
+    store_backlog(mut writer, mut s.queue)?
     store_rows(mut writer, mut s.offline, 2)?
     store_rows(mut writer, mut s.failed, 3)?
     store_rows(mut writer, mut s.succeeded, 4)?
