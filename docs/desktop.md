@@ -45,7 +45,7 @@ In Site Manager, [Import](import-sites.png) reads MiFTP JSON, FileZilla’s `sit
 
 Under [Proxy settings](proxy.png) in Site Manager, choose Direct, SOCKS5 or HTTP CONNECT. The proxy resolves server names and carries FTP control and data, explicit FTPS or SFTP. Proxied FTP uses passive mode. If a proxy fails, the connection stops. Use a trusted network to reach the proxy since the proxy login itself is unencrypted. The CLI accepts `--proxy socks5://host:1080` or `--proxy http://host:8080`, plus `--proxy-user USER` and the `MIFTP_PROXY_PASSWORD` environment variable for authentication.
 
-**Remember in desktop keyring** covers the server and proxy logins separately. It uses the Secret Service through `/usr/bin/secret-tool`. If the keyring is unavailable, enter the password again. Anonymous FTP and SSH keys without a passphrase work without a keyring. MiFTP keeps passwords and key passphrases out of the settings and queue files.
+**Remember in desktop keyring** covers the server and proxy logins separately. On a native installation or in an AppImage, MiFTP uses `/usr/bin/secret-tool`. A [Flatpak with password storage](packaging.md#flatpak) uses the desktop’s Secret portal and keeps its own credentials. If the keyring or portal is unavailable, enter the password again. Anonymous FTP and SSH keys without a passphrase work without a keyring. MiFTP keeps passwords and key passphrases out of the settings and queue files.
 
 ## Work with files
 
@@ -75,15 +75,19 @@ The FileZilla-style layout puts the message log above the local and remote file 
 | Switch connection tabs | Ctrl+Tab, Ctrl+Shift+Tab |
 | Refresh, show help, cancel or quit | F5, F1, Esc, Ctrl+Q |
 
-With a file list focused, pressing **D** selects the first name starting with D in the current sort order. Press D again for the next match. The selection wraps around. Typing alone never starts a transfer.
+With a file list focused, pressing **D** selects the first name starting with D in the current sort order. Press D again for the next match. The selection wraps around. Typing alone never starts a transfer. Include leading punctuation such as `_` in `_meta` or a full stop in `.env`. To find hidden names, first turn on hidden files with **Ctrl+H**.
+
+Use **Ctrl+L** to select the current path. Drag across the text or Shift-click to adjust the selection. If a folder can’t open, correct the text and press **Enter** again. **Esc** returns to the current folder.
 
 ### Language and accessibility
 
-Choose **View → Français** or **Affichage → English**. MiFTP remembers the language. Server messages, file names and saved site names keep their original text.
+Choose **View → Français** or **Affichage → English**. MiFTP remembers the language. **Ctrl+Shift+L** changes the language while preserving the field you’re editing. Server messages, file names and saved site names keep their original text.
 
 To work without a mouse, use **F6** to change panels, **Tab** to move between controls, **Space** to toggle a checkbox and **Enter** to activate a button. **Esc** dismisses a menu or dialog. With the queue focused, the arrow keys follow the visible results even when you expand a folder or filter the list.
 
-On Linux, run `MIFTP_ATSPI=1 ./miftp` to try accessibility announcements. The focused panel reports names of controls, selected files, queue items, menus, dialog choices and basic status changes to AT-SPI. Other clients on the accessibility bus can read this summary, including file names. It omits text you type, credentials and raw server replies. This is a single focused panel. A full tree of controls and testing with a speech engine remain open work.
+On Linux, run `MIFTP_ATSPI=1 ./miftp` to try the read-only AT-SPI interface. The focused panel announces keyboard focus, selection and status changes. Assistive tools can inspect Quickconnect, file panes, queue tabs, the current item and focused menu or dialog controls. A warning about an unsaved queue leaves the current control in the announcement.
+
+Other clients on the accessibility bus can read the selected file names. MiFTP omits credentials, typed field contents and raw server replies. Only the current row is exposed in a file or transfer list. Use the keyboard to move between rows. Direct control through AT-SPI and testing with a speech engine remain open work.
 
 ### Move, copy and delete
 
@@ -91,15 +95,16 @@ On Linux, run `MIFTP_ATSPI=1 ./miftp` to try accessibility announcements. The fo
 - Drag to the opposite pane to upload or download. You can also drop local files from the desktop onto the remote pane. Right-click for transfer, rename, permission and delete actions.
 - On KDE, drag a remote selection into a local Dolphin folder on Wayland or X11. KDE sends the destination back to MiFTP, which downloads directly into that folder. The normal queue, conflict prompts, filters, verification and disk-space checks apply. Remote originals stay in place.
 - For other applications or a desktop that accepts local file drops, right-click the selection and choose **Prepare desktop copy**. Wait for **Desktop copy ready**, then drag the same selection within ten minutes. Choose **Copy Here** if asked. Outside KDE, MiFTP uses this approach automatically. If the receiver times out, drag again once the download finishes. Only the completed local paths are shared. Allow space for the temporary copy plus the final copy. MiFTP removes finished batches in `$XDG_CACHE_HOME/miftp/drops` or `~/.cache/miftp/drops` on launch after 24 hours.
-- Pasting a copy in the same folder gives it a numbered name. Cutting across panes first transfers and verifies the files. MiFTP requests separate confirmation before removing the originals. Failed, skipped, interrupted or split selections keep the originals. Skipped links count as skips.
-- After confirmation MiFTP checks the entire selection, then compares contents again before each remote deletion or local move to Trash. A change stops removal. Items already removed stay removed. Checking and deleting are separate operations, so avoid editing either copy until the cut finishes. A server without a checksum command may need to send each file again during verification.
-- Local **Delete** uses the desktop Trash. **Shift+Delete** requests permanent deletion. Remote deletion is always permanent. Check the path before confirming. Deleting a folder includes its contents.
+- A local paste checks the complete copy in a temporary location before showing it under the final name. Pasting a copy in the same folder gives it a numbered name. Cutting across panes first transfers and verifies the files. MiFTP requests separate confirmation before removing the originals. Failed, skipped, interrupted or split selections keep the originals. Skipped links count as skips.
+- When both folders are on the same server, MiFTP can ask the server to copy the selection. It checks the resulting file sizes and folder contents, including empty folders. With SHA-256 enabled, it also compares the contents of every copied file. A server without a checksum command may send both copies to MiFTP. If a check fails, inspect the partial destination before you retry.
+- The final request to remove the originals starts with **Cancel** selected. After confirmation MiFTP checks the entire selection, then compares contents again before each remote deletion or local move to Trash. A change stops removal. Items already removed stay removed. Before sending a whole local folder to Trash, MiFTP checks the destination listings and local file identities once more. It uses the server’s unique identifiers where available to detect replacements with the same size and date. Checking and deleting are separate operations, so avoid editing either copy until the cut finishes. A server without a checksum command may need to send each file again during verification.
+- Local **Delete** uses the desktop Trash. If the selection changes while you’re reviewing it, refresh the folder and select the intended items again. **Shift+Delete** requests permanent deletion. Remote deletion is always permanent. Check the path before confirming. Deleting a folder includes its contents.
 
 ### Permissions
 
 Right-click a selection and choose [Change permissions](permissions.png), or choose **Edit → Current folder permissions**. Use the checkboxes or type an octal mode such as `755`. Enable **Recurse into subdirectories** to include children. Apply **Folders only** with `755` and **Files only** with `644` to give the two groups different modes.
 
-FTP and FTPS require server support for `SITE CHMOD`. SFTP uses file attributes. MiFTP skips symbolic links for permission changes and deletes the link itself when removing a link. Cancelling a batch keeps changes already applied.
+MiFTP checks the selection and finishes reading the requested folders before starting a recursive change. It checks each item again before acting. A server that needs fresh listings can take longer on large folders. FTP and FTPS require server support for `SITE CHMOD`. SFTP uses file attributes. MiFTP skips symbolic links for permission changes and deletes the link itself when removing a link. Cancelling a batch keeps changes already applied.
 
 ### Find, compare and edit
 
@@ -121,6 +126,8 @@ Open **Transfer → [Transfer settings](settings.png)** or use the sliders on th
 | Upload and download workers | The [Concurrency tab](concurrency.png) sets separate caps across all sites and for the connected account. Zero inherits the overall limit. The lowest applicable limit wins. |
 | Turbo FTP | Compatible servers can split a large file across multiple streams. The default threshold is 8 MiB. Set 1–32 streams per Turbo file. Multiple files have priority over extra streams. |
 | Verify SHA-256 | Check file contents before publishing. Uses `XSHA256` when supported. Otherwise MiFTP reads the remote file back, which adds download traffic. |
+| Check originals | Turn this on before replacing files that someone else might be editing. It enables **Verify SHA-256** too. On servers without a checksum command, uploading can read the old file twice and the new file once. Downloading can require an extra read of the source. This option starts off. |
+| Preserve file modification times | Keep the source date when the server reports it or lets MiFTP set it. This is on by default and helps **Overwrite if newer** skip unchanged files. |
 | Upload and Download | Shared rate limits in KiB/s. Set either to `0` for unlimited throughput in that direction. |
 | Desktop notifications | Opt in to notifications when the queue finishes. Requires `notify-send`. |
 
@@ -142,9 +149,13 @@ Connect to the destination and open the folder you expect to use. To test a part
 
 On a connected site, **Find optimized settings** saves a separate upload or download profile for the protocol, host, port and username. Review or clear it under **Concurrency**. Profiles apply to new batches. The global maximum, Site Manager limit, verification and speed caps remain in force. Offline estimates change the global defaults.
 
+To tune downloads for both small and large files, select a few small files and run the test. Repeat with large files. **Concurrency** shows both recommendations. MiFTP samples up to 64 entries per batch, including saved folder contents during recovery. If most of the nonempty files with a known size are 64 KiB or smaller, it uses the small-file limit. Otherwise it uses the large-file limit.
+
+The account’s **Download** field shows the higher of the two limits. MiFTP uses it when file sizes are unavailable, such as before a folder scan. Editing the field sets one limit for both sizes.
+
 - The read-only test samples up to 15.5 MiB with up to 16 workers. It measures files per second when most eligible files are 64 KiB or smaller. Otherwise it measures bytes per second. Only a large-file test on a server that supports parallel reads changes the Turbo stream setting. If no file can be sampled, MiFTP tests server responses and leaves the profile unchanged. Offline, MiFTP uses a local CPU estimate.
 - For a folder with thousands of small files, enable **Test small uploads in this folder** before running the optimizer. It creates a temporary directory on the server and uploads two 4 KiB files per worker per trial. It increases the worker count until gains level off or the limit is reached. It adjusts only simultaneous transfers and cleans up its test files.
-- **Stop test** or Esc cancels the test without applying the results. Neither mode changes verification or bandwidth limits. If cleanup fails, the message log records the temporary directory.
+- **Stop test** or Esc cancels the test without applying the results. Neither mode changes verification or bandwidth limits. If cleanup fails, the previous settings stay in place. The message log shows the test folder to check.
 
 ## Queue, conflicts and recovery
 
@@ -156,21 +167,33 @@ The desktop starts transfers while it scans a tree. A bounded work queue feeds r
 
 Press **F6** until the active queue tab has a focus outline. Use **Left** and **Right** to switch between queued, failed and successful transfers. **Alt+Down** opens the filter menu. Select transfers with the arrow keys, then press **Shift+F10** for actions on that selection. **Shift+F6** moves back to the previous panel.
 
-Use [**Search transfers**](queue-filter.png) or Ctrl+F with the queue focused. Search by path, account or server, including filenames inside a folder. Use `*` and `?` for glob patterns. The adjacent menu filters by direction, status or priority. **Offline** shows transfers waiting for their site to reconnect. In history, **Show failed files** and **Show skipped files** reveal matching files inside folders. Clear both filters with **×**. Ctrl+A selects the matching rows. Selecting a folder applies commands to the whole folder.
+Use [**Search transfers**](queue-filter.png) or Ctrl+F with the queue focused. Search by path, account or server, including filenames inside a folder. Use `*` and `?` for glob patterns. The adjacent menu filters by direction, status or priority. **Offline** shows transfers waiting for their site to reconnect. In history, **Show failed files** and **Show skipped files** reveal matching files inside folders. Clear both filters with **×**. Ctrl+A selects the matching rows. A matching file can appear inside a collapsed folder. Clearing the filter returns that folder to its previous state. Selecting a folder applies commands to the whole folder, including files hidden by the filter.
 
 With queued rows selected, press Ctrl+1 for high priority, Ctrl+2 for normal or Ctrl+3 for low. Press Ctrl+C or right-click and choose **Copy transfer details** for a report with filenames, protocol, port, direction, size, priority and status. The report includes short failure categories and omits full paths, account details and raw server messages. It stops at 200 lines or 64 KiB. Review filenames before sharing.
 
-Click a queue row, Ctrl-click to toggle other rows, Shift-click for a range or Ctrl+A to select all. Use the arrow keys with Shift to extend a range. Delete cancels selected transfers or removes history entries. Enter retries selected failures. Right-click a queued item to pause, resume, cancel, change priority or move it to the top or bottom. A paused item frees its slot. Expand [a transferring folder](child-controls.png) and use the pause, resume and × controls at the end of each file row to manage it independently. Paused files retain their staged data and remain paused on restart. **Transfer → Process queue** pauses and resumes the whole queue. Under **Failed transfers**, use the circular arrow to retry one item or **Retry all** for every failure. Open sites use their own connections. Other sites wait until the matching account reconnects. If the folder scan finished, retry includes the failed files and any unfinished siblings. Completed files stay out of that retry. If discovery was interrupted, MiFTP checks the folder again to find the missing work. A retry of a cut always keeps the originals.
+Click a queue row, Ctrl-click to toggle other rows, Shift-click for a range or Ctrl+A to select all. Use the arrow keys with Shift to extend a range. Ctrl+Space toggles the focused row. Delete cancels selected transfers or removes history entries. Enter retries selected failures. Right-click a queued item to pause, resume, cancel, change priority or move it to the top or bottom. A paused item frees its slot after any final check of the temporary file. Expand [a transferring folder](child-controls.png) and use the pause, resume and × controls at the end of each file row to manage it independently. Paused files remain paused on restart. A standard transfer can reuse a checked partial copy. A Turbo file can restart from the beginning. **Transfer → Process queue** pauses and resumes the whole queue. Under **Failed transfers**, use the circular arrow to retry one item or **Retry all** for every failure. Open sites use their own connections. Other sites wait until the matching account reconnects. If the folder scan finished, retry includes the failed files and any unfinished siblings. Completed files stay out of that retry. If discovery was interrupted, MiFTP continues from its saved list of folders. Paused files stay paused and cancelled files stay cancelled. Older history entries without a saved scan require a fresh scan. A retry of a cut always keeps the originals.
 
 ### When a file already exists
 
-When a name already exists, choose **Replace**, **Resume**, **Overwrite if newer**, **Rename / keep both** or **Skip existing**. Apply the decision to one conflict or all. **Rename / keep both** uses a numbered name. A folder decision applies to its contents.
+When a name already exists, choose **Replace**, **Resume**, **Overwrite if newer**, **Rename / keep both** or **Skip existing**. Apply the decision to one conflict or all. **Rename / keep both** uses a numbered name. If the new name is taken while you decide, MiFTP checks the conflict again and remembers the names it already set aside for other files. A folder decision applies to its contents.
 
 MiFTP writes a sibling `.miftp-…part` file, checks the transfer and then renames the completed file. This needs space for the new copy and server permission to rename. If the server refuses replacement, the original stays in place. Automatic retries check for changes to the original source and destination. If a new file appears after the directory was scanned, MiFTP stops before replacing it. Check **Failed transfers** and compare the two versions before retrying. Resumed transfers always check SHA-256. A bad prefix triggers a fresh transfer. Reusing a pre-existing partial destination on an upload requires server-side copy support. Without it, MiFTP can upload a fresh copy.
 
+If a partial file changes while a transfer is paused or reconnecting, MiFTP can leave the partial file in place and report a failure. Keep the original and any private partial files until you have checked both copies. This can also happen if a server can’t confirm which file an interrupted upload belongs to. For a standard upload, MiFTP limits the extra check before automatic cleanup to 2 MiB. A larger partial file can remain on the server. Turbo uploads can instead use a unique file identifier supplied by the server.
+
+When you cancel a verified Turbo download, MiFTP stops reading at the next chunk. If it can no longer establish that it alone changed the temporary file, it leaves that copy in place and reports its name. Check both files before you remove the partial copy.
+
+When resuming an FTP upload, MiFTP checks the temporary filename for links. If the server can only list folders, it checks the parent folder. If the server cannot provide a usable listing, MiFTP can refuse the resume. Check the source and the temporary file before starting a fresh transfer.
+
+When **Check originals** is on, MiFTP checks the contents of a remote file involved in a replacement even if size and date alone would miss a change. There is still a small interval between the final check and the rename. Wait for the transfer to finish before editing the file from another computer. If you pause or lose the connection while MiFTP is first reading an original for comparison, it may stop that transfer to protect the original. Compare both copies before retrying.
+
 ### Recover unfinished transfers
 
-MiFTP saves unfinished work, pauses, priorities and transfer history. Reopen it and connect with the same protocol, host, port and username to continue. Restored work stays offline until the matching site connects. Leave private partial files in place so MiFTP can resume interrupted transfers.
+MiFTP saves unfinished work, pauses, priorities and transfer history. If another program changes a temporary copy while a transfer is paused or interrupted, MiFTP can stop and show its `.miftp-…part` name. Keep the file until you have checked its contents against the source. Large saved queues show **Restoring the transfer queue…** while MiFTP checks the saved files. You can resize or close the window while MiFTP checks, matches, prepares or finishes saving a large batch. It waits for all pages to pass before starting a saved transfer. To continue, reopen MiFTP and connect with the same protocol, host, port, username and filename encoding. Restored work stays offline until the matching site connects. Leave private partial files in place so MiFTP can resume interrupted transfers. Queued files keep their verification settings. Enabling stricter checks before they start also protects them. Turning verification off does not remove a check saved with the transfer.
+
+You can expand a saved folder and search its contents before reconnecting. **Copied · awaiting verification** and **Skipped · awaiting verification** describe the last run. MiFTP checks those entries when the transfer resumes.
+
+If you see **Queue not saved**, keep MiFTP open. Check free space and write access to the configuration folder. MiFTP retries the save. If it paused the queue, wait for **Queue saved** and turn **Process queue** back on. Closing before a successful save can lose changes made since the last checkpoint.
 
 For selections made in a file pane, MiFTP remembers which items were files and which were folders. A file replaced by a folder will fail instead of copying everything inside it. Recovery also checks the original file size and modification time when available. Older queues and items dropped from another application may lack this information. If a source changed, review it and make a fresh selection.
 
@@ -180,4 +203,6 @@ If a queue, desktop settings file or list of edited files is unreadable, MiFTP p
 
 Connection tabs in one window share the same queue and transfer limits. Each additional window uses its own numbered queue and editor list, such as `queue-2.json` and `edited-files-2.json`. The status bar identifies the queue. MiFTP takes the lowest available number on launch. To recover Queue 2, open a second window while the first is running. Lock files can remain on disk after exit. The operating system releases ownership when a process ends. Use tabs to coordinate work on the same destinations.
 
-Settings live in `$XDG_CONFIG_HOME/miftp` or `~/.config/miftp`. The files are `desktop.json`, `quickconnect.json`, `queue.json` and `edited-files.json`. Remote working copies live under `$XDG_CACHE_HOME/miftp/edits` or `~/.cache/miftp/edits`. Save important edits outside the cache before clearing it.
+When two windows save settings, MiFTP combines changes to separate preferences and saved sites. An open window keeps its own view until you reopen it. If another window changed a site you were editing, check the saved version before trying again.
+
+Settings live in `$XDG_CONFIG_HOME/miftp` or `~/.config/miftp`. The files are `desktop.json`, `quickconnect.json`, `queue.json`, `sync.json` and `edited-files.json`. Remote working copies live under `$XDG_CACHE_HOME/miftp/edits` or `~/.cache/miftp/edits`. Save important edits outside the cache before clearing it.

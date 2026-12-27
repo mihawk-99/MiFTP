@@ -69,9 +69,9 @@ Use `--upload-workers` and `--download-workers` for direction caps or `--fixed-w
 
 Use `--verify` to compare SHA-256 values for transferred files. If the server offers XSHA256, MiFTP also compares the original remote file before and after a verified replacement. Otherwise a verified upload reads the staged file back. A verified download can use a second read of the source. The first complete download pins the expected contents for automatic retries.
 
-For command-line uploads and downloads, `--verify-existing` includes `--verify` and checks the original remote contents before replacing a file even without XSHA256. A strict upload can download the **old destination twice per attempt** in addition to the staged readback. A strict download reads the source before transferring the replacement. Consider the additional time and data charges on metered connections. Neither option can prevent another client from writing between the final check and an FTP rename.
+The desktop’s **Check originals** setting corresponds to `--verify-existing` for command-line uploads and downloads. It includes `--verify` and checks the original remote contents before replacing a file even without XSHA256. A strict upload can download the **old destination twice per attempt** in addition to the staged readback. A strict download reads the source before transferring the replacement. Consider the additional time and data charges on metered connections. Neither option can prevent another client from writing between the final check and an FTP rename.
 
-Use `--no-preserve-time` to skip modification time updates. With FTPS, `-v` shows the verified certificate fingerprint and expiry. SFTP in the terminal requires an existing verified OpenSSH host key.
+Use `--no-preserve-time` to skip modification time updates. With FTPS, `-v` shows the verified certificate fingerprint and expiry. SFTP in the terminal requires an existing verified OpenSSH host key. If an SFTP server rejects a large read or replies with unexpectedly short chunks, a file transfer can retry with smaller requests on a new connection. This uses the configured retry budget and includes a full verification read, which adds traffic. Use `--retries 0` to stop after the first attempt.
 
 Host accepts DNS names, IPv4 and bare or bracketed IPv6 addresses. For example, run `./miftp -H ::1 -P 2121 ls /`. IPv6 uses `EPSV` even when the server omits it from its feature list.
 
@@ -93,7 +93,7 @@ blood test
 blood lint
 ```
 
-The integration tests use temporary files and loopback endpoints. For the FTP integration tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl`, `ssh-keygen`, `ssh-agent` and `ssh-add` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`. To exercise the desktop and accessibility bridge, install Xvfb, xauth, xdotool, Pillow, D-Bus, at-spi2-core, PyGObject and the Atspi 2.0 introspection bindings.
+The integration tests use temporary files and loopback endpoints. For the FTP integration tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl`, `ssh-keygen`, `ssh-agent` and `ssh-add` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`. To exercise the desktop and accessibility bridge, install Xvfb, xauth, xdotool, `xprop`, `setxkbmap`, Pillow, D-Bus, at-spi2-core, PyGObject and the Atspi 2.0 introspection bindings.
 
 ```bash
 export FTPSRV_BIN=/path/to/ftpsrv-posix.elf
@@ -108,6 +108,11 @@ python3 tests/restart_test.py
 python3 tests/network_test.py --slow-greeting
 python3 tests/proxy_test.py
 python3 tests/secure_test.py
+python3 tests/implicit_test.py
+python3 tests/ssh_trust_test.py
+python3 tests/sync_test.py --gui
+python3 tests/queue_lifecycle_test.py
+python3 tests/cut_review_test.py
 python3 tests/volume_move_test.py
 python3 tests/desktop_services_test.py
 python3 tests/scale_test.py --files 5000 --workers 16

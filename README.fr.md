@@ -28,61 +28,70 @@
 
 MiFTP affiche **votre ordinateur à gauche** et **le serveur à droite**. Faites glisser un fichier ou un dossier d’un côté à l’autre pour le copier. Dans l’exemple ci-dessous, déposez `backup.zip` dans **Downloads** pour en enregistrer une copie sur votre ordinateur. L’original reste sur le serveur.
 
-<a href="docs/sol.png">
-  <img src="docs/sol.png" width="100%" alt="MiFTP affiche le dossier Downloads à gauche, le fichier backup.zip sur le serveur à droite et la file de transfert en bas.">
+<a href="docs/sol-fr.png">
+  <img src="docs/sol-fr.png" width="100%" alt="MiFTP affiche le dossier Downloads à gauche, le fichier backup.zip sur le serveur à droite et la file de transfert en bas.">
 </a>
 
 <p align="center">
-  <a href="docs/sol.png">Bleu Sol</a> &nbsp;·&nbsp;
-  <a href="docs/classic.png">Thème clair</a> &nbsp;·&nbsp;
-  <a href="docs/progress.png">Transferts en cours</a>
+  <a href="docs/sol-fr.png">Bleu Sol</a> &nbsp;·&nbsp;
+  <a href="docs/classic-fr.png">Thème clair</a> &nbsp;·&nbsp;
+  <a href="docs/progress-fr.png">Transferts en cours</a>
 </p>
 
 ## Votre premier transfert
 
-Suivez le [guide d’installation sous Linux](docs/linux.md#build-and-install) en anglais, puis ouvrez **MiFTP** dans le menu des applications. Les noms des boutons ci-dessous reprennent ceux de l’interface.
+Suivez le [guide d’installation sous Linux](docs/linux.md#build-and-install) en anglais, puis ouvrez **MiFTP** dans le menu des applications. Pour passer au français, choisissez **View → Français** ou appuyez sur <kbd>Ctrl</kbd> + <kbd>Maj</kbd> + <kbd>L</kbd>.
 
-1. **Connectez-vous.** En FTP, saisissez l’adresse du serveur dans **Host**, indiquez vos identifiants et le port, puis cliquez sur **Quickconnect**. Pour [FTPS ou SFTP](docs/desktop.md#connect), choisissez le type de connexion dans **Site Manager**.
-2. **Ouvrez un dossier de chaque côté.** Double-cliquez sur un dossier sous **Local site** pour parcourir votre ordinateur et sous **Remote site** pour parcourir le serveur.
-3. **Faites glisser un fichier ou un dossier.** De gauche à droite, vous l’envoyez au serveur. De droite à gauche, vous le téléchargez sur votre ordinateur. Les copies terminées figurent sous **Successful transfers**.
+1. **Connectez-vous.** En FTP, saisissez l’adresse du serveur dans **Hôte**, indiquez vos identifiants et le port, puis cliquez sur **Connexion rapide**. Pour [FTPS ou SFTP](docs/desktop.md#connect), choisissez le type de connexion dans **Gestionnaire de sites**.
+2. **Ouvrez un dossier de chaque côté.** Double-cliquez sur un dossier sous **Site local** pour parcourir votre ordinateur et sous **Site distant** pour parcourir le serveur.
+3. **Faites glisser un fichier ou un dossier.** De gauche à droite, vous l’envoyez au serveur. De droite à gauche, vous le téléchargez sur votre ordinateur. Les copies terminées figurent sous **Transferts réussis**.
 
 > [!TIP]
-> MiFTP mémorise votre dernière connexion. Cliquez sur **Quickconnect** et saisissez votre mot de passe si MiFTP vous le demande. Pour enregistrer plusieurs serveurs, ouvrez [Site Manager](docs/manager.png) avec <kbd>Ctrl</kbd> + <kbd>S</kbd>.
+> MiFTP mémorise votre dernière connexion. Cliquez sur **Connexion rapide** et saisissez votre mot de passe si MiFTP vous le demande. Pour enregistrer plusieurs serveurs, ouvrez [Gestionnaire de sites](docs/manager-fr.png) avec <kbd>Ctrl</kbd> + <kbd>S</kbd>.
 
 ## La file de transfert
 
-Vous pouvez continuer à parcourir vos dossiers pendant la copie. En bas de la fenêtre, la file indique [la progression et la vitesse de chaque transfert](docs/progress.png).
+Vous pouvez continuer à parcourir vos dossiers pendant la copie. En bas de la fenêtre, la file indique [la progression et la vitesse de chaque transfert](docs/progress-fr.png).
 
 | Action | Marche à suivre |
 |---|---|
 | Copier plusieurs fichiers | Cliquez en maintenant <kbd>Ctrl</kbd> pour choisir des fichiers ou <kbd>Maj</kbd> pour sélectionner une série. Faites glisser la sélection. |
-| Retrouver un transfert | Tapez une partie du nom dans [Search transfers](docs/queue-filter.png). |
-| Suspendre un seul fichier | [Dépliez le dossier](docs/child-controls.png) et cliquez sur le bouton pause à côté du fichier. Les autres copies continuent. |
+| Trouver un fichier | Cliquez dans la liste puis tapez les premières lettres du nom. Répétez la même lettre pour passer au résultat suivant. |
+| Retrouver un transfert | Tapez une partie du nom dans [Rechercher](docs/queue-filter-fr.png). |
+| Suspendre un seul fichier | [Dépliez le dossier](docs/child-controls-fr.png) et cliquez sur le bouton pause à côté du fichier. Les autres copies continuent. |
 | Reprendre après la fermeture | Rouvrez MiFTP et reconnectez-vous au même compte. |
-| Relancer les transferts échoués | Dans **Failed transfers**, cliquez sur **Retry all**. |
+| Relancer les transferts échoués | Dans **Échecs**, cliquez sur **Réessayer**. |
 
-**Des milliers de petits fichiers à copier ?** Par défaut, MiFTP copie jusqu’à 16 fichiers à la fois. Avant de lancer la copie, connectez-vous et ouvrez **Transfer → [Transfer settings](docs/settings.png)**. Choisissez **[Find optimized settings](docs/desktop.md#find-optimized-settings)** ou réglez **Maximum simultaneous transfers** entre 1 et 128.
+**Des milliers de petits fichiers à copier ?** Par défaut, MiFTP copie jusqu’à 16 fichiers à la fois. Avant de lancer la copie, connectez-vous et ouvrez **Transfert → [Paramètres de transfert](docs/settings-fr.png)**. Choisissez **[Optimiser les réglages](docs/desktop.md#find-optimized-settings)** ou réglez **Nombre maximal de transferts simultanés** entre 1 et 128.
+
+## Planifier une copie
+
+Pour lancer une copie plus tard, sélectionnez les fichiers et appuyez sur <kbd>Ctrl</kbd> + <kbd>J</kbd>. [Choisissez une heure ou un délai](docs/schedule-fr.png), puis cliquez sur **Planifier**.
+
+Pour copier régulièrement les nouveautés, ouvrez les deux dossiers et choisissez **Transfert → [Synchronisation périodique…](docs/repeat-fr.png)**. Sélectionnez le sens et la fréquence, laissez **Nouveaux** activé pour conserver les fichiers existants, puis cliquez sur **Enregistrer et lancer**.
+
+Gardez MiFTP ouvert avec le serveur connecté dans l’onglet actif. Pour vérifier les différences avant de copier, ouvrez [la comparaison des dossiers](docs/synchronize-fr.png) avec <kbd>Ctrl</kbd> + <kbd>Maj</kbd> + <kbd>S</kbd>.
 
 ## Questions fréquentes
 
 <details>
 <summary><strong>Et si le fichier existe déjà ?</strong></summary>
 
-Choisissez **Rename / keep both** pour numéroter la nouvelle copie et conserver les deux versions. **Skip existing** ignore le fichier. **Replace** remplace la version existante.
+Choisissez **Garder les deux** pour numéroter la nouvelle copie et conserver les deux versions. **Ignorer les existants** laisse la copie en place. Choisissez **Remplacer** uniquement si vous souhaitez écraser le fichier.
 
 </details>
 
 <details>
 <summary><strong>Puis-je importer mes sites FileZilla ?</strong></summary>
 
-Oui. Dans **Site Manager → Import**, choisissez votre fichier XML FileZilla et [vérifiez la liste](docs/import-sites.png). MiFTP n’importe pas les mots de passe. [Voir les connexions prises en charge](docs/desktop.md#import-and-export-sites).
+Oui. Dans **Gestionnaire de sites → Importer…**, choisissez votre fichier XML FileZilla et [vérifiez la liste](docs/import-sites-fr.png). MiFTP n’importe pas les mots de passe. [Voir les connexions prises en charge](docs/desktop.md#import-and-export-sites).
 
 </details>
 
 <details>
 <summary><strong>Puis-je glisser des fichiers dans Dolphin ?</strong></summary>
 
-Oui. Faites glisser les fichiers depuis **Remote site** vers un dossier local dans Dolphin. Pour un autre gestionnaire de fichiers, faites un clic droit sur la sélection, choisissez **Prepare desktop copy** et attendez le message **Desktop copy ready** avant de la faire glisser.
+Oui. Faites glisser les fichiers depuis **Site distant** vers un dossier local dans Dolphin. Pour un autre gestionnaire de fichiers, faites un clic droit sur la sélection, choisissez **Préparer la copie locale** et attendez le message **Copie locale prête** avant de la faire glisser.
 
 </details>
 

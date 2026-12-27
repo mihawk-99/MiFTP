@@ -57,12 +57,21 @@ Keep browsing while files copy. The queue at the bottom shows [progress and spee
 | Task | What to do |
 |---|---|
 | Copy several files | <kbd>Ctrl</kbd> + click to pick files or <kbd>Shift</kbd> + click for a range. Drag the selection. |
+| Find a file | Click inside a file list and type the first letters of its name. Repeat one letter to cycle through matches. |
 | Find a transfer | Type part of its name in [Search transfers](docs/queue-filter.png). |
 | Pause one file | [Expand the folder](docs/child-controls.png) and click pause beside the file. The others keep going. |
 | Resume after closing | Reopen MiFTP and reconnect to the same account. |
 | Retry failed files | Open **Failed transfers** and choose **Retry all**. |
 
 **Copying thousands of small files?** MiFTP copies up to 16 files at once by default. Before starting, connect and open **Transfer → [Transfer settings](docs/settings.png)**. Choose **[Find optimized settings](docs/desktop.md#find-optimized-settings)** or set **Maximum simultaneous transfers** to a number from 1 to 128.
+
+## Schedule a copy
+
+To start later, select the files and press <kbd>Ctrl</kbd> + <kbd>J</kbd>. [Pick a time or a delay](docs/schedule.png), then click **Schedule**.
+
+To copy new files regularly, open both folders and choose **Transfer → [Recurring sync…](docs/repeat.png)**. Pick a direction and interval, leave **New only** on to keep existing copies, then choose **Save and run**.
+
+Keep MiFTP open with the server connected in the active tab. To review differences before copying, open the [folder comparison](docs/sync.md) with <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd>.
 
 ## Common questions
 
