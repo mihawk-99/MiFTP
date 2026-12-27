@@ -129,6 +129,114 @@ test "Enter opens the single marked folder after a Ctrl arrow or toggle moves th
     }
 }
 
+test "Delete inside a queue filter menu cannot cancel selected transfers" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b"], "/data")
+        select_queue(mut s, 0, false, false)
+        let hits: Vec<Target> = []
+        target(mut hits, box(790.0, 580.0, 110.0, 27.0), .MenuBar(.QueueFilter))
+        assert keyboard_menu(mut s, hits, KEY_DOWN, 0x100, false)
+        handle_key(mut s, 127, 0, false)
+        assert waiting_count(s) == 2 && queue_marked(s) == 1
+        assert keyboard_menu(mut s, hits, 27, 0, false)
+        handle_key(mut s, 127, 0, false)
+        assert waiting_count(s) == 1
+    }
+}
+
+test "Open desktop menus keep modifier keys and file commands out of the browser" {
+    provide { Sol } {
+        let s = fixture()
+        let hits: Vec<Target> = []
+        target(mut hits, box(3.0, 0.0, 75.0, 26.0), .MenuBar(.File))
+        assert keyboard_menu(mut s, hits, KEY_F10, 0, false)
+        handle_key(mut s, 0x400000e1, 1, false)
+        handle_key(mut s, 127, 1, false)
+        assert s.page is .None && s.held is .None && s.menu is .Some(_)
+        handle_key(mut s, 'n', 0x41, false)
+        assert s.naming is .Idle && s.menu is .Some(_)
+    }
+}
+
+test "Menu activation requires a fresh Enter press" {
+    provide { Sol } {
+        let s = fixture()
+        let hits: Vec<Target> = []
+        target(mut hits, box(3.0, 0.0, 75.0, 26.0), .MenuBar(.File))
+        assert keyboard_menu(mut s, hits, KEY_F10, 0, false)
+        handle_key(mut s, 13, 0, true)
+        assert s.page is .None && s.menu is .Some(_)
+        handle_key(mut s, 13, 0, false)
+        assert s.page is .Manager && s.menu is .None
+    }
+}
+
+test "Path history suspends typing and Escape restores the draft and caret" {
+    provide { Sol } {
+        let s = fixture()
+        let hits: Vec<Target> = []
+        target(mut hits, box(405.0, 160.0, 28.0, 33.0), .MenuBar(.LocalPath))
+        edit(mut s, .LocalPath)
+        insert_text(mut s, "/draft")
+        handle_key(mut s, KEY_LEFT, 0, false)
+        assert keyboard_menu(mut s, hits, KEY_DOWN, 0x100, false)
+        assert !wants_text(s)
+        handle_key(mut s, 127, 0, false)
+        assert keyboard_menu(mut s, hits, 27, 0, false)
+        assert wants_text(s) && s.field is .LocalPath && s.input == "/draft" && s.cursor == 5
+    }
+}
+
+test "Only documented Delete combinations can remove files or transfers" {
+    provide { Sol } {
+        let s = fixture()
+        for mods in [0x40u32, 0x100, 0x201, 0x400, 0x801, 0x4000] {
+            handle_key(mut s, 127, mods, false)
+            assert s.page is .None && s.held is .None
+        }
+        handle_key(mut s, 127, 0xb001, false)
+        assert s.held is .Some(job) && job.change.permanent
+        handle_key(mut s, 27, 0, false)
+        s.connected = true
+        s.paused = true
+        enqueue(mut s, .Upload, ["/tmp/a"], "/data")
+        select_queue(mut s, 0, false, false)
+        for mods in [1u32, 0x40, 0x100, 0x201, 0x400, 0x801, 0x4000] {
+            handle_key(mut s, 127, mods, false)
+            assert waiting_count(s) == 1 && queue_marked(s) == 1
+        }
+    }
+}
+
+test "Desktop modifier chords cannot transfer files or approve deletion" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        s.remote.path = "/server"
+        select_row(mut s.local, 4, s.local_rows)
+        for mods in [0x100u32, 0x200, 0x400, 0x800, 0x4000] {
+            handle_key(mut s, 13, mods, false)
+            assert waiting_count(s) == 0 && s.pending is .None
+        }
+        handle_key(mut s, 127, 1, false)
+        assert s.page is .Delete
+        handle_key(mut s, 13, 0x100, false)
+        assert s.page is .Delete && s.pending is .None
+        let hits: Vec<Target> = []
+        target(mut hits, box(0.0, 0.0, 126.0, 34.0), .Confirm)
+        s.dialog_focus = .Confirm
+        assert dialog_key(mut s, hits, 32, 0x4000, false)
+        assert s.page is .Delete && s.pending is .None
+        handle_key(mut s, 27, 0, false)
+        handle_key(mut s, 13, 0xb000, false)
+        assert waiting_count(s) == 1
+    }
+}
+
 test "A keyboard context menu cannot move selection to an unrelated focused row" {
     provide { Sol } {
         let s = fixture()

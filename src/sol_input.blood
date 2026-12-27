@@ -290,6 +290,8 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
     }
 }
 
+// SDL Alt, GUI, Mode (AltGr) and Level 5 modifiers.
+priv const ALT_GUI_LEVELS: u32 = 0x4f04
 priv const KEY_HOME: u32 = 0x4000004a
 priv const KEY_PAGE_UP: u32 = 0x4000004b
 priv const KEY_END: u32 = 0x4000004d
@@ -341,6 +343,10 @@ priv fn move_focus(mut pane: Browser, key: u32, rows: u64, shift: bool, ctrl: bo
 priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
     needs { Sol }
 {
+    // Alt+Down is handled by keyboard_menu. Other desktop shortcuts
+    // must not become ordinary Enter, paste or delete commands. Composed
+    // text arrives separately through SDL text input.
+    if (mods & ALT_GUI_LEVELS) != 0 { return }
     let enter = key == 13 || key == 0x40000058
     let ctrl = (mods & 0xc0) != 0
     if key >= 32 && key != 127 && key <= 0x10ffff && (mods & 0xfc0) == 0 &&
@@ -353,6 +359,10 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
     if ctrl && key == 'q' { s.quit = true; return }
     let shift = (mods & 3) != 0
     if s.menu is .Some(m) {
+        // A popup owns keyboard input. Even a modifier press must not
+        // dismiss it and send the next key to a file or queue selection.
+        if key == 27 { s.menu = .None; s.hover = .None; return }
+        if key != KEY_UP && key != KEY_DOWN && (!enter || repeated) { return }
         let entries = menu_entries(s, m.menu)
         if (key == KEY_UP || key == KEY_DOWN) && !entries.is_empty() {
             let step = if key == KEY_UP { entries.len() - 1 } else { 1u64 }
@@ -368,7 +378,8 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
             for entry in entries { if entry.action == a { activate(mut s, a, false); return } }
         }
         s.menu = .None
-        if key == 27 || enter { return }
+        s.hover = .None
+        return
     }
     if shift && wants_text(s) && (key == KEY_LEFT || key == KEY_RIGHT || key == KEY_HOME || key == KEY_END) {
         move_caret(mut s, key, ctrl, true)
@@ -469,6 +480,7 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
         return
     }
     if s.queue_focus && s.field is .None && key != 9 {
+        if shift && key == 127 { return }
         // An unhandled queue command must never paste, cut, edit or move
         // the selection still visible in the last focused file browser.
         if ctrl && key == 'c' {
