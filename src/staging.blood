@@ -219,6 +219,13 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
 {
     if !job.previous_hash.is_empty() {
         check_edit_target(mut cli, job, stage.remote_path)?
+        // An editor checks the entire previous revision before replacing it.
+        // An in-place edit of its sibling during that read can keep the same
+        // size, ID and timestamp. Require the approved draft bytes again.
+        if hash_remote_size(mut cli, stage.remote_path, .Some(job.size), slots, slot)? != job.expected_hash {
+            owned = false
+            fail FtpError { msg: "Partial upload changed during verification. Left unchanged: ${stage.remote_path}" }
+        }
     }
     if !job.comparison.is_empty() {
         if proof is .Listed(check) { let _ = check_listed_stage(mut cli, job.remote_path, check)? }
@@ -398,7 +405,14 @@ priv fn release_checked_upload(mut cli: FtpClient, stage: FileJob, before: Optio
         .Legacy(entry) => !entry.modify.is_empty(),
         .Ready | .Length | .Listed(_) => false,
     }
-    if observed.is_empty() {
+    if !stage.previous_hash.is_empty() && !stage.expected_hash.is_empty() {
+        // An editor can save again before the first readback. Verify the
+        // temporary name against the draft approved before STOR, never
+        // against the newer local file or stale directory facts alone.
+        if file_stopped(slot) || (try upload_still_matches(mut cli, stage, proof)).ok() != .Some(true) { return false }
+        let .Ok(current) = try hash_remote_size(mut cli, stage.remote_path, .Some(stage.size), slots, slot) else { return false }
+        if current != stage.expected_hash { return false }
+    } else if observed.is_empty() {
         // A failed verification produced no content evidence. Even a
         // matching Unique and modification time can hide an in-place
         // edit. Require a bounded read matching the original source.
@@ -621,7 +635,13 @@ priv fn standard_file(
     let first = AttemptGuard {}
     let before = attempt_local_guard(job, upload, mut first)?
     let guard = if upload { remote_guard(job) } else { download_guard(job, before is .Some(_), opts.conflict) }
-    checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first)?
+    try { checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first)? }
+    catch {
+        FtpError { msg } => {
+            if !first.partial_error.is_empty() { fail FtpError { msg: "${first.partial_error}. $msg" } }
+            fail FtpError { msg }
+        },
+    }
 }
 
 // A verified skip checks the current bytes. Keep SFTP's live LSTAT

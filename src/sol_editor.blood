@@ -214,6 +214,26 @@ priv fn check_edit_target(mut cli: FtpClient, job: FileJob, stage: str)
     }
 }
 
+// The editor can replace the file before the local digest or final stat
+// is checked. Keep the original remote base and debounce only new bytes.
+// A server error, an unchanged source or a manual save still needs review.
+priv fn newer_edit(saved: EditedFile, before: std.sys.Stat, digest: str, message: str) -> Option<EditedFile>
+    needs { std.sys.Fs }
+{
+    if !saved.automatic || (failure_hint(message) != "Local file changed" &&
+       message != "SHA-256 differs from the approved source: ${saved.remote}") { return .None }
+    let .Ok(next) = try std.sys.Fs.lstat(saved.local) else { return .None }
+    if !(next.kind is .File) || intact_copy(before, next) { return .None }
+    if next.len == before.len {
+        let .Ok(latest) = try compute_local_sha256(saved.local) else { return .None }
+        if latest == digest { return .None }
+    }
+    .Some(EditedFile {
+        stamp: next.modified.ns, changed_ns: .Some(next.changed.ns), size: next.len,
+        changed: true, notified: false, since: std.perf.now_ns(), ..saved.clone()
+    })
+}
+
 priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> EditedFile
     needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
@@ -262,7 +282,11 @@ priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
             target_size: guard.size, target_ns: guard.stamp, target_mode: guard.mode,
         }
         let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
-        let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, true, opts)?
+        let result = try standard_file(mut cli, file, meter.batch, slots, meter.fallback, true, opts)
+        if result is .Err(FtpError { msg }) {
+            if newer_edit(saved, st, digest, msg) is .Some(next) { return move next }
+            fail FtpError { msg }
+        }
     }
     EditedFile {
         base: digest, saved_copy: "", stamp: st.modified.ns, changed_ns: .Some(st.changed.ns),
@@ -276,8 +300,9 @@ priv fn edit_worker(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
     let reply = SolReply {}
     let _ = try {
         if job.op is .UploadEdit {
-            reply.edit = .Some(upload_edit(job, slots, meter)?)
-            let _ = try fetch_remote(job, mut reply)
+            let item = upload_edit(job, slots, meter)?
+            if !item.automatic || !item.changed { let _ = try fetch_remote(job, mut reply) }
+            reply.edit = .Some(move item)
         } else if job.side is .Remote {
             let item = download_edit(job, slots, meter)?
             reply.edit = .Some(item.clone())
@@ -305,8 +330,12 @@ priv fn show_edits(mut s: SolState) {
 priv fn finish_edit(mut s: SolState, op: Operation, move reply: SolReply) {
     let uploaded = op is .UploadEdit
     let copy = ""
+    let newer = false
     if move reply.edit is .Some(file) {
-        if uploaded { copy = file.saved_copy.clone() }
+        if uploaded {
+            copy = file.saved_copy.clone()
+            newer = file.automatic && file.changed
+        }
         if uploaded && s.editor.selected < s.editor.files.len() {
             s.editor.files[s.editor.selected] = move file
         } else {
@@ -328,6 +357,8 @@ priv fn finish_edit(mut s: SolState, op: Operation, move reply: SolReply) {
             show_edits(mut s)
             s.editor.note = s.status.clone()
         }
+    } else if newer {
+        s.status = tr(s, "Newer local changes detected. Waiting for the save to finish.")
     } else if !copy.is_empty() {
         show_edits(mut s)
         s.editor.note = tr(s, "Verified a separate copy. The original is unchanged.")
@@ -437,12 +468,24 @@ priv fn poll_edits(mut s: SolState) -> bool needs { std.sys.Fs } {
     // Back off between attempts in the frame loop. Closing the desktop
     // calls save_edits directly so the final retry never waits.
     if s.editor.dirty && std.perf.now_ns() >= s.editor.retry_save { save_edits(mut s) }
-    if s.editor.files.is_empty() || !s.connected || !interactive(s) || !(s.busy is .Idle) ||
+    let reviewing = s.page is .Editors
+    if s.editor.files.is_empty() || (!reviewing && (!s.connected || !interactive(s))) || !(s.busy is .Idle) ||
        !(s.field is .None) || s.drag is .Some(_) || s.menu is .Some(_) || s.pending is .Some(_) ||
        s.after_cut is .Some(_) { return false }
     let now = std.perf.now_ns()
     if now - s.editor.checked < 450000000 { return false }
     s.editor.checked = now
+    // The dialog lists all tabs' private copies. Keep visible status
+    // current even offline, without starting work or taking focus.
+    if reviewing {
+        let redraw = false
+        for i in s.editor.top..std.num.min(s.editor.files.len(), s.editor.top + EDIT_ROWS) {
+            if s.editor.files[i].changed { continue }
+            let _ = changed_edit(mut s.editor.files[i], now)
+            if s.editor.files[i].changed { s.editor.dirty = true; redraw = true }
+        }
+        return redraw
+    }
     for i in 0..s.editor.files.len() {
         if !editor_matches(s.editor.files[i], s.cfg) { continue }
         if !changed_edit(mut s.editor.files[i], now) { continue }

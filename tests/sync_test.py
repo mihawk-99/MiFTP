@@ -34,7 +34,7 @@ def races(root):
     (root / "remote/editor-short").mkdir()
     for name in ("edited", "unchanged"):
         (root / "remote/editor-short" / name).write_text("base plus new work")
-    for case in ("clean", "ignored", "corrupt", "replaced", "unmodified"):
+    for case in ("tamper", "other", "early", "late", "conflict", "clean", "ignored", "corrupt", "replaced", "unmodified"):
         file = root / "remote" / f"editor-{case}" / "notes"
         file.parent.mkdir()
         file.write_text("base")
@@ -101,7 +101,17 @@ def races(root):
                 return self.respond("211-Features\r\n MLST type*;size*;modify*;\r\n MDTM\r\n MFMT\r\n SIZE\r\n211 End")
             return super().ftp_FEAT(line)
 
+        def save_again(self, phase):
+            # Atomic editor save while MiFTP verifies a staged upload.
+            local = root / f"editor-{phase}"
+            if local.read_text() == "first":
+                replacement = local.with_suffix(".new")
+                replacement.write_text("again" if phase == "early" else "second")
+                replacement.replace(local)
+
         def on_file_received(self, path):
+            if Path(path).parent.name == "editor-early":
+                self.save_again("early")
             if Path(path).parent.name in ("editor-clean", "editor-ignored", "editor-corrupt", "preview"):
                 Path(path).chmod(0o644)
 
@@ -115,6 +125,18 @@ def races(root):
 
         def ftp_RETR(self, path):
             target = Path(path)
+            if target.parent.name in ("editor-other", "editor-tamper") and target.name == "notes":
+                if target.parent.name == "editor-other":
+                    self.save_again("other")
+                stage, = target.parent.glob(".miftp-*.part")
+                stamp = stage.stat().st_mtime_ns
+                stage.write_bytes(b"other")
+                os.utime(stage, ns=(stamp, stamp))
+            if target.parent.name == "editor-late" and target.name == "notes":
+                self.save_again("late")
+            if target.parent.name == "editor-conflict" and target.name == "notes":
+                self.save_again("conflict")
+                target.write_text("away")
             if target.parent.name in ("editor-replaced", "editor-unmodified") and target.name == "notes":
                 # A RETR already in progress can finish reading an old inode
                 # after a second editor has published a replacement.

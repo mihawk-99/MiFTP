@@ -353,3 +353,105 @@ test "Edited copies explain conflicts in French and leave server replies untouch
         assert s.status.contains(part)
     }
 }
+
+test "Sync editor publishes the latest automatic save when another save interrupts verification" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_SYNC_ROOT") else {
+            assert std.sys.Env.var("MIFTP_SYNC_PORT") is .None
+            std.test.skip("Requires tests/sync_test.py")
+            return
+        }
+        let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
+        assert port > 0 && root.starts_with("/tmp/miftp-sync-")
+        for phase in ["tamper", "other", "early", "late", "conflict"] {
+            let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
+            let s = SolState { cfg, connected: true, feat: ServerFeatures { probed: true, size: true } }
+            let latest = if phase == "early" { "again" } else if phase == "tamper" { "first" } else { "second" }
+            let local = "$root/editor-$phase"
+            let remote = "/editor-$phase/notes"
+            let target = "$root/remote$remote"
+            assert (try std.sys.Fs.write_atomic(local, "first")).is_ok()
+            s.editor.files.push(EditedFile {
+                local: local.clone(), remote, host: s.cfg.host.clone(), user: s.cfg.user.clone(), port,
+                protocol: "ftp", base: (try compute_local_sha256(target)).ok() ?? "", size: 4, stamp: 1,
+                automatic: true,
+            })
+            assert !poll_edits(mut s)
+            for attempt in 0..2 {
+                s.editor.checked = 0
+                s.editor.files[0].since = 0
+                assert poll_edits(mut s)
+                let .Some(job) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+                finish_job(mut s, edit_worker(job, transfer_slots(1), TransferMeter {}))
+                assert (try std.sys.Fs.read_text(local)).ok() == .Some(latest.clone())
+                let .Ok(items) = try std.sys.Fs.list("$root/remote/editor-$phase") else { assert false; return }
+                if phase == "other" || phase == "tamper" {
+                    // Another writer changed the stage during the destination read.
+                    assert (try std.sys.Fs.read_text(target)).ok() == .Some("base")
+                    assert items.len() == 2
+                    assert s.error && s.page is .Editors && !s.editor.files[0].automatic
+                    for item in items {
+                        if item.name == "notes" { continue }
+                        assert (try std.sys.Fs.read_text("$root/remote/editor-$phase/${item.name}")).ok() == .Some("other")
+                    }
+                    break
+                }
+                assert items.len() == 1
+                if phase == "conflict" {
+                    assert s.error && s.page is .Editors && !s.editor.files[0].automatic
+                    assert (try std.sys.Fs.read_text(target)).ok() == .Some("away")
+                    break
+                }
+                if s.error { std.sys.Stdio.eprintln("$phase: ${s.status}") }
+                assert !s.error && s.page is .None && s.editor.files[0].automatic
+                assert s.editor.files[0].changed == (attempt == 0)
+                let expected = if attempt == 0 { "base" } else { latest.clone() }
+                assert (try std.sys.Fs.read_text(target)).ok() == .Some(expected)
+            }
+            s.editor.checked = 0
+            assert !poll_edits(mut s) && s.pending is .None
+        }
+    }
+}
+
+test "Edited copies show local saves while reviewing another tab and survive closing the original tab" {
+    provide { std.sys.Host, Sol } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-editor-tabs") { root =>
+            let index = "$root/edited-files.json"
+            let original = ServerConfig { host: "files.test", user: "Editor", port: 22, protocol: "sftp" }
+            let s = SolState { cfg: original.clone(), connected: true }
+            load_edits(mut s, index, root)
+            let item = watched_edit(root)
+            assert (try std.sys.Fs.make_dir_all("$root/edit-1")).is_ok()
+            assert (try std.sys.Fs.write_atomic(item.local, "base")).is_ok()
+            let .Ok(st) = try std.sys.Fs.lstat(item.local) else { assert false; return }
+            item.stamp = st.modified.ns
+            s.editor.files.push(item.clone())
+            s.editor.dirty = true
+            save_edits(mut s)
+            new_tab(mut s)
+            show_edits(mut s)
+            assert !s.connected && !s.editor.files[0].changed
+            assert (try std.sys.Fs.write_atomic(item.local, "draft")).is_ok()
+            assert poll_edits(mut s) && s.editor.files[0].changed && s.page is .Editors
+            s.cfg = ServerConfig { user: "Other", ..original.clone() }
+            s.connected = true
+            s.editor.checked = 0
+            s.editor.files[0].since = 0
+            assert !poll_edits(mut s) && s.pending is .None
+            editor_action(mut s, .Editor(.Upload))
+            assert s.editor.note.contains("Connect") && s.pending is .None
+            editor_action(mut s, .Cancel)
+            close_tab(mut s, 0)
+            s.editor.checked = 0
+            assert !poll_edits(mut s) && s.pending is .None
+            save_edits(mut s)
+            let restarted = SolState { cfg: original, connected: true }
+            load_edits(mut restarted, index, root)
+            assert restarted.editor.files.len() == 1 && !restarted.editor.files[0].automatic
+            assert poll_edits(mut restarted) && restarted.page is .Editors && restarted.pending is .None
+            editor_action(mut restarted, .Editor(.Stop))
+            assert restarted.editor.files.is_empty() && (try std.sys.Fs.read_text(item.local)).ok() == .Some("draft")
+        }).is_ok()
+    }
+}
