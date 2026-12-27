@@ -1,0 +1,62 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Wide Quickconnect bars give the endpoint and account room before truncation" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 2560, 192)
+        defer Sol.drop_surface(surface)
+        for fr in [false, true] {
+            let s = SolState {}
+            s.prefs.french = fr
+            s.cfg.host = "files-east.production.example.org"
+            s.cfg.user = "transfer-archive"
+            for (w, h, scale) in [(1920i32, 1080i32, 1.0f64), (2560, 1440, 1.5)] {
+                let v = scaled_layout(w, h, s.prefs, false, scale)
+                let c = canvas(surface, art, v.scale)
+                defer drop_canvas(c)
+                let hits: Vec<Target> = []
+                quickconnect(c, v, s, mut hits)
+                assert field_bounds(fit_target(hits, .Edit(.Host))).w >= ui_width(c, s.cfg.host)
+                assert field_bounds(fit_target(hits, .Edit(.User))).w >= ui_width(c, s.cfg.user)
+                let connect = fit_target(hits, .Connect)
+                assert hit(hits, connect.x + 8.0, connect.y + 16.0).action == .Connect
+                let protocol = fit_target(hits, .MenuBar(.Transport))
+                assert protocol.x + protocol.w <= v.w
+            }
+        }
+    }
+}
+
+test "Compact Quickconnect preserves distinct host and account endings" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let a = Sol.surface(0, 600, 72)
+        let b = Sol.surface(0, 600, 72)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let first = canvas(a, art, scale)
+            let second = canvas(b, art, scale)
+            defer { drop_canvas(first); drop_canvas(second) }
+            for field in [Field.Host, .User, .Password] {
+                let hits: Vec<Target> = []
+                let s = SolState { connected: true }
+                let r = box(0.0, 0.0, if field is .Host { 98.0 } else { 103.0 }, 33.0)
+                s.cfg.host = "files-long-production.example.org"
+                s.cfg.user = "transfer-archive-2024"
+                s.cfg.pass = "illustration-1"
+                text_field(first, s, mut hits, r, field, "")
+                s.cfg.host = "files-long-production.example.net"
+                s.cfg.user = "transfer-archive-2025"
+                s.cfg.pass = "illustration-2"
+                text_field(second, s, mut hits, r, field, "")
+                assert equal_focus_frames(a, b) == (field is .Password)
+                assert hits.is_empty()
+            }
+        }
+    }
+}

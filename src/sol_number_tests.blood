@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "French file sizes use nonbreaking spaces and binary octets" {
+    let s = SolState {}
+    s.local.items = [RemoteEntry { name: "rapport", size: 3584 }, RemoteEntry { name: "archive", size: 14352746456 }]
+    count_items(mut s.local)
+    assert pane_summary(s, s.local) == "2 files and 0 directories. Total size: 14,352,750,040 bytes"
+    s.prefs.french = true
+    // U+202F separates groups, U+00A0 keeps the unit beside its value.
+    assert pane_summary(s, s.local) == "2 fichiers et 0 dossiers · 14 352 750 040 o"
+    select_all(mut s.local)
+    assert pane_summary(s, s.local) == "Sélection : 2 éléments · 14 352 750 040 o"
+    assert pane_label(s, s.local, true).contains("3,50 Kio")
+    assert pane_units(fmt_bytes(267911168), true) == "255,50 Mio"
+    assert pane_units(fmt_bytes(274877906944), true) == "256,00 Gio"
+    assert grouped(1000000, true) == "1 000 000"
+    s.prefs.french = false
+    assert pane_label(s, s.local, true).contains("3.50 KiB")
+}
+
+test "French size cells use local units and keep estimated values distinct" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let r = box(0.0, 5.25, 309.5, LINE_H)
+        let a = Sol.surface(0, 640, 72)
+        let b = Sol.surface(0, 640, 72)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let first = canvas(a, art, scale)
+            let second = canvas(b, art, scale)
+            defer { drop_canvas(first); drop_canvas(second) }
+            let s = fixture()
+            for bytes in [2560u64, 1073741823, 1099511627775, 18446744073709551615] {
+                for known in [true, false] {
+                    s.local.items[1] = RemoteEntry { name: "file", size: bytes, size_known: known }
+                    s.prefs.french = false
+                    focus_row(first, s, r, false)
+                    s.prefs.french = true
+                    focus_row(second, s, r, false)
+                    assert !equal_focus_frames(a, b)
+                    assert Sol.ellipsized(second.layout) == 0
+                }
+            }
+        }
+    }
+}
+
+test "Compact French footers keep huge and unknown directory totals legible" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = SolState {}
+        s.prefs.french = true
+        s.prefs.left = 1
+        let v = layout_custom(960, 636, s.prefs)
+        let surface = Sol.surface(0, 1920, 1272)
+        defer Sol.drop_surface(surface)
+        let hits: Vec<Target> = []
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for unknown in [false, true] {
+                s.local = Browser { file_count: 1000000, dir_count: 10000, total_bytes: 14352750040,
+                                    total_unknown: unknown, space_known: true, free: 274877906944 }
+                site_grid(c, v, s, mut hits, s.local, .Local)
+                assert Sol.ellipsized(c.layout) == 0
+            }
+        }
+    }
+}

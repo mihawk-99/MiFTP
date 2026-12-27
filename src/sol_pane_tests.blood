@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Compact panes distinguish numbered files even without the type column" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let r = box(0.0, 5.25, 313.0, LINE_H)
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let a = Sol.surface(0, 640, 72)
+            let b = Sol.surface(0, 640, 72)
+            defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+            let first = canvas(a, art, scale)
+            let second = canvas(b, art, scale)
+            defer { drop_canvas(first); drop_canvas(second) }
+            let s = fixture()
+            s.local.items[1] = RemoteEntry { name: "Architecture serveur — export final 0.zip" }
+            focus_row(first, s, r, false)
+            s.local.items[1].name = "Architecture serveur — export final 1.zip"
+            focus_row(second, s, r, false)
+            assert !equal_focus_frames(a, b)
+        }
+    }
+}
+
+test "Hover identifies files in either pane without reading the active input" {
+    let s = fixture()
+    s.connected = true
+    s.remote.items = [RemoteEntry { name: "Architecture serveur — export final 0.zip" }]
+    for fr in [false, true] {
+        s.prefs.french = fr
+        assert action_hint(s, .Row { pane: .Remote, index: 0 }).contains(s.remote.items[0].name)
+        assert action_hint(s, .Row { pane: .Local, index: 1 }).contains(s.local.items[1].name)
+        // A refresh can invalidate a hover target before the next pointer event.
+        assert action_hint(s, .Row { pane: .Remote, index: 2 }).is_empty()
+        edit(mut s, .LocalPath)
+        s.input = "/unfinished"
+        assert !action_hint(s, .Row { pane: .Remote, index: 0 }).contains(s.input)
+        assert s.input == "/unfinished" && s.field is .LocalPath
+        s.field = .None
+    }
+}
+
+test "Compact file headings fit next to the active sort chevron" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 640, 72)
+        defer Sol.drop_surface(surface)
+        let hits: Vec<Target> = []
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for fr in [false, true] {
+                let s = SolState {}
+                s.prefs.french = fr
+                for (col, width, name) in [(Column.Size, 72.0f64, "Filesize"), (.Type, 72.0, "Filetype"),
+                         (.Name, 99.0, "Filename"), (.Mode, 82.0, "Permissions"), (.Modified, 120.0, "Last modified")] {
+                    s.local.column = col
+                    head_column(c, s, mut hits, s.local, .Local, box(0.0, 0.0, width, 32.0), col, tr(s, name))
+                    assert Sol.ellipsized(c.layout) == 0
+                }
+            }
+        }
+    }
+}

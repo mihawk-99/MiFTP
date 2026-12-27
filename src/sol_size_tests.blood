@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Uncertain sizes differ from exact bytes in the file list" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let r = box(0.0, 5.25, 313.0, LINE_H)
+        let a = Sol.surface(0, 640, 72)
+        let b = Sol.surface(0, 640, 72)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let first = canvas(a, art, scale)
+            let second = canvas(b, art, scale)
+            defer { drop_canvas(first); drop_canvas(second) }
+            let s = fixture()
+            for bytes in [0u64, 2560, 1073741823] {
+                s.local.items[1] = RemoteEntry { name: "file", size: bytes }
+                focus_row(first, s, r, false)
+                s.local.items[1].size_known = false
+                focus_row(second, s, r, false)
+                assert !equal_focus_frames(a, b)
+                assert Sol.ellipsized(second.layout) == 0
+            }
+        }
+    }
+}
+
+test "Uncertain sizes cannot establish a directory comparison match" {
+    let s = SolState { connected: true }
+    for col in [Column.Name, .Size, .Type, .Modified, .Mode] {
+        for bytes in [0u64, 2560] {
+            s.local = Browser { column: col, items: [RemoteEntry { name: "file", size: bytes }] }
+            s.remote = Browser { column: col, items: [RemoteEntry { name: "file", size: bytes, size_known: false }] }
+            assert missing_peer(s, .Local, s.local.items[0])
+            assert missing_peer(s, .Remote, s.remote.items[0])
+            s.remote.items[0].size_known = true
+            assert !missing_peer(s, .Local, s.local.items[0])
+        }
+    }
+}
+
+test "Uncertain sizes follow the selection and refresh in both languages" {
+    for fr in [false, true] {
+        let s = SolState { connected: true, active: .Remote }
+        s.prefs.french = fr
+        let missing = if fr { "Taille inconnue" } else { "Size unknown" }
+        let empty = RemoteEntry { name: "empty" }
+        let file = RemoteEntry { name: "file", size_known: false }
+        let folder = RemoteEntry { name: "folder", is_dir: true, size_known: false }
+        replace_listing(mut s.remote, Browser { items: [folder.clone(), empty.clone(), file.clone()] }, 5)
+        assert pane_summary(s, s.remote).contains(missing)
+        select_row(mut s.remote, 1, 5)
+        assert !pane_summary(s, s.remote).contains(missing)
+        assert panel_summary(s).contains(if fr { "0 o" } else { "0 B" })
+        choose(mut s.remote, 2, 5, true, false)
+        assert pane_summary(s, s.remote).contains(missing)
+        assert panel_summary(s).contains(missing)
+        choose(mut s.remote, 2, 5, true, false)
+        assert !pane_summary(s, s.remote).contains(missing)
+        select_all(mut s.remote)
+        assert pane_summary(s, s.remote).contains(missing)
+        file.size_known = true
+        replace_listing(mut s.remote, Browser { items: [folder, empty, file] }, 5)
+        assert !pane_summary(s, s.remote).contains(missing)
+        clear_marks(mut s.remote)
+        assert !pane_summary(s, s.remote).contains(missing)
+    }
+}

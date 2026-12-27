@@ -67,9 +67,17 @@ priv fn head_column(c: Canvas, s: SolState, mut hits: Vec<Target>, pane: Browser
     let active = pane.column == col
     fill(c.cr, r, 0.0, if s.hover == a { p.hovered } else { p.header }, 1.0)
     let align = if col is .Size { Align.Right } else { Align.Left }
-    ui_text(c, caption, box(r.x + 4.0, r.y, r.w - 9.0 - if active { 15.0 } else { 0.0 }, r.h), p.text, align)
+    let room = box(r.x + 4.0, r.y, r.w - 9.0 - if active { 15.0 } else { 0.0 }, r.h)
+    let width = ui_width(c, caption)
+    let name = if width <= room.w { caption } else {
+        match col {
+            .Name => tr(s, "Name"), .Size => tr(s, "Size"), .Type => tr(s, "Type"),
+            .Modified => tr(s, "Date"), .Mode => tr(s, "Mode"),
+        }
+    }
+    ui_text(c, name, room, p.text, align)
     if active {
-        let x = if col is .Name { r.x + 76.0 } else { r.x + r.w - 10.0 }
+        let x = if col is .Name { room.x + std.f64.min(width, room.w) + 12.0 } else { r.x + r.w - 10.0 }
         let y = r.y + r.h*0.5
         let sign: f64 = if pane.reverse { -1.0 } else { 1.0 }
         segment(c.cr, x - 5.0, y + sign*2.0, x, y - sign*2.0, p.muted, 2.0)
@@ -89,14 +97,14 @@ priv struct Columns {
 }
 
 priv fn columns(r: Rect, local: bool, p: Preferences) -> Columns {
-    // Keep the date visible in either pane, even at the minimum split.
+    // Leave room for a numbered suffix alongside the date at the minimum split.
     let size = std.f64.clamp(r.w*if local { 0.17 } else { 0.128 }, if r.w < 340.0 { 72.0 } else { 84.0 }, 155.0)
     let kind = if r.w >= 430.0 { std.f64.clamp(r.w*0.105, 80.0, 128.0) } else { 0.0 }
-    let date = std.f64.min(r.w - 99.0 - size, std.f64.clamp(r.w*0.20, 146.0, 250.0))
+    let date = std.f64.min(r.w - 106.0 - size, std.f64.clamp(r.w*0.20, 146.0, 250.0))
     let mode = if !local && r.w >= 748.0 { 102.0 } else { 0.0 }
     let stops = if local { p.local_cols } else { p.remote_cols }
     let widths = adjusted_columns(r.w, stops, [r.w - size - kind - date - mode, size, kind, date, mode, 0.0],
-                                 [99.0, 72.0, 72.0, 120.0, 82.0, 0.0])
+                                 [106.0, 72.0, 72.0, 120.0, 82.0, 0.0])
     Columns { name: widths[0], size: widths[1], kind: widths[2], date: widths[3], mode: widths[4] }
 }
 
@@ -138,25 +146,54 @@ priv fn size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32) needs { Sol } {
         cell(c, r, fmt_bytes(bytes), fg, .Right)
         return
     }
+    scaled_size_cell(c, r, bytes, fg, "", false)
+}
+
+priv fn scaled_size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32, prefix: str, french: bool) needs { Sol } {
     let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
     let i = 0u64
     let n = bytes
     while n >= 1048576 { n /= 1024; i += 1 }
     let unit = units[i]
     let text = if i < 3 { fmt_bytes(bytes) } else { "${fmt_fixed2(n, 1024)} $unit" }
+    text = pane_units(move text, french)
+    if !prefix.is_empty() { text = "$prefix$text" }
     let room = box(r.x + 4.0, r.y, r.w - 9.0, r.h)
     let width = ui_width(c, text)
     if width > room.w {
         let tenths = (n*10 + 512)/1024
-        text = "${tenths/10}.${tenths%10} $unit"
+        text = pane_units("$prefix${tenths/10}.${tenths%10} $unit", french)
         width = ui_width(c, text)
         if width > room.w {
-            text = "${(n+512)/1024} $unit"
+            let rounded = (n+512)/1024
+            text = if rounded == 1024 && i+1 < units.len() {
+                pane_units("${prefix}1 ${units[i+1]}", french)
+            } else { pane_units("$prefix$rounded $unit", french) }
             width = ui_width(c, text)
         }
     }
     let size = std.f64.clamp(14.3*(room.w - 3.0)/width, 11.0, 14.3)
+    // Fractional scaling and hinting can round glyphs up.
+    while size > 11.0 && width > room.w && font_width(c, text, c.art.regular, size) > room.w {
+        size = std.f64.max(11.0, size - 0.5)
+    }
     type_line(c, text, room, size, c.art.regular, fg, .Right)
+}
+
+// A narrow pane can otherwise show "Arch… .zip" for every numbered
+// archive. Reserve the extension and let Pango shorten only the stem.
+priv fn filename_cell(c: Canvas, r: Rect, name: str, ext: str, fg: u32) needs { Sol } {
+    if r.w < 145.0 && !ext.is_empty() && name.len() > ext.len() + 1 && ui_width(c, name) > r.w {
+        let end = name.len() - ext.len() - 1
+        let suffix = name[end..].clone()
+        let w = ui_width(c, suffix)
+        if r.w - w >= 46.0 {
+            ui_text(c, name[0..end].clone(), box(r.x, r.y, r.w - w, r.h), fg, .MiddleEllipsis)
+            ui_text(c, suffix, box(r.x + r.w - w, r.y, w, r.h), fg, .Right)
+            return
+        }
+    }
+    ui_text(c, name, r, fg, .MiddleEllipsis)
 }
 
 priv fn file_icon(item: RemoteEntry, extension: str) -> Icon {
@@ -198,13 +235,16 @@ priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i
                 else { p.accent }
     icon(c.cr, file, row.x + 10.0, y + h*0.5, 16.7, color)
     let fg = if !current && s.compare && s.connected && missing_peer(s, side, item) { p.accent } else { text }
-    ui_text(c, item.name, box(row.x + 21.0, y, cols.name - 24.0, h), fg, .Left)
+    filename_cell(c, box(row.x + 21.0, y, cols.name - 24.0, h), item.name, ext, fg)
     let x = row.x + cols.name
     if !item.is_dir && !item.is_symlink {
-        let bytes = grouped(item.size)
+        // Some LIST formats provide only a rounded or block-based estimate.
         let bounds = box(x, y, cols.size, h)
-        if ui_width(c, bytes) > cols.size - 9.0 { size_cell(c, bounds, item.size, text) }
-        else { cell(c, bounds, bytes, text, .Right) }
+        let fr = s.prefs.french
+        let bytes = if item.size_known { grouped(item.size, fr) } else if item.size == 0 { "—" } else { "≈${grouped(item.size, fr)}" }
+        if ui_width(c, bytes) <= cols.size - 9.0 { cell(c, bounds, bytes, text, .Right) }
+        else if item.size_known && !fr { size_cell(c, bounds, item.size, text) }
+        else { scaled_size_cell(c, bounds, item.size, text, if item.size_known { "" } else { "≈" }, fr) }
     }
     x += cols.size
     let kind = if item.is_dir { tr(s, "Directory") } else if item.is_symlink { tr(s, "Link") }
@@ -222,7 +262,7 @@ priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i
         let stamp = display_time(item.modify)
         let padding = if cols.mode == 0.0 && pane.items.len() > (if side is .Local { s.local_rows } else { s.remote_rows }) { 9.0 } else { 0.0 }
         let space = box(x + 4.0, y, cols.date - 9.0 - padding, h)
-        let font = std.f64.clamp(space.w/9.1, 11.0, 14.3)
+        let font = std.f64.clamp(space.w/9.8, 11.0, 14.3)
         type_line(c, stamp, space, font, c.art.regular, text, .Left)
         x += cols.date
     }
@@ -235,11 +275,12 @@ priv fn missing_peer(s: SolState, side: ActivePane, item: RemoteEntry) -> bool {
 }
 
 priv fn has_peer(pane: Browser, item: RemoteEntry) -> bool {
+    if !item.is_dir && !item.size_known { return false }
     // Only name and size sorts depend entirely on the fields we compare.
     // A matching peer can have different permissions, timestamp or link type.
     if !(pane.column is .Name | .Size) {
         for e in pane.items {
-            if e.name == item.name && e.size == item.size && e.is_dir == item.is_dir { return true }
+            if e.name == item.name && e.size == item.size && e.is_dir == item.is_dir && (e.is_dir || e.size_known) { return true }
         }
         return false
     }
@@ -251,7 +292,7 @@ priv fn has_peer(pane: Browser, item: RemoteEntry) -> bool {
         match entry_order(pane.items[mid], item, pane.column, pane.reverse) {
             .Less => lo = mid + 1,
             .Greater => hi = mid,
-            .Equal => return pane.items[mid].size == item.size,
+            .Equal => return pane.items[mid].size == item.size && (item.is_dir || pane.items[mid].size_known),
         }
     }
     false
@@ -261,11 +302,16 @@ priv fn pane_summary(s: SolState, pane: Browser) -> str {
     let count = pane.marked.len()
     if count > 0 {
         let unit = if count == 1 { tr(s, "item") } else { tr(s, "items") }
-        return if s.prefs.french { "Sélection : $count $unit · ${grouped(pane.bytes)} o" } else { "$count $unit selected. Total size: ${grouped(pane.bytes)} bytes" }
+        if pane.marked_unknown > 0 {
+            let selected = if s.prefs.french { "Sélection : ${grouped(count, true)} $unit" } else { "$count $unit selected" }
+            return "$selected · ${tr(s, "Size unknown")}"
+        }
+        return if s.prefs.french { "Sélection : ${grouped(count, true)} $unit · ${grouped(pane.bytes, true)} o" } else { "$count $unit selected. Total size: ${grouped(pane.bytes, false)} bytes" }
     }
-    let files = if pane.file_count == 1 { tr(s, "1 file") } else { if s.prefs.french { "${pane.file_count} fichiers" } else { "${pane.file_count} files" } }
-    let dirs = if pane.dir_count == 1 { tr(s, "1 directory") } else { if s.prefs.french { "${pane.dir_count} dossiers" } else { "${pane.dir_count} directories" } }
-    if s.prefs.french { "$files et $dirs · ${grouped(pane.total_bytes)} o" } else { "$files and $dirs. Total size: ${grouped(pane.total_bytes)} bytes" }
+    let files = if pane.file_count == 1 { tr(s, "1 file") } else { if s.prefs.french { "${grouped(pane.file_count, true)} fichiers" } else { "${pane.file_count} files" } }
+    let dirs = if pane.dir_count == 1 { tr(s, "1 directory") } else { if s.prefs.french { "${grouped(pane.dir_count, true)} dossiers" } else { "${pane.dir_count} directories" } }
+    if pane.total_unknown { return "$files, $dirs · ${tr(s, "Size unknown")}" }
+    if s.prefs.french { "$files et $dirs · ${grouped(pane.total_bytes, true)} o" } else { "$files and $dirs. Total size: ${grouped(pane.total_bytes, false)} bytes" }
 }
 
 priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane: Browser, side: ActivePane) needs { Sol } {
@@ -322,15 +368,21 @@ priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane
     let note = if !online { offline_summary(c, s, r.w) } else { pane_summary(s, pane) }
     if online && ui_width(c, note) > r.w - 6.0 {
         let n = pane.marked.len()
-        if n > 0 { note = if s.prefs.french { "Sélection : $n  ·  ${fmt_bytes(pane.bytes)}" } else { "$n selected  ·  ${fmt_bytes(pane.bytes)}" } }
-        else {
-            let f = if pane.file_count == 1 { tr(s, "1 file") } else { if s.prefs.french { "${pane.file_count} fichiers" } else { "${pane.file_count} files" } }
-            let d = if pane.dir_count == 1 { tr(s, "1 folder") } else { if s.prefs.french { "${pane.dir_count} dossiers" } else { "${pane.dir_count} folders" } }
-            note = "$f, $d  ·  ${fmt_bytes(pane.total_bytes)}"
+        if n > 0 {
+            let size = if pane.marked_unknown > 0 { tr(s, "Size unknown") } else { pane_units(fmt_bytes(pane.bytes), s.prefs.french) }
+            note = if s.prefs.french { "Sélection : ${grouped(n, true)}  ·  $size" } else { "$n selected  ·  $size" }
+        } else {
+            let f = if pane.file_count == 1 { tr(s, "1 file") } else { if s.prefs.french { "${grouped(pane.file_count, true)} fichiers" } else { "${pane.file_count} files" } }
+            let d = if pane.dir_count == 1 { tr(s, "1 folder") } else { if s.prefs.french { "${grouped(pane.dir_count, true)} dossiers" } else { "${pane.dir_count} folders" } }
+            let size = if pane.total_unknown { tr(s, "Size unknown") } else { pane_units(fmt_bytes(pane.total_bytes), s.prefs.french) }
+            note = "$f, $d  ·  $size"
+            if s.prefs.french && ui_width(c, note) > r.w - 6.0 {
+                note = "${grouped(pane.file_count + pane.dir_count, true)} éléments · $size"
+            }
         }
     }
     if online && (pane.free > 0 || pane.space_known) {
-        let free = if s.prefs.french { "    ·    ${fmt_bytes(pane.free)} libres" } else { "    ·    ${fmt_bytes(pane.free)} free" }
+        let free = if s.prefs.french { "    ·    ${pane_units(fmt_bytes(pane.free), true)} libres" } else { "    ·    ${fmt_bytes(pane.free)} free" }
         if ui_width(c, note) + ui_width(c, free) <= r.w - 6.0 { note.push(free) }
     }
     ui_text(c, note, box(footer.x + 3.0, footer.y, r.w - 6.0, 24.0), p.text, .Left)
