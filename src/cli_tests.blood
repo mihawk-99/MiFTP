@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "CLI rejects unknown options and dangling values as file operands" {
+    for flag in ["--typo", "-x", "-H", "--port", "--ca-file", "--known-hosts", "--identity", "-u", "-p",
+                 "--exclude", "--exclude-dirs", "-j", "--streams", "-c", "--upload-limit", "--download-workers"] {
+        assert !parse_options(["rm", flag.clone()]).error.is_empty()
+    }
+    for flag in ["--host", "--ca-file", "--known-hosts", "--identity"] {
+        assert !parse_options([flag.clone(), "--sftp", "ls"]).error.is_empty()
+        assert !parse_options([flag.clone(), "", "ls"]).error.is_empty()
+    }
+    assert !parse_options(["--pass=fixture", "ls"]).error.contains("fixture")
+}
+
+test "CLI validates transfer numbers and keeps the documented zero limits" {
+    for flag in ["-j", "-s", "--chunk-mb", "--upload-limit", "--download-limit", "--upload-workers", "--download-workers"] {
+        for value in ["bad", "-1", "18446744073709551616"] {
+            assert !parse_options([flag.clone(), value.clone(), "ls"]).error.is_empty()
+        }
+    }
+    for flag in ["--workers", "--streams", "-c"] {
+        assert !parse_options([flag.clone(), "0", "ls"]).error.is_empty()
+    }
+    assert !parse_options(["-c", "17592186044416", "ls"]).error.is_empty()
+    let launch = parse_options(["-j", "250", "--download-workers", "0", "--upload-limit", "0", "ls"])
+    assert launch.error.is_empty() && launch.opts.max_workers == 128
+}
+
+test "CLI skips option processing after the separator and consumes password values literally" {
+    let launch = parse_options(["-p", "--help", "rm", "--", "--skip"])
+    assert launch.error.is_empty() && !launch.help && launch.cfg.pass == "--help"
+    assert launch.pos.len() == 2 && launch.pos[1] == "--skip" && launch.opts.conflict == .Overwrite
+}
+
+test "CLI rejects competing replacement policies" {
+    for first in ["--newer", "--skip", "--resume"] {
+        for second in ["--skip", "--newer", "--resume"] {
+            let launch = parse_options([first.clone(), second.clone(), "download", "/a", "."])
+            assert launch.error.is_empty() == (first == second)
+        }
+    }
+}
+
+test "CLI validates all command operands before startup" {
+    assert !parse_command(["typo"]).error.is_empty()
+    for cmd in ["gui", "tui", "ls"] {
+        assert parse_command([cmd.clone()]).error.is_empty()
+        assert parse_command([cmd.clone(), "/"]).error.is_empty()
+        assert !parse_command([cmd.clone(), "/", "extra"]).error.is_empty()
+    }
+    for cmd in ["rm", "mkdir", "sha256"] {
+        assert !parse_command([cmd.clone()]).error.is_empty()
+        assert !parse_command([cmd.clone(), ""]).error.is_empty()
+        assert parse_command([cmd.clone(), "--", "-file"]).error.is_empty()
+        assert !parse_command([cmd.clone(), "path", "extra"]).error.is_empty()
+    }
+    for cmd in ["upload", "download"] {
+        assert !parse_command([cmd.clone(), "src"]).error.is_empty()
+        assert parse_command([cmd.clone(), "src", "dst", "--verify"]).error.is_empty()
+        assert !parse_command([cmd.clone(), "src", "dst", "extra"]).error.is_empty()
+    }
+    assert parse_command(["bench", "/"]).bench_mb == 64
+    assert parse_command(["bench", "/", "4"]).bench_mb == 4
+    for size in ["invalid", "0", "17592186044416"] {
+        assert !parse_command(["bench", "/", size.clone()]).error.is_empty()
+    }
+}
+
+test "CLI help and version work without a complete command and match the package" {
+    assert parse_command(["rm", "--help"]).help && parse_command(["-h"]).help
+    assert parse_command(["--version"]).version && parse_command(["-V"]).version
+    provide { std.sys.Host } {
+        let manifest = (try std.sys.Fs.read_text("package.blood")).ok() ?? ""
+        assert manifest.contains("version: \"${cli_version()}\"")
+    }
+}

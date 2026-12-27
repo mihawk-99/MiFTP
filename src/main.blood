@@ -3,15 +3,22 @@
 
 namespace miftp
 
+priv const MAX_MIB: u64 = std.u64.MAX / (1024 * 1024)
+
+priv fn cli_version() -> str { "1.0.0" }
+
 priv fn print_usage() needs { std.sys.Stdio } {
     let msg = """
-    MiFTP v1.0.0 — FTP, FTPS and SFTP client written in Blood
+    MiFTP v${cli_version()} — FTP, FTPS and SFTP client written in Blood
 
     Usage:
       miftp                                 Open the Sol desktop on a graphical session
       miftp [options] <command> [args...]
 
     Options:
+      -h, --help            Show this help and exit
+      -V, --version         Show the MiFTP version and exit
+      --                    Stop parsing options (e.g. miftp ls -- -folder)
       -H, --host <host>     Hostname, IPv4 or IPv6 address (default: 127.0.0.1)
       -P, --port <port>     Port (FTP/FTPS 21, implicit FTPS 990, SFTP 22)
       --proxy URL           socks5://host:port or http://host:port (CONNECT)
@@ -47,11 +54,13 @@ priv fn print_usage() needs { std.sys.Stdio } {
       --verify              Check transferred bytes with SHA-256 (XSHA256 or readback)
       --verify-existing     Include --verify and guard existing files on upload/download.
                             Without XSHA256 this can read the old upload target twice.
+      -q, --quiet           Disable live progress line
+      -v, --verbose         Log FTP control commands
+
+    Existing files (choose at most one, default: replace):
       --skip                Skip existing files with matching size
       --resume              Reuse partial files when possible and check SHA-256
       --newer               Replace only when the source is newer
-      -q, --quiet           Disable live progress line
-      -v, --verbose         Log FTP control commands
 
     Commands:
       gui [remote_dir]                      Open Sol (use -H to connect immediately)
@@ -174,6 +183,8 @@ priv struct Launch {
     workers_given: bool
     login_given: bool
     help: bool
+    version: bool
+    bench_mb: u64 = 64
     error: str = ""
 }
 
@@ -206,6 +217,8 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     let workers_given = false
     let login_given = false
     let help = false
+    let version = false
+    let paths_only = false
     let cfg = ServerConfig {}
     let opts = EngineOptions {}
     let pos: Vec<str> = []
@@ -213,11 +226,22 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if a == "-h" || a == "--help" {
+        if paths_only || !a.starts_with("-") || a == "-" {
+            pos.push(a.clone())
+        } else if a == "--" {
+            paths_only = true
+        } else if a == "-h" || a == "--help" {
             help = true
             break
-        } else if (a == "-H" || a == "--host") && i + 1 < args.len() {
+        } else if a == "-V" || a == "--version" {
+            version = true
+            break
+        } else if a == "-H" || a == "--host" {
             i += 1
+            if i >= args.len() || args[i].trim().is_empty() || args[i].starts_with("-") {
+                option_error = "Missing $a value"
+                break
+            }
             cfg.host = host_name(args[i])
             host_given = true
         } else if a == "--proxy" || a == "--proxy-user" {
@@ -256,8 +280,13 @@ priv fn parse_options(args: Vec<str>) -> Launch {
                 if a == "--ftps-implicit" { implicit_tls = true } else { explicit_tls = true }
             }
             login_given = true
-        } else if (a == "--ca-file" || a == "--known-hosts" || a == "--identity") && i + 1 < args.len() {
+        } else if a == "--ca-file" || a == "--known-hosts" || a == "--identity" {
             i += 1
+            if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") ||
+               (args[i].starts_with("-") && args[i].len() == 2) {
+                option_error = "Missing $a path"
+                break
+            }
             if a == "--ca-file" { requested_tls = true } else { requested_ssh = true }
             if a == "--ca-file" { cfg.ca_file = args[i].clone() }
             else if a == "--known-hosts" { cfg.known_hosts = args[i].clone() }
@@ -270,37 +299,40 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             let p = if i < args.len() { (try std.num.parse_u64(args[i])).ok() ?? 0 } else { 0u64 }
             if p == 0 || p > 65535 { option_error = "Port must be between 1 and 65535."; break }
             cfg.port = p.to_u16()
-        } else if (a == "-u" || a == "--user") && i + 1 < args.len() {
+        } else if a == "-u" || a == "--user" {
             i += 1
+            if i >= args.len() { option_error = "Missing $a value"; break }
             login_given = true
             cfg.user = args[i].clone()
-        } else if (a == "-p" || a == "--pass") && i + 1 < args.len() {
+        } else if a == "-p" || a == "--pass" {
             i += 1
+            if i >= args.len() { option_error = "Missing $a value"; break }
             login_given = true
             pass_given = true
             cfg.pass = args[i].clone()
-        } else if (a == "-j" || a == "--workers") && i + 1 < args.len() {
+        } else if a == "-j" || a == "--workers" || a == "-s" || a == "--streams" || a == "-c" || a == "--chunk-mb" {
             i += 1
-            workers_given = true
-            let w = (try std.num.parse_u64(args[i])).ok() ?? 16
-            opts.max_workers = std.num.clamp(w, 1, 128)
-        } else if (a == "-s" || a == "--streams") && i + 1 < args.len() {
+            if i >= args.len() { option_error = "Missing $a value"; break }
+            let n = (try std.num.parse_u64(args[i])).ok() ?? 0
+            if n == 0 { option_error = "$a requires a positive integer"; break }
+            if a == "-j" || a == "--workers" {
+                workers_given = true
+                opts.max_workers = std.num.min(n, 128)
+            } else if a == "-s" || a == "--streams" {
+                streams_given = true
+                opts.streams_per_file = std.num.min(n, 32)
+            } else {
+                if n > MAX_MIB { option_error = "$a must be at most $MAX_MIB MiB"; break }
+                opts.chunk_threshold = std.num.max(n, 2) * 1024 * 1024
+            }
+        } else if a == "--upload-limit" || a == "--download-limit" || a == "--upload-workers" || a == "--download-workers" {
             i += 1
-            streams_given = true
-            let s = (try std.num.parse_u64(args[i])).ok() ?? 8
-            opts.streams_per_file = std.num.clamp(s, 1, 32)
-        } else if (a == "-c" || a == "--chunk-mb") && i + 1 < args.len() {
-            i += 1
-            let mb = (try std.num.parse_u64(args[i])).ok() ?? 8
-            opts.chunk_threshold = std.num.max(mb, 2) * 1024 * 1024
-        } else if (a == "--upload-limit" || a == "--download-limit") && i + 1 < args.len() {
-            i += 1
-            let rate = std.num.min(100000000, (try std.num.parse_u64(args[i])).ok() ?? 0)
-            if a == "--upload-limit" { opts.upload_kib = rate } else { opts.download_kib = rate }
-        } else if (a == "--upload-workers" || a == "--download-workers") && i + 1 < args.len() {
-            i += 1
-            let n = std.num.min(128, (try std.num.parse_u64(args[i])).ok() ?? 0)
-            if a == "--upload-workers" { opts.upload_workers = n } else { opts.download_workers = n }
+            if i >= args.len() { option_error = "Missing $a value"; break }
+            let .Some(n) = (try std.num.parse_u64(args[i])).ok() else { option_error = "$a requires a nonnegative integer"; break }
+            if a == "--upload-limit" { opts.upload_kib = std.num.min(n, 100000000) }
+            else if a == "--download-limit" { opts.download_kib = std.num.min(n, 100000000) }
+            else if a == "--upload-workers" { opts.upload_workers = std.num.min(n, 128) }
+            else { opts.download_workers = std.num.min(n, 128) }
         } else if a == "--timeout" || a == "--retries" || a == "--port-wait" {
             i += 1
             let value = if i < args.len() { (try std.num.parse_u64(args[i])).ok() ?? std.u64.MAX } else { std.u64.MAX }
@@ -310,8 +342,9 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             if a == "--retries" { opts.max_retries = value; retries_given = true }
             else if a == "--timeout" { cfg.timeout = value; timeout_given = true }
             else { cfg.port_wait = value; wait_given = true }
-        } else if (a == "--exclude" || a == "--exclude-dirs") && i + 1 < args.len() {
+        } else if a == "--exclude" || a == "--exclude-dirs" {
             i += 1
+            if i >= args.len() { option_error = "Missing $a value"; break }
             if a == "--exclude" { filters.files = args[i].clone() }
             else { filters.folders = args[i].clone() }
         } else if a == "--match-case" {
@@ -327,18 +360,20 @@ priv fn parse_options(args: Vec<str>) -> Launch {
         } else if a == "--verify" || a == "--verify-existing" {
             opts.verify_sha256 = true
             if a == "--verify-existing" { opts.verify_existing = true }
-        } else if a == "--skip" {
-            opts.conflict = .SkipSameSize
-        } else if a == "--newer" {
-            opts.conflict = .Newer
-        } else if a == "--resume" {
-            opts.conflict = .Resume
+        } else if a == "--skip" || a == "--newer" || a == "--resume" {
+            let policy: ConflictPolicy = if a == "--skip" { .SkipSameSize } else if a == "--newer" { .Newer } else { .Resume }
+            if opts.conflict != .Overwrite && opts.conflict != policy {
+                option_error = "Choose only one of --skip, --newer or --resume."
+                break
+            }
+            opts.conflict = policy
         } else if a == "-q" || a == "--quiet" {
             opts.show_progress = false
         } else if a == "-v" || a == "--verbose" {
             cfg.verbose = true
         } else {
-            pos.push(a.clone())
+            option_error = "Unknown option. Try --help or use -- before paths starting with -."
+            break
         }
         i += 1
     }
@@ -359,12 +394,47 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     if !pass_given && (requested_ssh || cfg.user != "anonymous") { cfg.pass = "" }
     let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { option_error }
     if !port_given { cfg.port = protocol_port(cfg.protocol) }
-    Launch { cfg, exact_sizes, filters, timeout_given, retries_given, wait_given, opts, pos, error, host_given, workers_given, streams_given, login_given, help }
+    Launch { cfg, exact_sizes, filters, timeout_given, retries_given, wait_given, opts, pos, error,
+             host_given, workers_given, streams_given, login_given, help, version }
 }
 
-priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: TransferFilters, exact_sizes: bool) -> u8
+// Check the entire command before looking up credentials or opening a session.
+priv fn parse_command(args: Vec<str>) -> Launch {
+    let launch = parse_options(args)
+    let pos = launch.pos
+    if launch.help || launch.version || !launch.error.is_empty() || pos.is_empty() { return launch }
+    let cmd = pos[0]
+    let n = pos.len()
+    if cmd == "gui" || cmd == "tui" || cmd == "ls" {
+        if n > 2 { launch.error = "Usage: miftp $cmd [remote_path]" }
+    } else if cmd == "mkdir" || cmd == "rm" || cmd == "sha256" {
+        if n != 2 || pos[1].is_empty() { launch.error = "Usage: miftp $cmd <remote_path>" }
+    } else if cmd == "upload" || cmd == "download" {
+        if n != 3 || pos[1].is_empty() || pos[2].is_empty() {
+            launch.error = if cmd == "upload" { "Usage: miftp upload <local_path> <remote_dir>" }
+                           else { "Usage: miftp download <remote_path> <local_dir>" }
+        }
+    } else if cmd == "bench" {
+        if n < 2 || n > 3 || pos[1].is_empty() {
+            launch.error = "Usage: miftp bench <remote_dir> [size_mb]"
+        } else if n == 3 {
+            launch.bench_mb = (try std.num.parse_u64(pos[2])).ok() ?? 0
+            if launch.bench_mb == 0 || launch.bench_mb > MAX_MIB {
+                launch.error = "bench size_mb must be an integer from 1 to $MAX_MIB."
+            }
+        }
+    } else {
+        launch.error = "Unknown command. Try --help."
+    }
+    launch
+}
+
+priv fn run_cli(launch: Launch) -> u8
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
+    let cfg = launch.cfg
+    let opts = launch.opts
+    let pos = launch.pos
     let cmd = pos[0]
     let res = try {
         let first = scan_connection(cfg, ServerFeatures {}, opts.max_retries)?
@@ -380,7 +450,7 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
             let entries = ctrl.list_dir(rpath)?
             for e in entries {
                 let tag = if e.is_dir { "DIR " } else if e.is_symlink { "LNK " } else { "FILE" }
-                let size = if exact_sizes { "${e.size}" } else { fmt_bytes(e.size) }
+                let size = if launch.exact_sizes { "${e.size}" } else { fmt_bytes(e.size) }
                 println_out("$tag  $size  ${e.modify}  ${e.name}")
             }
             let (avail, total) = ctrl.available_space(rpath)
@@ -397,9 +467,6 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
         if cmd == "mkdir" {
             let ctrl = move first
             defer FtpClient.close(move ctrl)
-            if pos.len() < 2 {
-                fail FtpError { msg: "Usage: miftp mkdir <remote_path>" }
-            }
             ctrl.mkdir_recursive(pos[1])?
             println_out("Created ${pos[1]}")
             return 0u8
@@ -408,9 +475,6 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
         if cmd == "rm" {
             let ctrl = move first
             defer FtpClient.close(move ctrl)
-            if pos.len() < 2 {
-                fail FtpError { msg: "Usage: miftp rm <remote_path>" }
-            }
             ctrl.remove_recursive(pos[1])?
             println_out("Deleted ${pos[1]}")
             return 0u8
@@ -419,9 +483,6 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
         if cmd == "sha256" {
             let ctrl = move first
             defer FtpClient.close(move ctrl)
-            if pos.len() < 2 {
-                fail FtpError { msg: "Usage: miftp sha256 <remote_path>" }
-            }
             let hex = ctrl.remote_sha256(pos[1])?
             println_out("$hex  ${pos[1]}")
             return 0u8
@@ -429,16 +490,11 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
 
         if cmd == "upload" || cmd == "download" {
             let upload = cmd == "upload"
-            if pos.len() < 3 {
-                FtpClient.close(move first)
-                fail FtpError { msg: if upload { "Usage: miftp upload <local_path> <remote_dir>" }
-                    else { "Usage: miftp download <remote_path> <local_dir>" } }
-            }
             if opts.verify_existing && upload && !feat.xsha256 {
                 std.sys.Stdio.eprintln("No XSHA256. Checking replacements can download the old destination twice per attempt.")
             }
             let job = SolJob {
-                filters: filters.clone(), op: if upload { .Upload } else { .Download }, cfg: cfg.clone(), feat, opts,
+                filters: launch.filters.clone(), op: if upload { .Upload } else { .Download }, cfg: cfg.clone(), feat, opts,
                 local: if upload { parent_remote_dir(pos[1]) } else { pos[2].clone() },
                 remote: if upload { pos[2].clone() } else { parent_remote_dir(pos[1]) },
                 paths: [pos[1].clone()], destination: pos[2].clone(), approved: true,
@@ -454,15 +510,8 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
         }
 
         FtpClient.close(move first)
-        if cmd == "bench" {
-            if pos.len() < 2 {
-                fail FtpError { msg: "Usage: miftp bench <remote_dir> [size_mb]" }
-            }
-            let mb: u64 = if pos.len() >= 3 { (try std.num.parse_u64(pos[2])).ok() ?? 64 } else { 64 }
-            return run_bench(cfg, feat, opts, pos[1], mb)?
-        }
-
-        fail FtpError { msg: "Unknown command: $cmd (try --help)" }
+        if cmd == "bench" { return run_bench(cfg, feat, opts, pos[1], launch.bench_mb)? }
+        fail FtpError { msg: "Unknown command. Try --help." }
     } catch {
         FtpError { msg } => {
             std.sys.Stdio.eprintln("Error: $msg")
@@ -478,9 +527,11 @@ pub fn main() -> u8 {
         terminal.HostSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks, Sol, LocalFiles, SecureIO,
     } {
         let args = std.os.args()
-        let launch = parse_options(args)
+        let launch = parse_command(args)
         if launch.help { print_usage(); return 0 }
+        if launch.version { println_out("MiFTP v${cli_version()}"); return 0 }
         if !launch.error.is_empty() { std.sys.Stdio.eprintln(launch.error); return 1 }
+        if launch.pos.is_empty() && !args.is_empty() { print_usage(); return 0 }
         if !launch.cfg.proxy.user.is_empty() {
             launch.cfg.proxy_pass = std.sys.Env.var("MIFTP_PROXY_PASSWORD") ?? ""
         }
@@ -521,6 +572,6 @@ pub fn main() -> u8 {
             }
             return run_sol(launch, dir)
         }
-        run_cli(launch.cfg, launch.opts, launch.pos, launch.filters, launch.exact_sizes)
+        run_cli(launch)
     }
 }
