@@ -3,7 +3,7 @@
 
 namespace miftp
 
-// Selection lives on rows and source paths. A worker finishing a file
+// Selection lives on rows and their source slots within jobs. A worker finishing a file
 // cannot silently hand its selection to the row that moves into its place.
 @derive(Copy)
 priv struct QueueRange {
@@ -51,7 +51,7 @@ priv fn queue_selected(s: SolState, index: u64) -> bool {
     let n = index - s.pending_rows.len()
     for i in 0..s.queue.len() {
         let .Some(job) = s.queue.get(i) else { break }
-        if n < job.paths.len() { return job.picks.contains_str(job.paths[n]) }
+        if n < job.paths.len() { return job.picks.contains(n) }
         n -= job.paths.len()
     }
     n < s.offline.len() && s.offline[n].selected
@@ -105,6 +105,36 @@ priv fn include_endpoint(mut choice: Option<RowChoice>, index: Option<u64>, rang
     }
 }
 
+priv fn mark_job(mut job: SolJob, search: QueueSearch, range: QueueRange, base: u64, end: u64) {
+    let filtered = filtering(search)
+    let whole = !range.toggle && range.start <= base && end <= range.end
+    let visible = if filtered && (whole || (range.keep && !job.picks.is_empty())) {
+        filtered_position(search, end, false)-filtered_position(search, base, false)
+    } else { job.paths.len() }
+    if whole && visible == job.paths.len() {
+        job.picks = QueuePicks { count: job.paths.len(), all: true }
+        return
+    }
+    if !range.keep || visible == 0 { job.picks.clear() }
+    else if visible < job.paths.len() {
+        for i in 0..job.paths.len() {
+            if !includes_parent(search, base+i) { job.picks.set(i, false) }
+        }
+    }
+    if visible == 0 || base >= range.end || end <= range.start { return }
+    let first = std.num.max(range.start, base)
+    let last = std.num.min(range.end, end)
+    if filtered {
+        first = filtered_position(search, first, false)
+        last = filtered_position(search, last, false)
+    }
+    for k in first..last {
+        let i = if filtered { search.order[k] } else { k }
+        let selected = !range.toggle || !job.picks.contains(i-base)
+        job.picks.set(i-base, selected)
+    }
+}
+
 priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 {
     if !(s.chosen_tab is .Waiting) {
         let above = if s.queue_expanded { before } else { 0u64 }
@@ -125,22 +155,9 @@ priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 
     let n = s.queue.len()
     for _ in 0..n {
         let .Some(job) = s.queue.pop_front() else { break }
-        if !range.keep { job.picks.clear() }
-        let end = base + job.paths.len()
         if base < before { extra += expanded_files(job) }
-        if range.keep && filtering(s.queue_search) && !job.picks.is_empty() {
-            for i in 0..job.paths.len() {
-                if !includes_parent(s.queue_search, base + i) { let _ = job.picks.remove(job.paths[i].clone()) }
-            }
-        }
-        if base < range.end && end > range.start {
-            for i in std.num.max(range.start, base)..std.num.min(range.end, end) {
-                if filtering(s.queue_search) && !includes_parent(s.queue_search, i) { continue }
-                let path = job.paths[i - base]
-                if range.toggle && job.picks.contains_str(path) { let _ = job.picks.remove(path.clone()) }
-                else { let _ = job.picks.insert(path.clone()) }
-            }
-        }
+        let end = base + job.paths.len()
+        mark_job(mut job, s.queue_search, range, base, end)
         base = end
         s.queue.push_back(move job)
     }
@@ -183,9 +200,9 @@ priv fn waiting_position(s: SolState, old: RowChoice, index: u64) -> Option<u64>
     let path = if old.op is .Upload { old.local } else { old.remote }
     for j in 0..s.queue.len() {
         let .Some(job) = s.queue.get(j) else { break }
-        if job.op == old.op && job.picks.contains_str(path) {
+        if job.op == old.op && !job.picks.is_empty() {
             for i in 0..job.paths.len() {
-                if job.paths[i] == path && same_position(transfer_header(job, i), old) { return .Some(base + i) }
+                if job.picks.contains(i) && job.paths[i] == path && same_position(transfer_header(job, i), old) { return .Some(base + i) }
             }
         }
         base += job.paths.len()

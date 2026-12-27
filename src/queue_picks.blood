@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Each mark belongs to a source slot within one job, just like its size
+// and origin. Repeated paths remain distinct. A complete selection needs
+// no bitmap until the first exception. Never store a visible row index.
+pub struct QueuePicks {
+    priv count: u64 = 0
+    priv all: bool = false
+    priv words: Vec<u64> = []
+}
+
+pub fn QueuePicks.len(picks: QueuePicks) -> u64 {
+    picks.count
+}
+
+pub fn QueuePicks.is_empty(picks: QueuePicks) -> bool {
+    picks.count == 0
+}
+
+pub fn QueuePicks.clear(mut picks: QueuePicks) {
+    picks.count = 0
+    picks.all = false
+    picks.words.clear()
+}
+
+pub fn QueuePicks.contains(picks: QueuePicks, i: u64) -> bool {
+    let word = i >> 6
+    let marked = word < picks.words.len() && (picks.words[word] & (1u64 << (i & 63))) != 0
+    marked != picks.all
+}
+
+pub fn QueuePicks.set(mut picks: QueuePicks, i: u64, selected: bool) {
+    if picks.contains(i) == selected { return }
+    let word = i >> 6
+    while picks.words.len() <= word { picks.words.push(0) }
+    picks.words[word] = picks.words[word] ^ (1u64 << (i & 63))
+    if selected { picks.count += 1 } else { picks.count -= 1 }
+}
+
+// Removing just one path shifts the suffix one bit toward the front.
+// Preserve the low bits of the first word, including across a boundary.
+pub fn QueuePicks.detach(mut picks: QueuePicks, i: u64) -> bool {
+    let selected = picks.contains(i)
+    if selected { picks.count -= 1 }
+    let first = i >> 6
+    if first >= picks.words.len() { return selected }
+    let mask = (1u64 << (i & 63))-1
+    let lower = picks.words[first] & mask
+    for k in first..picks.words.len() {
+        let carry = if k+1 < picks.words.len() { picks.words[k+1] & 1 } else { 0u64 }
+        picks.words[k] = (picks.words[k] >> 1) | (carry << 63)
+    }
+    let shifted = picks.words[first]
+    picks.words[first] = (shifted ^ (shifted & mask)) | lower
+    selected
+}

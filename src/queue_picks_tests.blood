@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Whole queue selections keep only exceptions and never select a later drop" {
+    provide { std.sys.Host } {
+        let count = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                    else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1024u64 }
+        let s = fixture()
+        let job = new_job(s, .Upload)
+        job.paths.reserve(count)
+        job.destination = "/dest"
+        for i in 0..count { job.paths.push("/src/item-$i.txt") }
+        s.queue.push_back(move job)
+        for pattern in ["", "*.txt"] {
+            apply_query(mut s, pattern, .All)
+            let before = std.perf.heap_allocs()
+            let start = std.perf.now_ns()
+            queue_key(mut s, 'a', true, false, false)
+            let elapsed = std.perf.now_ns()-start
+            assert std.perf.heap_allocs()-before < 64
+            assert queue_marked(s) == count && queue_selected(s, 0) && queue_selected(s, count-1)
+            if count > 10000 { std.sys.Stdio.eprintln("Select $count queued paths '$pattern': $elapsed ns") }
+            queue_key(mut s, 27, false, false, false)
+            assert queue_marked(s) == 0 && !queue_selected(s, 0) && !queue_selected(s, count-1)
+        }
+        queue_key(mut s, 'a', true, false, false)
+        select_queue(mut s, count-1, true, false)
+        assert !queue_selected(s, count-1) && queue_marked(s) == count-1
+        s.queue.push_back(queue_test_job(s, .Upload, "/src/item-0.txt", "/dest", 2))
+        queue_changed(mut s)
+        refresh_matches(mut s)
+        assert queue_marked(s) == count-1 && !queue_selected(s, count)
+        queue_key(mut s, 127, false, false, false)
+        assert waiting_count(s) == 2 && queue_marked(s) == 0
+        assert choose_waiting(s, 0) is .Some(first) && first.local == "/src/item-${count-1}.txt"
+        assert choose_waiting(s, 1) is .Some(last) && last.local == "/src/item-0.txt"
+    }
+}
+
+test "Whole queue selections follow detaches, deletions and partial scheduling" {
+    let s = fixture()
+    let job = new_job(s, .Download)
+    job.paths = ["/a", "/b", "/c", "/d", "/e", "/f", "/g"]
+    job.destination = "/dest"
+    s.queue.push_back(move job)
+    queue_key(mut s, 'a', true, false, false)
+    select_queue(mut s, 1, true, false)
+    select_queue(mut s, 2, true, false)
+    select_queue(mut s, 4, true, false)
+    assert queue_marked(s) == 4
+    remove_waiting(mut s, 1)
+    remove_waiting(mut s, 0)
+    assert queue_marked(s) == 3 && !queue_selected(s, 0) && queue_selected(s, 1)
+    adjust_waiting(mut s, 0, .Last)
+    adjust_waiting(mut s, 0, .Last)
+    assert queue_marked(s) == 3 && !queue_selected(s, 0) && !queue_selected(s, 3) && queue_selected(s, 4)
+    assert schedule_rows(mut s, 12345)
+    let index = 0u64
+    for expected in ["/e", "/f", "/g", "/c", "/d"] {
+        let marked = expected != "/c" && expected != "/e"
+        assert choose_waiting(s, index) is .Some(row) && row.remote == expected && row.selected == marked
+        index += 1
+    }
+    assert queue_marked(s) == 3
+    apply_query(mut s, "", .Scheduled)
+    assert s.queue_search.order == [1u64, 2u64, 4u64]
+    queue_key(mut s, 'a', true, false, false)
+    assert queue_marked(s) == 3
+    assert schedule_rows(mut s, 0)
+    queue_key(mut s, 127, false, false, false)
+    assert queue_marked(s) == 0 && waiting_count(s) == 5
+}
+
+test "Whole queue selections split duplicate sources with their sizes and origins before dispatch" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.paths = ["/src/a", "/src/a", "/other/a", "/src/b"]
+    job.destination = "/dest"
+    for i in 0..4 {
+        job.sizes.push(11+i)
+        job.origins.push(.Some(QueueOrigin { dir: false, modified: .Some(100+i.to_i64()) }))
+    }
+    s.queue.push_back(move job)
+    queue_key(mut s, 'a', true, false, false)
+    select_queue(mut s, 1, true, false)
+    assert queue_marked(s) == 3 && queue_selected(s, 0) && !queue_selected(s, 1)
+    queue_key(mut s, '1', true, false, false)
+    assert s.queue.len() == 2
+    let .Some(batch) = next_ready(mut s) else { assert false; return }
+    assert batch.priority == 3 && batch.paths == ["/src/a", "/other/a", "/src/b"]
+    assert batch.sizes == [11u64, 13u64, 14u64] && batch.picks.len() == 3
+    begin_job(mut s, move batch)
+    refresh_matches(mut s)
+    assert queue_marked(s) == 3 && !queue_selected(s, 3)
+    for row in s.running {
+        assert row.selected && row.origin is .Some(origin) && origin.modified == .Some(89+row.size.to_i64())
+    }
+    s.running[0].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [0u64] })
+    queue_key(mut s, 127, false, false, false)
+    assert s.running[1].cancelled && s.running[2].cancelled
+    assert s.queue.get(0) is .Some(rest) && rest.paths == ["/src/a"] && rest.sizes == [12u64] &&
+           rest.origins[0] is .Some(origin) && origin.modified == .Some(101) && rest.picks.is_empty()
+}
+
+test "Whole queue selections delete only matching rows across live, restored paused and offline ranges" {
+    let old = fixture()
+    for paths in [["/src/a.txt", "/src/skip.bin", "/src/b.txt"], ["/src/b.txt", "/src/c.txt", "/src/d.txt"]] {
+        let job = new_job(old, .Download)
+        job.paused = true
+        job.destination = "/dest"
+        for path in paths { job.paths.push(path.clone()) }
+        old.queue.push_back(move job)
+    }
+    let s = fixture()
+    assert restore_queue(mut s, queue_text(old))
+    s.connected = true
+    restore_connected_queue(mut s)
+    assert s.queue.len() == 2
+    s.running.push(transfer_row(queue_test_job(s, .Download, "/src/live.txt", "/live", 2), 0))
+    s.offline.push(transfer_row(queue_test_job(s, .Download, "/src/end.txt", "/end", 2), 0))
+    s.delivery = DesktopCopy { directory: "/dest", left: 6 }
+    sync_queue_rows(mut s)
+    apply_query(mut s, "*.txt", .All)
+    select_queue(mut s, 0, false, false)
+    select_queue(mut s, 7, false, true)
+    assert queue_marked(s) == 7 && !queue_selected(s, 2)
+    select_queue(mut s, 4, true, false)
+    assert queue_marked(s) == 6 && queue_selected(s, 3) && !queue_selected(s, 4)
+    queue_key(mut s, 127, false, false, false)
+    refresh_matches(mut s)
+    assert s.running[0].cancelled && s.offline.is_empty()
+    // The live row remains visible in All until its worker acknowledges it.
+    assert queue_marked(s) == 1 && queue_selected(s, 0)
+    s.running[0].outcome = FILE_FAILED
+    update_pending_rows(mut s, RowChanges { finished: [0u64] })
+    refresh_matches(mut s)
+    assert s.queue.len() == 2 && queue_marked(s) == 0
+    assert s.queue.get(0) is .Some(a) && a.paused && a.paths == ["/src/skip.bin"]
+    assert s.queue.get(1) is .Some(b) && b.paused && b.paths == ["/src/b.txt"]
+    assert s.delivery.left == 2 && s.delivery.failed
+}
+
+test "Whole queue selections detach across bitmap boundaries in either selection mode" {
+    for all in [false, true] {
+        let marks = QueuePicks { count: if all { 195 } else { 0 }, all }
+        let expected: Vec<bool> = []
+        for i in 0..195 {
+            let selected = i%3 == 0 || i == 63 || i == 127
+            marks.set(i, selected)
+            expected.push(selected)
+        }
+        for pos in [64u64, 63u64, 0u64, 127u64, 128u64, 189u64, 1u64] {
+            let removed = (try expected.remove(pos)).ok()
+            assert removed == .Some(marks.detach(pos))
+            let count = 0u64
+            for i in 0..expected.len() {
+                assert marks.contains(i) == expected[i]
+                if expected[i] { count += 1 }
+            }
+            assert marks.len() == count
+        }
+    }
+}
