@@ -62,12 +62,69 @@ test "Queue preparation keeps the last layout while the window has no usable siz
         for width in [0i32, 1024i32] {
             let height = if width == 0 { 768i32 } else { 0i32 }
             let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0, width, height }
+            target(mut d.hits, box(0.0, 0.0, 100.0, 30.0), .Cancel)
             let prior = d.layout
             let s = fixture()
             let job = queue_test_job(s, .Upload, "/a", "/out", 2)
             let _ = desktop_queue_step(mut d, mut s, .Begin { job: move job })
             assert d.layout.w == prior.w && d.layout.h == prior.h && d.layout.scale == prior.scale
-            assert s.running.len() == 1 && s.pending is .Some(_) && d.dirty
+            assert s.running.len() == 1 && s.pending is .Some(_) && d.dirty && d.hits.is_empty()
         }
+    }
+}
+
+test "An external drop interrupted by queue preparation cannot upload a partial selection" {
+    provide { Sol, SolTest, std.sys.Host, std.tasks.PoolTasks } {
+        let art = load_art()
+        defer drop_art(art)
+        for started in [true, false] {
+            let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0, width: 1280, height: 760 }
+            let s = fixture()
+            s.connected = true
+            s.remote.path = "/dest"
+            if started { d.drops.push("/drop/first") }
+            let job = queue_test_job(s, .Download, "/a", "/out", 2)
+            let _ = desktop_queue_step(mut d, mut s, .Begin { job: move job })
+            let ev: SdlEvent = std.Default.default()
+            if !started {
+                s.queue_notice = "Saving the transfer queue…"
+                ev.kind = 0x1002
+                event(mut d, mut s, ev)
+                s.queue_notice = ""
+            }
+            ev.kind = 0x1000
+            let path = SolTest.dup(terminated("/drop/last"))
+            defer Sol.free(path)
+            ev.e = (path & 0xffffffff).to_u32()
+            ev.padding[0] = (path >> 32).to_u32()
+            event(mut d, mut s, ev)
+            ev.kind = 0x1003
+            ev.device_id = std.f32.to_bits((d.layout.remote.x + 110.0).to_f32())
+            ev.a = std.f32.to_bits((d.layout.remote.y + LIST_TOP + 10.0).to_f32())
+            event(mut d, mut s, ev)
+            assert d.drops.is_empty() && s.queue.is_empty()
+            test_native_drop(mut d, mut s, "/drop/fresh")
+            assert s.queue.len() == 1 && s.queue.front() is .Some(next) && next.paths == ["/drop/fresh"]
+        }
+    }
+}
+
+test "A queued close prevents dispatch even when preparation finishes before the first paint" {
+    provide { Sol, SolTest, TestEvents, std.sys.Host, std.tasks.PoolTasks } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let art = load_art()
+        defer drop_art(art)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = fixture()
+        let job = queue_test_job(s, .Download, "/a", "/out", 2)
+        s.running = transfer_rows(job)
+        let close: SdlEvent = std.Default.default()
+        close.kind = 0x100
+        assert TestEvents.push(mut close)
+        let batch = desktop_queue_step(mut d, mut s, .Stage { job: move job, id: 0 })
+        assert s.quit && batch is .None
+        assert s.running.len() == 1 && s.running[0].remote == "/a" && s.running[0].outcome == 0
     }
 }

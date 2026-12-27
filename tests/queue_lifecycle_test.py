@@ -144,6 +144,21 @@ class DesktopQueue(unittest.TestCase):
                                 for i, row in enumerate(pending)), message)
             del pending
 
+    def test_quit_while_saving_one_job_with_a_large_offline_backlog(self):
+        # A single ready job can still have to journal several sites.
+        count = 65_536
+        self.put(self.remote / "0.txt", b"z")
+        rows = (self.item(f"{i}.txt", size=1, protocol="sftp" if i else "ftp",
+                          port=22 if i else self.port) for i in range(count))
+        write_paged_queue(self.queue, rows)
+        self.quit_on_frame("Saving the transfer queue…", count)
+        pending = read_queue(self.queue)
+        self.assertEqual(len(pending), count)
+        self.assertTrue(all(row["remote"] == f"/{i}.txt" and not row["outcome"]
+                            and row["protocol"] == ("sftp" if i else "ftp")
+                            and bool(row.get("stage_id")) == (i == 0)
+                            for i, row in enumerate(pending)))
+
     def test_failed_queue_save_never_starts_a_new_stage(self):
         # The old manifest is readable, but the new pages cannot be written.
         # A paused backlog ensures the journal exceeds the inline limit.

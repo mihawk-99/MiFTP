@@ -39,6 +39,7 @@ priv struct Desktop {
     dragging: Option<ActivePane> = .None
     grab: f64 = 0.0
     drops: Vec<str> = []
+    discard_drop: bool = false
     scroll_time: u64 = 0
     divider: Option<Divider> = .None
     column: Option<ColumnGrip> = .None
@@ -275,6 +276,16 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
 }
 
 priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sys.Fs } {
+    // SDL sends a drop as a sequence. Never accept only the files that
+    // happened to arrive outside the queue handoff.
+    if ev.kind >= 0x1000 && ev.kind <= 0x1004 {
+        if ev.kind == 0x1002 { d.discard_drop = false }
+        if d.discard_drop || !s.queue_notice.is_empty() {
+            d.discard_drop = ev.kind != 0x1003
+            d.drops.clear()
+            return
+        }
+    }
     // Keep window events and Ctrl+Q live. Discard input directed at
     // the loading screen before it can reach the restored queue.
     if !s.queue_notice.is_empty() && ev.kind >= 0x300 {
@@ -501,6 +512,10 @@ priv fn apply_queue_step(mut item: PendingQueue) needs { std.sys.Fs } {
 priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep) -> Option<PreparedBatch>
     needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
+    if !d.drops.is_empty() || (s.drag is .Some(drag) && drag.external) {
+        d.drops.clear()
+        d.discard_drop = true
+    }
     let reading = step is .Load { .. }
     let label = match step {
         .Load { .. } => "Restoring the transfer queue…",
@@ -532,6 +547,10 @@ priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep
         if s.quit && reading { std.tasks.Task.cancel(move task) }
         else { std.tasks.Task.join_ok(move task) }
     }
+    // A fast step can finish before the first paint. Handle any pending
+    // close while the placeholder still owns input, before publishing work.
+    let ev: SdlEvent = std.Default.default()
+    while !s.quit && Sol.poll(mut ev) { event(mut d, mut s, ev) }
     let restored = std.sync.Mutex.into_inner(move pending)
     let closing = s.quit
     s = move restored.state
@@ -544,6 +563,7 @@ priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep
     d.column = .None
     d.divider = .None
     d.pressed_row = ""
+    d.hits.clear()
     if d.width > 0 && d.height > 0 {
         d.layout = scaled_layout(d.width, d.height, s.prefs, s.tabs.len() > 1, d.display)
     }
