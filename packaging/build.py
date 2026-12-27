@@ -36,6 +36,14 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def check_help(text):
+    words = text.split()
+    if words[:2] != ["MiFTP", f"v{VERSION}"]:
+        raise RuntimeError(f"Expected MiFTP version {VERSION} from package.blood")
+    if "--ftps" not in words or "--sftp" not in words:
+        raise RuntimeError("The packaged command did not return MiFTP protocol options")
+
+
 def stage(prefix, binary):
     copy(binary, prefix / "bin/miftp", 0o755)
     for asset in ("butterfly.png", "miftp.png", "tide.png", "README.md"):
@@ -49,13 +57,13 @@ def stage(prefix, binary):
              prefix / f"share/icons/hicolor/{size}/apps/{APP}.{ext}")
 
 
-def libraries(binary):
+def libraries(binary, env=None):
     # Inspect a trusted local build. Keep the loader and its glibc family on
     # the target system, where they match the host's DNS and account modules.
-    listing = subprocess.check_output(["ldd", binary], text=True)
+    listing = subprocess.check_output(["ldd", binary], text=True, env=env, timeout=60)
     if "not found" in listing:
         raise SystemExit(listing)
-    for name, path in re.findall(r"^\s*(lib[\w.+-]+) => (/\S+) \(", listing, re.M):
+    for name, path in re.findall(r"^\s*(lib[\w.+-]+) => (/.+) \(0x[0-9a-f]+\)$", listing, re.M):
         if not re.fullmatch(r"lib(c|dl|m|mvec|pthread|resolv|rt|util|anl)\.so\.\d+", name):
             yield name, Path(path)
 
@@ -110,8 +118,10 @@ def appimage(work, binary, epoch, runtime):
             with source.open("rb") as file:
                 shutil.copyfileobj(file, output)
     image.chmod(0o755)
-    subprocess.run([image, "--appimage-extract-and-run", "--help"], cwd=work,
-                   check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, LD_BIND_NOW="1"))
+    help_text = subprocess.check_output([image, "--appimage-extract-and-run", "--help"],
+                                        cwd=work, text=True, timeout=60,
+                                        env=dict(os.environ, LD_BIND_NOW="1"))
+    check_help(help_text)
     return image
 
 
@@ -137,10 +147,11 @@ def flatpak(work, binary, epoch):
                 needed[name] = host[name]
                 pending.append(host[name])
     include_libs(prefix, needed)
-    subprocess.run([runtime / "ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path",
-                    f"{prefix}/lib:{runtime}", prefix / "bin/miftp", "--help"],
-                   cwd=work, env=dict(os.environ, LD_BIND_NOW="1"), stdout=subprocess.DEVNULL,
-                   check=True)
+    help_text = subprocess.check_output(
+        [runtime / "ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path",
+         f"{prefix}/lib:{runtime}", prefix / "bin/miftp", "--help"],
+        cwd=work, text=True, timeout=60, env=dict(os.environ, LD_BIND_NOW="1"))
+    check_help(help_text)
     (app / "metadata").write_text(f"[Application]\nname={APP}\nruntime={PLATFORM}/{ARCH}/{BRANCH}\n"
                                   f"sdk=org.kde.Sdk/{ARCH}/{BRANCH}\n")
     repo = work / "repo"

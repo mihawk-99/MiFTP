@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from build import APP, ARCH, ROOT, sha256
+from build import APP, ARCH, ROOT, check_help, libraries, sha256
 
 
 def verify(package, work):
@@ -21,6 +21,7 @@ def verify(package, work):
     def run(*args):
         return subprocess.check_output(args, cwd=work, env=env, text=True, timeout=60)
 
+    bundled = None
     if package.suffix == ".AppImage":
         run(package, "--appimage-extract")
         app = work / "squashfs-root"
@@ -28,8 +29,10 @@ def verify(package, work):
         if sha256(prefix / "share/miftp/update.py") != sha256(ROOT / "packaging/update.py"):
             raise RuntimeError("Missing or changed AppImage updater")
         help_text = run(app / "AppRun", "--help")
-        if str(prefix) not in run("ldd", app / "AppRun"):
-            raise RuntimeError("AppImage loader did not use its bundled libraries")
+        bundled = dict(libraries(app / "AppRun", env=env))
+        for name, path in bundled.items():
+            if path.resolve() != prefix.resolve() / "lib" / name:
+                raise RuntimeError(f"AppImage used a host library: {name}")
     elif package.suffix == ".flatpak":
         repo = f"--repo={work}/repo"
         run("ostree", repo, "init", "--mode=archive")
@@ -41,16 +44,19 @@ def verify(package, work):
                         app, "/app/bin/miftp", "--help")
     else:
         raise ValueError(f"Unsupported package: {package}")
-    if "MiFTP" not in help_text or "--ftps" not in help_text or "--sftp" not in help_text:
-        raise RuntimeError("The packaged command did not return MiFTP help")
+    check_help(help_text)
     for name in ("butterfly.png", "miftp.png", "tide.png"):
         if sha256(prefix / "bin/assets/sol" / name) != sha256(ROOT / "assets/sol" / name):
             raise RuntimeError(f"Changed artwork: {name}")
     run("desktop-file-validate", prefix / "share/applications" / f"{APP}.desktop")
+    inventory = set()
     for line in (prefix / "share/licenses/miftp/libraries.sha256").read_text().splitlines():
         digest, library = line.split("  ")
         if sha256(prefix / "lib" / library) != digest:
             raise RuntimeError(f"Changed library: {library}")
+        inventory.add(library)
+    if bundled is not None and (not bundled or set(bundled) != inventory):
+        raise RuntimeError("AppImage dependencies differ from the library inventory")
     print(f"PASS {package.name}  {sha256(package)}")
 
 
