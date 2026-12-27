@@ -307,6 +307,10 @@ class AnnouncementTest(DesktopTest):
         self.assertFalse(self.events, "Editing must not echo keystrokes or replay the label")
         source.clear_cache()
         self.assertEqual(source.get_name(), "Password")
+        for label in ("Mot de passe", "Password"):
+            self.tool("key", "ctrl+shift+l")
+            self.expect(label)
+            self.assertEqual(self.active("password").get_name(), label)
         # Empty host validation is entirely local.
         self.tool("key", "Return")
         self.expect("Error: Host")
