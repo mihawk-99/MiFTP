@@ -455,6 +455,40 @@ class DesktopQueue(unittest.TestCase):
     def test_upload_cache_checks_unique_before_discovery(self):
         self.check_observed_upload("identity")
 
+    def check_live_upload_identity(self, recovered):
+        names = ("report",) if recovered else ("report", "chart")
+        for name in names:
+            self.put(self.local / name, b"new version", 1_750_000_000)
+            self.put(self.remote / name, b"original")
+        changed = self.remote / "report"
+        commands = []
+
+        def on_command(cmd, path):
+            if cmd == "MDTM" and path == changed and (cmd, path) not in commands:
+                # Swap after discovery, before the first digest. Both
+                # readbacks would otherwise agree on the replacement.
+                changed.rename(self.local / "previous")
+                self.put(changed, b"exchange")
+            commands.append((cmd, path))
+
+        self.on_file_command = on_command
+        self.save(*(self.item(name, upload=True, size=11, policy="newer", verify_existing=True,
+                              started=recovered, stage_id="123-456" if recovered else "") for name in names))
+        self.finish()
+        self.assertIn(("MDTM", changed), commands)
+        self.assertNotIn(("RNTO", changed), commands)
+        self.assertEqual(changed.read_bytes(), b"exchange")
+        self.assertEqual(self.saved()["report"]["outcome"], 4)
+        if not recovered:
+            self.assertEqual((self.remote / "chart").read_bytes(), b"new version")
+            self.assertEqual(self.saved()["chart"]["outcome"], 1)
+
+    def test_shared_discovery_keeps_identity_through_publication(self):
+        self.check_live_upload_identity(False)
+
+    def test_recovery_keeps_identity_through_publication(self):
+        self.check_live_upload_identity(True)
+
     def rejected_inventory(self, joined):
         # Discarding a failed snapshot and retrying it on the second
         # path would approve an older substitute as the new target.

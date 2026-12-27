@@ -81,7 +81,33 @@ priv fn sync_remote_entry(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
     probe_remote_entry(mut cli, path, mut ignored, .Ready)?
 }
 
-priv fn probe_remote_entry(mut cli: FtpClient, path: str, mut unique: str, proof: UploadCheck) -> Option<RemoteEntry>
+priv fn mlst_entry(reply: FtpReply, path: str) -> RemoteEntry fails { FtpError } {
+    let result: Option<RemoteEntry> = .None
+    for line in reply.text.split("\n") {
+        if !line.starts_with(" ") { continue }
+        let .Some(entry) = mlsd_row(line) else { fail FtpError { msg: "Invalid MLST response for $path" } }
+        if result is .Some(_) || entry.name != path {
+            fail FtpError { msg: "Ambiguous MLST response for $path" }
+        }
+        result = .Some(move entry)
+    }
+    let .Some(item) = move result else { fail FtpError { msg: "Missing MLST file facts for $path" } }
+    move item
+}
+
+// An incomplete MLST may need a listing, or a legacy LIST may need
+// MLST for the original Unique. Neither can undo a known conflict.
+priv fn check_partial_target(path: str, entry: RemoteEntry, guard: RemoteGuard) fails { FtpError } {
+    if entry.is_symlink || entry.is_dir || (entry.size_known && guard.size != .Some(entry.size)) ||
+       (entry.stamp is .Remote(id) && id != guard.identity) ||
+       (guard.stamp is .Some(ns) && remote_time_ns(entry.modify) is .Some(time) && time != ns) ||
+       (guard.mode is .Some(bits) && access_bits(entry.mode) is .Some(now) && now != bits) {
+        fail FtpError { msg: "Remote file changed during transfer: $path" }
+    }
+}
+
+priv fn probe_remote_entry(mut cli: FtpClient, path: str, mut unique: str, proof: UploadCheck, guard: RemoteGuard = RemoteGuard {})
+    -> Option<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     unique = ""
@@ -89,35 +115,38 @@ priv fn probe_remote_entry(mut cli: FtpClient, path: str, mut unique: str, proof
         let entries = scan_request(mut cli, .Inspect, path)?
         return .Some(entries[0].clone())
     }
+    let denied = false
     if cli.feat.mlst {
         let reply = cli.send_command("MLST $path")?
         if reply.code == 250 {
-            let result: Option<RemoteEntry> = .None
-            for line in reply.text.split("\n") {
-                if !line.starts_with(" ") { continue }
-                let .Some(entry) = mlsd_row(line) else { fail FtpError { msg: "Invalid MLST response for $path" } }
-                if result is .Some(_) || entry.name != path {
-                    fail FtpError { msg: "Ambiguous MLST response for $path" }
-                }
-                unique = listing_unique(entry)
-                result = .Some(move entry)
+            let item = mlst_entry(reply, path)?
+            unique = listing_unique(item)
+            if item.is_dir || item.is_symlink || (item.size_known && (guard.identity.is_empty() || !unique.is_empty())) {
+                return .Some(move item)
             }
-            if result is .None { fail FtpError { msg: "Missing MLST file facts for $path" } }
-            if result is .Some(item) && (item.size_known || item.is_dir || item.is_symlink) { return result }
+            if !guard.identity.is_empty() { check_partial_target(path, item, guard)? }
         } else if mlst_absent(cli.feat, reply) { return .None }
         else if reply.code == 500 || reply.code == 502 || reply.code == 504 {
             cli.feat.mlst = false
         } else if reply.code != 550 {
             fail FtpError { msg: "MLST failed for $path: ${reply.text}" }
-        }
+        } else { denied = true }
     }
     unique = ""
-    if proof is .Inspected(saved) { return verified_pair(mut cli, path, saved.entry, false)? }
-    let name = basename_of(path)
-    for entry in move publication_entries(mut cli, path, "")? {
-        if entry.name == name { return .Some(move entry) }
+    let found: Option<RemoteEntry> = .None
+    if proof is .Inspected(saved) { found = verified_pair(mut cli, path, saved.entry, false)? }
+    else {
+        let name = basename_of(path)
+        for entry in move publication_entries(mut cli, path, "")? {
+            if entry.name == name { found = .Some(move entry); break }
+        }
     }
-    .None
+    if denied && !guard.identity.is_empty() && found is .Some(entry) && entry.stamp is .Missing {
+        check_partial_target(path, entry, guard)?
+        let retry = cli.send_command("MLST $path")?
+        if retry.code == 250 { return .Some(mlst_entry(retry, path)?) }
+    }
+    move found
 }
 
 priv fn check_sync_file(mut cli: FtpClient, job: FileJob, upload: bool, publishing: bool, slots: TransferSlots, slot: FileMeter)

@@ -282,6 +282,56 @@ class PublicationTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result)
                     self.assertEqual(list(self.remote.iterdir()), [target])
 
+    def test_replacement_rechecks_destination_unique_after_readback(self):
+        target = self.target
+        write(self.client, b"client", MIDDLE)
+        for case in ("clean", "swap", "omitted", "omitted-swap", "lost", "contradiction"):
+            with self.subTest(case=case):
+                write(target, b"original", EARLY)
+                reads, lists, probes, renames = [], [], [], []
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        reads.append(Path(path))
+                        return super().ftp_RETR(path)
+
+                    def ftp_MLST(self, path):
+                        if Path(path) == target and reads.count(target) == 2:
+                            probes.append(path)
+                            if case in ("swap", "omitted-swap"):
+                                # The handle read earlier still named the approved
+                                # bytes. Keep its time, mode and length on a new inode.
+                                other = target.with_name("replacement")
+                                write(other, b"exchange", EARLY)
+                                other.chmod(target.stat().st_mode & 0o777)
+                                other.replace(target)
+                            if case == "contradiction":
+                                return self.respond("250-Listing\r\n type=file;size=9; /report\r\n250 End")
+                            if case in ("omitted", "omitted-swap", "lost"):
+                                self._current_facts = [f for f in self._current_facts if f != "unique"]
+                        return super().ftp_MLST(path)
+
+                    def ftp_MLSD(self, path):
+                        if probes:
+                            lists.append(path)
+                            if case != "lost":
+                                self._current_facts = [*self._current_facts, "unique"]
+                        return super().ftp_MLSD(path)
+
+                    def ftp_RNTO(self, path):
+                        renames.append(path)
+                        return super().ftp_RNTO(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--verify-existing", "upload", self.client, "/")
+                ok = case in ("clean", "omitted")
+                self.assertEqual(probes, [str(target)], result)
+                self.assertEqual(len(lists), int(case in ("omitted", "omitted-swap", "lost")), result)
+                self.assertEqual(renames, [str(target)] if ok else [], result)
+                self.assertEqual(result.returncode, int(not ok), result)
+                current = b"exchange" if case in ("swap", "omitted-swap") else b"original"
+                self.assertEqual(target.read_bytes(), b"client" if ok else current, result)
+
     def test_upload_tree_keeps_one_inventory_and_rechecks_new_names(self):
         target = self.remote / self.local.name
         for i in range(32):

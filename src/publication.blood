@@ -44,6 +44,7 @@ priv fn check_local_guard(path: str, before: Option<std.sys.Stat>) needs { std.s
 // A directory inventory can be shared by the entire batch. Validate the
 // affected name against this evidence immediately before publication.
 priv struct RemoteGuard {
+    identity: str = ""
     missing: bool = false
     confirm_mdtm: bool = false
     mode: Option<u32> = .None
@@ -85,7 +86,7 @@ priv fn remote_guard(job: FileJob) -> RemoteGuard {
     // LIST may be the only source of permissions for the replacement.
     let mode = job.target_mode
     if !job.comparison.is_empty() && job.comparison[0].remote is .Some(target) { mode = target.mode }
-    RemoteGuard { missing: job.must_create, size: job.target_size, stamp: job.target_ns, mode }
+    RemoteGuard { missing: job.must_create, size: job.target_size, stamp: job.target_ns, mode, identity: job.target_identity.clone() }
 }
 
 // must_create concerns the local destination on a download. Never
@@ -231,19 +232,22 @@ priv fn check_remote_facts(mut cli: FtpClient, path: str, guard: RemoteGuard, pr
         // Prefer a single live stat to another full directory listing.
         // A second-precision timestamp alone can miss a concurrent edit.
         let permissions = guard.mode is .Some(_)
-        if cli.sftp != 0 || permissions || cli.feat.mlst || !cli.feat.size || (!cli.feat.mdtm && guard.stamp is .Some(_)) {
+        if cli.sftp != 0 || permissions || !guard.identity.is_empty() || cli.feat.mlst ||
+           !cli.feat.size || (!cli.feat.mdtm && guard.stamp is .Some(_)) {
             let current = if proof is .Listed(_) { listed }
                           else if proof is .Legacy(saved) && !cli.feat.turbo { verified_pair(mut cli, path, saved, true)? }
-                          else if proof is .Inspected(_) && cli.sftp == 0 {
+                          else if cli.sftp != 0 { upload_info(mut cli, path)? }
+                          else if permissions && !cli.feat.unix_mode && !(proof is .Inspected(_)) {
+                              remote_child(mut cli, path, false)?
+                          } else {
                               let ignored = ""
-                              probe_remote_entry(mut cli, path, mut ignored, proof)?
+                              probe_remote_entry(mut cli, path, mut ignored, proof, guard)?
                           }
-                          else if permissions && cli.sftp == 0 && !cli.feat.unix_mode { remote_child(mut cli, path, false)? }
-                          else { upload_info(mut cli, path)? }
             let .Some(entry) = current else {
                 fail FtpError { msg: "Remote file disappeared during transfer: $path" }
             }
             if entry.is_dir || entry.is_symlink || !entry.size_known || entry.size != expected ||
+               (!guard.identity.is_empty() && listing_unique(entry) != guard.identity) ||
                (permissions && access_bits(entry.mode) != guard.mode) {
                 fail FtpError { msg: "Remote file changed during transfer: $path" }
             }
