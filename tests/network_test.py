@@ -19,7 +19,7 @@ from pyftpdlib.ioloop import IOLoop
 from pyftpdlib.log import config_logging
 from pyftpdlib.servers import FTPServer
 
-BINARY = Path(__file__).resolve().parents[1] / "miftp"
+BINARY = Path(os.environ.get("MIFTP_BIN", Path(__file__).resolve().parents[1] / "miftp")).resolve()
 
 
 def run(host, port, *args, failure=None, env=None):
@@ -36,7 +36,7 @@ def run(host, port, *args, failure=None, env=None):
 
 
 @contextmanager
-def ftp(root, address, *, delay=0, delay_download=0):
+def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None):
     events = []
 
     class Handler(FTPHandler):
@@ -53,7 +53,14 @@ def ftp(root, address, *, delay=0, delay_download=0):
             super().pre_process_command(line, cmd, arg)
 
         def ftp_FEAT(self, line):
+            if epsv_error:
+                return super().ftp_FEAT(line)
             self.respond("502 Features unavailable")
+
+        def ftp_EPSV(self, line):
+            if epsv_error and events.count("EPSV") == 1:
+                return self.respond(f"{epsv_error} Cannot use EPSV")
+            return super().ftp_EPSV(line)
 
     Handler.authorizer.add_user("client", "loopback-test", str(root), perm="elradfmwMT")
     loop = IOLoop()
@@ -82,6 +89,18 @@ def transfer(tmp, host, port, events, command, *options):
     assert (download / "sample").read_bytes() == data
     assert set(events) & {"EPSV", "PASV", "PORT", "EPRT"} == {command}, events
     print(f"PASS {host} with {command} for upload, download, verification and directory listing")
+
+
+def passive_fallback(root):
+    # The same control session reads both the MLSD and LIST views. After
+    # permanent refusal only PASV should be tried on the next data socket.
+    for code in (500, 502, 504, 425):
+        with ftp(root, "127.0.0.1", epsv_error=code) as (port, events):
+            run("127.0.0.1", port, "ls", "/")
+            assert events.count("USER") == 1 and "MLSD" in events and "LIST" in events, events
+            methods = [cmd for cmd in events if cmd in ("EPSV", "PASV")]
+            assert methods == ["EPSV", "PASV", "EPSV" if code == 425 else "PASV"], (code, events)
+    print("PASS EPSV fallback distinguishes permanent and temporary refusals")
 
 
 def slow_login(tmp, root):
@@ -116,6 +135,7 @@ def main():
         tmp = Path(folder)
         root = tmp / "server"
         root.mkdir()
+        passive_fallback(root)
         if "--slow-greeting" in sys.argv:
             slow_login(tmp, root)
         with ftp(root, "127.0.0.1") as (port, events):

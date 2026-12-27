@@ -15,6 +15,7 @@ pub linear struct FtpClient {
     priv ssh: u64 = 0
     priv sftp: u64 = 0
     priv list_unsupported: bool = false
+    priv epsv_unsupported: bool = false
     priv tls_ctx: u64 = 0
     priv control_tls: u64 = 0
     priv rx_buf: std.bytes.Bytes
@@ -338,7 +339,7 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
     if cli.cfg.active { return open_listener(mut cli)? }
     let proxy = cli.cfg.proxy.kind != "direct"
     let ipv6 = if proxy { (try std.sys.Ipv6Addr.parse(cli.cfg.host)).is_ok() } else { cli.peer.is_v6() }
-    if cli.feat.epsv || ipv6 || proxy {
+    if ipv6 || (!cli.epsv_unsupported && (cli.feat.epsv || proxy)) {
         let r = cli.send_command("EPSV")?
         if r.code == 229 {
             if parse_epsv_port(r.text) is .Some(port) {
@@ -346,6 +347,9 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
             }
         }
         if ipv6 { fail FtpError { msg: "IPv6 requires EPSV: ${r.text}" } }
+        // Some servers advertise EPSV but permanently reject it. Only
+        // remember that for this session. A busy port can recover.
+        if r.code == 500 || r.code == 502 || r.code == 504 { cli.epsv_unsupported = true }
     }
     let pr = cli.send_command("PASV")?
     if pr.code != 227 {
