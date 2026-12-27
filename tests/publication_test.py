@@ -933,6 +933,87 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result)
 
 
+    def test_publication_checks_agreement_for_both_names_during_other_writes(self):
+        target = self.target
+        sibling = self.remote / "other"
+        write(self.client, b"client", MIDDLE)
+        for changed in ("sibling", "stage", "target"):
+            with self.subTest(changed=changed):
+                write(target, b"original", EARLY)
+                write(sibling, b"other", EARLY)
+                staged = []
+                touched = []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        self.respond("211-Features\r\n MLSD\r\n211 End")
+
+                    def ftp_SIZE(self, path):
+                        self.respond("502 SIZE unavailable.")
+
+                    def on_file_received(self, path):
+                        staged.append(Path(path))
+
+                    def ftp_LIST(self, path):
+                        if staged and not touched:
+                            current = {"sibling": sibling, "stage": staged[0], "target": target}[changed]
+                            write(current, b"concurrent", LATE)
+                            touched.append(current)
+                        return super().ftp_LIST(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("upload", self.client, "/")
+                self.assertTrue(touched, result)
+                self.assertEqual(result.returncode, int(changed != "sibling"), result)
+                expected = {"sibling": b"client", "stage": b"original", "target": b"concurrent"}
+                self.assertEqual(target.read_bytes(), expected[changed], result)
+                self.assertFalse(staged[0].exists())
+
+    def test_legacy_list_replacement_preserves_modes(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for profile in ("list", "size", "mlst"):
+            for case in ("private", "executable", "ignored", "changed", "verified"):
+                with self.subTest(profile=profile, case=case):
+                    write(target, b"server", EARLY)
+                    initial = {"executable": 0o755, "changed": 0o644}.get(case, 0o600)
+                    target.chmod(initial)
+                    commands = []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            extra = {"list": "", "size": " SIZE\r\n",
+                                     "mlst": " MLST type*;size*;modify*;\r\n"}[profile]
+                            self.respond(f"211-Features\r\n{extra}211 End")
+
+                        def ftp_SIZE(self, path):
+                            if profile == "size":
+                                return super().ftp_SIZE(path)
+                            self.respond("502 SIZE unsupported.")
+
+                        def on_file_received(self, path):
+                            Path(path).chmod(0o644)
+                            if case == "changed":
+                                target.chmod(0o600)
+
+                        def ftp_SITE_CHMOD(self, path, mode):
+                            commands.append(Path(path))
+                            if case == "ignored":
+                                return self.respond("200 Command acknowledged.")
+                            if case == "verified":
+                                Path(path).write_bytes(b"edited")
+                            return super().ftp_SITE_CHMOD(path, mode)
+
+                    with server(self.remote, Handler) as run:
+                        flags = ["--verify"] if case == "verified" else []
+                        result = run(*flags, "upload", self.client, "/")
+                    ok = case in ("private", "executable")
+                    self.assertEqual(self.target.stat().st_mode & 0o777, 0o600 if case == "changed" else initial, result)
+                    self.assertEqual(target.read_bytes(), b"client" if ok else b"server", result)
+                    self.assertEqual(result.returncode, int(not ok), result)
+                    self.assertNotIn(target, commands)
+                    self.assertEqual(list(self.remote.iterdir()), [target])
+
     def test_upload_private_permissions(self):
         for options in ([], ["--newer"], ["--resume"]):
             with self.subTest(options=options):

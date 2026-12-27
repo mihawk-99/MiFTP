@@ -46,30 +46,54 @@ priv fn ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str) 
 // Parse and validate both complete replies even for a single lookup.
 // A concurrent STOR can change an unrelated sibling in between them.
 // Only a complete listing needs agreement about every sibling.
-priv fn lookup_view(move entries: Vec<RemoteEntry>, name: str) -> Vec<RemoteEntry> {
+priv fn lookup_view(move entries: Vec<RemoteEntry>, name: str, sibling: str) -> Vec<RemoteEntry> {
     if name.is_empty() { return move entries }
+    let selected: Vec<RemoteEntry> = []
     for item in move entries {
-        if item.name == name { return [move item] }
+        if item.name == name || item.name == sibling {
+            selected.push(move item)
+            if sibling.is_empty() || selected.len() == 2 { break }
+        }
     }
-    []
+    move selected
 }
 
 priv fn named_ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str, name: str) -> Option<Vec<RemoteEntry>>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
+    selected_ftp_views(mut cli, folder, direct, mut mode, name, "")?
+}
+
+// A publication check needs the original and the private stage from
+// the same listing. Do not let a different worker's STOR invalidate it.
+priv fn publication_entries(mut cli: FtpClient, path: str, sibling: str) -> Vec<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let folder = parent_remote_dir(path)
+    if cli.sftp != 0 { return cli.list_dir(folder)? }
+    let mode = ""
+    let .Some(rows) = move selected_ftp_views(mut cli, folder, false, mut mode, basename_of(path), sibling)? else {
+        fail FtpError { msg: "Cannot verify directory listing: $folder" }
+    }
+    move rows
+}
+
+priv fn selected_ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str, name: str, sibling: str)
+    -> Option<Vec<RemoteEntry>> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
     if cli.feat.mlsd {
         if move ftp_listing(mut cli, folder, true, direct, mut mode)? is .Some(primary) {
-            let entries = lookup_view(move primary, name)
+            let entries = lookup_view(move primary, name, sibling)
             let legacy_mode = ""
             if move ftp_listing(mut cli, folder, false, false, mut legacy_mode)? is .Some(legacy) {
-                reconcile_listing(folder, mut entries, lookup_view(move legacy, name))?
+                reconcile_listing(folder, mut entries, lookup_view(move legacy, name, sibling))?
                 if mode.is_empty() { mode = move legacy_mode }
             }
             return .Some(sized_listing(mut cli, folder, move entries)?)
         }
     }
     if move ftp_listing(mut cli, folder, false, direct, mut mode)? is .Some(entries) {
-        return .Some(sized_listing(mut cli, folder, lookup_view(move entries, name))?)
+        return .Some(sized_listing(mut cli, folder, lookup_view(move entries, name, sibling))?)
     }
     .None
 }

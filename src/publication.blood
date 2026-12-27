@@ -192,13 +192,16 @@ priv fn check_remote_guard(mut cli: FtpClient, path: str, guard: RemoteGuard, pe
     if guard.size is .Some(expected) {
         // Prefer a single live stat to another full directory listing.
         // A second-precision timestamp alone can miss a concurrent edit.
-        let permissions = (cli.sftp != 0 || cli.feat.unix_mode) && guard.mode is .Some(_)
+        let permissions = guard.mode is .Some(_)
         if cli.sftp != 0 || permissions || cli.feat.mlst || !cli.feat.size || (!cli.feat.mdtm && guard.stamp is .Some(_)) {
-            let current = if pending is .Some(_) { listed } else { upload_info(mut cli, path)? }
+            let current = if pending is .Some(_) { listed }
+                          else if permissions && cli.sftp == 0 && !cli.feat.unix_mode { remote_child(mut cli, path, false)? }
+                          else { upload_info(mut cli, path)? }
             let .Some(entry) = current else {
                 fail FtpError { msg: "Remote file disappeared during transfer: $path" }
             }
-            if entry.size != expected || (permissions && access_bits(entry.mode) != guard.mode) {
+            if entry.is_dir || entry.is_symlink || !entry.size_known || entry.size != expected ||
+               (permissions && access_bits(entry.mode) != guard.mode) {
                 fail FtpError { msg: "Remote file changed during transfer: $path" }
             }
             if guard.stamp is .Some(stamp) && remote_time_ns(entry.modify) is .Some(now) {

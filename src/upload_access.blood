@@ -49,7 +49,7 @@ priv fn staged_access(mut cli: FtpClient, stage: str, size: u64) -> u32
     fail FtpError { msg: "Cannot verify permissions on the temporary upload" }
 }
 
-priv fn set_upload_access(mut cli: FtpClient, stage: str, bits: u32, size: u64)
+priv fn set_upload_access(mut cli: FtpClient, stage: str, bits: u32)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let mode = mode_text(bits)
@@ -60,13 +60,12 @@ priv fn set_upload_access(mut cli: FtpClient, stage: str, bits: u32, size: u64)
     } else if !cli.send_command("SITE CHMOD $mode $stage")?.ok() {
         fail FtpError { msg: problem }
     }
-    // Some servers acknowledge a change but ignore it.
-    if staged_access(mut cli, stage, size)? != bits { fail FtpError { msg: problem } }
 }
 
 priv struct ListedStage {
     name: str
     size: u64
+    mode: Option<u32> = .None
 }
 
 // Legacy FTP needs a fresh directory listing for publication. Verify
@@ -75,28 +74,46 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage) ->
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let name = basename_of(path)
-    let target: Option<RemoteEntry> = .None
-    let found = false
-    for e in move cli.list_dir(parent_remote_dir(path))? {
-        if e.name == stage.name {
-            if e.is_symlink || e.is_dir || !e.size_known || e.size != stage.size {
-                fail FtpError { msg: "Incomplete upload of $path" }
+    let changed = false
+    loop {
+        let target: Option<RemoteEntry> = .None
+        let found = false
+        let mode: Option<u32> = .None
+        for e in move publication_entries(mut cli, path, stage.name)? {
+            if e.name == stage.name {
+                if e.is_symlink || e.is_dir || !e.size_known || e.size != stage.size {
+                    fail FtpError { msg: "Incomplete upload of $path" }
+                }
+                found = true
+                mode = access_bits(e.mode)
+            } else if e.name == name {
+                if e.is_symlink || e.is_dir || !e.size_known { fail FtpError { msg: "Not a regular file: $path" } }
+                target = .Some(move e)
             }
-            found = true
-        } else if e.name == name {
-            if e.is_symlink || e.is_dir || !e.size_known { fail FtpError { msg: "Not a regular file: $path" } }
-            target = .Some(move e)
         }
+        if !found { fail FtpError { msg: "Cannot verify the temporary upload size. Destination left unchanged: $path" } }
+        if stage.mode is .Some(bits) && mode != stage.mode {
+            if changed || mode is .None {
+                fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
+            }
+            // A single fresh listing confirms both the permission update
+            // and that the destination still matches the original scan.
+            set_upload_access(mut cli, join_remote_path(parent_remote_dir(path), stage.name), bits)?
+            changed = true
+            continue
+        }
+        return target
     }
-    if !found { fail FtpError { msg: "Cannot verify the temporary upload size. Destination left unchanged: $path" } }
-    target
 }
 
-priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>, guard: RemoteGuard)
+priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>, guard: RemoteGuard, verify: bool)
     -> Option<ListedStage> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let bad = "Incomplete upload of ${job.remote_path}"
-    if cli.sftp != 0 || cli.feat.unix_mode || (!job.previous_hash.is_empty() && guard.mode is .Some(_)) {
+    // Before hashing a stage or its destination, finish all metadata
+    // writes. Other LIST-only replacements can use the final listing.
+    let before_hash = verify || !guard.digest.is_empty()
+    if cli.sftp != 0 || cli.feat.unix_mode || (before_hash && guard.mode is .Some(_)) {
         // Use the observed mode for staging. The final stat must still
         // match it, even if another program changed only the access bits.
         let mode = guard.mode
@@ -110,10 +127,16 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
         if mode is .Some(_) || (source & 0o644) != 0o644 {
             let current = staged_access(mut cli, stage.remote_path, job.size)?
             let desired = mode ?? (current & source)
-            if desired != current { set_upload_access(mut cli, stage.remote_path, desired, job.size)? }
+            if desired != current {
+                set_upload_access(mut cli, stage.remote_path, desired)?
+                if staged_access(mut cli, stage.remote_path, job.size)? != desired {
+                    fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
+                }
+            }
             return .None
         }
     }
+    let list = guard.mode is .Some(_)
     if cli.feat.size {
         if cli.file_size(stage.remote_path)? != job.size { fail FtpError { msg: bad } }
     } else if cli.feat.mlst {
@@ -122,9 +145,8 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
         }
     } else if optional_size(mut cli, stage.remote_path)? is .Some(size) {
         if size != job.size { fail FtpError { msg: bad } }
-    } else {
-        return .Some(ListedStage { name: basename_of(stage.remote_path), size: job.size })
-    }
+    } else { list = true }
+    if list { return .Some(ListedStage { name: basename_of(stage.remote_path), size: job.size, mode: guard.mode }) }
     .None
 }
 
