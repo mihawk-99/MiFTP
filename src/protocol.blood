@@ -190,7 +190,7 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
         }
 
         if !cli.feat.probed {
-            let fr = cli.send_command("FEAT")?
+            let fr = cli.optional_command("FEAT")?
             if fr.code == 211 {
                 cli.feat = parse_feat(fr.text)
             } else {
@@ -199,12 +199,12 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
         }
         // OPTS changes this connection only, even when FEAT was cached.
         if cli.feat.request_mode {
-            let facts = cli.send_command("OPTS MLST type;size;modify;perm;unique;unix.mode;")?
+            let facts = cli.optional_command("OPTS MLST type;size;modify;perm;unique;unix.mode;")?
             cli.feat.unix_mode = facts.ok()
         }
         if cli.feat.utf8 {
             let utf = cfg.encoding == "UTF-8"
-            let reply = cli.send_command(if utf { "OPTS UTF8 ON" } else { "OPTS UTF8 OFF" })?
+            let reply = cli.optional_command(if utf { "OPTS UTF8 ON" } else { "OPTS UTF8 OFF" })?
             if !utf && !reply.ok() {
                 fail FtpError { msg: "The server requires UTF-8. Select UTF-8 in Site Manager." }
             }
@@ -322,6 +322,18 @@ pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
     cli.read_reply()?
 }
 
+// An optional command may be refused, but a preliminary or intermediate
+// reply leaves the exchange unfinished. Do not start a fallback on it.
+priv fn FtpClient.optional_command(mut cli: FtpClient, cmd: str) -> FtpReply
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let reply = cli.send_command(cmd)?
+    if !reply.ok() && (reply.code < 400 || reply.code >= 600) {
+        fail FtpError { msg: "Incomplete FTP reply (${reply.code}) for $cmd" }
+    }
+    reply
+}
+
 priv fn passive_data(cli: FtpClient, port: u16) -> std.os.Fd
     needs { std.sys.Net, std.tasks.Tasks, SecureIO } fails { FtpError }
 {
@@ -341,7 +353,7 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
     let proxy = cli.cfg.proxy.kind != "direct"
     let ipv6 = if proxy { (try std.sys.Ipv6Addr.parse(cli.cfg.host)).is_ok() } else { cli.peer.is_v6() }
     if ipv6 || (!cli.epsv_unsupported && (cli.feat.epsv || proxy)) {
-        let r = cli.send_command("EPSV")?
+        let r = cli.optional_command("EPSV")?
         if r.code == 229 {
             if parse_epsv_port(r.text) is .Some(port) {
                 return passive_data(cli, port)?
@@ -839,7 +851,7 @@ priv fn transfer_payload(
     if !p.ranged && p.offset == 0 && p.upload && cli.feat.allo && !cli.allo_unsupported && p.length > 0 {
         // 202 explicitly says storage allocation is unnecessary. Only
         // remember that or an unsupported command for this connection.
-        let reply = cli.send_command("ALLO ${p.length}")?
+        let reply = cli.optional_command("ALLO ${p.length}")?
         if reply.code == 202 || reply.code == 500 || reply.code == 502 || reply.code == 504 {
             cli.allo_unsupported = true
         }

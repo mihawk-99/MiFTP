@@ -38,7 +38,8 @@ def run(host, port, *args, failure=None, env=None):
 
 
 @contextmanager
-def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=None, sessions=None):
+def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=None,
+        incomplete=None, sessions=None):
     events = []
 
     class Handler(FTPHandler):
@@ -47,11 +48,13 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
         def on_connect(self):
             if delay:
                 time.sleep(delay)
-            if allo_code:
+            if allo_code or incomplete == "ALLO":
                 self._extra_feats = [*self._extra_feats, "ALLO"]
 
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
+            if incomplete and (line == incomplete or line.startswith(incomplete + " ")):
+                return self.respond("350 Waiting for more information.")
             if sessions is not None:
                 sessions.setdefault(self.remote_port, []).append(cmd)
             if cmd == "RETR" and delay_download:
@@ -59,7 +62,7 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
             super().pre_process_command(line, cmd, arg)
 
         def ftp_FEAT(self, line):
-            if epsv_error or allo_code:
+            if epsv_error or allo_code or incomplete:
                 return super().ftp_FEAT(line)
             self.respond("502 Features unavailable")
 
@@ -137,6 +140,17 @@ def allocation(tmp, root):
             for path in local.iterdir():
                 assert (root / local.name / path.name).read_bytes() == path.read_bytes()
     print("PASS ALLO remembered only when unnecessary or unsupported")
+
+
+def incomplete_commands(tmp, root):
+    local = tmp / "incomplete"
+    local.write_bytes(b"data")
+    for command in ("FEAT", "OPTS MLST", "OPTS UTF8", "EPSV", "ALLO"):
+        with ftp(root, "127.0.0.1", incomplete=command) as (port, events):
+            run("127.0.0.1", port, "upload", local, "/", failure="Incomplete FTP reply")
+            assert events[-1] == command.split()[0] and "STOR" not in events, (command, events)
+            assert not (root / local.name).exists()
+    print("PASS incomplete optional commands stop before fallback or upload")
 
 
 def reuse_login(tmp, root):
@@ -233,6 +247,7 @@ def main():
         root.mkdir()
         passive_fallback(root)
         allocation(tmp, root)
+        incomplete_commands(tmp, root)
         reuse_login(tmp, root)
         desktop_login(tmp / "desktop", root)
         if "--slow-greeting" in sys.argv:
