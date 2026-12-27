@@ -284,6 +284,19 @@ class PublicationTest(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 1, result)
 
+    def test_cli_checksum_requires_the_entire_file(self):
+        write(self.target, b"full file", EARLY)
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                self.push_dtp_data(b"full", cmd="RETR")
+
+        with server(self.remote, Handler) as run:
+            result = run("sha256", "/report")
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertNotIn(hashlib.sha256(b"full").hexdigest(), result.stdout)
+        self.assertIn("Incomplete verification read", result.stderr)
+
     def test_short_verification_read_cannot_authorize_replacement(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"server", EARLY)

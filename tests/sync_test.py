@@ -26,6 +26,10 @@ def races(root):
     # The editor and comparison tests may run concurrently. Avoid mutating
     # the comparison's root directory while it reconciles MLSD and LIST.
     (root / "remote/editor").mkdir(parents=True)
+    for side, text in (("local", "base"), ("remote", "base plus new work")):
+        folder = root / side / "short-compare"
+        folder.mkdir(parents=True)
+        (folder / "notes").write_text(text)
     (root / "remote/editor-short").mkdir()
     for name in ("edited", "unchanged"):
         (root / "remote/editor-short" / name).write_text("base plus new work")
@@ -43,6 +47,8 @@ def races(root):
     class Handler(FTPHandler):
         def ftp_RETR(self, path):
             target = Path(path)
+            if target.parent.name == "short-compare":
+                return self.push_dtp_data(b"base", isproducer=False, cmd="RETR")
             if target.parent.name == "editor-short" and target.name in ("edited", "unchanged"):
                 return self.push_dtp_data(b"base", isproducer=False, cmd="RETR")
             if target.parent.name == "download-reverted":

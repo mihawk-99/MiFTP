@@ -99,6 +99,22 @@ priv fn sync_race(root: str, port: u16, name: str)
     assert result.completed_files == 0 && !result.errors.is_empty()
 }
 
+test "Sync rejects a partial checksum response even if the bytes match the local file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_SYNC_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
+            assert port > 0 && root.starts_with("/tmp/miftp-sync-")
+            let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
+            let job = new_job(SolState { cfg, connected: true }, .CompareTree)
+            job.local = "$root/local/short-compare"
+            job.remote = "/short-compare"
+            job.query.checksum = true
+            let comparison = try tree_report(job)
+            assert comparison is .Err(FtpError { msg }) && msg.contains("Incomplete verification read")
+        }
+    }
+}
+
 test "Sync metadata and worker guards reject edits, replaced folders and late arrivals" {
     let state = TreeItem { path: "notes", dir: false, size: 4, modified: "20200101000000" }
     let entry = RemoteEntry { name: "notes", size: 4, modify: state.modified.clone() }
