@@ -8,6 +8,8 @@ test "Flat transfer progress and scrolling retain file identities across samples
         let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
                 else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 2048u64 }
         let count = n/2
+        // The producer normally keeps at most 4,096 ready files ahead.
+        let scanned = std.num.min(n, count+4096)
         let s = fixture()
         s.connected = true
         let paths = Vec.with_capacity<str>(n)
@@ -30,9 +32,11 @@ test "Flat transfer progress and scrolling retain file identities across samples
         defer drop_canvas(c)
         let hits: Vec<Target> = []
         live[0].meter.with { m =>
-            m.batch.total.store(64*n, .Release)
-            m.discovered.store(n, .Release)
-            for i in 0..n {
+            m.batch.total.store(64*scanned, .Release)
+            m.exposed.store(scanned, .Release)
+            m.discovered.store(scanned, .Release)
+            m.scanning.store(scanned < n, .Release)
+            for i in 0..scanned {
                 expect_file(m.rows[i], 64)
                 if i < count {
                     start_file(m.rows[i], 1000)
@@ -48,7 +52,7 @@ test "Flat transfer progress and scrolling retain file identities across samples
         report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
         refresh_matches(mut s)
         assert s.succeeded.len() == count && s.active_rates.len() == 16
-        assert s.progress == (count*64 + 136).to_f64() / (n*64).to_f64()
+        assert s.progress == (count*64 + 136).to_f64() / (scanned*64).to_f64()
         let before = std.perf.now_ns()
         for i in 0..20 {
             live[0].meter.with { m =>
@@ -65,7 +69,7 @@ test "Flat transfer progress and scrolling retain file identities across samples
         }
         let elapsed = std.perf.now_ns()-before
         assert s.succeeded.len() == count+20 && s.failed.is_empty()
-        assert s.progress == ((count+20)*64+16).to_f64()/(n*64).to_f64()
+        assert s.progress == ((count+20)*64+16).to_f64()/(scanned*64).to_f64()
         if n > 10000 { std.sys.Stdio.eprintln("Flat $n rows, 20 progress samples ${elapsed/1000} us") }
         for tab in [TransferTab.Waiting, .Successful] {
             s.chosen_tab = tab
@@ -111,4 +115,56 @@ test "Flat scrolling honors expansion before a folder scan and after archiving" 
     assert queue_lines(s) == 4
     expand_transfer(mut s, 1)
     assert queue_lines(s) == 2
+}
+
+test "Sampled drop totals keep late rows, out-of-order completions and skipped prefixes separate" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c", "/tmp/d", "/tmp/e", "/tmp/f"], "/data")
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let slots = transfer_slots(2)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    // Removing an unrelated batch can leave the last drop first.
+    for (first, length) in [(4u64, 2u64), (0u64, 4u64)] {
+        let m = TransferMeter { id: first }
+        for _ in 0..length { m.rows.push(FileMeter {}) }
+        m.exposed.store(2, .Release)
+        m.batch.total.store(length*10, .Release)
+        expect_file(m.rows[0], 10)
+        start_file(m.rows[0], 1)
+        test_bytes(m.rows[0], 3)
+        expect_file(m.rows[1], 10)
+        credit_existing(m.rows[1], 10)
+        finish_file(m.rows[1], true, true)
+        live.push_linear(LiveBatch { id: first, first, count: length, meter: std.sync.Shared.new(move m) })
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
+    assert s.pending_rows == [0u64, 2, 3, 4] && s.active_rates.len() == 2
+    assert s.progress == 26.0/60.0 && s.recent_rate.last == 6
+    assert s.succeeded.len() == 2 && s.succeeded[0].local == "/tmp/b" && s.succeeded[1].local == "/tmp/f"
+    assert s.succeeded[0].outcome == FILE_SKIPPED
+    live[1].meter.with { m =>
+        m.exposed.store(4, .Release)
+        expect_file(m.rows[2], 10)
+        expect_file(m.rows[3], 10)
+        start_file(m.rows[3], 1000)
+        test_bytes(m.rows[3], 10)
+        finish_file(m.rows[3], true, false)
+        finish_file(m.rows[0], false, false)
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 2000000000, notices)
+    assert s.pending_rows == [2u64, 4] && s.active_rates.len() == 1 && s.active_rates[0].index == 4
+    assert s.progress == 36.0/60.0 && s.recent_rate.last == 16
+    assert s.failed.len() == 1 && s.failed[0].local == "/tmp/a" && s.succeeded[2].local == "/tmp/d"
+    live[1].meter.with { m =>
+        start_file(m.rows[2], 2000)
+        credit_existing(m.rows[2], 4)
+        test_bytes(m.rows[2], 2)
+    }
+    s.queue_dirty = false
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 3000000000, notices)
+    assert s.queue_dirty && s.progress == 42.0/60.0 && s.recent_rate.last == 18
+    assert s.active_rates.len() == 2 && s.succeeded.len() == 3 && s.failed.len() == 1
+    for batch in move live { release_monitor(move batch) }
 }

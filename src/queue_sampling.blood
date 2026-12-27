@@ -1,0 +1,83 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A desktop batch owns fixed row offsets until it finishes. Discovery
+// visits them in order. Workers can finish in any order, so keep every
+// unsettled offset (including paused and suspended files) in the sample.
+priv struct BatchSamples {
+    seen: u64 = 0
+    pending: Vec<u64> = []
+    done: u64 = 0
+    existing: u64 = 0
+}
+
+priv struct RowChanges {
+    finished: Vec<u64> = []
+    started: bool = false
+}
+
+priv fn sample_batch(mut rows: Vec<TransferRow>, mut batch: LiveBatch, mut changes: RowChanges, now: u64) -> FileReading {
+    let state = std.mem.replace(mut batch.samples, BatchSamples {})
+    let reading = batch.meter.with { meter =>
+        sample_children(mut rows, batch, meter)
+        let end = std.num.max(state.seen, std.num.min(meter.exposed.load(.Acquire), meter.rows.len()))
+        let sum = batch_totals(meter)
+        sum.done += state.done
+        sum.existing += state.existing
+        let keep = 0u64
+        let previous = state.pending.len()
+        // Previously sampled and newly discovered rows are disjoint.
+        // Compact in place, adding new indices only if they are still live.
+        for k in 0..previous + (end-state.seen) {
+            let i = if k < previous { state.pending[k] } else { state.seen + (k-previous) }
+            let index = batch.first + i
+            let part = row_reading(meter, i)
+            if !rows[index].started && part.started != 0 { changes.started = true }
+            include_reading(mut sum, mut rows[index], part, now, false)
+            if part.outcome != 0 {
+                // A released final result has immutable byte counts. Keep
+                // prefixes separate so only fresh bytes feed the speed meter.
+                state.done += part.done
+                state.existing += part.existing
+                changes.finished.push(index)
+            } else {
+                if keep < previous { state.pending[keep] = i }
+                else { state.pending.push(i) }
+                keep += 1
+            }
+        }
+        state.pending.truncate(keep)
+        state.seen = end
+        sum
+    }
+    batch.samples = move state
+    reading
+}
+
+priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
+    if changes.started { queue_changed(mut s) }
+    if s.queue_sorted { sync_queue_rows(mut s); return }
+    s.queue_search.dirty = true
+    if changes.finished.is_empty() { return }
+    // Batches can finish out of order. Preserve the same stable history
+    // order as a full walk, including two drops completing on one tick.
+    let finished = move changes.finished
+    finished.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = 0u64
+    for k in 0..finished.len() {
+        let i = finished[k]
+        // Child notices have been applied by now. Keep a finished folder
+        // with its expandable children until the batch itself is archived.
+        if !s.running[i].children.is_empty() || s.running[i].archived { continue }
+        archive_finished(mut s, i)
+        finished[n] = i
+        n += 1
+    }
+    if n == 0 { return }
+    let j = 0u64
+    s.pending_rows.retain { i =>
+        if j < n && finished[j] == i { j += 1; false } else { true }
+    }
+}

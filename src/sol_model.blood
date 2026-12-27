@@ -170,27 +170,36 @@ priv fn apply_reading(mut row: TransferRow, part: FileReading, now: u64, complet
     }
 }
 
-priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter, now: u64, complete: bool) -> FileReading {
+priv fn batch_totals(meter: TransferMeter) -> FileReading {
     let sum = read_meter(meter.batch)
     sum.scan_results = meter.scan_results.load(.Acquire)
     sum.finished = meter.completed.load(.Acquire) + sum.scan_results
     sum.files = meter.discovered.load(.Acquire) + sum.scan_results
     sum.scanning = meter.scanning.load(.Acquire)
+    sum
+}
+
+priv fn include_reading(mut sum: FileReading, mut row: TransferRow, part: FileReading, now: u64, complete: bool) {
+    // Keep a recovered tree's known totals while checking its inventory.
+    let sample = part
+    if sum.scanning && row.recovering && row.scanned {
+        sum.files = std.num.max(sum.files, row.children.len())
+        sample.total = std.num.max(sample.total, row.size)
+        sum.total = std.num.max(sum.total, sample.total)
+    }
+    sum.done += sample.done
+    sum.existing += sample.existing
+    if row.outcome == 0 && (complete || sample.started != 0 || sample.outcome != 0 || sample.total != 0) {
+        apply_reading(mut row, sample, now, complete)
+    }
+}
+
+// At shutdown and batch completion always reconcile all meters, even
+// after a failed scan or cancellation before the first progress sample.
+priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter, now: u64, complete: bool) -> FileReading {
+    let sum = batch_totals(meter)
     for i in 0..meter.rows.len() {
-        let index = first + i
-        let part = row_reading(meter, i)
-        // Each saved tree resumes as its own batch. Keep its known totals
-        // while the scanner rechecks entries and discovers more folders.
-        if sum.scanning && rows[index].recovering && rows[index].scanned {
-            sum.files = std.num.max(sum.files, rows[index].children.len())
-            part.total = std.num.max(part.total, rows[index].size)
-            sum.total = std.num.max(sum.total, part.total)
-        }
-        sum.done += part.done
-        sum.existing += part.existing
-        if rows[index].outcome == 0 && (complete || part.started != 0 || part.outcome != 0 || part.total != 0) {
-            apply_reading(mut rows[index], part, now, complete)
-        }
+        include_reading(mut sum, mut rows[first+i], row_reading(meter, i), now, complete)
     }
     sum
 }
@@ -213,26 +222,26 @@ priv fn archive_row(mut s: SolState, move row: TransferRow, failed: bool, status
     }
 }
 
-// Meters use stable offsets until their whole batch finishes. Move finished
-// paths to history immediately and index just the rows still in the queue.
+// Keep the offset stable while the worker still owns this batch.
+priv fn archive_finished(mut s: SolState, i: u64) {
+    let empty = TransferRow {
+        op: s.running[i].op, outcome: s.running[i].outcome, archived: true,
+        cancelled: s.running[i].cancelled,
+        host: "", port: 0, local: "", remote: "",
+    }
+    let row = std.mem.replace(mut s.running[i], move empty)
+    row.completed_in = s.queue_run
+    archive_row(mut s, move row, false, "Failed")
+}
+
 priv fn sync_queue_rows(mut s: SolState) {
     s.queue_search.dirty = true
     s.pending_rows.clear()
-    let started = 0u64
     for i in 0..s.running.len() {
         if s.running[i].archived { continue }
-        if s.running[i].started { started += 1 }
         if s.running[i].outcome == 0 || !s.running[i].children.is_empty() { s.pending_rows.push(i); continue }
-        let empty = TransferRow {
-            op: s.running[i].op, outcome: s.running[i].outcome, archived: true,
-            cancelled: s.running[i].cancelled,
-            host: "", port: 0, local: "", remote: "",
-        }
-        let row = std.mem.replace(mut s.running[i], move empty)
-        row.completed_in = s.queue_run
-        archive_row(mut s, move row, false, "Failed")
+        archive_finished(mut s, i)
     }
-    if s.live_started != started { queue_changed(mut s); s.live_started = started }
     if s.queue_sorted {
         let ranks: Vec<u64> = []
         for row in s.running { ranks.push(if row.rank == 0 { 500000000 } else { row.rank }) }

@@ -18,6 +18,7 @@ priv struct LiveBatch {
     id: u64
     first: u64
     count: u64
+    samples: BatchSamples = BatchSamples {}
     children: Vec<ChildSlot> = []
     meter: std.sync.Shared<TransferMeter>
 }
@@ -96,7 +97,8 @@ priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.
     }
     queue_changed(mut s)
     checkpoint_queue(mut s, true)
-    let meter = TransferMeter { id, quota, stage_id: job.stage_id.clone(), reuse_stage: reuse }
+    let meter = TransferMeter { id, quota, stage_id: job.stage_id.clone(), reuse_stage: reuse,
+                                exposed: std.sync.Atomic.new<u64>(PAGE_ROWS) }
     watch_ordered_rows(mut meter, s.running, first)
     let handle = std.sync.Shared.new(move meter)
     let children: Vec<ChildSlot> = []
@@ -219,8 +221,9 @@ priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: Transfe
                        start: u64, now: u64, notices: std.sync.Mutex<ChildBoard>) {
     let totals = finished
     let prior = std.mem.replace(mut s.active_rates, [])
+    let changes = RowChanges {}
     for i in 0..live.len() {
-        add_reading(mut totals, refresh_batch(mut s.running, live[i], now, false))
+        add_reading(mut totals, sample_batch(mut s.running, mut live[i], mut changes, now))
     }
     // Workers publish child inventories and errors before releasing the
     // final meter count. Drain those events after the sample and before
@@ -229,7 +232,7 @@ priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: Transfe
     if !s.paused {
         for i in 0..live.len() { sample_rates(mut s.active_rates, prior, s.running, live[i], now) }
     }
-    sync_queue_rows(mut s)
+    update_pending_rows(mut s, move changes)
     let TransferTotals { total, done, existing, .. } = totals
     s.elapsed = (now - start)/1000000000
     s.progress = if total > 0 { std.f64.min(0.999, (done + existing).to_f64()/total.to_f64()) } else { 0.0 }
