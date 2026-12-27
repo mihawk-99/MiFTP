@@ -15,6 +15,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <stdio.h>
 
 static wchar_t *wide_path(const char *name)
 {
@@ -28,6 +31,41 @@ static wchar_t *wide_path(const char *name)
         return NULL;
     }
     return path;
+}
+
+// Read known_hosts from the handle we inspected. Do not follow a final
+// reparse point, inherit a descriptor or let Ctrl-Z hide a revocation.
+int miftp_open_windows_hosts(const char *name, FILE **input)
+{
+    wchar_t *path = wide_path(name);
+    if (!path) return -1;
+    if ((path[0] == L'\\' || path[0] == L'/') && (path[1] == L'\\' || path[1] == L'/')) {
+        free(path);
+        return -1;
+    }
+    HANDLE handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD code = GetLastError();
+    free(path);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND ? -2 : -1;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        info.nFileSizeHigh || info.nFileSizeLow > 16777216) {
+        CloseHandle(handle);
+        return -1;
+    }
+    int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) {
+        CloseHandle(handle);
+        return -1;
+    }
+    *input = _fdopen(fd, "rb");
+    if (*input) return 0;
+    _close(fd);
+    return -1;
 }
 #else
 #include <fcntl.h>

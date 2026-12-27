@@ -65,6 +65,37 @@ static void check_files(void)
 #endif
 }
 
+#ifdef _WIN32
+static void check_windows_hosts(void)
+{
+    FILE *input;
+    assert(miftp_open_windows_hosts("missing_hosts", &input) == -2);
+    assert(miftp_open_windows_hosts(".", &input) == -1);
+    assert(miftp_open_windows_hosts("NUL", &input) == -1);
+    assert(miftp_open_windows_hosts("bad-\xff", &input) == -1);
+    // Text-mode reads would silently skip everything after Ctrl-Z.
+    const char data[] = "# test\r\n\x1a\n@revoked\r\n";
+    FILE *out = fopen("hosts", "wb");
+    assert(out && fwrite(data, 1, sizeof data - 1, out) == sizeof data - 1);
+    assert(fclose(out) == 0);
+    HANDLE locked = CreateFileW(L"hosts", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    assert(locked != INVALID_HANDLE_VALUE);
+    assert(miftp_open_windows_hosts("hosts", &input) == -1);
+    assert(CloseHandle(locked));
+    const char *path = "known_hosts-\xe6\xb0\xb4";
+    assert(miftp_rename_new("hosts", path) == 0);
+    assert(miftp_open_windows_hosts(path, &input) == 0);
+    char bytes[sizeof data];
+    assert(fread(bytes, 1, sizeof bytes, input) == sizeof data - 1);
+    assert(!memcmp(data, bytes, sizeof data - 1) && fclose(input) == 0);
+    out = fopen("large_hosts", "wb");
+    assert(out && fseek(out, 16777216, SEEK_SET) == 0 && fputc('x', out) == 'x');
+    assert(fclose(out) == 0);
+    assert(miftp_open_windows_hosts("large_hosts", &input) == -1);
+    puts("PASS Windows known_hosts UTF-8, binary mode, size and open failures");
+}
+#endif
+
 static void check_timeout(void)
 {
 #ifdef _WIN32
@@ -101,6 +132,9 @@ static void check_timeout(void)
 int main(void)
 {
     check_files();
+#ifdef _WIN32
+    check_windows_hosts();
+#endif
     check_timeout();
     puts("PASS native space, exclusive rename, permissions and socket timeouts");
     return 0;

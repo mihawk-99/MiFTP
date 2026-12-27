@@ -109,6 +109,13 @@ def check_imports(sources, target):
         raise ValueError(f"{target}: " + ", ".join(errors))
 
 
+def check_native_sources(output, target):
+    expected = {"certificate.c", "dialog.c", "encoding.c", "platform.c", "trust.c"}
+    actual = {source.name for source in (output / "native").rglob("*.c")}
+    if actual != expected:
+        raise ValueError(f"{target}: expected portable adapters {sorted(expected)}, got {sorted(actual)}")
+
+
 def check(target):
     with tempfile.TemporaryDirectory(prefix="miftp-codegen-") as tmp:
         output = Path(tmp) / "ir"
@@ -117,6 +124,7 @@ def check(target):
         files = sorted(output.glob("*.ll"))
         if not any(file.name.endswith("-entry.ll") for file in files):
             raise ValueError(f"Missing entry point for {target}")
+        check_native_sources(output, target)
         check_imports(files, target)
         with ThreadPoolExecutor(max_workers=2) as pool:
             for result in [pool.submit(compile_object, file, target) for file in files]:

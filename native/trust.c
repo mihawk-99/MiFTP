@@ -1,20 +1,31 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <libssh2.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+int miftp_open_windows_hosts(const char *name, FILE **input);
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 // libssh2_knownhost_readfile silently skips records it cannot parse. Read
 // once, bound each line, and keep policy markers separate from trusted keys.
 // Never treat an unreadable file as missing or an unsupported rule as trust.
 int miftp_ssh_hosts(LIBSSH2_KNOWNHOSTS *keys, LIBSSH2_KNOWNHOSTS *restricted, const char *path)
 {
+#ifdef _WIN32
+    FILE *file;
+    int opened = miftp_open_windows_hosts(path, &file);
+    if (opened) return opened;
+#else
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT ? -2 : -1;
     struct stat st;
@@ -27,6 +38,7 @@ int miftp_ssh_hosts(LIBSSH2_KNOWNHOSTS *keys, LIBSSH2_KNOWNHOSTS *restricted, co
         close(fd);
         return -1;
     }
+#endif
     int result = -3;
     char line[32768];
     size_t n = 0;
