@@ -26,7 +26,7 @@ def run(root):
             (base / name).mkdir(parents=True)
             (base / name / "first").write_bytes(b"data")
             (base / name / "second").write_bytes(b"more")
-        for name in ("last-check", "short-read"):
+        for name in ("last-check", "short-read", "remote-final", "late-link"):
             (base / name).mkdir()
             (base / name / "file").write_bytes(b"data")
         (base / "cancel").mkdir()
@@ -52,6 +52,23 @@ def run(root):
         (inner / "empty").mkdir()
         if name.startswith("link-"):
             (inner / "link").symlink_to("data")
+    redirected = ("redirect-delete", "redirect-mode", "redirect-cli")
+    for name in (*redirected, "redirect-leaf", "clean-delete", "clean-mode", "clean-cli"):
+        for child in ("tree", "unrelated"):
+            folder = remote / name / child
+            folder.mkdir(parents=True)
+            (folder / ".hidden").write_bytes(b"keep")
+            (folder / ".hidden").chmod(0o640)
+    facts = ("plain-facts", "machine-facts")
+    files = ("one", "two", "three", "four")
+    for name in facts:
+        (local / name).mkdir()
+        (remote / name).mkdir()
+        for leaf in files:
+            file = remote / name / leaf
+            file.write_text(leaf)
+            file.chmod(0o640)
+            os.utime(file, (1600000000, 1600000000))
     auth = DummyAuthorizer()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -61,14 +78,63 @@ def run(root):
     class Handler(FTPHandler):
         authorizer = auth
         readbacks = 0
+        remote_reads = 0
+        link_reads = 0
+
+        def ftp_MLST(self, path):
+            file = Path(path)
+            if self.link_reads == 2 and "late-link" not in edited:
+                leaf = remote / "late-link/file"
+                leaf.rename(leaf.with_name("original"))
+                leaf.symlink_to("original")
+                edited.add("late-link")
+            if file.parent == remote / "machine-facts" and file.is_file():
+                # A direct lookup can omit UNIX.mode and use a full path.
+                line = self.fs.fs2ftp(path)
+                self.push(f'250-Listing "{line}":\r\n')
+                self.push(f" type=file;size={file.stat().st_size};modify=20200913122640.000; {line}\r\n")
+                self.respond("250 End MLST.")
+                return path
+            return super().ftp_MLST(path)
 
         def ftp_MLSD(self, path):
+            if Path(path).parent == remote and Path(path).name in facts:
+                rows = []
+                for file in Path(path).iterdir():
+                    # Raw formatting changes while the instant and mode
+                    # reported by the two views stay the same.
+                    extra = ".000;" if getattr(self, "last_file", None) == file else ";unix.mode=0640;"
+                    rows.append(f"type=file;size={file.stat().st_size};modify=20200913122640{extra} {file.name}\r\n")
+                return self.push_dtp_data("".join(rows).encode(), cmd="MLSD")
             if Path(path) == remote / "blocked/folder/inner":
                 self.respond("550 Folder unavailable.")
                 return
             return super().ftp_MLSD(path)
 
         def ftp_LIST(self, path):
+            if Path(path) == remote / "redirect-leaf/tree" and "redirect-leaf" not in edited:
+                # Simulate a snapshot already assembled by the server
+                # when a save replaces the file with a symbolic link.
+                leaf = Path(path) / ".hidden"
+                leaf.rename(leaf.with_name("original"))
+                leaf.symlink_to("../unrelated/.hidden")
+                edited.add("redirect-leaf")
+                return self.push_dtp_data(b"-rw-r----- 1 user group 4 Jan  1 2026 .hidden\r\n", cmd="LIST")
+            for name in redirected:
+                if Path(path) == remote / name / "tree" and name not in edited:
+                    # The child listing still has the expected names and
+                    # sizes, but later operations would hit another folder.
+                    Path(path).rename(remote / name / "original")
+                    Path(path).symlink_to("unrelated", target_is_directory=True)
+                    edited.add(name)
+            if self.remote_reads == 2 and "remote-final" not in edited:
+                # A same-length save while checking the source's ancestors
+                # must survive the cut's final DELE.
+                item = remote / "remote-final/file"
+                stamp = item.stat().st_mtime + 120
+                item.write_bytes(b"edit")
+                os.utime(item, (stamp, stamp))
+                edited.add("remote-final")
             if self.readbacks == 2 and "last-check" not in edited:
                 item = local / "last-check/file"
                 stamp = item.stat().st_mtime_ns
@@ -87,6 +153,8 @@ def run(root):
             return super().ftp_RNTO(path)
 
         def ftp_RETR(self, path):
+            if Path(path).parent.name in facts:
+                self.last_file = Path(path)
             if Path(path) == remote / "short-read/file":
                 # The source grew after the initial inventory. The server
                 # still ends each short read with a positive completion.
@@ -94,6 +162,10 @@ def run(root):
                     Path(path).write_bytes(b"data and more")
                     edited.add("short-read")
                 return self.push_dtp_data(b"data", isproducer=False, cmd="RETR")
+            if Path(path) == remote / "late-link/file":
+                self.link_reads += 1
+            if Path(path) == remote / "remote-final/file":
+                self.remote_reads += 1
             if Path(path) == remote / "last-check/file":
                 self.readbacks += 1
             if Path(path) == remote / "paste-copy/src/second":
@@ -127,7 +199,27 @@ def run(root):
         result = subprocess.run(["blood", "test", "-k", "Cut review"], env=env,
                                 cwd=Path(__file__).resolve().parents[1], timeout=120)
         assert edited == {"local-edit", "remote-edit", "chain", "paste-copy", "paste-move",
-                          "last-check", "short-read"}, edited
+                          "last-check", "short-read", "remote-final", "redirect-leaf", "late-link", *redirected}, edited
+        damaged = []
+        for name in (*redirected, "redirect-leaf"):
+            for child in ("original", "unrelated"):
+                file = remote / name / child / ".hidden"
+                if name == "redirect-leaf" and child == "original":
+                    file = remote / name / "tree/original"
+                if not file.exists() or file.read_bytes() != b"keep" or file.stat().st_mode & 0o777 != 0o640:
+                    damaged.append(file.relative_to(remote))
+        assert (remote / "late-link/file").is_symlink()
+        assert (remote / "late-link/original").read_bytes() == b"data"
+        for name in facts:
+            for leaf in files:
+                assert (local / name / leaf).read_text() == leaf
+                assert not (remote / name / leaf).exists(), (name, leaf)
+        assert not damaged, damaged
+        for name in ("clean-delete", "clean-cli"):
+            assert not (remote / name / "tree").exists()
+        assert (remote / "clean-mode/tree/.hidden").stat().st_mode & 0o777 == 0o700
+        assert (local / "remote-final/file").read_bytes() == b"data"
+        assert (remote / "remote-final/file").read_bytes() == b"edit"
         assert (local / "last-check/file").read_bytes() == b"edit"
         assert (remote / "last-check/file").read_bytes() == b"data"
         assert (local / "short-read/file").read_bytes() == b"data"

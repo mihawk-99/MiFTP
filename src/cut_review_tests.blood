@@ -220,7 +220,7 @@ test "Cut review refuses late remote paste collisions during moves and relay cop
     }
 }
 
-test "Cut review keeps server originals after late local edits and incomplete final readbacks" {
+test "Cut review keeps server originals after late edits and incomplete final readbacks" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
         let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
             assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
@@ -230,8 +230,11 @@ test "Cut review keeps server originals after late local edits and incomplete fi
         let s = fixture()
         s.cfg = cut_review_config(root)
         let blocked = 0u64
-        for name in ["last-check", "short-read"] {
+        for name in ["last-check", "short-read", "remote-final", "late-link"] {
             let job = new_job(s, .Delete)
+            if name == "late-link" {
+                job.feat = ServerFeatures { probed: true, mlsd: true, mlst: true, turbo: true, size: true, request_mode: true }
+            }
             job.cut = true
             job.approved = true
             job.side = .Remote
@@ -244,6 +247,74 @@ test "Cut review keeps server originals after late local edits and incomplete fi
             let reply = SolReply {}
             if (try change_files(job, mut reply)).is_err() && reply.changed == 0 { blocked += 1 }
         }
-        assert blocked == 2
+        assert blocked == 4
+    }
+}
+
+test "Cut review rejects remote tree changes redirected after discovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let s = fixture()
+        s.cfg = cut_review_config(root)
+        let blocked = 0u64
+        for name in ["redirect-delete", "redirect-mode", "redirect-leaf", "clean-delete", "clean-mode"] {
+            let job = new_job(s, if name.ends_with("-delete") { .Delete } else { .Permissions })
+            job.approved = true
+            job.side = .Remote
+            job.remote = "/$name"
+            job.paths = ["/$name/tree"]
+            job.change.mode = "700"
+            job.change.apply_to = .All
+            let _ = job.change.folders.insert(job.paths[0].clone())
+            let reply = SolReply {}
+            let failed = (try change_files(job, mut reply)).is_err()
+            if name.starts_with("clean-") { assert !failed && reply.changed == 2 }
+            else if failed && reply.changed == 0 { blocked += 1 }
+        }
+        let .Ok(cli) = move (try FtpClient.connect(s.cfg, s.feat)) else { assert false; return }
+        defer FtpClient.close(move cli)
+        assert (try cli.remove_recursive("/redirect-cli/tree")).is_err()
+        assert (try cli.remove_recursive("/clean-cli/tree")).is_ok()
+        assert blocked == 3
+    }
+}
+
+test "Cut review finalizes ordinary files across equivalent listing timestamps and permission formats" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let completed = 0u64
+        for name in ["plain-facts", "machine-facts"] {
+            let s = fixture()
+            s.cfg = cut_review_config(root)
+            let job = new_job(s, .Download)
+            job.side = .Remote
+            job.cut = true
+            job.remote = "/$name"
+            job.local = "$root/$name"
+            job.source_parent = job.remote.clone()
+            job.destination = job.local.clone()
+            for leaf in ["one", "two", "three", "four"] { job.paths.push("/$name/$leaf") }
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            let sum = stream_selection(job, transfer_slots(2), TransferMeter {}, notices)
+            let _ = std.sync.Mutex.into_inner(move notices)
+            confirm_cut(mut s, job, SolReply { summary: .Some(move sum) })
+            let .Some(removal) = move s.after_cut else { assert false; return }
+            removal.approved = true
+            if name == "machine-facts" {
+                removal.feat = ServerFeatures { probed: true, mlsd: true, mlst: true, turbo: true, size: true }
+            }
+            let reply = SolReply {}
+            if (try change_files(removal, mut reply)) is .Err(FtpError { msg }) { std.sys.Stdio.eprintln(msg) }
+            else if reply.changed == 4 { completed += 1 }
+        }
+        assert completed == 2
     }
 }

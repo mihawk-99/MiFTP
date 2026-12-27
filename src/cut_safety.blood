@@ -64,6 +64,26 @@ priv fn cut_remote_hash(mut cli: FtpClient, path: str, size: u64) -> str
     hash_remote_size(mut cli, path, .Some(entry.size), slots, FileMeter {})?
 }
 
+// Re-read the same views as the inventory. A bare MLST can omit mode
+// or describe a link's target, even when LIST exposes the link itself.
+priv fn cut_remote_unchanged(mut cli: FtpClient, path: str, original: RemoteEntry) -> bool
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let current = if cli.sftp != 0 { remote_child(mut cli, path, false)? } else {
+        let rows = publication_entries(mut cli, path, "")?
+        if rows.len() != 1 || rows[0].name != basename_of(path) { return false }
+        (try rows.pop()).ok()
+    }
+    let .Some(now) = move current else { return false }
+    if now.is_dir || now.is_symlink || !now.size_known || now.size != original.size ||
+       access_bits(now.mode) != access_bits(original.mode) { return false }
+    if now.modify == original.modify { return true }
+    // UTC timestamps may be padded with fractional zeros. Keep the
+    // exact comparison above for LIST dates with unknown precision.
+    let .Some(stamp) = remote_time_ns(original.modify) else { return false }
+    remote_time_ns(now.modify) == .Some(stamp)
+}
+
 // A first pass validates the entire cut. Recheck content close to each
 // removal too, since verifying later siblings can take a long time.
 priv fn matching_cut_file(mut cli: FtpClient, item: CutItem, remote_source: bool) -> (str, std.sys.Stat)
@@ -150,9 +170,14 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
                 cli.remove_dir(item.remote)?
             } else {
                 // The remote ancestry check can take several round trips.
-                // Keep the local identity pinned through that final wait.
+                // Recheck the remote leaf after that wait and keep the
+                // local identity pinned through the final network request.
                 let (_, before) = matching_cut_file(mut cli, item, true)?
                 require_remote_folder(mut cli, parent_remote_dir(item.remote))?
+                if !(entries.get_cloned_str(item.remote) is .Some(original) &&
+                     cut_remote_unchanged(mut cli, item.remote, original)?) {
+                    fail FtpError { msg: "Cut contents changed. Original kept." }
+                }
                 walk_local_folder(parent_remote_dir(item.local), false)?
                 check_local_guard(item.local, .Some(before))?
                 if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
