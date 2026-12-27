@@ -682,6 +682,9 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         s.focus_result = ""
     }
     if op is .Connect && s.connected && reply.error.is_empty() { restore_connected_queue(mut s) }
+    // Several replies can arrive between progress samples. Only this
+    // batch's summary distinguishes a failed refresh from a failed copy.
+    let copied = reply.summary is .Some(sum) && sum.failed_files == 0
     if move reply.summary is .Some(summary) {
         let verb = if op is .Upload { tr(s, "Uploaded") } else { tr(s, "Downloaded") }
         let count = summary.completed_files - summary.skipped_files - summary.restored_files
@@ -716,7 +719,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     }
     if !reply.error.is_empty() && !s.error {
         if op is .Connect { s.active = .Remote }
-        if s.progress == 1.0 && op is .Upload | .Download {
+        if copied && copying(op) {
             s.status.push(tr(s, "  ·  Refresh failed"))
             s.error = true
         } else { problem(mut s, reply.error) }
@@ -731,7 +734,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     }
     if copying(op) {
         let result = if s.error { s.status.clone() } else { tr(s, "Successful") }
-        let failed = s.error && s.progress != 1.0
+        let failed = s.error && !copied
         archive_transfer(mut s, failed, result)
     }
 }
