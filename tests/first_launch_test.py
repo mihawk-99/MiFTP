@@ -114,6 +114,22 @@ class BrowserSelectionTest(DesktopTest):
             (self.home / name).mkdir()
         return super().launch()
 
+    def test_queue_paste(self):
+        self.start(1600, 1000, 1)
+        self.tool("key", "Escape", "Left", "d", "ctrl+c", "F6")
+        self.capture("before-queue-paste")
+        self.tool("key", "ctrl+v")
+        self.capture("after-queue-paste")
+        self.assertEqual(list(self.home.glob("Documents*")), [self.home / "Documents"])
+        self.tool("key", "shift+F6", "ctrl+v")
+        for _ in range(60):
+            if len(list(self.home.glob("Documents*"))) > 1:
+                break
+            time.sleep(.05)
+        self.capture("after-browser-paste")
+        self.assertEqual(len(list(self.home.glob("Documents*"))), 2,
+                         "Only the paste issued from the local pane should copy a folder")
+
     def test_folder_after_switching_tabs(self):
         self.start(1600, 1000, 1)
         self.tool("key", "Escape", "Left", "d", "d", "ctrl+End")
