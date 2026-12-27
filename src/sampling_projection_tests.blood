@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Live filtered progress agrees with a fresh projection through mixed row changes" {
+    let slots = transfer_slots(4)
+    let count = 191u64
+    for mode in [QueueScope.All, .Active, .Queued, .Uploads, .Downloads, .Paused, .Scheduled, .Offline, .High, .Normal, .Low] {
+        let s = fixture()
+        s.connected = true
+        let paths: Vec<str> = []
+        for i in 0..count { paths.push(if i%4 == 0 { "/tmp/$i.bin" } else { "/tmp/$i.txt" }) }
+        enqueue(mut s, .Upload, move paths, "/data")
+        enqueue(mut s, .Download, ["/data/wait.txt", "/data/another.bin"], "/tmp")
+        s.offline = [TransferRow { op: .Upload, host: "other", port: 21, local: "/tmp/later.txt", remote: "/later.txt" }]
+        let meter = TransferMeter {}
+        watch_ordered_rows(mut meter, s.running, 0)
+        for i in 0..count {
+            expect_file(meter.rows[i], 100)
+            s.running[i].paused = i%17 == 1
+            s.running[i].priority = if i%3 == 0 { 3 } else if i%3 == 1 { 1 } else { 2 }
+            if i%19 == 3 { s.running[i].start_utc = 5 }
+        }
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        defer { let _ = std.sync.Mutex.into_inner(move notices) }
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        live.push_linear(LiveBatch { id: 0, first: 0, count, meter: std.sync.Shared.new(move meter) })
+        apply_query(mut s, "*.txt", mode)
+        for tick in 0..42 {
+            if tick == 8 { adjust_waiting(mut s, s.pending_rows.len()-1, .First) }
+            if tick == 13 { adjust_waiting(mut s, 1, .Last) }
+            if tick == 17 && !s.queue_search.order.is_empty() {
+                select_queue(mut s, s.queue_search.order[0], false, false)
+                adjust_selected(mut s, .First, false)
+            }
+            if tick == 23 { adjust_waiting(mut s, 0, .Pause) }
+            live[0].meter.with { m =>
+                for i in 0..count {
+                    if file_settled(m.rows[i]) { continue }
+                    if (i*7+tick)%29 == 0 { start_file(m.rows[i], tick+1) }
+                    if read_meter(m.rows[i]).started != 0 && (i*13+tick)%11 == 0 {
+                        finish_file(m.rows[i], i%7 != 0, i%5 == 0)
+                    }
+                }
+            }
+            report_batches(mut s, mut live, slots, TransferTotals {}, 0, (tick+1)*125000000, notices)
+            refresh_matches(mut s)
+            let reference = queue_projection(mut s)
+            assert reference.order == s.queue_search.order
+            assert reference.lines.len() == s.queue_search.lines.len()
+            for i in 0..reference.lines.len() {
+                let a = reference.lines[i]
+                let b = s.queue_search.lines[i]
+                assert a.index == b.index && a.child == b.child && a.job == b.job &&
+                       a.offset == b.offset && a.offline == b.offline && a.revealed == b.revealed
+            }
+            for i in 0..waiting_count(s) {
+                assert reference.included.contains(i) == s.queue_search.included.contains(i)
+                if queue_selected(s, i) { assert reference.included.contains(i) }
+            }
+        }
+        for batch in move live { release_monitor(move batch) }
+    }
+}
