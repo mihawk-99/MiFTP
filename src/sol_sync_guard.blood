@@ -16,13 +16,21 @@ priv fn sync_remote_entry(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
         let entries = scan_request(mut cli, .Inspect, path)?
         return .Some(entries[0].clone())
     }
-    if cli.feat.mlsd && cli.cfg.encoding == "UTF-8" {
+    if cli.feat.mlst {
         let reply = cli.send_command("MLST $path")?
         if reply.code == 250 {
+            let result: Option<RemoteEntry> = .None
             for line in reply.text.split("\n") {
-                if line.starts_with(" ") && mlsd_row(line) is .Some(entry) && entry.name == path &&
-                   (entry.size_known || entry.is_dir || entry.is_symlink) { return .Some(move entry) }
+                if !line.starts_with(" ") { continue }
+                let .Some(entry) = mlsd_row(line) else { fail FtpError { msg: "Invalid MLST response for $path" } }
+                if result is .Some(_) || entry.name != path {
+                    fail FtpError { msg: "Ambiguous MLST response for $path" }
+                }
+                result = .Some(move entry)
             }
+            if result is .Some(item) && (item.size_known || item.is_dir || item.is_symlink) { return result }
+        } else if reply.code == 500 || reply.code == 502 || reply.code == 504 {
+            cli.feat.mlst = false
         }
     }
     let name = basename_of(path)

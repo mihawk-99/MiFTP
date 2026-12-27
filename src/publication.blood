@@ -60,7 +60,8 @@ priv fn remote_modified(mut cli: FtpClient, path: str) -> Option<i64>
             if r.text.len() > 4 && remote_time_ns(r.text[4..]) is .Some(ns) { return .Some(ns) }
             fail FtpError { msg: "Invalid modification time for $path. Destination left unchanged." }
         }
-        if r.code != 550 && r.code != 500 && r.code != 502 && r.code != 504 {
+        if r.code == 500 || r.code == 502 || r.code == 504 { cli.feat.mdtm = false }
+        else if r.code != 550 {
             fail FtpError { msg: "Cannot check modification time for $path (${r.text})" }
         }
     }
@@ -103,10 +104,19 @@ priv fn check_remote_guard(mut cli: FtpClient, path: str, guard: RemoteGuard, sl
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if guard.missing { require_remote_absent(mut cli, path)?; return }
-    if guard.stamp is .Some(_) && remote_modified(mut cli, path)? != guard.stamp {
-        fail FtpError { msg: "Remote modification time changed during transfer: $path" }
-    }
     if !guard.digest.is_empty() && hash_remote(mut cli, path, slots, slot)? != guard.digest {
         fail FtpError { msg: "Remote contents changed during transfer: $path" }
+    }
+    if guard.stamp is .Some(expected) {
+        // Perform this check after any slow readback. Touching a file
+        // changes the overwrite decision even if its bytes still match.
+        let current = remote_modified(mut cli, path)?
+        if current is .None && sync_remote_entry(mut cli, path)? is .Some(entry) &&
+           !entry.is_dir && !entry.is_symlink {
+            current = remote_time_ns(entry.modify)
+        }
+        if current != .Some(expected) {
+            fail FtpError { msg: "Remote modification time changed during transfer: $path" }
+        }
     }
 }

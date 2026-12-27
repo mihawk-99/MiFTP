@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Change file metadata while an overwrite-if-newer transfer is running."""
+
+import logging
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from integrity_test import EARLY, FTPHandler, LATE, MIDDLE, config_logging, server, write
+
+
+class PublicationTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="miftp-audit-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.local, self.remote = self.root / "local", self.root / "remote"
+        self.local.mkdir()
+        self.remote.mkdir()
+        self.client = self.local / "report"
+        self.target = self.remote / "report"
+        home = patch.dict(os.environ, HOME=str(self.root))
+        home.start()
+        self.addCleanup(home.stop)
+
+    def test_newer_download_source_replaced(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"server", LATE)
+        target = self.target
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                if Path(path) == target:
+                    write(target, b"oldest", EARLY)
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("--newer", "download", "/report", self.local)
+        self.assertEqual(target.read_bytes(), b"oldest", result)
+        self.assertEqual(self.client.read_bytes(), b"client", result)
+        self.assertEqual(list(self.local.iterdir()), [self.client])
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_newer_upload_mlst_timestamp_changed(self):
+        self.check_touch(mlst=True)
+
+    def test_newer_upload_mlsd_only_timestamp_changed(self):
+        self.check_touch(mlst=False)
+
+    def check_touch(self, *, mlst):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"server", EARLY)
+        target = self.target
+        touched = []
+
+        class Handler(FTPHandler):
+            def ftp_MDTM(self, path):
+                self.respond("502 Not supported.")
+
+            def ftp_MLST(self, path):
+                if not mlst:
+                    self.respond("502 Unsupported command.")
+                    return
+                return super().ftp_MLST(path)
+
+            def ftp_STOR(self, path, mode="w"):
+                touched.append(path)
+                os.utime(target, (LATE, LATE))
+                return super().ftp_STOR(path, mode)
+
+        with server(self.remote, Handler) as run:
+            result = run("--newer", "upload", self.client, "/")
+        self.assertTrue(touched, result)
+        self.assertEqual(target.read_bytes(), b"server", result)
+        self.assertEqual(target.stat().st_mtime, LATE)
+        self.assertEqual(list(self.remote.iterdir()), [target])
+        self.assertEqual(result.returncode, 1, result)
+
+
+if __name__ == "__main__":
+    config_logging(level=logging.ERROR)
+    unittest.main(verbosity=2)

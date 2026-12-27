@@ -37,6 +37,8 @@ class FTP(socketserver.StreamRequestHandler):
                 elif cmd == "FEAT":
                     # Deliberately omit XSHA256. --verify must read back the file.
                     reply = "211-Features\r\n SIZE\r\n MKDP\r\n MLSD\r\n211 End"
+                    if s.fault == "times":
+                        reply = "211-Features\r\n SIZE\r\n MKDP\r\n MLST type*;size*;modify*;\r\n211 End"
                     if s.fault in ("full", "quota"):
                         reply = "211-Features\r\n AVBL\r\n XQUOTA\r\n SIZE\r\n MKDP\r\n211 End"
                 elif cmd == "AVBL":
@@ -68,16 +70,34 @@ class FTP(socketserver.StreamRequestHandler):
                     data.settimeout(5)
                     port = data.getsockname()[1]
                     reply = f"227 Passive (127,0,0,1,{port // 256},{port % 256})"
+                elif cmd == "LIST":
+                    data.close()
+                    reply = "502 LIST unsupported"
+                elif cmd == "MLST":
+                    if s.fault != "times":
+                        reply = "502 Unsupported command"
+                    elif arg in s.files:
+                        s.inspected.append(arg)
+                        reply = (f"250-Listing\r\n type=file;size={len(s.files[arg])};"
+                                 f"modify=20210203040506; {arg}\r\n250 End")
+                    else:
+                        reply = "550 Missing"
                 elif cmd == "MLSD":
-                    if s.fault not in ("list-reset", "times"):
+                    if s.fault not in ("list-reset", "times", "scan", "scan-reset"):
                         self.wfile.write(b"550 Listing not available\r\n")
                         continue
-                    s.listings.append(arg)
+                    if arg != "/":
+                        s.listings.append(arg)
                     self.wfile.write(b"150 Opening\r\n")
                     conn, _ = data.accept()
                     data.close()
                     with conn:
-                        if s.fault == "times":
+                        if arg == "/":
+                            if s.fault == "times":
+                                conn.sendall(b"type=dir; times\r\n")
+                            elif s.files:
+                                conn.sendall(b"type=dir; tree\r\n")
+                        elif s.fault == "times":
                             assert arg == "/times"
                             for name, content in s.files.copy().items():
                                 conn.sendall(f"type=file;size={len(content)};modify=20210203040506; {Path(name).name}\r\n".encode())
@@ -242,6 +262,7 @@ def check_streaming(server, root):
 def check_newer(server, root):
     server.files = {f"/times/{i}": str(i).encode() for i in range(40)}
     server.fault = "times"
+    server.inspected = []
     server.writes = 0
     server.listings = []
     args = [str(BINARY), "-q", "-H", "127.0.0.1", "-P", str(server.server_address[1]), "-j", "8"]
@@ -257,6 +278,7 @@ def check_newer(server, root):
         subprocess.run([*args, "--newer", "upload", str(tree), "/"], check=True, timeout=15)
         assert server.listings == ["/times"], server.listings
         assert server.writes == writes
+        assert server.inspected == (["/times/3"] if writes else []), server.inspected
     assert server.files["/times/3"] == b"updated"
     print("PASS preserve 40 dates, list once per batch without MDTM, replace only the changed file")
 
