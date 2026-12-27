@@ -304,6 +304,7 @@ async def ssh(root):
         assert not auth_attempts
         print("PASS SSH refuses missing, changed and wrong-port host keys before login")
         hosts.write_bytes(address + host_key.export_public_key())
+        await client(port, [*args, "--identity", key], "ls", "/", password=False, failure="passphrase")
         await client(port, [*args, "--identity", key], "ls", "/")
         await client(port, [*args, "--identity", plain], "ls", "/", password=False)
         print("PASS SSH key authentication with and without a passphrase")

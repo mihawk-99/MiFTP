@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Only the desktop creates these records, after an independent fingerprint
+// match. Neither command-line sessions nor imported sites can install one.
+@derive(Eq, std.Json)
+priv struct SshHostPin {
+    host: str
+    port: u16
+    algorithm: str
+    fingerprint: str
+}
+
+priv struct DesktopTrust {
+    known_hosts: str
+    missing: bool
+    pin: Option<SshHostPin> = .None
+}
+
+priv fn ssh_pin_path(folder: str, host: str, port: u16) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(endpoint(to_upper_ascii(host),port))
+    "$folder/${hex_of_digest(hash.finish())}.json"
+}
+
+// A separate file per endpoint permits atomic, never-overwriting enrollment.
+// A corrupt pin, unreadable directory or symlink is an error, not first use.
+priv fn desktop_trust(cfg: ServerConfig, default_hosts: str, folder: str) -> Option<DesktopTrust>
+    needs { std.sys.Fs } fails { FtpError }
+{
+    if cfg.protocol != "sftp" || default_hosts.is_empty() || cfg.known_hosts != default_hosts ||
+       !folder.starts_with("/") || !valid_network_name(cfg.host) { return .None }
+    let missing = match try std.sys.Fs.lstat(default_hosts) {
+        .Ok(_) => false,
+        .Err(err) => {
+            if !(err.kind is .NotFound) { fail FtpError { msg: "Cannot inspect SSH known_hosts" } }
+            true
+        },
+    }
+    let trust = DesktopTrust { known_hosts: default_hosts.clone(), missing }
+    let path = ssh_pin_path(folder,cfg.host,cfg.port)
+    if local_snapshot(path)? is .Some(_) {
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path,4096) else {
+            fail FtpError { msg: "Cannot read the saved SSH fingerprint at $path" }
+        }
+        let text = bytes.to_str() ?? ""
+        let .Ok(pin) = try std.json.decode<SshHostPin>(text) else {
+            fail FtpError { msg: "Invalid SSH fingerprint record at $path" }
+        }
+        if to_upper_ascii(pin.host) != to_upper_ascii(cfg.host) || pin.port != cfg.port {
+            fail FtpError { msg: "Wrong endpoint in SSH fingerprint record at $path" }
+        }
+        trust.pin = .Some(move pin)
+    }
+    .Some(move trust)
+}
+
+priv fn save_ssh_pin(folder: str, pin: SshHostPin) -> bool
+    needs { std.sys.Fs, SecureIO }
+{
+    if !folder.starts_with("/") || !valid_network_name(pin.host) || pin.port == 0 ||
+       pin.fingerprint.len() != 50 || !pin.fingerprint.starts_with("SHA256:") { return false }
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return false }
+    let path = ssh_pin_path(folder,pin.host,pin.port)
+    let staged = std.path.join(folder,scratch_leaf(path))
+    if (try std.sys.Fs.write_atomic(staged,std.json.encode(pin))).is_err() { return false }
+    let dir = std.os.AT_FDCWD
+    if (try SecureIO.publish_new(dir,terminated(staged),dir,terminated(path),std.os.RENAME_NOREPLACE)).is_err() {
+        let _ = try std.sys.Fs.remove(staged)
+        return false
+    }
+    true
+}
+
+priv fn ssh_host_pin(ssh: u64, cfg: ServerConfig, kind: i32) -> SshHostPin
+    needs { SecureIO } fails { FtpError }
+{
+    let algorithm = if kind == 1 { "RSA" } else if kind == 2 { "DSA" }
+                    else if kind == 3 { "ECDSA P-256" } else if kind == 4 { "ECDSA P-384" }
+                    else if kind == 5 { "ECDSA P-521" } else { "Ed25519" }
+    // libssh2 owns exactly 32 bytes for LIBSSH2_HOSTKEY_HASH_SHA256.
+    let ptr = SecureIO.host_hash(ssh,3)
+    if ptr == 0 { fail FtpError { msg: "Cannot compute the SSH SHA-256 fingerprint." } }
+    let bytes = std.bytes.Bytes.zeroed(32)
+    let _ = SecureIO.copy_bytes(mut bytes.slice_mut(0,32),ptr,32)
+    let encoded = std.enc.base64_str(bytes.view_of(),.Standard)
+    if encoded.len() != 44 || !encoded.ends_with("=") { fail FtpError { msg: "Cannot encode SSH fingerprint" } }
+    SshHostPin { host: cfg.host.clone(), port: cfg.port, algorithm, fingerprint: "SHA256:${encoded[0..43]}" }
+}

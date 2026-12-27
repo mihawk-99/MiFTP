@@ -4,7 +4,7 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Field { QueueSearch, ExcludeFiles, ExcludeFolders, Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
+priv enum Field { Fingerprint, QueueSearch, ExcludeFiles, ExcludeFolders, Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
 
 @derive(Copy, Eq)
 priv enum Menu { QueueFilter, Transport, Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
@@ -13,7 +13,7 @@ priv enum Menu { QueueFilter, Transport, Context, File, Edit, View, Transfer, Se
 priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, LiveSpeed, Reset }
 
 @derive(Copy, Eq)
-priv enum Page { Editors, Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
+priv enum Page { SshHost, Editors, Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
 
 @derive(Copy, Eq)
 priv enum TransferTab { Waiting, Failed, Successful }
@@ -147,6 +147,9 @@ priv struct SolState {
     next_tab: u64 = 2
     quota: SiteQuota = SiteQuota {}
     default_hosts: str = ""
+    ssh_folder: str = ""
+    ssh_prompt: Option<SshHostPin> = .None
+    save_pin: bool = false
     save_secret: bool = true
     site_local: str = ""
     site_label: str = ""
@@ -258,7 +261,7 @@ priv fn field_value(s: SolState, field: Field) -> str {
         .MinSize => s.scan.minimum.clone(),
         .MaxSize => s.scan.maximum.clone(),
         .Search => s.scan.query.term.clone(),
-        .None | .ItemName | .Mode => "",
+        .None | .ItemName | .Mode | .Fingerprint => "",
     }
 }
 
@@ -596,6 +599,13 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     s.hover = .None
     s.speed = ""
     s.error = false
+    if op is .Connect && reply.ssh_prompt is .Some(_) {
+        s.page = .SshHost
+        s.ssh_prompt = move reply.ssh_prompt
+        s.status = "Verify the SSH host fingerprint before signing in"
+        edit(mut s, .Fingerprint)
+        return
+    }
     if op is .LaunchEditor | .UploadEdit {
         finish_edit(mut s, op, move reply)
         return

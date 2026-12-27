@@ -420,6 +420,17 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
 priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
     needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
 {
+    if job.op is .Connect {
+        let trust = try { desktop_trust(job.cfg, s.default_hosts, s.ssh_folder)? } catch {
+            FtpError { msg } => {
+                finish_job(mut s, SolReply { error: msg })
+                d.dirty = true
+                return
+            }
+        }
+        job.cfg.ssh_trust = trust.clone()
+        s.cfg.ssh_trust = move trust
+    }
     if copying(job.op) { process_transfers(mut d, mut s, move job); return }
     let slots = transfer_slots(s.opts.max_workers)
     let meter = TransferMeter {}
@@ -540,6 +551,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     let home = std.sys.Env.var("HOME") ?? "/"
     let s = SolState {
         default_hosts: std.path.join(home, ".ssh/known_hosts"),
+        ssh_folder: config_file("ssh-trust"),
         cfg: cfg.clone(), port: "${cfg.port}", opts: EngineOptions { show_progress: false, ..opts },
         local: Browser { path: home.clone() },
         remote: Browser { path: remote.clone() },
@@ -577,6 +589,10 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     request(mut s, .Local, s.local.path.clone())
     let connect = auto_connect
     while !s.quit {
+        if s.save_pin {
+            commit_ssh_host(mut s)
+            d.dirty = true
+        }
         if !(s.manager.files.work is .Idle) { site_files_work(mut d, mut s, config) }
         if poll_edits(mut s) { d.dirty = true }
         save_preferences(mut d, mut s)

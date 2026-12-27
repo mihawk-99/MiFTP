@@ -19,7 +19,7 @@ priv const SSH_AGAIN: i32 = -37
 
 // Match the literal OpenSSH host:port identity. Never accept a bare key
 // for a different port, and never send credentials on a first-use mismatch.
-priv fn verify_ssh_host(ssh: u64, cfg: ServerConfig)
+priv fn verify_ssh_host(ssh: u64, cfg: ServerConfig, mut prompt: Option<SshHostPin>)
     needs { SecureIO } fails { FtpError }
 {
     let size = 0u64
@@ -31,14 +31,40 @@ priv fn verify_ssh_host(ssh: u64, cfg: ServerConfig)
     let hosts = SecureIO.known_hosts(ssh)
     if hosts == 0 { fail FtpError { msg: "Cannot initialize known_hosts" } }
     defer SecureIO.release_hosts(hosts)
-    if cfg.known_hosts.is_empty() || SecureIO.load_hosts(hosts, terminated(cfg.known_hosts), 1) < 1 {
+    let name = if cfg.port == 22 { cfg.host.clone() } else { "[${cfg.host}]:${cfg.port}" }
+    if cfg.known_hosts.is_empty() { fail FtpError { msg: "Set an SSH known_hosts file before connecting." } }
+    let restricted = SecureIO.known_hosts(ssh)
+    if restricted == 0 { fail FtpError { msg: "Cannot initialize SSH host policy" } }
+    defer SecureIO.release_hosts(restricted)
+    let loaded = SecureIO.load_hosts(hosts, restricted, terminated(cfg.known_hosts))
+    let missing = cfg.ssh_trust is .Some(t) && t.known_hosts == cfg.known_hosts && t.missing
+    if loaded == -3 {
+        fail FtpError { msg: "Malformed or unsupported SSH known_hosts entry. Use a verified file with literal or hashed host names." }
+    }
+    if loaded < 0 && !(loaded == -2 && missing) {
         fail FtpError { msg: "Cannot load SSH known_hosts. Add the verified host key first." }
     }
-    let name = if cfg.port == 22 { cfg.host.clone() } else { "[${cfg.host}]:${cfg.port}" }
-    // PLAIN name, RAW key, and libssh2's corresponding known-host algorithm.
-    let mask = 1 | (1 << 16) | ((kind + 1) << 18)
-    let check = SecureIO.match_host(hosts, terminated(name), key, size, mask, 0)
-    if check == 1 { fail FtpError { msg: "SSH host key mismatch for $name. Connection refused." } }
+    // Match the literal endpoint first. An entry for another algorithm is
+    // still a known host and must never turn into a first-contact prompt.
+    let raw = 1 | (1 << 16)
+    if SecureIO.match_host(restricted, terminated(name), key, size, raw, 0) != 2 {
+        fail FtpError { msg: "SSH known_hosts lists a revocation or certificate authority for $name. Connection refused." }
+    }
+    let check = SecureIO.match_host(hosts, terminated(name), key, size, raw | ((kind + 1) << 18), 0)
+    if check != 0 && (check != 2 || SecureIO.match_host(hosts, terminated(name), key, size, raw, 0) != 2) {
+        fail FtpError { msg: "SSH host key mismatch for $name. Connection refused." }
+    }
+    if cfg.ssh_trust is .Some(trust) && trust.known_hosts == cfg.known_hosts {
+        if trust.pin is .Some(pin) {
+            let actual = ssh_host_pin(ssh, cfg, kind)?
+            if to_upper_ascii(pin.host) != to_upper_ascii(actual.host) || pin.port != actual.port ||
+               pin.algorithm != actual.algorithm || pin.fingerprint != actual.fingerprint {
+                fail FtpError { msg: "SSH host key mismatch for $name. Check the saved MiFTP fingerprint with your administrator." }
+            }
+            return
+        }
+        if check == 2 { prompt = .Some(ssh_host_pin(ssh,cfg,kind)?) }
+    }
     if check != 0 { fail FtpError { msg: "Unknown SSH host $name. Verify its key in known_hosts." } }
 }
 
@@ -63,7 +89,7 @@ priv fn authenticate_agent(ssh: u64, cfg: ServerConfig)
         let status = SecureIO.agent_next(agent, mut identity, prev)
         if status == 1 {
             if prev == 0 { fail FtpError { msg: "SSH agent has no keys. Load one with ssh-add." } }
-            fail FtpError { msg: "SSH agent authentication failed for ${cfg.user}" }
+            fail FtpError { msg: "SSH agent authentication failed for ${cfg.user}. Check that the server accepts a loaded key." }
         }
         if status != 0 || identity == 0 { fail FtpError { msg: "Cannot read SSH agent key" } }
         loop {
@@ -76,7 +102,7 @@ priv fn authenticate_agent(ssh: u64, cfg: ServerConfig)
     }
 }
 
-priv fn start_sftp(mut cli: FtpClient)
+priv fn start_sftp(mut cli: FtpClient, mut prompt: Option<SshHostPin>)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO } fails { FtpError }
 {
     let cfg = cli.cfg.clone()
@@ -96,7 +122,7 @@ priv fn start_sftp(mut cli: FtpClient)
         if rc != SSH_AGAIN { fail FtpError { msg: "SSH handshake failed ($rc)" } }
         await_socket(start, cli.cfg.timeout)?
     }
-    verify_ssh_host(ssh, cfg)?
+    verify_ssh_host(ssh, cfg, mut prompt)?
     if cfg.agent {
         authenticate_agent(ssh, cfg)?
     } else {
@@ -111,7 +137,12 @@ priv fn start_sftp(mut cli: FtpClient)
                 SecureIO.ssh_key(ssh, user, cfg.user.len().to_u32(), 0, key, secret)
             }
             if rc == 0 { break }
-            if rc != SSH_AGAIN { fail FtpError { msg: "SSH authentication failed for ${cfg.user} ($rc)" } }
+            if rc != SSH_AGAIN {
+                if !cfg.identity.is_empty() {
+                    fail FtpError { msg: "SSH key authentication failed for ${cfg.user}. Check the private key, passphrase and server authorization ($rc)." }
+                }
+                fail FtpError { msg: "SSH authentication failed for ${cfg.user}. Check the username and password ($rc)." }
+            }
             await_socket(start, cli.cfg.timeout)?
         }
     }

@@ -1,0 +1,46 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn test_pin() -> SshHostPin {
+    SshHostPin { host: "host.invalid", port: 2022, algorithm: "Ed25519",
+                 fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG" }
+}
+
+test "SSH prompt requires a matching fingerprint and unchanged endpoint" {
+    let pin = test_pin()
+    let cfg = ServerConfig { host: pin.host.clone(), port: pin.port, protocol: "sftp", known_hosts: "/hosts" }
+    let s = SolState { cfg, busy: .Connect, default_hosts: "/hosts" }
+    finish_job(mut s, SolReply { ssh_prompt: .Some(pin.clone()) })
+    assert s.page is .SshHost && !s.connected
+    ssh_dialog_action(mut s,.Confirm)
+    assert !s.save_pin
+    insert_text(mut s,pin.fingerprint)
+    assert ssh_match(s)
+    s.cfg.port = 22
+    assert !ssh_match(s)
+    s.cfg.port = pin.port
+    ssh_dialog_action(mut s,.Confirm)
+    assert s.save_pin
+    ssh_dialog_action(mut s,.Cancel)
+    assert !s.save_pin && s.ssh_prompt is .None && s.page is .None && s.pending is .None
+}
+
+test "SSH pin storage never overwrites an existing trust decision" {
+    provide { std.sys.Host, SecureIO } {
+        assert (try std.test.with_temp_dir_in("/tmp","miftp-pin") { root =>
+            let pin = test_pin()
+            let cfg = ServerConfig { host: pin.host.clone(), port: pin.port, protocol: "sftp", known_hosts: "$root/known_hosts" }
+            let folder = "$root/ssh-trust"
+            assert save_ssh_pin(folder,pin)
+            let changed = SshHostPin { fingerprint: "SHA256:ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg", ..pin.clone() }
+            assert !save_ssh_pin(folder,changed)
+            assert (try desktop_trust(cfg,cfg.known_hosts,folder)) is .Ok(.Some(trust)) && trust.pin == .Some(pin.clone())
+            assert (try desktop_trust(cfg,"/different",folder)) is .Ok(.None)
+            let path = ssh_pin_path(folder,pin.host,pin.port)
+            assert (try std.sys.Fs.write_atomic(path,"broken")).is_ok()
+            assert (try desktop_trust(cfg,cfg.known_hosts,folder)).is_err()
+        }).is_ok()
+    }
+}
