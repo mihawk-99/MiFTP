@@ -275,6 +275,13 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
 }
 
 priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sys.Fs } {
+    // Keep window events and Ctrl+Q live. Discard input directed at
+    // the loading screen before it can reach the restored queue.
+    if s.restoring_queue && ev.kind >= 0x300 {
+        if ev.kind == 0x300 || ev.kind == 0x301 { d.modifiers = (ev.c & 65535).to_u16() }
+        if ev.kind == 0x300 && ev.b == 'q' && (ev.c & 0xc0) != 0 { s.quit = true }
+        return
+    }
     match ev.kind {
         0x100 | 0x210 => s.quit = true,
         0x206 | 0x207 | 0x213 | 0x214 => {
@@ -416,6 +423,10 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
             }
         }
     }
+    paint_and_wait(mut d, mut s)
+}
+
+priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let flags = Sol.flags(d.window)
     let animate = !s.still && !s.prefs.light && s.prefs.log && (flags & 0x200) != 0 && (flags & 0x40) == 0
     if d.dirty || animate {
@@ -426,10 +437,10 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
         }
     }
     let ev: SdlEvent = std.Default.default()
-    let wait_ms = if d.outgoing is .Some(_) { 10i32 } else if animate || s.drag is .Some(_) || s.measuring { 33i32 } else if s.busy is .Idle { 300i32 } else { 50i32 }
+    let wait_ms = if s.restoring_queue || d.outgoing is .Some(_) { 10i32 } else if animate || s.drag is .Some(_) || s.measuring { 33i32 } else if s.busy is .Idle { 300i32 } else { 50i32 }
     // SDL's native wait holds the only scheduler slot on a single CPU.
     // Lend it to pending work, then poll without blocking the scheduler.
-    let received = if (!(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
+    let received = if (s.restoring_queue || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
         let _ = try std.tasks.sleep(std.time.millis(if animate { 33 } else { 8 }))
         Sol.poll(mut ev)
     } else { Sol.wait(mut ev, wait_ms) }
@@ -444,6 +455,39 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
     }
 }
 
+// Only the worker owns the state being restored. The window can redraw
+// and close, but cannot dispatch work or checkpoint an incomplete queue.
+priv fn restore_desktop_queue(mut d: Desktop, mut s: SolState)
+    needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    if s.queue_path.is_empty() { return }
+    let path = std.mem.replace(mut s.queue_path, "")
+    let loading = SolState {
+        restoring_queue: true, prefs: s.prefs, still: true,
+        cfg: ServerConfig { host: "", user: "", pass: "" }, port: "",
+        local: Browser { path: s.local.path.clone() }, remote: Browser { path: s.remote.path.clone() },
+    }
+    let pending = std.sync.Mutex.new(std.mem.replace(mut s, move loading))
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    scope {
+        let task = fork {
+            pending.with { mut state => load_queue(mut state, path) }
+            ready.notify_all()
+        }
+        // Skip the loading screen when the journal opens within 8 ms.
+        let _ = ready.wait_timeout(8000000)
+        while !ready.is_set() && !s.quit { paint_and_wait(mut d, mut s) }
+        if s.quit { std.tasks.Task.cancel(move task) }
+        else { std.tasks.Task.join_ok(move task) }
+    }
+    let restored = std.sync.Mutex.into_inner(move pending)
+    if !s.quit {
+        s = move restored
+        sync_rows(mut s, d.layout)
+        d.dirty = true
+    }
+}
 
 priv fn finish_desktop_job(mut s: SolState, move result: ConnectionResult, keyring: bool) {
     if move result.last is .Some(last) {
@@ -601,8 +645,6 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     d.connection_file = config_file("quickconnect.json")
     let workspace = desktop_workspace(mut s, config_file("queue.json"), edits_folder(home))
     defer { if move workspace is .Some(lock) { std.sys.Fs.Lock.release(move lock) } }
-    load_rules(mut s, config_file("sync.json"))
-    expire_drops(drop_root(s), std.time.wall_ns())
     if launch.timeout_given { s.prefs.timeout = cfg.timeout }
     if launch.wait_given { s.prefs.port_wait = cfg.port_wait }
     if launch.retries_given { s.opts.max_retries = opts.max_retries }
@@ -620,6 +662,10 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     d.saved_prefs = s.prefs
     if std.sys.Env.var("MIFTP_REDUCED_MOTION") == .Some("1") { s.still = true }
     if !resize(mut d, mut s) { destroy_layers(d); return desktop_failure() }
+    restore_desktop_queue(mut d, mut s)
+    if s.quit { destroy_layers(d); return 0 }
+    load_rules(mut s, config_file("sync.json"))
+    expire_drops(drop_root(s), std.time.wall_ns())
     if !auto_connect {
         quick_form(mut s)
         if !launch.login_given {

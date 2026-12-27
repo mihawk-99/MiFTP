@@ -29,29 +29,39 @@ def write_history(root, count):
     return total_bytes
 
 
-def measure(root, binary, library, history_bytes):
+def measure(root, binary, library, history_bytes, count, require_loading=False):
     env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
                XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"),
                XDG_RUNTIME_DIR=str(root), DBUS_SESSION_BUS_ADDRESS="disabled:",
                SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
                MIFTP_REDUCED_MOTION="1", LD_PRELOAD=str(library))
     read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd, "rb") as samples:
+    with os.fdopen(read_fd, "rb", buffering=0) as samples:
         with os.fdopen(write_fd, "wb"):
-            env["MIFTP_SCALE_FD"] = str(write_fd)
+            env["MIFTP_HISTORY_FD"] = str(write_fd)
+            env["MIFTP_HISTORY_ROWS"] = str(count)
             start = time.monotonic_ns()
             child = subprocess.Popen([binary.resolve(), "gui"], env=env, pass_fds=[write_fd], cwd=root)
         try:
-            assert select.select([read_fd], [], [], 120)[0], "No first frame"
-            label, stamp = samples.readline().split()
-            assert label == b"first"
-            elapsed = (int(stamp) - start) / 1e6
+            first = None
+            while True:
+                timeout = max(0, 120 - (time.monotonic_ns() - start) / 1e9)
+                assert select.select([read_fd], [], [], timeout)[0], "No restored history frame"
+                label, stamp = samples.readline().split()
+                elapsed = (int(stamp) - start) / 1e6
+                if first is None:
+                    first = elapsed
+                    assert label in (b"loading", b"restored"), "Missing dashboard"
+                    if require_loading:
+                        assert label == b"loading", "Queue restoration blocked the first dashboard frame"
+                if label == b"restored":
+                    break
             proc = Path("/proc") / str(child.pid)
             status = (proc / "status").read_text().splitlines()
             peak = int(next(line.split()[1] for line in status if line.startswith("VmHWM:"))) / 1024
             io = dict(line.split(": ") for line in (proc / "io").read_text().splitlines())
             assert int(io["rchar"]) >= history_bytes, "Client read less than the saved history"
-            print(f"{binary.name} first frame {elapsed:.1f} ms, peak RSS {peak:.1f} MiB, "
+            print(f"{binary.name} first frame {first:.1f} ms, history visible {elapsed:.1f} ms, peak RSS {peak:.1f} MiB, "
                   f"read calls {io['syscr']}, write calls {io['syscw']}, bytes written {io['write_bytes']}")
         finally:
             stop(child)
@@ -63,13 +73,15 @@ if __name__ == "__main__":
     parser.add_argument("binaries", type=Path, nargs="+", help="Client executables in the order to test")
     parser.add_argument("--files", type=int, default=100_000)
     parser.add_argument("--scratch", type=Path, help="Parent of the temporary history directory")
+    parser.add_argument("--require-loading", action="store_true",
+                        help="Require an initial loading dashboard for a large history")
     args = parser.parse_args()
     assert 1 <= args.files <= 1_000_000
     with tempfile.TemporaryDirectory(prefix="miftp-history-", dir=args.scratch) as temp:
         root = Path(temp).resolve()
         library = root / "probe.so"
-        probe = Path(__file__).with_name("scale_ui.c")
+        probe = Path(__file__).with_name("queue_startup_ui.c")
         subprocess.run(["cc", "-O2", "-fPIC", "-shared", probe, "-o", library, "-ldl", "-lSDL3"], check=True)
         history_bytes = write_history(root, args.files)
         for binary in args.binaries:
-            measure(root, binary, library, history_bytes)
+            measure(root, binary, library, history_bytes, args.files, args.require_loading)

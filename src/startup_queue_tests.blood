@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Queue loading draws a localized, read-only dashboard and accepts quit" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 960, 636)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = SolState { restoring_queue: true, status: "private" }
+        assert panel_summary(s) == "Restoring the transfer queue…"
+        s.prefs.french = true
+        s.prefs.queue = false
+        s.prefs.log = false
+        draw_dashboard(c, layout_custom(960, 636, s.prefs), s, mut d.hits)
+        assert d.hits.is_empty() && panel_summary(s) == "Restauration de la file d’attente…"
+        let ev: SdlEvent = std.Default.default()
+        ev.kind = 0x300
+        ev.c = 0x40
+        ev.b = 's'
+        event(mut d, mut s, ev)
+        assert s.page is .None && !s.quit
+        ev.b = 'q'
+        event(mut d, mut s, ev)
+        assert s.quit
+    }
+}
+
+test "Cancelled queue restoration neither opens a fallback nor publishes rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-startup") { root =>
+            let original = cached_folder(root)
+            let s = SolState {}
+            scope {
+                std.tasks.scope_token().cancel()
+                load_queue(mut s, original.queue_path)
+            }
+            assert s.queue_path.is_empty() && s.log.is_empty()
+            assert s.offline.is_empty() && s.queue_parts.is_empty() && !s.queue_dirty
+            load_queue(mut s, original.queue_path)
+            assert s.queue_path == original.queue_path && s.offline.len() == 1
+            assert s.offline[0].children.len() == PAGE_ROWS + 1
+        }).is_ok()
+    }
+}

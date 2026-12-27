@@ -54,7 +54,7 @@ With `--flat --crash`, the harness selects **Resume**. An unattended **Overwrite
 
 ## Reopening large histories
 
-Run `python3 tests/queue_startup_test.py --files 1000000 --scratch "$PWD/build/.blood" ./before ./after ./after ./before` with the two built clients. This creates a synthetic history of completed transfers, without sending files over the network. The probe measures process launch through the first software frame, including reading all 1,954 pages. The four runs reverse the order to reduce warm-cache bias.
+Run `python3 tests/queue_startup_test.py --files 1000000 --scratch "$PWD/build/.blood" ./before ./after ./after ./before` with the two built clients. This creates a synthetic history of completed transfers, without sending files over the network. The probe reports two times from process launch. The first is the initial dashboard frame, which can show a loading message. The second is the frame showing the exact number of successful transfers after reading all 1,954 pages. Peak memory is sampled at the second frame. The four runs reverse the order to reduce warm-cache bias. To test a new client alone, add `--require-loading` to check that a large history shows a loading dashboard before the restored count.
 
 | Version at `--opt 3` | Peak resident memory at first frame | Time to first frame |
 | --- | ---: | ---: |
