@@ -32,6 +32,7 @@ priv struct QueueWriter {
     paged: bool
     previous: std.Set<str>
     parts: std.Set<str> = std.Set.new<str>()
+    created: Vec<str> = []
     manifest: SavedQueue
 }
 
@@ -53,9 +54,22 @@ priv fn write_part(mut out: QueueWriter, data: str) -> str needs { std.sys.Fs } 
     if out.parts.insert(key.clone()) && !out.previous.contains_str(key) {
         let folder = "${out.path}.parts"
         if (try std.sys.Fs.make_dir_all(folder)).is_err() ||
-           !((try std.sys.Fs.lstat(folder)).ok() is .Some(st) && st.kind is .Dir) ||
-           (try std.sys.Fs.write_atomic("$folder/$key", data)).is_err() {
+           !((try std.sys.Fs.lstat(folder)).ok() is .Some(st) && st.kind is .Dir) {
             fail FtpError { msg: "Cannot write a queue page" }
+        }
+        // A previous crash can leave an unreferenced page here. Reuse a
+        // matching page and keep it outside this attempt's rollback list.
+        let path = "$folder/$key"
+        match try std.sys.Fs.lstat(path) {
+            .Ok(_) => {
+                if read_part(out.path, key) is .None { fail FtpError { msg: "Invalid existing queue page" } }
+            },
+            .Err(e) => {
+                if !(e.kind is .NotFound) || (try std.sys.Fs.write_atomic(path, data)).is_err() {
+                    fail FtpError { msg: "Cannot write a queue page" }
+                }
+                out.created.push(key.clone())
+            },
         }
     }
     key
@@ -212,6 +226,16 @@ priv fn store_backlog(mut out: QueueWriter, mut jobs: std.VecDeque<SolJob>)
     store_rows(mut out, mut small, 2)?
 }
 
+priv fn discard_new_pages(path: str, ids: Vec<str>) -> bool needs { std.sys.Fs } {
+    if ids.is_empty() { return true }
+    if !((try std.sys.Fs.lstat("$path.parts")).ok() is .Some(st) && st.kind is .Dir) { return false }
+    let clean = true
+    for id in ids {
+        if read_part(path, id) is .None || (try std.sys.Fs.remove("$path.parts/$id")).is_err() { clean = false }
+    }
+    clean
+}
+
 priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } {
     let count = s.running.len() + s.offline.len() + s.failed.len() + s.succeeded.len()
     for i in 0..s.queue.len() {
@@ -224,6 +248,15 @@ priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } 
         path: s.queue_path.clone(), paged: count > PAGE_ROWS, previous: s.queue_parts.clone(),
         manifest: SavedQueue { paused: s.paused },
     }
+    // desktop_workspace holds this queue's exclusive lock until exit.
+    // On any failed page write or manifest rename, roll back only pages
+    // created by this attempt. The prior manifest still owns its pages.
+    let published = false
+    defer {
+        if !published && !discard_new_pages(writer.path, writer.created) {
+            log_line(mut s, true, "Could not remove all unpublished queue pages.")
+        }
+    }
     store_rows(mut writer, mut s.running, 1)?
     store_backlog(mut writer, mut s.queue)?
     store_rows(mut writer, mut s.offline, 2)?
@@ -234,6 +267,7 @@ priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } 
     if data.len() > 268435456 || (try std.sys.Fs.write_atomic(writer.path, data)).is_err() {
         fail FtpError { msg: "Could not publish queue checkpoint" }
     }
+    published = true
     for key in writer.previous.items_view() {
         if !writer.parts.contains_str(key) { let _ = try std.sys.Fs.remove("${writer.path}.parts/$key") }
     }

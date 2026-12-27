@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn failed_publication(root: str) needs { std.sys.Fs } {
+    let s = fixture()
+    let path = "$root/queue.json"
+    let folder = "$path.parts"
+    s.queue_path = path.clone()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/home/mihawk/library"], "/data")
+    s.running[0].scanned = true
+    s.running[0].stage_id = "25-55"
+    for i in 0..1300 { s.running[0].children.push(ChildFile { name: "part$i", size: 120 }) }
+    checkpoint_queue(mut s, true)
+    assert !s.queue_dirty && s.queue_parts.len() == 3
+    let before = s.running[0].checkpoint.children.clone()
+
+    // Keep the last manifest safe while a directory blocks the next
+    // atomic rename. The second page changes, the others stay shared.
+    assert (try std.sys.Fs.rename(path, "$root/saved")).is_ok()
+    assert (try std.sys.Fs.make_dir_all(path)).is_ok()
+    assert (try std.sys.Fs.write_atomic("$folder/keep", "other file")).is_ok()
+    s.running[0].children[801].outcome = FILE_OK
+    dirty_children(mut s.running[0], 801)
+    queue_changed(mut s)
+    checkpoint_queue(mut s, true)
+    assert s.queue_dirty && s.queue_parts.len() == 3
+    let failed = s.running[0].checkpoint.children[1].clone()
+    assert !failed.is_empty() && failed != before[1]
+    for id in before { assert read_part(path, id) is .Some(_) }
+    assert (try std.sys.Fs.exists("$folder/keep")).ok() == .Some(true)
+    assert (try std.sys.Fs.exists("$folder/$failed")).ok() == .Some(false)
+
+    // Model a matching page left by an earlier crash. A fresh rollback
+    // must leave it alone, even though the old manifest never listed it.
+    s.running[0].children[0].outcome = FILE_OK
+    dirty_children(mut s.running[0], 0)
+    let files: Vec<ChildFile> = []
+    for i in 0..PAGE_ROWS { files.push(save_child(s.running[0].children[i])) }
+    let data = std.json.encode(files)
+    let existing = page_hash(data)
+    assert (try std.sys.Fs.write_atomic("$folder/$existing", data)).is_ok()
+    checkpoint_queue(mut s, true)
+    assert s.queue_dirty && read_part(path, existing) is .Some(_)
+    assert (try std.sys.Fs.exists("$folder/$failed")).ok() == .Some(false)
+
+    // Restoring the old manifest must still work. A retry must write the
+    // missing page even though the previous attempt cached its digest.
+    assert (try std.sys.Fs.remove_tree(path)).is_ok()
+    assert (try std.sys.Fs.rename("$root/saved", path)).is_ok()
+    let restored = fixture()
+    load_queue(mut restored, path)
+    assert restored.offline.len() == 1 && restored.offline[0].children[801].outcome == 0
+    checkpoint_queue(mut s, true)
+    assert !s.queue_dirty && read_part(path, failed) is .Some(_)
+    let again = fixture()
+    load_queue(mut again, path)
+    assert again.offline.len() == 1 && again.offline[0].children[801].outcome == FILE_OK
+    assert again.offline[0].children[0].outcome == FILE_OK
+}
+
+test "Failed manifest publication removes only new queue pages and permits retry" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => failed_publication(root) }).is_ok()
+    }
+}
