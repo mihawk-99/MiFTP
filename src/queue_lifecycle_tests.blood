@@ -203,3 +203,68 @@ test "Queue completion never credits a failed preflight after a successful paral
     let t = fixture()
     assert restore_queue(mut t, queue_text(s)) && t.failed.len() == 1 && t.succeeded.len() == 1
 }
+
+test "Queue edits during preflight survive an immediate or deferred conflict" {
+    for parallel in [false, true] {
+        let s = fixture()
+        let slots = transfer_slots(2)
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        let totals = TransferTotals {}
+        let paths: Vec<str> = ["/home/mihawk/Documents", "/home/mihawk/notes.txt", "/home/mihawk/readme.md"]
+        let job = selection_job(s, .Upload, move paths, "/target")
+        let other = queue_test_job(s, .Download, "/elsewhere", "/other", 2)
+        let inbox = std.sync.Channel.unbounded<BatchWork>()
+        begin_job(mut s, job.clone())
+        s.pending = .None
+        provide { std.sys.Host } {
+            submit_batch(mut s, mut live, inbox, job.clone(), 0, slots)
+            if parallel { submit_batch(mut s, mut live, inbox, other.clone(), 1, slots) }
+        }
+        std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
+        adjust_waiting(mut s, 0, .Cancel)
+        adjust_waiting(mut s, 1, .Pause)
+        adjust_waiting(mut s, 2, .Pause)
+        select_queue(mut s, 2, false, false)
+        assert schedule_rows(mut s, 2000)
+        // Conflicts describe the old selection, including the cancelled folder.
+        let clash = SolReply { conflicts: ["Documents", "notes.txt"] }
+        assert complete_batch(mut s, mut live, mut totals, BatchResult { id: 0, job: move job, reply: move clash })
+        if parallel {
+            let reply = SolReply { summary: .Some(TransferSummary { total_files: 1, completed_files: 1 }) }
+            assert !complete_batch(mut s, mut live, mut totals, BatchResult { id: 1, job: move other, reply: move reply })
+        }
+        for batch in move live { release_monitor(move batch) }
+        assert s.confirm is .Idle && s.held is .None && s.busy is .Idle
+        assert waiting_count(s) == 2 && next_ready(mut s) is .None
+        assert s.queue.get(0) is .Some(held) && held.paused && held.paths == ["/home/mihawk/notes.txt"]
+        assert release_due(mut s, 2000)
+        let .Some(later) = next_ready(mut s) else { assert false; return }
+        assert later.paths == ["/home/mihawk/readme.md"] && later.destination == "/target"
+        assert selection_origin(later, 0) is .Some(origin) && !origin.dir && later.sizes == [4158]
+    }
+}
+
+test "Queue edits during preflight preserve renamed targets and never split a cut approval" {
+    for split in [false, true] {
+        let s = fixture()
+        let job = selection_job(s, .Upload, ["/home/mihawk/Documents", "/home/mihawk/notes.txt"], "/target")
+        job.cut = true
+        let _ = job.change.folders.insert(job.paths[0].clone())
+        job.aliases.insert_str_view("notes.txt", "notes (2).txt")
+        begin_job(mut s, job.clone())
+        assert !changed_preflight(s, job)
+        if split { adjust_waiting(mut s, 1, .Low) } else { s.paused = true }
+        assert changed_preflight(s, job)
+        defer_edited_conflict(mut s, move job)
+        if split {
+            assert s.queue.len() == 2
+            assert s.queue.get(0) is .Some(a) && !a.cut && a.opts.verify_sha256
+            assert s.queue.get(1) is .Some(b) && !b.cut && b.opts.verify_sha256 && b.priority == 1 &&
+                   transfer_row(b, 0).remote == "/target/notes (2).txt"
+        } else {
+            assert s.queue.len() == 1 && s.queue.get(0) is .Some(both) && both.cut &&
+                   both.change.folders.contains_str("/home/mihawk/Documents") &&
+                   transfer_row(both, 1).remote == "/target/notes (2).txt"
+        }
+    }
+}

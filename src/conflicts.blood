@@ -177,3 +177,57 @@ priv fn copy_name(mut existing: std.Set<str>, name: str) -> str {
         i += 1
     }
 }
+
+// The producer checks destinations before observing row controls. A prompt
+// for its original selection could revive cancelled paths or run a timer
+// early. Recheck the edited selection when the scheduler dispatches it.
+priv fn changed_preflight(s: SolState, job: SolJob) -> bool {
+    if s.paused { return true }
+    for row in s.running {
+        if row.cancelled || row.paused != job.paused || row.start_utc != job.start_utc ||
+           row.priority != job.priority { return true }
+    }
+    false
+}
+
+priv fn defer_edited_conflict(mut s: SolState, move job: SolJob) {
+    let rows = std.mem.replace(mut s.running, [])
+    s.pending_rows.clear()
+    s.busy = .Idle
+    let paths = std.mem.replace(mut job.paths, [])
+    let aliases = std.mem.replace(mut job.aliases, std.Map.new<str, str>())
+    let change = std.mem.replace(mut job.change, FileChange {})
+    job.picks.clear()
+    job.sizes.clear()
+    job.origins.clear()
+    // Preserve the original tab, site limits and destination. Split only
+    // at a change of controls so large selections still share a listing.
+    let batches: Vec<SolJob> = []
+    for i in 0..rows.len() {
+        let row: view TransferRow = rows[i]
+        if row.cancelled { drop_cancelled(mut s.delivery, job, 1); continue }
+        if batches.is_empty() || batches[batches.len()-1].paused != row.paused ||
+           batches[batches.len()-1].start_utc != row.start_utc || batches[batches.len()-1].priority != row.priority {
+            let part = job.clone()
+            part.paused = row.paused
+            part.start_utc = row.start_utc
+            part.priority = row.priority
+            batches.push(move part)
+        }
+        let n = batches.len()-1
+        let name = basename_of(paths[i])
+        if aliases.get_cloned_str(name) is .Some(alias) { batches[n].aliases.insert_str_view(name, move alias) }
+        if row.selected { let _ = batches[n].picks.insert(paths[i].clone()) }
+        batches[n].paths.push(paths[i].clone())
+        batches[n].sizes.push(row.size)
+        batches[n].origins.push(row.origin)
+    }
+    s.status = if batches.is_empty() { tr(s, "Transfer cancelled") }
+               else if s.paused { tr(s, "Queue paused") } else { tr(s, "Ready to transfer") }
+    if batches.len() == 1 && batches[0].paths.len() == paths.len() { batches[0].change = move change }
+    while (try batches.pop()).ok() is .Some(part) {
+        if part.paths.len() != paths.len() { keep_cut_originals(mut part) }
+        s.queue.push_front(move part)
+    }
+    queue_changed(mut s)
+}
