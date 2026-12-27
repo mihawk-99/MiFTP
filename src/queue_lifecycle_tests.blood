@@ -268,3 +268,58 @@ test "Queue edits during preflight preserve renamed targets and never split a cu
         }
     }
 }
+
+test "Queue save failure pauses dispatch and preserves every unsent job" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-unsaved") { root =>
+            let path = "$root/blocked"
+            assert (try std.sys.Fs.write_atomic(path, "occupied")).is_ok()
+            for parallel in [false, true] {
+                let s = fixture()
+                let slots = transfer_slots(2)
+                let live: Vec<LiveBatch> = Vec.new_linear()
+                let inbox = std.sync.Channel.unbounded<BatchWork>()
+                if parallel {
+                    let first = queue_test_job(s, .Upload, "/source/first", "/remote", 2)
+                    begin_job(mut s, first.clone())
+                    s.pending = .None
+                    submit_batch(mut s, mut live, inbox, move first, 0, slots)
+                }
+                s.queue_path = "$path/queue.json"
+                let n = live.len()
+                let job = queue_test_job(s, .Download, "/remote/pending", "/local", 3)
+                let previous = if parallel { "123-456" } else { "" }
+                job.stage_id = previous.clone()
+                job.opts.conflict = .Resume
+                if !parallel {
+                    begin_job(mut s, job.clone())
+                    s.pending = .None
+                }
+                submit_batch(mut s, mut live, inbox, move job, n, slots)
+                let published = live.len()
+                let delivered = 0u64
+                std.sync.Channel.close_drain(move inbox) { move work => delivered += 1; drop_batch(move work) }
+                for batch in move live { release_monitor(move batch) }
+                assert delivered == n && published == n && s.paused && s.queue_dirty && s.queue_save_error
+                assert panel_summary(s) == "Queue not saved. Check free space and permissions."
+                let messages = s.log.len()
+                checkpoint_queue(mut s, true)
+                assert s.queue_save_error && s.log.len() == messages
+                assert s.running.len() == n && s.pending_rows.len() == n
+                assert s.busy == (if parallel { Operation.Upload } else { Operation.Idle })
+                assert s.queue.len() == 1 && waiting_count(s) == n + 1
+                assert s.queue.get(0) is .Some(saved) && saved.paths == ["/remote/pending"] &&
+                       saved.stage_id == previous && saved.priority == 3 && saved.opts.conflict is .Resume
+                assert (try std.sys.Fs.read_text(path)).ok() == .Some("occupied")
+                // Once writing is possible, a new process can resume the same queue.
+                s.queue_path = "$root/ready-$n.json"
+                checkpoint_queue(mut s, true)
+                assert !s.queue_dirty && !s.queue_save_error
+                let t = fixture()
+                load_queue(mut t, s.queue_path)
+                assert t.paused && t.offline.len() == n + 1 && t.offline[n].remote == "/remote/pending"
+                assert t.offline[n].stage_id == previous && t.offline[n].policy is .Resume
+            }
+        }).is_ok()
+    }
+}

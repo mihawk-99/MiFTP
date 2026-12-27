@@ -63,7 +63,7 @@ priv struct PreparedBatch {
 
 // Prepare all rows, save the checkpoint and allocate the counters before
 // publishing any work. A close during preparation leaves a recoverable job.
-priv fn prepare_batch(mut s: SolState, move job: SolJob, id: u64) -> PreparedBatch needs { std.sys.Fs } {
+priv fn prepare_batch(mut s: SolState, move job: SolJob, id: u64) -> Option<PreparedBatch> needs { std.sys.Fs } {
     // Dispatch can assign a stage, change connection options and requeue
     // this selection after a conflict. Retire its waiting snapshot now.
     reset_path_caches(mut job)
@@ -83,10 +83,23 @@ priv fn prepare_batch(mut s: SolState, move job: SolJob, id: u64) -> PreparedBat
     }
     queue_changed(mut s)
     checkpoint_queue(mut s, true)
+    if s.queue_save_error {
+        // A stage can start writing before the next progress sample. Do
+        // not give workers a new stage the journal failed to publish.
+        // An older recovered stage still belongs to its original job.
+        if !reuse { job.stage_id = "" }
+        s.running.truncate(first)
+        s.queue.push_front(move job)
+        sync_queue_rows(mut s)
+        s.paused = true
+        if id == 0 { s.busy = .Idle }
+        queue_changed(mut s)
+        return .None
+    }
     let meter = TransferMeter { id, stage_id: job.stage_id.clone(), reuse_stage: reuse,
                                 exposed: std.sync.Atomic.new<u64>(PAGE_ROWS) }
     watch_ordered_rows(mut meter, s.running, first)
-    PreparedBatch { job: move job, first, meter: move meter }
+    .Some(PreparedBatch { job: move job, first, meter: move meter })
 }
 
 priv fn publish_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.Channel<BatchWork>,
@@ -129,7 +142,7 @@ priv fn publish_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync
 
 priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.Channel<BatchWork>,
                      move job: SolJob, id: u64, slots: TransferSlots) needs { std.sys.Fs } {
-    let prepared = prepare_batch(mut s, move job, id)
+    let .Some(prepared) = prepare_batch(mut s, move job, id) else { return }
     publish_batch(mut s, mut live, inbox, move prepared, slots)
 }
 
@@ -143,7 +156,7 @@ priv fn submit_desktop_batch(mut d: Desktop, mut s: SolState, mut live: Vec<Live
     }
     let result = desktop_queue_step(mut d, mut s, .Stage { job: move job, id })
     if s.quit { return }
-    let .Some(prepared) = move result else { s.quit = true; return }
+    let .Some(prepared) = move result else { return }
     publish_batch(mut s, mut live, inbox, move prepared, slots)
 }
 
@@ -415,7 +428,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     let blocked_jobs = 0u64
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        if !s.quit {
+        if !s.quit && !live.is_empty() {
             let first = fork { run_batch(inbox, replies, slots, notices) }
             tasks.push_linear(move first)
         }
@@ -438,10 +451,13 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
                     check_after = 0
                     apply_connection_limits(mut job.cfg, s.prefs)
                     job.opts = dispatch_options(s.opts, job.opts)
+                    let previous = live.len()
                     submit_desktop_batch(mut d, mut s, mut live, inbox, move job, tasks.len(), slots)
                     if s.quit { break }
-                    let task = fork { run_batch(inbox, replies, slots, notices) }
-                    tasks.push_linear(move task)
+                    if live.len() > previous {
+                        let task = fork { run_batch(inbox, replies, slots, notices) }
+                        tasks.push_linear(move task)
+                    }
                     d.dirty = true
                 } else {
                     // Retry a saturated direction or a newly released path

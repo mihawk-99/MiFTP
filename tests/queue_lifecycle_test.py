@@ -96,39 +96,43 @@ class DesktopQueue(unittest.TestCase):
         path.write_bytes(data)
         os.utime(path, (modified, modified))
 
+    def quit_on_frame(self, message, count):
+        root = self.local.parent
+        library = root / "probe.so"
+        if not library.exists():
+            probe = Path(__file__).with_name("queue_startup_ui.c")
+            subprocess.run(["cc", "-O2", "-fPIC", "-shared", probe, "-o", library,
+                            "-ldl", "-lSDL3"], check=True)
+        with tempfile.TemporaryFile() as frames:
+            fd = frames.fileno()
+            env = dict(self.env, MIFTP_HISTORY_FD=str(fd), MIFTP_HISTORY_ROWS=str(count),
+                       MIFTP_QUIT_ON_QUEUE_FRAME=message, LD_PRELOAD=str(library))
+            child = subprocess.Popen([BINARY, "-H", "127.0.0.1", "-P", str(self.port),
+                                      "-j", "1", "--no-turbo", "gui", "/"],
+                                     cwd=root, env=env, pass_fds=[fd])
+            try:
+                for _ in range(200):
+                    try:
+                        child.wait(timeout=.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        self.assertFalse(self.reads, f"Worker started before displaying {message}")
+                self.assertEqual(child.poll(), 0, f"Could not close the desktop during {message}")
+            finally:
+                stop(child, crash=True)
+            frames.seek(0)
+            self.assertIn(b"quit ", frames.read(), message)
+        self.assertFalse(self.reads)
+        self.assertFalse(list(self.local.iterdir()))
+
     def test_quit_during_large_queue_preparation(self):
         # Close the real desktop from a successful read-only frame at each
         # handoff. The next launch must find every job, still unstarted.
-        root = self.local.parent
-        library = root / "probe.so"
-        probe = Path(__file__).with_name("queue_startup_ui.c")
-        subprocess.run(["cc", "-O2", "-fPIC", "-shared", probe, "-o", library,
-                        "-ldl", "-lSDL3"], check=True)
         count = 65_536
         write_paged_queue(self.queue, (self.item(f"{i}.txt", size=1) for i in range(count)))
         self.put(self.remote / "0.txt", b"z")
         for message in ("Matching saved transfers…", "Preparing transfers…", "Saving the transfer queue…"):
-            with tempfile.TemporaryFile() as frames:
-                fd = frames.fileno()
-                env = dict(self.env, MIFTP_HISTORY_FD=str(fd), MIFTP_HISTORY_ROWS=str(count),
-                           MIFTP_QUIT_ON_QUEUE_FRAME=message, LD_PRELOAD=str(library))
-                child = subprocess.Popen([BINARY, "-H", "127.0.0.1", "-P", str(self.port),
-                                          "-j", "1", "--no-turbo", "gui", "/"],
-                                         cwd=root, env=env, pass_fds=[fd])
-                try:
-                    for _ in range(200):
-                        try:
-                            child.wait(timeout=.1)
-                            break
-                        except subprocess.TimeoutExpired:
-                            self.assertFalse(self.reads, f"Worker started before displaying {message}")
-                    self.assertEqual(child.poll(), 0, f"Could not close the desktop during {message}")
-                finally:
-                    stop(child, crash=True)
-                frames.seek(0)
-                self.assertIn(b"quit ", frames.read(), message)
-            self.assertFalse(self.reads)
-            self.assertFalse(list(self.local.iterdir()))
+            self.quit_on_frame(message, count)
             pending = read_queue(self.queue)
             self.assertEqual(len(pending), count)
             # Resume records the stage before dispatch, in case the process
@@ -139,6 +143,28 @@ class DesktopQueue(unittest.TestCase):
                                 and bool(row.get("stage_id")) == staged and bool(row.get("started")) == staged
                                 for i, row in enumerate(pending)), message)
             del pending
+
+    def test_failed_queue_save_never_starts_a_new_stage(self):
+        # The old manifest is readable, but the new pages cannot be written.
+        # A paused backlog ensures the journal exceeds the inline limit.
+        self.put(self.remote / "report", b"untouched")
+        self.save(self.item("report", size=9),
+                  *(self.item(f"waiting-{i}", paused=True) for i in range(512)))
+        original = self.queue.read_bytes()
+        blocked = self.queue.with_suffix(".json.parts")
+        blocked.write_text("occupied")
+        self.quit_on_frame("Queue not saved. Check free space and permissions.", 513)
+        self.assertEqual(blocked.read_text(), "occupied")
+        self.assertEqual(self.queue.read_bytes(), original)
+        blocked.unlink()
+        self.start()
+        local = self.local / "report"
+        wait_for(self.child, local.exists, "download after restoring queue storage")
+        self.assertEqual(local.read_bytes(), b"untouched")
+        stop(self.child)
+        rows = read_queue(self.queue)
+        self.assertEqual(len(rows), 513)
+        self.assertTrue(all(row["paused"] for row in rows if row["remote"].startswith("/waiting-")))
 
     def test_queued_verification_can_protect_originals_without_server_checksums(self):
         for name in ("normal", "strict", "normal2"):
