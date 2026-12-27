@@ -38,6 +38,41 @@ class SiteLibraryTest(DesktopTest):
         self.assertEqual(self.app.wait(5), 0)
         return json.loads(self.config.read_text())["sites"]
 
+    def test_compact_site_messages(self):
+        w, h = self.start(800, 480, 1)
+        scale = min(w / 960, h / 636)
+        self.x, self.y = (w - 876 * scale) / 2, (h - 565 * scale) / 2
+
+        def click(x, y):
+            self.click(x * scale, y * scale)
+
+        def note(name):
+            frame = self.capture(name)
+            return frame.crop((round(self.x + 281 * scale), round(self.y + 455 * scale),
+                               round(self.x + 858 * scale), round(self.y + 495 * scale)))
+
+        self.key("Escape", "ctrl+shift+l", "ctrl+s")
+        initial = note("compact-site-list")
+        click(190, 530)  # Export all from the folder preview
+        self.key("Return")
+        exported = note("compact-site-export")
+        self.assertTrue((self.home / "miftp-sites.json").is_file())
+        with self.subTest(page="folder preview"):
+            self.assertIsNotNone(ImageChops.difference(initial, exported).getbbox())
+
+        click(75, 237)  # Archive, below the Work folder
+        self.key("ctrl+e")
+        self.capture("compact-encoding")
+        self.key("Escape")
+        click(344, 530)  # Direct connection in proxy settings
+        before = note("compact-site-direct")
+        click(132, 478)  # First Remove must make the confirmation visible
+        after = note("compact-site-confirm")
+        with self.subTest(page="direct connection"):
+            self.assertIsNotNone(ImageChops.difference(before, after).getbbox())
+        self.key("Escape")
+        self.assertEqual(len(self.quit_and_read_sites()), 13)
+
     def test_search_and_favorites(self):
         width, height = self.start(1600, 1000, 1)
         self.x, self.y = (width - 876) / 2, (height - 565) / 2
