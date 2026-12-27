@@ -17,6 +17,20 @@ priv struct SftpAttrs {
 
 priv const SSH_AGAIN: i32 = -37
 
+// LIBSSH2_SESSION_BLOCK_INBOUND and LIBSSH2_SESSION_BLOCK_OUTBOUND.
+priv fn await_ssh(fd: std.os.Fd, ssh: u64, start: u64, timeout: u64)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let blocked = SecureIO.ssh_directions(ssh)
+    await_secure(fd, (blocked & 1) != 0, (blocked & 2) != 0, "SSH", start, timeout)?
+}
+
+priv fn await_sftp(cli: FtpClient, start: u64)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    await_ssh(cli.ctrl_fd, cli.ssh, start, cli.cfg.timeout)?
+}
+
 // Only an absent endpoint may proceed to first contact. A different key
 // algorithm, a restriction or a lookup error always stops the connection.
 priv fn known_ssh_key(hosts: u64, restricted: u64, name: str, key: u64, size: u64, kind: i32) -> bool
@@ -86,7 +100,7 @@ priv fn verify_ssh_host(ssh: u64, cfg: ServerConfig, mut prompt: Option<SshHostP
 
 // The agent signs locally. Use it only when explicitly selected, and
 // only after the remote host key has passed known_hosts verification.
-priv fn authenticate_agent(ssh: u64, cfg: ServerConfig)
+priv fn authenticate_agent(fd: std.os.Fd, ssh: u64, cfg: ServerConfig)
     needs { std.tasks.Tasks, SecureIO } fails { FtpError }
 {
     let agent = SecureIO.agent_init(ssh)
@@ -112,7 +126,7 @@ priv fn authenticate_agent(ssh: u64, cfg: ServerConfig)
             let rc = SecureIO.agent_auth(agent, user, identity)
             if rc == 0 { return }
             if rc != SSH_AGAIN { break }
-            await_socket(start, cfg.timeout)?
+            await_ssh(fd, ssh, start, cfg.timeout)?
         }
         prev = identity
     }
@@ -138,11 +152,11 @@ priv fn start_sftp(mut cli: FtpClient, mut prompt: Option<SshHostPin>)
         } else { SecureIO.ssh_handshake(ssh, cli.ctrl_fd.borrow().raw_fd()) }
         if rc == 0 { break }
         if rc != SSH_AGAIN { fail FtpError { msg: "SSH handshake failed ($rc)" } }
-        await_socket(start, cli.cfg.timeout)?
+        await_sftp(cli, start)?
     }
     verify_ssh_host(ssh, cfg, mut prompt)?
     if cfg.agent {
-        authenticate_agent(ssh, cfg)?
+        authenticate_agent(cli.ctrl_fd, ssh, cfg)?
     } else {
         let user = terminated(cfg.user)
         let secret = terminated(cfg.pass)
@@ -161,7 +175,7 @@ priv fn start_sftp(mut cli: FtpClient, mut prompt: Option<SshHostPin>)
                 }
                 fail FtpError { msg: "SSH authentication failed for ${cfg.user}. Check the username and password ($rc)." }
             }
-            await_socket(start, cli.cfg.timeout)?
+            await_sftp(cli, start)?
         }
     }
     start = std.perf.now_ns()
@@ -169,7 +183,7 @@ priv fn start_sftp(mut cli: FtpClient, mut prompt: Option<SshHostPin>)
         cli.sftp = SecureIO.sftp_init(ssh)
         if cli.sftp != 0 { break }
         if SecureIO.ssh_error(ssh) != SSH_AGAIN { fail FtpError { msg: "Cannot start SFTP subsystem" } }
-        await_socket(start, cli.cfg.timeout)?
+        await_sftp(cli, start)?
     }
     cli.feat = ServerFeatures { probed: true, utf8: true, size: true, mdtm: true, mfmt: true, rest_stream: true }
 }
@@ -191,24 +205,24 @@ priv fn sftp_message(sftp: u64, action: str, path: str) -> str needs { SecureIO 
 }
 
 // Only lstat is used to decide whether to traverse a remote directory.
-priv fn sftp_stat(sftp: u64, timeout: u64, path: str, op: i32, mut attrs: SftpAttrs)
+priv fn sftp_stat(cli: FtpClient, path: str, op: i32, mut attrs: SftpAttrs)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
     let name = terminated(path)
     loop {
-        let rc = SecureIO.stat(sftp, name, path.len().to_u32(), op, mut attrs)
+        let rc = SecureIO.stat(cli.sftp, name, path.len().to_u32(), op, mut attrs)
         if rc == 0 { return }
-        if rc != SSH_AGAIN { fail FtpError { msg: sftp_message(sftp, "file attributes", path) } }
-        await_socket(start, timeout)?
+        if rc != SSH_AGAIN { fail FtpError { msg: sftp_message(cli.sftp, "file attributes", path) } }
+        await_sftp(cli, start)?
     }
 }
 
-priv fn sftp_info(sftp: u64, timeout: u64, path: str) -> SftpAttrs
+priv fn sftp_info(cli: FtpClient, path: str) -> SftpAttrs
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let attrs = SftpAttrs {}
-    sftp_stat(sftp, timeout, path, 1, mut attrs)?
+    sftp_stat(cli, path, 1, mut attrs)?
     attrs
 }
 
@@ -226,7 +240,7 @@ priv fn sftp_mode(attrs: SftpAttrs) -> str {
 
 priv enum SftpAction { CreateDir, DeleteDir, DeleteFile }
 
-priv fn sftp_change(sftp: u64, timeout: u64, path: str, action: SftpAction)
+priv fn sftp_change(cli: FtpClient, path: str, action: SftpAction)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
@@ -234,17 +248,17 @@ priv fn sftp_change(sftp: u64, timeout: u64, path: str, action: SftpAction)
     let size = path.len().to_u32()
     loop {
         let rc = match action {
-            .CreateDir => SecureIO.mkdir(sftp, name, size, 0o755),
-            .DeleteDir => SecureIO.rmdir(sftp, name, size),
-            .DeleteFile => SecureIO.unlink(sftp, name, size),
+            .CreateDir => SecureIO.mkdir(cli.sftp, name, size, 0o755),
+            .DeleteDir => SecureIO.rmdir(cli.sftp, name, size),
+            .DeleteFile => SecureIO.unlink(cli.sftp, name, size),
         }
         if rc == 0 { return }
-        if rc != SSH_AGAIN { fail FtpError { msg: sftp_message(sftp, "change", path) } }
-        await_socket(start, timeout)?
+        if rc != SSH_AGAIN { fail FtpError { msg: sftp_message(cli.sftp, "change", path) } }
+        await_sftp(cli, start)?
     }
 }
 
-priv fn sftp_move(sftp: u64, timeout: u64, src: str, dst: str, replace: bool)
+priv fn sftp_move(cli: FtpClient, src: str, dst: str, replace: bool)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
@@ -253,19 +267,19 @@ priv fn sftp_move(sftp: u64, timeout: u64, src: str, dst: str, replace: bool)
     let posix = replace
     loop {
         let rc = if posix {
-            SecureIO.posix_rename(sftp, a, src.len(), b, dst.len())
+            SecureIO.posix_rename(cli.sftp, a, src.len(), b, dst.len())
         } else {
-            SecureIO.rename(sftp, a, src.len().to_u32(), b, dst.len().to_u32(), 0)
+            SecureIO.rename(cli.sftp, a, src.len().to_u32(), b, dst.len().to_u32(), 0)
         }
         if rc == 0 { return }
-        if rc == SSH_AGAIN { await_socket(start, timeout)?; continue }
+        if rc == SSH_AGAIN { await_sftp(cli, start)?; continue }
         // Without posix-rename, fall back to a non-replacing rename.
         // Never delete an existing destination to work around a refusal.
-        if posix && (rc == -33 || (rc == -31 && SecureIO.sftp_error(sftp) == 8)) {
+        if posix && (rc == -33 || (rc == -31 && SecureIO.sftp_error(cli.sftp) == 8)) {
             posix = false
             continue
         }
-        fail FtpError { msg: sftp_message(sftp, "rename", dst) }
+        fail FtpError { msg: sftp_message(cli.sftp, "rename", dst) }
     }
 }
 
@@ -283,17 +297,17 @@ priv fn sftp_open(cli: FtpClient, path: str, dir: bool, write: bool, resume: boo
         if SecureIO.ssh_error(cli.ssh) != SSH_AGAIN {
             fail FtpError { msg: sftp_message(cli.sftp, "open", path) }
         }
-        await_socket(start, cli.cfg.timeout)?
+        await_sftp(cli, start)?
     }
 }
 
-priv fn sftp_close(h: u64, timeout: u64) needs { SecureIO, std.tasks.Tasks } fails { FtpError } {
+priv fn sftp_close(cli: FtpClient, h: u64) needs { SecureIO, std.tasks.Tasks } fails { FtpError } {
     let start = std.perf.now_ns()
     loop {
         let rc = SecureIO.close(h)
         if rc == 0 { return }
         if rc != SSH_AGAIN { fail FtpError { msg: "SFTP close failed ($rc)" } }
-        await_socket(start, timeout)?
+        await_sftp(cli, start)?
     }
 }
 
@@ -303,7 +317,7 @@ priv fn sftp_list(cli: FtpClient, path: str, mut folder_mode: str) -> Vec<Remote
     let folder = if path.is_empty() { "/" } else { path.clone() }
     let h = sftp_open(cli, folder, true, false, false)?
     let entries = sftp_entries(cli, h, folder, mut folder_mode)?
-    sftp_close(h, cli.cfg.timeout)?
+    sftp_close(cli, h)?
     move entries
 }
 
@@ -311,7 +325,7 @@ priv fn sftp_entries(cli: FtpClient, h: u64, folder: str, mut folder_mode: str) 
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     // Preserve a listing error. On success the caller checks CLOSE.
-    errdefer { let _ = try sftp_close(h, cli.cfg.timeout) }
+    errdefer { let _ = try sftp_close(cli, h) }
     let entries: Vec<RemoteEntry> = []
     let seen = std.Set.new<str>()
     let name = std.bytes.Bytes.zeroed(8192)
@@ -320,7 +334,7 @@ priv fn sftp_entries(cli: FtpClient, h: u64, folder: str, mut folder_mode: str) 
         let attrs = SftpAttrs {}
         let rc = SecureIO.readdir(h, mut name.slice_mut(0, 8192), 8192, 0, 0, mut attrs)
         if rc == 0 { break }
-        if rc == SSH_AGAIN { await_socket(start, cli.cfg.timeout)?; continue }
+        if rc == SSH_AGAIN { await_sftp(cli, start)?; continue }
         if rc < 0 || rc >= 8192 { fail FtpError { msg: sftp_message(cli.sftp, "directory listing", folder) } }
         start = std.perf.now_ns()
         let .Ok(leaf) = try std.text.from_utf8_slice(name.view_range(0, rc.to_u64())) else {
@@ -335,7 +349,7 @@ priv fn sftp_entries(cli: FtpClient, h: u64, folder: str, mut folder_mode: str) 
         // file type or file length. Directories and links need no size.
         let kind = attrs.permissions & 0o170000
         if (attrs.flags & 4) == 0 || kind == 0 || (kind == 0o100000 && (attrs.flags & 1) == 0) {
-            attrs = sftp_info(cli.sftp, cli.cfg.timeout, join_remote_path(folder, leaf))?
+            attrs = sftp_info(cli, join_remote_path(folder, leaf))?
             kind = attrs.permissions & 0o170000
         }
         if (attrs.flags & 4) == 0 || (kind != 0o040000 && kind != 0o120000 &&
@@ -358,7 +372,8 @@ priv fn sftp_chunk(lane: RateLane, space: u64, remaining: u64) -> u64 {
     io_chunk(lane, std.num.min(space, std.num.max(1, remaining)))
 }
 
-priv fn sftp_read(h: u64, mut buf: std.bytes.Bytes, maximum: u64, small: bool, slot: FileMeter, timeout: u64) -> u64
+priv fn sftp_read(fd: std.os.Fd, ssh: u64, h: u64, mut buf: std.bytes.Bytes, maximum: u64,
+                  small: bool, slot: FileMeter, timeout: u64) -> u64
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
@@ -374,12 +389,13 @@ priv fn sftp_read(h: u64, mut buf: std.bytes.Bytes, maximum: u64, small: bool, s
         if rc == -31 && small {
             fail FtpError { msg: "SFTP read failed (-31). The server refused a read or returned an unexpected response even with smaller requests." }
         }
-        if rc != -37 { fail FtpError { msg: "SFTP read failed ($rc)" } }
-        wait_for_data(slot, start, timeout)?
+        if rc != SSH_AGAIN.to_i64() { fail FtpError { msg: "SFTP read failed ($rc)" } }
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+        await_ssh(fd, ssh, start, timeout)?
     }
 }
 
-priv fn sftp_write(h: u64, buf: std.bytes.Bytes, slot: FileMeter, timeout: u64)
+priv fn sftp_write(fd: std.os.Fd, ssh: u64, h: u64, buf: std.bytes.Bytes, slot: FileMeter, timeout: u64)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let off = 0u64
@@ -393,8 +409,10 @@ priv fn sftp_write(h: u64, buf: std.bytes.Bytes, slot: FileMeter, timeout: u64)
             start = std.perf.now_ns()
             continue
         }
-        if rc != -37 && rc != 0 { fail FtpError { msg: "SFTP write failed ($rc)" } }
-        wait_for_data(slot, start, timeout)?
+        if rc == 0 { wait_for_data(slot, start, timeout)?; continue }
+        if rc != SSH_AGAIN.to_i64() { fail FtpError { msg: "SFTP write failed ($rc)" } }
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+        await_ssh(fd, ssh, start, timeout)?
     }
 }
 
@@ -404,12 +422,13 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
     let h = sftp_open(cli, path, false, false, false)?
     let hash = std.crypto.Sha256.new()
     {
-        errdefer { let _ = try sftp_close(h, cli.cfg.timeout) }
+        errdefer { let _ = try sftp_close(cli, h) }
         let size = 0u64
         loop {
             cli.io_buf.clear()
             let want = sftp_chunk(slots.receive, DATA_CHUNK_BYTES, expected - size)
-            let got = sftp_read(h, mut cli.io_buf, want, cli.small_sftp_reads, slot, cli.cfg.timeout)?
+            let got = sftp_read(cli.ctrl_fd, cli.ssh, h, mut cli.io_buf, want,
+                                cli.small_sftp_reads, slot, cli.cfg.timeout)?
             if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
             if got == 0 { break }
             size += got
@@ -418,6 +437,6 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
         }
         if size != expected { fail FtpError { msg: "Incomplete verification read: $path" } }
     }
-    sftp_close(h, cli.cfg.timeout)?
+    sftp_close(cli, h)?
     hex_of_digest(hash.finish())
 }

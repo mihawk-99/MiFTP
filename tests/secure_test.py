@@ -201,8 +201,8 @@ async def rotate_tls(root, handler, port, args, logins):
     print(f"PASS {args[0]} rejects a changed certificate before login and verifies the updated trust file")
 
 
-async def stalled_handshake(cert):
-    # Accept the ClientHello but send nothing. Readiness retries must
+async def stalled_handshake(options):
+    # Accept the client greeting but send nothing. Readiness retries must
     # observe one inactivity deadline across the entire handshake.
     hello = asyncio.Event()
 
@@ -213,10 +213,10 @@ async def stalled_handshake(cert):
         writer.close()
 
     async with await asyncio.start_server(silent, HOST, 0) as server:
-        args = ["--ftps-implicit", "--ca-file", cert, "--timeout", "1", "--retries", "0"]
+        args = [*options, "--timeout", "1", "--retries", "0"]
         await client(server.sockets[0].getsockname()[1], args, "ls", "/", failure="Timed out waiting for the server")
         assert hello.is_set()
-    print("PASS Stalled FTPS handshake respects the inactivity deadline")
+    print(f"PASS Stalled {options[0]} handshake respects the inactivity deadline")
 
 
 async def missing_close_notify(root, handler, port, args):
@@ -248,7 +248,7 @@ async def explicit_tls(root):
     server_root = root / "server"
     server_root.mkdir(parents=True)
     cert, key = tls_pair(root, "cert")
-    await stalled_handshake(cert)
+    await stalled_handshake(["--ftps-implicit", "--ca-file", cert])
     auth = DummyAuthorizer()
     auth.add_user(USER, PASSWORD, str(server_root), perm="elradfmwMT")
     logins = []
@@ -699,6 +699,7 @@ async def ssh(root):
         port = server.get_port()
         hosts = root / "known_hosts"
         args = ["--sftp", "--known-hosts", hosts]
+        await stalled_handshake(args)
         address = f"[{HOST}]:{port} ".encode()
         await client(port, args, "ls", "/", failure="known_hosts")
         hosts.write_bytes(address + user_key.export_public_key())

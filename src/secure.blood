@@ -29,6 +29,7 @@ priv shareable extern service SecureIO {
     fn ssh_handshake(ssh: u64, fd: i32) -> i32 = "libssh2_session_handshake"
     @target(os: "windows")
     fn win_ssh_handshake(ssh: u64, socket: u64) -> i32 = "libssh2_session_handshake"
+    fn ssh_directions(ssh: u64) -> i32 = "libssh2_session_block_directions"
     fn ssh_error(ssh: u64) -> i32 = "libssh2_session_last_errno"
     fn host_key(ssh: u64, mut size: u64, mut kind: i32) -> u64 = "libssh2_session_hostkey"
     fn host_hash(ssh: u64, kind: i32) -> u64 = "libssh2_hostkey_hash"
@@ -111,26 +112,33 @@ priv fn await_socket(start: u64, timeout: u64)
     }
 }
 
-// OpenSSL reports the direction it needs, which can differ from the
-// operation being retried. Wake on readiness within the same 1 ms
-// cancellation interval. Only the retried TLS call can report success.
-priv fn await_tls(fd: std.os.Fd, err: i32, start: u64, timeout: u64)
+// Both libraries report the directions they need, which can differ
+// from the operation being retried. Only a retry can report success.
+priv fn await_secure(fd: std.os.Fd, read: bool, write: bool, protocol: str, start: u64, timeout: u64)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
-    if std.os.target() is .Windows {
-        // A Windows socket handle is not a POSIX descriptor.
+    if std.os.target() is .Windows || (!read && !write) {
+        // A Windows socket handle is not a POSIX descriptor. libssh2
+        // may return EAGAIN without setting a block direction.
         await_socket(start, timeout)?
     } else {
         check_socket_wait(start, timeout)?
-        let events = if err == 2 { std.os.POLLIN } else { std.os.POLLOUT }
+        let events = if read && write { std.os.POLLIN | std.os.POLLOUT }
+                     else if read { std.os.POLLIN } else { std.os.POLLOUT }
         let batch = std.os.poll_batch_fd(fd.borrow(), events)
         match try SecureIO.poll(mut batch, std.ffi.CNfds.from_u64(1), 1) {
             // On a longer wait lend the worker's slot to other tasks.
             .Ok(n) => if n == 0 { await_socket(start, timeout)? },
-            .Err(e) => if e.code != std.os.EINTR { fail FtpError { msg: "TLS socket wait failed: $e" } },
+            .Err(e) => if e.code != std.os.EINTR { fail FtpError { msg: "$protocol socket wait failed: $e" } },
         }
         check_socket_wait(start, timeout)?
     }
+}
+
+priv fn await_tls(fd: std.os.Fd, err: i32, start: u64, timeout: u64)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    await_secure(fd, err == 2, err == 3, "TLS", start, timeout)?
 }
 
 priv fn certificate_summary(tls: u64) -> str needs { SecureIO } {

@@ -406,7 +406,7 @@ pub fn FtpClient.pwd(mut cli: FtpClient) -> str
         let start = std.perf.now_ns()
         loop {
             let rc = SecureIO.realpath(cli.sftp, ".", 1, mut raw.slice_mut(0, 8192), 8192, 2)
-            if rc == SSH_AGAIN { await_socket(start, cli.cfg.timeout)?; continue }
+            if rc == SSH_AGAIN { await_sftp(cli, start)?; continue }
             if rc > 0 && rc < 8192 {
                 if (try std.text.from_utf8_slice(raw.view_range(0, rc.to_u64()))) is .Ok(path) {
                     return absolute_directory(path)?
@@ -426,7 +426,7 @@ pub fn FtpClient.cwd(mut cli: FtpClient, path: str)
     fails { FtpError }
 {
     if cli.sftp != 0 {
-        if !sftp_dir(sftp_info(cli.sftp, cli.cfg.timeout, path)?) { fail FtpError { msg: "Not a directory: $path" } }
+        if !sftp_dir(sftp_info(cli, path)?) { fail FtpError { msg: "Not a directory: $path" } }
         return
     }
     let r = cli.send_command("CWD $path")?
@@ -439,7 +439,7 @@ pub fn FtpClient.make_dir(mut cli: FtpClient, path: str)
     needs { std.sys.Net, SecureIO, std.tasks.Tasks, std.sys.Stdio }
     fails { FtpError }
 {
-    if cli.sftp != 0 { sftp_change(cli.sftp, cli.cfg.timeout, path, .CreateDir)?; return }
+    if cli.sftp != 0 { sftp_change(cli, path, .CreateDir)?; return }
     let r = cli.send_command("MKD $path")?
     if r.code != 257 && r.code != 250 { fail FtpError { msg: r.text } }
 }
@@ -455,7 +455,7 @@ pub fn FtpClient.remove_file(mut cli: FtpClient, path: str)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
-    if cli.sftp != 0 { sftp_change(cli.sftp, cli.cfg.timeout, path, .DeleteFile)?; return }
+    if cli.sftp != 0 { sftp_change(cli, path, .DeleteFile)?; return }
     let r = cli.send_command("DELE $path")?
     if !r.ok() {
         fail FtpError { msg: "DELE failed: ${r.text}" }
@@ -466,7 +466,7 @@ pub fn FtpClient.remove_dir(mut cli: FtpClient, path: str)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
-    if cli.sftp != 0 { sftp_change(cli.sftp, cli.cfg.timeout, path, .DeleteDir)?; return }
+    if cli.sftp != 0 { sftp_change(cli, path, .DeleteDir)?; return }
     let r = cli.send_command("RMD $path")?
     if !r.ok() {
         fail FtpError { msg: "RMD failed: ${r.text}" }
@@ -508,7 +508,7 @@ pub fn FtpClient.file_size(mut cli: FtpClient, path: str) -> u64
     fails { FtpError }
 {
     if cli.sftp != 0 {
-        let attrs = sftp_info(cli.sftp, cli.cfg.timeout, path)?
+        let attrs = sftp_info(cli, path)?
         if (attrs.flags & 1) == 0 || (attrs.permissions & 0o170000) != 0o100000 {
             fail FtpError { msg: "No regular file size for $path" }
         }
@@ -646,7 +646,7 @@ pub fn FtpClient.set_mtime(mut cli: FtpClient, path: str, epoch_sec: i64)
             fail FtpError { msg: "SFTP cannot represent this modification time. Disable timestamp preservation to transfer the file." }
         }
         let attrs = SftpAttrs { flags: 8, atime: epoch_sec.to_u64(), mtime: epoch_sec.to_u64() }
-        if (try sftp_stat(cli.sftp, cli.cfg.timeout, path, 2, mut attrs)).is_err() {
+        if (try sftp_stat(cli, path, 2, mut attrs)).is_err() {
             fail FtpError { msg: "The server refused to set the modification time. Check permissions or disable timestamp preservation." }
         }
         return
@@ -665,12 +665,14 @@ priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
 {
     if cli.sftp != 0 {
         let h = sftp_open(cli, path, false, false, false)?
-        defer { let _ = try sftp_close(h, cli.cfg.timeout) }
+        defer { let _ = try sftp_close(cli, h) }
         SecureIO.seek(h, offset)
         cli.io_buf.clear()
         while cli.io_buf.len() < length {
             let left = length - cli.io_buf.len()
-            if sftp_read(h, mut cli.io_buf, left, false, FileMeter {}, cli.cfg.timeout)? == 0 { fail FtpError { msg: "Short SFTP probe" } }
+            if sftp_read(cli.ctrl_fd, cli.ssh, h, mut cli.io_buf, left, false, FileMeter {}, cli.cfg.timeout)? == 0 {
+                fail FtpError { msg: "Short SFTP probe" }
+            }
         }
         return
     }
@@ -715,7 +717,7 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
     fails { FtpError }
 {
     if cli.sftp != 0 {
-        if !path.is_empty() && !sftp_dir(sftp_info(cli.sftp, cli.cfg.timeout, path)?) {
+        if !path.is_empty() && !sftp_dir(sftp_info(cli, path)?) {
             fail FtpError { msg: "Not a regular directory: $path" }
         }
         return sftp_list(cli, path, mut folder_mode)?
@@ -840,7 +842,7 @@ priv struct Payload {
 }
 
 priv fn pump_payload(
-    mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, h: u64, mut p: Payload,
+    mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, ssh: u64, h: u64, mut p: Payload,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64, timeout: u64,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
     buf.clear()
@@ -852,7 +854,8 @@ priv fn pump_payload(
                       catch { e => fail FtpError { msg: "Local read error: $e" } }
             if got == 0 { fail FtpError { msg: "Unexpected EOF reading local file" } }
             if !throttle(slots, slot, slots.send, got) { fail FtpError { msg: "Cancelled" } }
-            if h != 0 { sftp_write(h, buf, slot, timeout)? } else { write_wire(data, tls, buf, slot, timeout)? }
+            if h != 0 { sftp_write(data, ssh, h, buf, slot, timeout)? }
+            else { write_wire(data, tls, buf, slot, timeout)? }
             progress += got
             record_bytes(slot, current, got)
         }
@@ -866,7 +869,7 @@ priv fn pump_payload(
         let cap = if p.ranged { std.num.min(space, p.length - progress) } else { space }
         let want = if h != 0 { sftp_chunk(slots.receive, cap, p.length - progress) }
                    else { io_chunk(slots.receive, cap) }
-        let got = if h != 0 { sftp_read(h, mut buf, want, p.small_sftp_reads, slot, timeout)? }
+        let got = if h != 0 { sftp_read(data, ssh, h, mut buf, want, p.small_sftp_reads, slot, timeout)? }
                   else { read_wire(data, tls, mut buf, want, slot, timeout)? }
         if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
         if got > p.length - progress { fail FtpError { msg: "Download exceeded the expected file size" } }
@@ -907,11 +910,12 @@ priv fn transfer_payload(
         let h = sftp_open(cli, path, false, p.upload, p.offset != 0)?
         if p.upload { created = true }
         {
-            errdefer { let _ = try sftp_close(h, cli.cfg.timeout) }
+            errdefer { let _ = try sftp_close(cli, h) }
             if p.offset != 0 { SecureIO.seek(h, p.offset) }
-            pump_payload(mut cli.io_buf, local, cli.ctrl_fd, 0, h, mut p, slot, slots, current, mut progress, cli.cfg.timeout)?
+            pump_payload(mut cli.io_buf, local, cli.ctrl_fd, 0, cli.ssh, h, mut p,
+                         slot, slots, current, mut progress, cli.cfg.timeout)?
         }
-        sftp_close(h, cli.cfg.timeout)?
+        sftp_close(cli, h)?
         return
     }
     if !p.ranged && p.offset == 0 && p.upload && cli.feat.allo && !cli.allo_unsupported && p.length > 0 {
@@ -930,7 +934,7 @@ priv fn transfer_payload(
         if p.upload { created = true }
         let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)
-        pump_payload(mut cli.io_buf, local, data, tls, 0, mut p, slot, slots, current, mut progress, cli.cfg.timeout)?
+        pump_payload(mut cli.io_buf, local, data, tls, 0, 0, mut p, slot, slots, current, mut progress, cli.cfg.timeout)?
     }
     let fin = cli.read_reply()?
     if fin.code != 226 && fin.code != 250 {
