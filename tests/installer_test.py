@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_ID = "io.github.mihawk99.MiFTP"
+BINARY = os.environ.get("MIFTP_BIN", ROOT / "miftp")
 
 
 class InstallerTest(unittest.TestCase):
@@ -36,7 +37,7 @@ class InstallerTest(unittest.TestCase):
                               env=self.env, text=True, capture_output=True, timeout=15)
 
     def test_register_and_refresh(self):
-        shutil.copy2(os.environ.get("MIFTP_BIN", ROOT / "miftp"), self.binary)
+        shutil.copy2(BINARY, self.binary)
         entry = self.data / "applications" / f"{APP_ID}.desktop"
         icons = self.data / "icons/hicolor"
         png = icons / "256x256/apps" / f"{APP_ID}.png"
@@ -75,8 +76,28 @@ class InstallerTest(unittest.TestCase):
             time.sleep(.05)
         self.assertEqual(launched.read_text().splitlines(), [str(binary), "gui"])
 
-    def test_refuse_incomplete_artwork_before_registration(self):
+    def test_relative_install_with_cdpath(self):
+        shutil.copy2(BINARY, self.binary)
+        script = self.app.relative_to(self.home) / "install-desktop.sh"
+        subprocess.run(["bash", script], cwd=self.home, env=dict(self.env, CDPATH="."),
+                       check=True, capture_output=True, timeout=15)
+        self.assertTrue((self.app / "MiFTP.desktop").is_file())
+
+    def test_refuse_directory_instead_of_launcher(self):
+        shutil.copy2(BINARY, self.binary)
+        entry = self.data / "applications" / f"{APP_ID}.desktop"
+        entry.mkdir(parents=True)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(list(entry.iterdir()), [])
+        self.assertFalse((self.data / "icons").exists())
+
+    def test_refuse_empty_executable(self):
         self.binary.touch(mode=0o755)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse(self.data.exists())
+
+    def test_refuse_incomplete_artwork_before_registration(self):
+        shutil.copy2(BINARY, self.binary)
         for name in ("butterfly.png", "tide.png", "miftp.png", "miftp.svg"):
             with self.subTest(name=name):
                 asset = self.app / "assets/sol" / name
@@ -91,7 +112,7 @@ class InstallerTest(unittest.TestCase):
     def test_refuse_missing_binary_or_relative_data_path(self):
         self.assertNotEqual(self.install().returncode, 0)
         self.assertFalse(self.data.exists())
-        self.binary.touch(mode=0o755)
+        shutil.copy2(BINARY, self.binary)
         self.env["XDG_DATA_HOME"] = "relative"
         self.assertNotEqual(self.install().returncode, 0)
         self.assertFalse((self.home / "relative").exists())

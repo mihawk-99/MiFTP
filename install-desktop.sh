@@ -4,14 +4,14 @@
 
 # Register this specific build with the current user's desktop, without root.
 set -euo pipefail
-root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 id=io.github.mihawk99.MiFTP
 icon="$data/icons/hicolor/256x256/apps/$id.png"
 scalable="$data/icons/hicolor/scalable/apps/$id.svg"
 entry="$data/applications/$id.desktop"
 
-if [[ ! -f "$root/miftp" || ! -x "$root/miftp" ]]; then
+if [[ ! -f "$root/miftp" || ! -s "$root/miftp" || ! -x "$root/miftp" ]]; then
     printf '%s\n' 'Build MiFTP first with blood build --opt 3 -o miftp' >&2
     exit 1
 fi
@@ -19,6 +19,13 @@ if [[ $data != /* || $data == *$'\n'* || $root == *$'\n'* ]]; then
     printf '%s\n' 'An absolute data directory and a single-line project path are required.' >&2
     exit 1
 fi
+# A directory at a file destination would silently nest the new file.
+for target in "$icon" "$scalable" "$entry" "$root/MiFTP.desktop"; do
+    if [[ -d "$target" ]]; then
+        printf 'Expected a file, found a directory: %s\n' "$target" >&2
+        exit 1
+    fi
+done
 for asset in butterfly.png tide.png miftp.png miftp.svg; do
     if [[ ! -f "$root/assets/sol/$asset" || ! -r "$root/assets/sol/$asset" || ! -s "$root/assets/sol/$asset" ]]; then
         printf 'Missing or unreadable artwork: assets/sol/%s\n' "$asset" >&2
