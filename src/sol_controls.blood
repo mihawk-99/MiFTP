@@ -8,6 +8,8 @@ priv enum RowCommand { Pause, Cancel, First, Last, High, Normal, Low }
 
 priv struct RowChoice {
     index: u64
+    owner: str
+    selected: bool
     local: str
     remote: str
     paused: bool
@@ -15,7 +17,7 @@ priv struct RowChoice {
 }
 
 priv fn row_choice(row: TransferRow, index: u64) -> RowChoice {
-    RowChoice { index, local: row.local.clone(), remote: row.remote.clone(), paused: row.paused, priority: row.priority }
+    RowChoice { index, owner: "${row.protocol}/${row.host}:${row.port}/${row.user}", selected: row.selected, local: row.local.clone(), remote: row.remote.clone(), paused: row.paused, priority: row.priority }
 }
 
 priv fn choose_waiting(s: SolState, index: u64) -> Option<RowChoice> {
@@ -73,6 +75,8 @@ priv fn adjust_waiting(mut s: SolState, index: u64, command: RowCommand) {
             // A queue operation may be performed from a different tab.
             // Carry the original credentials, guards and quota with the row.
             let one = job.clone()
+            one.picks.clear()
+            if job.picks.remove(job.paths[i].clone()) { let _ = one.picks.insert(job.paths[i].clone()) }
             one.paths = [job.paths[i].clone()]
             one.sizes = if i < job.sizes.len() { [job.sizes[i]] } else { [] }
             one.priority = new_priority(one.priority, command)
@@ -102,7 +106,10 @@ priv fn adjust_chosen(mut s: SolState, command: RowCommand) {
     let .Some(choice) = std.mem.replace(mut s.queue_choice, .None) else { return }
     // A row may complete while its menu is open. Never apply an action to
     // the file that has since taken its place.
-    if choose_waiting(s, choice.index) is .Some(now) && now.local == choice.local && now.remote == choice.remote {
+    if choice.selected && queue_marked(s) > 0 {
+        adjust_selected(mut s, command, choice.paused)
+    } else if !choice.selected && choose_waiting(s, choice.index) is .Some(now) && now.owner == choice.owner &&
+              now.local == choice.local && now.remote == choice.remote {
         adjust_waiting(mut s, choice.index, command)
     } else { s.status = "The queue changed. Select the transfer again." }
 }

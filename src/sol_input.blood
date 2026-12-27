@@ -160,9 +160,11 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         .Open => open_item(mut s),
         .ClearQueue => { s.queue.clear(); s.offline.clear(); s.queue_dirty = true; s.queue_top = 0 },
         .Adjust(command) => adjust_chosen(mut s, command),
-        .QueueItem(index) => expand_transfer(mut s, index),
+        .QueueItem(index) => { select_queue(mut s, index, false, false); expand_transfer(mut s, index) },
+        .RemoveSelected => remove_selected(mut s),
+        .SelectQueue => { s.queue_focus = true; mark_queue(mut s, QueueRange { start: 0, end: tab_count(s, s.chosen_tab) }) },
         .RemoveItem(index) => adjust_waiting(mut s, index, .Cancel),
-        .QueueTab(tab) => { s.chosen_tab = tab; s.queue_top = 0 },
+        .QueueTab(tab) => { clear_queue_marks(mut s); s.queue_focus = true; s.chosen_tab = tab; s.queue_top = 0 },
         .Pause => { s.paused = !s.paused; s.queue_dirty = true },
         .Tree { pane, index, expand } => tree_action(mut s, pane, index, expand),
         .ClearLog => { s.log.clear(); s.log_offset = 0 },
@@ -301,7 +303,7 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
     let enter = key == 13 || key == 0x40000058
     let ctrl = (mods & 0xc0) != 0
     if key >= 32 && key != 127 && key <= 0x10ffff && (mods & 0xfc0) == 0 &&
-        s.field is .None && s.menu is .None && s.drag is .None && interactive(s) {
+        !s.queue_focus && s.field is .None && s.menu is .None && s.drag is .None && interactive(s) {
         if s.active is .Local { jump_to_name(mut s.local, mut s.typeahead, key, s.local_rows) }
         else if s.connected { jump_to_name(mut s.remote, mut s.typeahead, key, s.remote_rows) }
         return
@@ -363,6 +365,10 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
         else if enter && !repeated { activate(mut s, .Confirm, false) }
         return
     }
+    if s.queue_focus && s.field is .None && (!ctrl || key == 'a' || key == 32) && key != 9 && key != 0x4000003a {
+        queue_key(mut s, key, ctrl, shift, repeated)
+        return
+    }
     if ctrl && !shift && key == 's' { activate(mut s, .Page(.Manager), false); return }
     if ctrl && !repeated && key == 't' { activate(mut s, .NewTab, false); return }
     if ctrl && !repeated && key == 'w' { activate(mut s, .CloseTab(s.tab), false); return }
@@ -372,7 +378,7 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
     if ctrl && key == 'f' { activate(mut s, .Page(.Search), false); return }
     if ctrl && !shift && key == 'n' && !s.connected { activate(mut s, .FocusConnection, false); return }
     if ctrl && key == 'd' && s.connected { activate(mut s, .Disconnect, false); return }
-    if key == 9 { step_field(mut s, shift); return }
+    if key == 9 { s.queue_focus = false; step_field(mut s, shift); return }
     if key == 27 {
         if s.field is .None {
             if copying(s.busy) { s.cancel = true }

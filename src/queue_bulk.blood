@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Partition each waiting batch once. A selection of 100,000 paths must
+// never clone or compact the original vector once per selected file.
+priv fn split_picked(mut job: SolJob) -> SolJob {
+    let paths = std.mem.replace(mut job.paths, [])
+    let sizes = std.mem.replace(mut job.sizes, [])
+    let marks = std.mem.replace(mut job.picks, std.Set.new<str>())
+    let picked = job.clone()
+    picked.picks = move marks
+    for i in 0..paths.len() {
+        if picked.picks.contains_str(paths[i]) {
+            picked.paths.push(paths[i].clone())
+            if i < sizes.len() { picked.sizes.push(sizes[i]) }
+        } else {
+            job.paths.push(paths[i].clone())
+            if i < sizes.len() { job.sizes.push(sizes[i]) }
+        }
+    }
+    picked
+}
+
+priv fn adjust_selected(mut s: SolState, command: RowCommand, resume: bool) {
+    if !(s.chosen_tab is .Waiting) { return }
+    let reorder = command is .First | .Last
+    for i in s.pending_rows {
+        if s.running[i].selected {
+            update_live_row(mut s.running[i], command)
+            if command is .Pause { s.running[i].paused = !resume }
+            s.queue_edits = true
+        } else if reorder {
+            if s.running[i].rank == 1 { s.running[i].rank = 2 }
+            if s.running[i].rank == 999999999 { s.running[i].rank = 999999998 }
+        }
+    }
+    if reorder { s.queue_sorted = true }
+    let moved: Vec<SolJob> = []
+    let n = s.queue.len()
+    for _ in 0..n {
+        let .Some(job) = s.queue.pop_front() else { break }
+        if job.picks.is_empty() { s.queue.push_back(move job); continue }
+        let chosen = if job.picks.len() == job.paths.len() { move job } else {
+            let part = split_picked(mut job)
+            if !job.paths.is_empty() { s.queue.push_back(move job) }
+            move part
+        }
+        if command is .Cancel { continue }
+        chosen.priority = new_priority(chosen.priority, command)
+        if command is .Pause { chosen.paused = !resume }
+        if reorder { moved.push(move chosen) } else { s.queue.push_back(move chosen) }
+    }
+    if command is .First {
+        while (try moved.pop()).ok() is .Some(job) { s.queue.push_front(move job) }
+    } else { for job in move moved { s.queue.push_back(move job) } }
+    let offline = std.mem.replace(mut s.offline, [])
+    let rest: Vec<TransferRow> = []
+    for row in move offline {
+        if row.selected {
+            if command is .Cancel { continue }
+            update_live_row(mut row, command)
+            if command is .Pause { row.paused = !resume }
+        }
+        if (command is .First && !row.selected) || (command is .Last && row.selected) { rest.push(move row) }
+        else { s.offline.push(move row) }
+    }
+    for row in move rest { s.offline.push(move row) }
+    s.queue_dirty = true
+}
