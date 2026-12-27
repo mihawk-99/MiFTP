@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Site Manager keeps exact legacy account names and paths when tabbing through saved sites" {
+    // Before site folders, favorites and encoding choices. The default
+    // port and directory were explicitly stored even when left unchanged.
+    let legacy = """
+    {"layout":{},"bookmarks":[],"sites":[
+      {"name":"Dépôt ","host":"last.example","port":"2121","user":"Jörg ","local":"/old ","remote":"/data"},
+      {"name":"FTP","host":"ftp.example","port":"6132","user":"Jane Doe","local":"/l","remote":"/資料/fin ",
+       "proxy":{"kind":"socks5","host":"::1","port":"1080","user":" proxy "}},
+      {"name":"SSH","host":"sftp.example","protocol":"sftp","port":"22","user":"owner","remote":"/files",
+       "known_hosts":"/keys/hosts ","identity":"/keys/test "},
+      {"name":"Secure","host":"ftps.example","protocol":"ftps","port":"21","ca_file":"/certs/test.pem ","remote":"/home"}
+    ]}
+    """
+    let s = SolState {}
+    assert restore_settings(mut s, legacy)
+    assert s.sites[0].port == "2121" && s.sites[0].remote == "/data" && s.sites[0].encoding == "UTF-8"
+    assert s.sites[1].port == "6132" && s.sites[1].remote == "/資料/fin "
+    for i in 0..s.sites.len() {
+        open_manager(mut s, false)
+        choose_site(mut s, i)
+        let before = settings_text(s)
+        for key in [SiteField.User, .Local, .Remote, .ProxyUser, .Identity, .Hosts, .Ca, .Name] {
+            manager_action(mut s, .Edit(.Site(key)))
+        }
+        manager_action(mut s, .Manage(.Save))
+        assert s.page is .None
+        let reopened = SolState {}
+        assert restore_settings(mut reopened, settings_text(s))
+        assert settings_text(reopened) == before
+    }
+}
+
+test "Quickconnect keeps trailing spaces in a restored remote directory" {
+    let s = SolState {}
+    use_site(mut s, Site { host: "ftp.example", user: "owner", port: "6123", remote: "/old path " }, "", "", false)
+    edit(mut s, .Directory)
+    assert s.input == "/old path "
+    connect_server(mut s)
+    assert s.pending is .Some(job) && job.remote == "/old path " && job.cfg.port == 6123
+}
