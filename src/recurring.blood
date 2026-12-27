@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A schedule is a pair of directories, never a login or a saved transfer
+// decision. The active connection supplies its credentials and trust state.
+// Run a fresh comparison each time, including the current exclusion filters.
+@derive(std.Json)
+priv struct SyncRule {
+    protocol: str
+    host: str
+    port: u16
+    user: str
+    encoding: str
+    local: str
+    remote: str
+    direction: str = "both"
+    minutes: u64 = 60
+    next: i64 = 0
+    enabled: bool = true
+    new_only: bool = true
+    hidden: bool = false
+    checksum: bool = false
+}
+
+@derive(std.Json)
+priv struct SyncRules {
+    version: u64
+    items: Vec<SyncRule>
+}
+
+priv struct RecurringSync {
+    path: str = ""
+    rules: Vec<SyncRule> = []
+    active: Option<SyncRule> = .None
+    next_poll: u64 = 0
+    dirty: bool = false
+    failed: bool = false
+    confirmation: str = ""
+    form: RepeatForm = RepeatForm {}
+}
+
+priv fn sync_location(path: str) -> bool {
+    path == "/" || valid_queue_path(path)
+}
+
+priv fn valid_rule(rule: SyncRule) -> bool {
+    if !valid_protocol(rule.protocol) || !valid_encoding(rule.protocol, rule.encoding) ||
+       !valid_setting(rule.host) || rule.host.is_empty() || rule.host.contains("@") || rule.host.contains("/") ||
+       rule.port == 0 || !valid_setting(rule.user) || !sync_location(rule.local) || !sync_location(rule.remote) { return false }
+    if rule.direction != "both" && rule.direction != "upload" && rule.direction != "download" { return false }
+    if rule.next < 1 || rule.next > LAST_SCHEDULE { return false }
+    match rule.minutes {
+        5 | 15 | 30 | 60 | 360 | 1440 => true,
+        _ => false,
+    }
+}
+
+priv fn same_folders(a: SyncRule, b: SyncRule) -> bool {
+    a.protocol == b.protocol && a.host == b.host && a.port == b.port && a.encoding == b.encoding &&
+    a.user == b.user && a.remote == b.remote && a.local == b.local
+}
+
+priv fn matches_rule(cfg: ServerConfig, rule: SyncRule) -> bool {
+    cfg.protocol == rule.protocol && cfg.host == rule.host && cfg.port == rule.port &&
+    cfg.user == rule.user && cfg.encoding == rule.encoding
+}
+
+priv fn restore_rules(mut state: RecurringSync, text: str) -> bool {
+    let .Ok(data) = move (try std.json.decode<SyncRules>(text)) else { return false }
+    if data.version != 1 || data.items.len() > 256 { return false }
+    for i in 0..data.items.len() {
+        if !valid_rule(data.items[i]) { return false }
+        for j in 0..i { if same_folders(data.items[i], data.items[j]) { return false } }
+    }
+    state.rules = move data.items
+    true
+}
+
+priv fn load_rules(mut s: SolState, path: str) needs { std.sys.Fs } {
+    // Other windows own separate queues. Only the primary one runs timers
+    // for folder pairs, so two windows never repeat the same scan.
+    if path.is_empty() || s.queue_path.is_empty() || s.queue_number != 1 { return }
+    if (try std.sys.Fs.lstat(path)) is .Err(e) && e.kind is .NotFound {
+        s.repeats.path = path.clone()
+        return
+    }
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path, 4194304)) is .Ok(data) &&
+       (try data.to_str()) is .Ok(text) && restore_rules(mut s.repeats, text) {
+        s.repeats.path = path.clone()
+        return
+    }
+    log_line(mut s, true, tr(s, "Cannot read recurring sync settings. The saved file was left intact."))
+}
+
+priv fn save_rules(mut s: SolState) needs { std.sys.Fs } {
+    if !s.repeats.dirty { return }
+    s.repeats.dirty = false
+    let file = s.repeats.path
+    let text = std.json.encode(SyncRules { version: 1, items: s.repeats.rules.clone() })
+    s.repeats.failed = file.is_empty() || text.len() > 4194304 || (try std.sys.Fs.write_atomic(file, text)).is_err()
+    if s.repeats.failed {
+        problem(mut s, tr(s, "Could not save recurring sync settings. Paused until saved."))
+        if s.page is .None { show_repeat(mut s, .None, false) }
+    } else if !s.repeats.confirmation.is_empty() {
+        s.status = std.mem.replace(mut s.repeats.confirmation, "")
+        s.error = false
+        log_line(mut s, false, s.status.clone())
+    }
+}
+
+priv fn rule_mode(rule: SyncRule) -> SyncMode {
+    match rule.direction {
+        "upload" => .UpdateRemote,
+        "download" => .UpdateLocal,
+        _ => .TwoWay,
+    }
+}
+
+// A paused/scheduled copy in another tab on the same account must not
+// be bypassed by a timer. Different accounts may have independent queues.
+priv fn has_sync_work(s: SolState) -> bool {
+    for row in s.running {
+        if !row.archived && (row.tab_id == 0 || row.tab_id == s.tab_id || same_server(row, s.cfg)) { return true }
+    }
+    for row in s.offline { if same_server(row, s.cfg) { return true } }
+    for i in 0..s.queue.len() {
+        if s.queue.get(i) is .Some(job) && (job.tab_id == 0 || job.tab_id == s.tab_id ||
+           (job.cfg.host == s.cfg.host && job.cfg.port == s.cfg.port &&
+            job.cfg.user == s.cfg.user && job.cfg.protocol == s.cfg.protocol)) { return true }
+    }
+    false
+}
+
+priv fn due_rule(s: SolState, now: i64) -> Option<u64> {
+    if now <= 0 || !s.connected || s.paused || s.repeats.failed || s.repeats.dirty || s.repeats.active is .Some(_) ||
+       !(s.busy is .Idle) || !interactive(s) || !(s.menu is .None) || !(s.field is .None) || s.drag is .Some(_) ||
+       s.pending is .Some(_) || s.after_cut is .Some(_) { return .None }
+    let due = LAST_SCHEDULE
+    let result: Option<u64> = .None
+    for i in 0..s.repeats.rules.len() {
+        let rule = s.repeats.rules[i]
+        if rule.enabled && rule.next <= now && rule.next < due && matches_rule(s.cfg, rule) {
+            due = rule.next
+            result = .Some(i)
+        }
+    }
+    if result is .Some(_) && has_sync_work(s) { return .None }
+    result
+}
+
+priv fn run_due_sync(mut s: SolState) -> bool needs { Sol, std.sys.Fs } {
+    if s.repeats.rules.is_empty() || !s.connected { return false }
+    let ticks = std.perf.now_ns()
+    if ticks < s.repeats.next_poll { return false }
+    s.repeats.next_poll = ticks + 1000000000
+    let now = schedule_now()
+    let .Some(i) = due_rule(s, now) else { return false }
+    let rule = s.repeats.rules[i].clone()
+    // Coalesce missed intervals into a single fresh scan. Checkpoint the
+    // next deadline before doing any work, including after a long sleep.
+    let interval = rule.minutes.to_i64()*60
+    if now > LAST_SCHEDULE - interval { return false }
+    s.repeats.rules[i].next = now + interval
+    s.repeats.dirty = true
+    save_rules(mut s)
+    if s.repeats.failed { return true }
+    if (try check_tree_path("/", rule.local)) is .Err(FtpError { msg }) {
+        problem(mut s, msg)
+        return true
+    }
+    let job = new_job(s, .CompareTree)
+    job.local = rule.local.clone()
+    job.remote = rule.remote.clone()
+    job.query = FileQuery { hidden: rule.hidden, checksum: rule.checksum, exclude: compile_exclusions(s.filters) }
+    s.repeats.active = .Some(move rule)
+    begin_job(mut s, move job)
+    true
+}
+
+priv fn finish_repeating_sync(mut s: SolState, move reply: SolReply) {
+    let .Some(rule) = std.mem.replace(mut s.repeats.active, .None) else { return }
+    if !reply.error.is_empty() { problem(mut s, reply.error); return }
+    if s.cancel || s.quit || s.paused || !s.connected || !matches_rule(s.cfg, rule) {
+        problem(mut s, tr(s, "Recurring sync stopped before queueing files."))
+        return
+    }
+    let held = reply.report.ignored
+    let mode = rule_mode(rule)
+    for pair in mut reply.report.differences {
+        let op = sync_suggestion(pair, mode, rule.new_only)
+        pair.direction = op
+        if op is .Idle { held += 1 }
+    }
+    let count = enqueue_sync(mut s, rule.local, rule.remote, move reply.report, rule.checksum)
+    if count > 0 { queue_changed(mut s) }
+    let note = if s.prefs.french { "Synchronisation périodique · $count en file, $held ignorés" }
+               else { "Recurring sync · $count queued, $held left unchanged" }
+    s.status = note.clone()
+    log_line(mut s, false, "$note · ${rule.local} ↔ ${rule.remote}")
+}

@@ -24,6 +24,18 @@ Hover over a row or use the arrow keys to see the exact sizes and UTC timestamps
 
 MiFTP blocks type conflicts, links and conflicting subtrees. Ambiguous timestamps or conflicting contents with no clear newer version require a manual decision. Two-way comparison uses current timestamps and has no previous version history. If both copies have changed since the last run, review proposed replacements. Use **New only** if clocks may disagree.
 
+## Repeat a sync
+
+1. Open the local and remote folders in the main window. Choose **Transfer → Recurring sync…** or **Repeat…** in the comparison window.
+2. Pick a direction and interval. **New only** starts on. This copies missing files and leaves existing copies alone. Turn it off only if you want a clearly newer file to replace an older one. **Include hidden** and **Compare SHA-256** apply to this folder pair. Each run uses your current exclusions.
+3. Choose **Save and run**. Keep MiFTP open with the matching site connected in the active tab. You can browse elsewhere in the same tab. Each run uses the two saved paths.
+
+The timer waits for the correct protocol, host, port, username and filename encoding. A paused queue or unfinished work for the same account also delays the run. MiFTP compares the folders again even if the schedule was created from a preview. One-time row choices are never repeated. It skips links, conflicts and ambiguous changes, and never schedules deletions. Use the normal preview to review anything left out.
+
+If you miss several runs while offline, MiFTP makes one fresh comparison when ready. The interval starts at that comparison. Look in the message log for the counts and in the transfer queue for individual results. Open **Recurring sync…** again to switch schedules with the arrows, pause, resume or remove one. Pausing or removing a schedule leaves files already in the queue.
+
+The main window stores the folder pairs in `sync.json` alongside the desktop settings, without passwords. It never logs in on its own. If saving fails, recurring jobs pause until **Retry save** succeeds. Restarting before you retry will use the last saved settings.
+
 ## Checks and limitations
 
 With metadata comparison, files with equal sizes and equal valid UTC timestamps are treated as matches. FTP LIST servers can omit a trustworthy timestamp. Equal-size edits that preserve the reported timestamp may be invisible. For important work enable **Compare SHA-256**. It records hashes for each comparable regular file, including files present only on one side. Without XSHA256 the client must read remote files to hash them. This can be expensive over slow links.
@@ -38,10 +50,12 @@ If the server copy changes or disappears during editing, MiFTP keeps the private
 
 ## Run the regression checks
 
-Install Python with pyftpdlib. The graphical test also uses Xvfb, xauth and xdotool. Both tests run a private loopback FTP server with disposable files. The graphical run uses a temporary home and private X display.
+Install Python with pyftpdlib. The graphical test also uses Xvfb, xauth and xdotool. The integration tests run a private loopback FTP server with disposable files. The graphical run uses a temporary home and private X display.
 
 ```sh
 python tests/sync_test.py
+python tests/recurring_test.py
+python tests/recurring_gui_test.py
 mkdir -p build
 blood build --opt 2 -o build/sync-miftp
 MIFTP_BIN=build/sync-miftp python tests/sync_test.py --gui

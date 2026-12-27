@@ -130,13 +130,25 @@ priv fn toggle_sync(mut panel: ScanPanel, position: u64) {
 
 priv fn schedule_sync(mut s: SolState) {
     if !s.connected || s.scan.selected == 0 || s.local.path != s.scan.local || s.remote.path != s.scan.remote { return }
+    let report = std.mem.replace(mut s.scan.report, TreeReport {})
+    let count = enqueue_sync(mut s, s.scan.local.clone(), s.scan.remote.clone(), move report, s.scan.query.checksum)
+    s.status = "Queued $count selected items. No deletions."
+    queue_changed(mut s)
+    s.chosen_tab = .Waiting
+    close_scan(mut s)
+}
+
+// Keep one implementation of grouping, evidence retention and transfer
+// verification for both the preview and the unattended scheduler.
+priv fn enqueue_sync(mut s: SolState, local: str, remote: str, move report: TreeReport, checksum: bool) -> u64 {
+    let count = 0u64
     let groups = std.Map.new<str, u64>()
     let jobs: Vec<SolJob> = []
-    for pair in s.scan.report.differences {
+    for pair in move report.differences {
         if !permits_direction(pair, pair.direction) { continue }
         let up = pair.direction is .Upload
-        let source = std.path.join(if up { s.local.path } else { s.remote.path }, pair.path)
-        let target = std.path.join(if up { s.remote.path } else { s.local.path }, pair.path)
+        let source = std.path.join(if up { local } else { remote }, pair.path)
+        let target = std.path.join(if up { remote } else { local }, pair.path)
         let folder = parent_remote_dir(target)
         let item = if up { pair.local.clone() } else { pair.remote.clone() }
         let .Some(entry) = move item else { continue }
@@ -144,24 +156,24 @@ priv fn schedule_sync(mut s: SolState) {
         if !groups.contains_str(key) {
             let job = new_job(s, pair.direction)
             job.approved = true
+            job.local = local.clone()
+            job.remote = remote.clone()
             job.folders_only = entry.dir
             job.destination = folder.clone()
             job.source_parent = parent_remote_dir(source)
             job.opts.conflict = .Overwrite
-            job.opts.verify_sha256 = job.opts.verify_sha256 || s.scan.query.checksum
+            job.opts.verify_sha256 = job.opts.verify_sha256 || checksum
             groups.insert_str_view(key, jobs.len())
             jobs.push(move job)
         }
         let i = groups.get_cloned_str(key) ?? 0
-        jobs[i].guards.insert_str_view(basename_of(source), pair.clone())
+        jobs[i].guards.insert_str_view(basename_of(source), move pair)
+        count += 1
         jobs[i].paths.push(move source)
         jobs[i].sizes.push(entry.size)
     }
     for job in move jobs { s.queue.push_back(move job) }
-    s.status = "Queued ${s.scan.selected} selected items. No deletions."
-    queue_changed(mut s)
-    s.chosen_tab = .Waiting
-    close_scan(mut s)
+    count
 }
 
 priv fn same_metadata(item: Option<TreeItem>, current: Option<RemoteEntry>) -> bool {

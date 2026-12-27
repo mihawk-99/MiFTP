@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum RepeatAction { Open, Back, Next, Local, Remote, Both, NewOnly, Hidden, Verify, Minutes { value: u64 }, Save, Toggle, Remove, Retry }
+
+priv struct RepeatForm {
+    from_preview: bool = false
+    index: Option<u64> = .None
+    rule: Option<SyncRule> = .None
+    note: str = ""
+}
+
+priv fn connection_rule(s: SolState) -> SyncRule {
+    SyncRule {
+        protocol: s.cfg.protocol.clone(), host: s.cfg.host.clone(), user: s.cfg.user.clone(),
+        port: s.cfg.port, encoding: s.cfg.encoding.clone(),
+        local: s.local.path.clone(), remote: s.remote.path.clone(), hidden: s.hidden,
+    }
+}
+
+priv fn show_repeat(mut s: SolState, index: Option<u64>, preview: bool) {
+    let form = RepeatForm { from_preview: preview, index }
+    if index is .Some(i) && i < s.repeats.rules.len() {
+        form.rule = .Some(s.repeats.rules[i].clone())
+    } else if s.connected {
+        let rule = connection_rule(s)
+        if preview {
+            if s.scan.mode is .UpdateRemote { rule.direction = "upload" }
+            if s.scan.mode is .UpdateLocal { rule.direction = "download" }
+            rule.hidden = s.scan.query.hidden
+            rule.checksum = s.scan.query.checksum
+        }
+        form.rule = .Some(move rule)
+    }
+    s.repeats.form = move form
+    s.page = .Recurring
+    s.hover = .None
+    s.dialog_focus = .None
+}
+
+priv fn open_repeat(mut s: SolState) {
+    blur(mut s)
+    let preview = s.page is .Synchronize || (s.page is .Recurring && s.repeats.form.from_preview)
+    let index: Option<u64> = .None
+    if s.connected {
+        let here = connection_rule(s)
+        for i in 0..s.repeats.rules.len() {
+            if same_folders(s.repeats.rules[i], here) { index = .Some(i); break }
+        }
+    } else if !s.repeats.rules.is_empty() { index = .Some(0) }
+    show_repeat(mut s, index, preview)
+}
+
+priv fn close_repeat(mut s: SolState) {
+    s.page = if s.repeats.form.from_preview { .Synchronize } else { .None }
+    s.repeats.form = RepeatForm {}
+    s.hover = .None
+    s.dialog_focus = .None
+}
+
+priv fn repeat_action(mut s: SolState, action: Action) needs { Sol } {
+    if action is .Cancel { close_repeat(mut s); return }
+    let .Repeat(kind) = action else { return }
+    if s.repeats.failed {
+        if kind is .Retry { s.repeats.dirty = true; close_repeat(mut s) }
+        return
+    }
+    let n = s.repeats.rules.len()
+    let index = s.repeats.form.index
+    if kind is .Back | .Next && n > 0 {
+        let i = if index is .Some(i) { i } else if kind is .Back { 0u64 } else { n-1 }
+        let go = if kind is .Back { (i+n-1)%n } else { (i+1)%n }
+        show_repeat(mut s, .Some(go), s.repeats.form.from_preview)
+        return
+    }
+    if kind is .Open { open_repeat(mut s); return }
+    let .Some(rule) = s.repeats.form.rule.clone() else { return }
+    s.repeats.form.note = ""
+    match kind {
+        .Both => rule.direction = "both",
+        .Local => rule.direction = "download",
+        .Remote => rule.direction = "upload",
+        .NewOnly => rule.new_only = !rule.new_only,
+        .Hidden => rule.hidden = !rule.hidden,
+        .Verify => rule.checksum = !rule.checksum,
+        .Minutes(value) => rule.minutes = value,
+        .Save | .Toggle | .Remove => {
+            if s.repeats.path.is_empty() { return }
+            let now = schedule_now()
+            if kind is .Save {
+                rule.next = now
+                rule.enabled = true
+                if !valid_rule(rule) {
+                    s.repeats.form.note = tr(s, "Select a connected site and two valid folders.")
+                    return
+                }
+                if index is .Some(i) && i < n { s.repeats.rules[i] = move rule }
+                else if n < 256 { s.repeats.rules.push(move rule) }
+                else { s.repeats.form.note = tr(s, "Remove an old schedule before adding another."); return }
+            } else if index is .Some(i) && i < n {
+                if kind is .Toggle {
+                    let enabled = !s.repeats.rules[i].enabled
+                    s.repeats.rules[i].enabled = enabled
+                    if enabled && now > 0 { s.repeats.rules[i].next = now }
+                } else if (try s.repeats.rules.remove(i)).is_err() { return }
+            } else { return }
+            s.repeats.dirty = true
+            s.repeats.next_poll = 0
+            s.repeats.confirmation = tr(s, if kind is .Remove { "Recurring sync removed. Queued files were kept." }
+                                           else { "Recurring sync updated." })
+            // The old interactive comparison is now stale.
+            if s.repeats.form.from_preview { close_scan(mut s) }
+            s.repeats.form.from_preview = false
+            close_repeat(mut s)
+            return
+        },
+        _ => return,
+    }
+    s.repeats.form.rule = .Some(move rule)
+}
+
+priv fn draw_repeat(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    let p = palette(s)
+    let r = tool_surface(c, v, s, tr(s, "Recurring sync"), 728.0, 490.0)
+    let x = r.x + 20.0
+    let y = r.y + 57.0
+    if s.repeats.failed {
+        ui_text(c, tr(s, "Could not save recurring sync settings. Paused until saved."), box(x, y+30.0, 688.0, 34.0), p.text, .Left)
+        ui_text(c, s.repeats.path, box(x, y+84.0, 688.0, 34.0), p.muted, .Path)
+        ui_text(c, tr(s, "Check write access and disk space, then try saving again."), box(x, y+150.0, 688.0, 34.0), p.text, .Left)
+        ui_text(c, tr(s, "Restarting will use the previous settings."), box(x, y+186.0, 688.0, 34.0), p.muted, .Left)
+        button(c, s, mut hits, box(x+354.0, r.y+438.0, 132.0, 34.0), tr(s, "Close"), .Cancel, false)
+        button(c, s, mut hits, box(x+496.0, r.y+438.0, 192.0, 34.0), tr(s, "Retry save"), .Repeat(.Retry), true)
+        return
+    }
+    let form = s.repeats.form
+    let n = s.repeats.rules.len()
+    let count = if form.index is .Some(i) { "${i+1} / $n" } else { tr(s, "New schedule") }
+    ui_text(c, count, box(x, y, 196.0, 30.0), p.muted, .Left)
+    if n > 0 {
+        button(c, s, mut hits, box(x+394.0, y, 38.0, 30.0), "‹", .Repeat(.Back), false)
+        button(c, s, mut hits, box(x+438.0, y, 38.0, 30.0), "›", .Repeat(.Next), false)
+        if s.connected { button(c, s, mut hits, box(x+484.0, y, 204.0, 30.0), tr(s, "Current folders"), .Repeat(.Open), false) }
+    }
+    y += 35.0
+    button(c, s, mut hits, box(x+354.0, r.y+438.0, 132.0, 34.0), tr(s, "Cancel"), .Cancel, false)
+    if s.repeats.path.is_empty() {
+        ui_text(c, tr(s, "Use the main window with a writable configuration folder."), box(x, y, 688.0, 70.0), p.text, .Center)
+        return
+    }
+    let .Some(rule) = form.rule else {
+        ui_text(c, tr(s, "Select a connected site and two valid folders."), box(x, y, 688.0, 70.0), p.text, .Center)
+        return
+    }
+    let site = "${to_upper_ascii(rule.protocol)}   ${rule.user}@${endpoint(rule.host, rule.port)}"
+    ui_text(c, site, box(x, y, 404.0, 24.0), p.text, .Left)
+    if form.index is .Some(_) {
+        let due = if rule.enabled { tr_value(s, "Next run · %1", schedule_label(rule.next)) } else { tr(s, "Paused") }
+        ui_text(c, due, box(x+410.0, y, 278.0, 24.0), p.muted, .Right)
+    }
+    ui_text(c, tr(s, "Local"), box(x, y+25.0, 82.0, 24.0), p.muted, .Left)
+    ui_text(c, rule.local, box(x+90.0, y+25.0, 598.0, 24.0), p.text, .Path)
+    ui_text(c, tr(s, "Remote"), box(x, y+50.0, 82.0, 24.0), p.muted, .Left)
+    ui_text(c, rule.remote, box(x+90.0, y+50.0, 598.0, 24.0), p.text, .Path)
+    y += 84.0
+    segment(c.cr, x, y, x+688.0, y, p.border, 1.0)
+    y += 12.0
+    ui_text(c, tr(s, "Repeat every"), box(x, y, 138.0, 31.0), p.muted, .Left)
+    let offset = 144.0
+    for value in [5u64, 15, 30, 60, 360, 1440] {
+        let text = if value < 60 { "$value min" } else if value == 1440 { tr(s, "Day") } else { "${value/60} h" }
+        button(c, s, mut hits, box(x+offset, y, 84.0, 31.0), text, .Repeat(.Minutes(value)), rule.minutes == value)
+        offset += 92.0
+    }
+    y += 42.0
+    button(c, s, mut hits, box(x, y, 216.0, 32.0), tr(s, "Two-way"), .Repeat(.Both), rule.direction == "both")
+    button(c, s, mut hits, box(x+226.0, y, 226.0, 32.0), tr(s, "Update remote"), .Repeat(.Remote), rule.direction == "upload")
+    button(c, s, mut hits, box(x+462.0, y, 226.0, 32.0), tr(s, "Update local"), .Repeat(.Local), rule.direction == "download")
+    y += 42.0
+    button(c, s, mut hits, box(x, y, 216.0, 32.0), tr(s, "New only"), .Repeat(.NewOnly), rule.new_only)
+    button(c, s, mut hits, box(x+226.0, y, 226.0, 32.0), tr(s, "Include hidden"), .Repeat(.Hidden), rule.hidden)
+    button(c, s, mut hits, box(x+462.0, y, 226.0, 32.0), tr(s, "Compare SHA-256"), .Repeat(.Verify), rule.checksum)
+    y += 44.0
+    let policy = if rule.new_only { "Copies missing items only. No replacements or deletions." }
+                 else { "Newer files can replace older copies. No deletions." }
+    ui_text(c, tr(s, policy), box(x, y, 688.0, 24.0), p.text, .Left)
+    ui_text(c, tr(s, "Uses current exclusions. Conflicts wait for manual review."), box(x, y+25.0, 688.0, 24.0), p.muted, .Left)
+    ui_text(c, tr(s, "Keep MiFTP open and this site connected in the active tab."), box(x, y+50.0, 688.0, 24.0), p.muted, .Left)
+    ui_text(c, form.note, box(x, y+75.0, 688.0, 24.0), p.text, .Left)
+    if form.index is .Some(_) {
+        button(c, s, mut hits, box(x, r.y+438.0, 144.0, 34.0), tr(s, if rule.enabled { "Pause" } else { "Resume" }), .Repeat(.Toggle), false)
+        button(c, s, mut hits, box(x+152.0, r.y+438.0, 138.0, 34.0), tr(s, "Remove"), .Repeat(.Remove), false)
+    }
+    button(c, s, mut hits, box(x+496.0, r.y+438.0, 192.0, 34.0), tr(s, "Save and run"), .Repeat(.Save), true)
+}

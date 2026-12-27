@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Recurring sync keeps private connection data out of plans and rejects bad paths" {
+    let s = fixture()
+    s.cfg.pass = "never-save-this"
+    s.cfg.proxy_pass = "no-proxy-password"
+    s.remote.path = "/"
+    let rule = connection_rule(s)
+    rule.next = 480
+    let saved = std.json.encode(SyncRules { version: 1, items: [rule.clone()] })
+    assert !saved.contains("never-save-this") && !saved.contains("no-proxy-password")
+    assert restore_rules(mut s.repeats, saved)
+    assert s.repeats.rules.len() == 1 && s.repeats.rules[0].new_only
+    assert !restore_rules(mut s.repeats, std.json.encode(SyncRules { version: 1, items: [rule.clone(), rule.clone()] }))
+    rule.minutes = 0
+    assert !valid_rule(rule)
+    rule.minutes = 5
+    for invalid in ["a", "/pub/../test", "/folder/.", "/a//b", "/one\ntwo"] {
+        rule.remote = invalid.clone()
+        assert !valid_rule(rule)
+    }
+    assert s.repeats.rules[0].next == 480
+}
+
+test "Recurring sync waits for the right account, encoding, interval and an idle queue" {
+    let s = fixture()
+    s.connected = true
+    s.remote.path = "/archive"
+    let rule = connection_rule(s)
+    rule.next = 123
+    s.repeats.rules.push(move rule)
+    assert due_rule(s, 122) is .None
+    assert due_rule(s, 123) == .Some(0)
+    s.cfg.user = "other"
+    assert due_rule(s, 200) is .None
+    s.cfg.user = s.repeats.rules[0].user.clone()
+    s.cfg.encoding = "ISO-8859-1"
+    assert due_rule(s, 200) is .None
+    s.cfg.encoding = "UTF-8"
+    s.paused = true
+    assert due_rule(s, 200) is .None
+    s.paused = false
+    s.remote.path = "/elsewhere"
+    assert due_rule(s, 200) == .Some(0)
+    let job = selection_job(s, .Upload, ["/tmp/file.txt"], "/archive")
+    s.queue.push_back(move job)
+    assert due_rule(s, 200) is .None
+    s.tab_id += 1
+    assert due_rule(s, 200) is .None
+}
+
+test "Recurring sync ignores custom preview choices, conflicts and replacements by default" {
+    let s = fixture()
+    s.connected = true
+    s.remote.path = "/backups"
+    let rule = connection_rule(s)
+    rule.checksum = true
+    s.repeats.active = .Some(move rule)
+    s.remote.path = "/different"
+    s.local.path = "/another"
+    let source = TreeItem { path: "notes/today", size: 17, dir: false, modified: "20261218000500" }
+    let report = TreeReport { differences: [
+        Difference { path: source.path.clone(), local: .Some(source.clone()), suggested: .Upload, direction: .Idle },
+        Difference { path: "ignore", local: .Some(source.clone()), remote: .Some(source.clone()), suggested: .Upload, direction: .Upload },
+        Difference { path: "blocked", local: .Some(source.clone()), blocked: true, suggested: .Upload, direction: .Upload },
+    ] }
+    finish_repeating_sync(mut s, SolReply { report: move report })
+    assert s.repeats.active is .None && s.queue.len() == 1
+    assert s.queue.get(0) is .Some(job) && job.op is .Upload && job.opts.verify_sha256 &&
+        job.remote == "/backups" && job.local == "/home/mihawk" && job.destination == "/backups/notes" &&
+        job.paths == ["/home/mihawk/notes/today"] && job.guards.contains_str("today")
+    assert s.remote.path == "/different" && s.local.path == "/another"
+}
+
+test "Recurring sync controls are reachable and editing a schedule keeps its folder pair" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        s.connected = true
+        s.remote.path = "/remote"
+        s.repeats.path = "/test/sync.json"
+        activate(mut s, .Page(.Synchronize), false)
+        activate(mut s, .Repeat(.Open), false)
+        assert s.page is .Recurring
+        activate(mut s, .Repeat(.Open), false)
+        activate(mut s, .Cancel, false)
+        assert s.page is .Synchronize
+        activate(mut s, .Repeat(.Open), false)
+        assert s.repeats.form.rule is .Some(r) && r.new_only && r.minutes == 60
+        let hits = sample_frame(art, 920, 560, s, "repeat")
+        assert dialog_order(hits).contains(.Repeat(.Save))
+        activate(mut s, .Repeat(.Minutes(15)), false)
+        activate(mut s, .Repeat(.Local), false)
+        activate(mut s, .Repeat(.Save), false)
+        assert s.page is .None && s.repeats.rules.len() == 1 && s.repeats.rules[0].direction == "download"
+        assert s.repeats.rules[0].minutes == 15 && s.repeats.dirty
+        s.prefs.french = true
+        s.remote.path = "/elsewhere"
+        activate(mut s, .Repeat(.Open), false)
+        assert s.repeats.form.index is .None
+        activate(mut s, .Repeat(.Next), false)
+        assert s.repeats.form.rule is .Some(r) && r.remote == "/remote"
+        let flags = sample_frame(art, 920, 560, s, "repeat-fr")
+        assert dialog_order(flags).contains(.Repeat(.Remove))
+        activate(mut s, .Repeat(.Toggle), false)
+        assert !s.repeats.rules[0].enabled
+        s.connected = false
+        activate(mut s, .Repeat(.Open), false)
+        activate(mut s, .Repeat(.Remove), false)
+        assert s.repeats.rules.is_empty() && s.queue.is_empty()
+    }
+}
+
+test "Recurring sync waits for a successful save and preserves unreadable settings" {
+    provide { Sol, std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-repeat-settings") { root =>
+            let path = "$root/new-folder/sync.json"
+            let s = fixture()
+            s.connected = true
+            s.repeats.path = path.clone()
+            let rule = connection_rule(s)
+            rule.remote = "/"
+            rule.next = 80
+            s.repeats.rules.push(move rule)
+            s.repeats.dirty = true
+            s.repeats.confirmation = "Saved"
+            save_rules(mut s)
+            assert s.repeats.failed && s.error && s.page is .Recurring
+            assert due_rule(s, 81) is .None && s.status != "Saved"
+            assert (try std.sys.Fs.make_dir_all("$root/new-folder")).is_ok()
+            repeat_action(mut s, .Repeat(.Retry))
+            save_rules(mut s)
+            assert !s.repeats.failed && s.status == "Saved" && due_rule(s, 81) == .Some(0)
+            let other = SolState { queue_number: 1, queue_path: "$root/queue.json" }
+            load_rules(mut other, path)
+            assert other.repeats.rules.len() == 1 && other.repeats.path == path
+            let unsupported = "{\"version\":12,\"items\":[]}"
+            assert (try std.sys.Fs.write_atomic(path, unsupported)).is_ok()
+            let safe = SolState { queue_number: 1, queue_path: "$root/queue.json" }
+            load_rules(mut safe, path)
+            assert safe.repeats.path.is_empty() && safe.repeats.rules.is_empty()
+            save_rules(mut safe)
+            assert (try std.sys.Fs.read_text(path)).ok() == .Some(unsupported)
+        }).is_ok()
+    }
+}

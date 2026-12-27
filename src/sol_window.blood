@@ -381,6 +381,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
 
 priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     save_preferences(mut d, mut s)
+    save_rules(mut s)
     poll_outgoing(mut d, mut s)
     if poll_profile_picker(mut s) { d.dirty = true }
     if s.next_start != 0 && release_due(mut s, schedule_now()) { d.dirty = true }
@@ -483,6 +484,7 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
             if keyring && s.error && s.prefs.quick { edit(mut s, .Password) }
         } else {
             std.tasks.Task.cancel(move task)
+            if job.op is .CompareTree { s.repeats.active = .None }
             s.busy = .Idle
             if job.op is .Move | .CopyItems | .Delete | .Permissions && !s.quit {
                 // Changes that finished before cancellation stay in effect.
@@ -580,6 +582,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     d.connection_file = config_file("quickconnect.json")
     let workspace = desktop_workspace(mut s, config_file("queue.json"), edits_folder(home))
     defer { if move workspace is .Some(lock) { std.sys.Fs.Lock.release(move lock) } }
+    load_rules(mut s, config_file("sync.json"))
     expire_drops(drop_root(s), std.time.wall_ns())
     if launch.timeout_given { s.prefs.timeout = cfg.timeout }
     if launch.wait_given { s.prefs.port_wait = cfg.port_wait }
@@ -614,6 +617,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
         }
         if !(s.manager.files.work is .Idle) { site_files_work(mut d, mut s, config) }
         if poll_edits(mut s) { d.dirty = true }
+        save_rules(mut s)
         save_preferences(mut d, mut s)
         if std.mem.replace(mut s.secret_pending, .None) is .Some(secret) {
             if !store_profile_secrets(secret) { problem(mut s, tr(s, "Site saved. The keyring could not store the password.")) }
@@ -637,11 +641,13 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
         } else if connect {
             connect = false
             connect_server(mut s)
-        } else {
+        } else if run_due_sync(mut s) { d.dirty = true }
+        else {
             pump(mut d, mut s)
         }
     }
     checkpoint_queue(mut s, true)
+    save_rules(mut s)
     save_edits(mut s)
     destroy_layers(d)
     if (s.prefs != d.saved_prefs || s.sites_changed) && !store_settings(s, config) {
