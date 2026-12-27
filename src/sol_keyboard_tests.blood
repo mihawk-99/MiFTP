@@ -43,3 +43,64 @@ test "Hidden connection fields cannot silently receive keyboard input" {
     step_field(mut s, true)
     assert s.field is .Directory
 }
+
+test "Keyboard focus reaches the queue, skips hidden panels and protects input fields" {
+    provide { Sol } {
+        let s = SolState { field: .Host, active: .Remote, input: "example.invalid" }
+        let hits: Vec<Target> = []
+        let f6 = 0x4000003fu32
+        assert keyboard_menu(mut s, hits, f6, 0, false)
+        assert s.active is .Local && s.field is .None && s.cfg.host == "example.invalid"
+        assert keyboard_menu(mut s, hits, f6, 0, false) && s.queue_focus
+        assert keyboard_menu(mut s, hits, KEY_RIGHT, 0, false) && s.chosen_tab is .Failed
+        assert keyboard_menu(mut s, hits, KEY_LEFT, 0, false) && s.chosen_tab is .Waiting
+        assert keyboard_menu(mut s, hits, KEY_LEFT, 0, false) && s.chosen_tab is .Successful
+        handle_key(mut s, 'f', 0xc0, false)
+        assert s.field is .QueueSearch
+        assert !keyboard_menu(mut s, hits, KEY_LEFT, 0, false)
+        assert keyboard_menu(mut s, hits, f6, 1, false)
+        assert s.active is .Local && !s.queue_focus && s.field is .None
+        s.connected = true
+        assert keyboard_menu(mut s, hits, f6, 0, false) && s.active is .Remote
+        assert keyboard_menu(mut s, hits, f6, 0, false) && s.queue_focus
+        edit(mut s, .LocalPath)
+        assert !s.queue_focus && s.active is .Local
+        assert keyboard_menu(mut s, hits, f6, 1, false) && s.queue_focus
+        new_tab(mut s)
+        assert !s.queue_focus && s.field is .Host
+        close_tab(mut s, 1)
+        assert s.connected && s.active is .Local
+        assert keyboard_menu(mut s, hits, f6, 1, false) && s.queue_focus
+        view_action(mut s, .Queue)
+        assert !s.queue_focus && !s.prefs.queue
+        assert keyboard_menu(mut s, hits, f6, 0, false) && s.active is .Remote && !s.queue_focus
+        s.page = .Settings
+        assert !keyboard_menu(mut s, hits, f6, 0, false)
+    }
+}
+
+test "Keyboard transfer menus preserve the selected paths after queue changes" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c"], "/data")
+        let hits: Vec<Target> = []
+        target(mut hits, box(0.0, 580.0, 110.0, 27.0), .QueueTab(.Waiting))
+        target(mut hits, box(790.0, 580.0, 110.0, 27.0), .MenuBar(.QueueFilter))
+        select_queue(mut s, 0, false, false)
+        select_queue(mut s, 1, false, true)
+        assert keyboard_menu(mut s, hits, KEY_F10, 1, false)
+        assert s.menu is .Some(menu) && menu.menu is .Queue && queue_marked(s) == 2
+        assert s.queue_choice is .Some(row) && row.selected
+        adjust_waiting(mut s, 1, .Cancel)
+        activate(mut s, .Adjust(.High), false)
+        assert s.queue.get(1) is .Some(job) && job.paths == ["/tmp/a"] && job.priority == 3
+        assert s.queue.get(0) is .Some(other) && other.paths == ["/tmp/c"] && other.priority == 2
+        assert keyboard_menu(mut s, hits, KEY_DOWN, 0x100, false)
+        assert s.menu is .Some(menu) && menu.menu is .QueueFilter
+        handle_key(mut s, KEY_DOWN, 0, false)
+        handle_key(mut s, 13, 0, false)
+        assert s.queue_search.mode is .Uploads && s.queue_focus
+    }
+}

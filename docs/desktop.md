@@ -58,6 +58,9 @@ The FileZilla-style layout puts the message log above the local and remote file 
 | Cut, copy or paste files | Ctrl+X, Ctrl+C, Ctrl+V |
 | Open a folder or transfer a file | Double-click or Enter |
 | Go up one folder, edit a path or switch panes | Backspace, Ctrl+L, Tab |
+| Move between Quickconnect, file lists and the queue | F6, Shift+F6 |
+| Open the menu bar or the focused list’s context menu | F10, Shift+F10 |
+| Choose a Quickconnect protocol or a queue filter | Alt+Down |
 | Create a folder or rename an item | Ctrl+Shift+N, F2 |
 | Trash local items or permanently delete | Delete, Shift+Delete |
 | View or edit a file | Ctrl+E |
@@ -137,6 +140,8 @@ On a connected site, **Find optimized settings** saves a separate upload or down
 The desktop starts transfers while it scans a tree. A bounded work queue feeds reusable connections. If a path is busy or a site or direction reaches its limit, an independent transfer can use the next free slot. Transfers that depend on a pending write wait for it. Each row shows its own progress and average speed. Expand a folder to see its files. Enable **View → Live transfer speeds** to display the recent rate instead. The status column shows a time estimate where it fits. Widen it by dragging the divider if needed. Resumed bytes count towards completion and are excluded from transfer rates. The status bar reports the combined rate, active transfers, file count, files per second, bytes remaining and estimated time. While scanning, more files can still join the total.
 
 ### Find and manage transfers
+
+Press **F6** until the active queue tab has a focus outline. Use **Left** and **Right** to switch between queued, failed and successful transfers. **Alt+Down** opens the filter menu. Select transfers with the arrow keys, then press **Shift+F10** for actions on that selection. **Shift+F6** moves back to the previous panel.
 
 Use [**Search transfers**](queue-filter.png) or Ctrl+F with the queue focused. Search by path, account or server, including filenames inside a folder. Use `*` and `?` for glob patterns. The adjacent menu filters by direction, status or priority. **Offline** shows transfers waiting for their site to reconnect. In history, **Show failed files** and **Show skipped files** reveal matching files inside folders. Clear both filters with **×**. Ctrl+A selects the matching rows. Selecting a folder applies commands to the whole folder.
 

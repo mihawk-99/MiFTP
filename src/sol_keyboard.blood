@@ -3,7 +3,60 @@
 
 namespace miftp
 
+priv const KEY_F6: u32 = 0x4000003f
 priv const KEY_F10: u32 = 0x40000043
+
+@derive(Copy, Eq)
+priv enum FocusPanel { Quickconnect, Local, Remote, Queue }
+
+// F6 visits whole panels. Tab retains its familiar field and file-list order.
+priv fn cycle_panel(mut s: SolState, back: bool) {
+    let order: Vec<FocusPanel> = []
+    if !s.connected && s.prefs.quick { order.push(.Quickconnect) }
+    order.push(.Local)
+    if s.connected { order.push(.Remote) }
+    if s.prefs.queue { order.push(.Queue) }
+    let current = if s.queue_focus { FocusPanel.Queue }
+                  else if s.active is .Local { FocusPanel.Local }
+                  else if s.connected { FocusPanel.Remote } else { FocusPanel.Quickconnect }
+    let n = order.len()
+    let next = if back { n-1 } else { 0u64 }
+    for i in 0..n {
+        if order[i] == current { next = if back { (i+n-1)%n } else { (i+1)%n }; break }
+    }
+    blur(mut s)
+    s.typeahead = TypeAhead {}
+    s.hover = .None
+    s.queue_focus = order[next] is .Queue
+    match order[next] {
+        .Quickconnect => edit(mut s, .Host),
+        .Local => s.active = .Local,
+        .Remote => s.active = .Remote,
+        .Queue => {},
+    }
+}
+
+priv fn keyboard_queue_menu(mut s: SolState, hits: Vec<Target>) {
+    refresh_matches(mut s)
+    s.queue_choice = .None
+    let index = s.queue_caret ?? 0
+    let origin: Option<Rect> = .None
+    // A completed transfer can move another row under the caret. Only
+    // offer row commands for a selection that still exists.
+    for h in hits {
+        if origin is .None && h.action == .QueueTab(s.chosen_tab) { origin = .Some(h.bounds) }
+        if h.action is .QueueItem(i) && queue_selected(s, i) {
+            index = i
+            origin = .Some(h.bounds)
+            if s.queue_caret == .Some(i) { break }
+        }
+    }
+    if s.chosen_tab is .Waiting && queue_selected(s, index) { s.queue_choice = choose_waiting(s, index) }
+    if origin is .Some(r) {
+        s.menu = .Some(Popup { menu: .Queue, x: r.x + 12.0, y: r.y + r.h })
+        s.hover = .None
+    }
+}
 
 priv fn desktop_menus() -> [Menu; 7] {
     [Menu.File, Menu.Edit, Menu.View, Menu.Transfer, Menu.Server, Menu.Bookmarks, Menu.Help]
@@ -27,19 +80,35 @@ priv fn open_keyboard_menu(mut s: SolState, hits: Vec<Target>, menu: Menu) {
                 }
             }
         }
+        if menu is .QueueFilter { s.hover = .FilterQueue(s.queue_search.mode) }
         return
     }
 }
 
-priv fn keyboard_menu(mut s: SolState, hits: Vec<Target>, key: u32, mods: u32, repeated: bool) -> bool {
+priv fn keyboard_menu(mut s: SolState, hits: Vec<Target>, key: u32, mods: u32, repeated: bool) -> bool needs { Sol } {
     if !interactive(s) || s.drag is .Some(_) { return false }
     let shift = (mods & 3) != 0
     let alt = (mods & 0x300) != 0
+    if key == KEY_F6 && (mods & 0xfc0) == 0 && s.menu is .None {
+        if !repeated { cycle_panel(mut s, shift) }
+        return true
+    }
+    if s.queue_focus && s.menu is .None && s.field is .None && (mods & 0xfc3) == 0 && (key == KEY_LEFT || key == KEY_RIGHT) {
+        let back = key == KEY_LEFT
+        let tab = match s.chosen_tab {
+            .Waiting => if back { TransferTab.Successful } else { TransferTab.Failed },
+            .Failed => if back { TransferTab.Waiting } else { TransferTab.Successful },
+            .Successful => if back { TransferTab.Failed } else { TransferTab.Waiting },
+        }
+        activate(mut s, .QueueTab(tab), false)
+        return true
+    }
     if key == KEY_F10 && (mods & 0xfc0) == 0 {
         if repeated { return true }
         if s.menu is .Some(_) { s.menu = .None; s.hover = .None; return true }
         if !shift { open_keyboard_menu(mut s, hits, .File); return true }
-        if s.queue_focus || !(s.field is .None) { return false }
+        if !(s.field is .None) { return false }
+        if s.queue_focus { keyboard_queue_menu(mut s, hits); return true }
         let selected = if s.active is .Local { s.local.selected } else { s.remote.selected }
         for h in hits {
             if h.action == (Action.Row { pane: s.active, index: selected }) {
@@ -55,8 +124,8 @@ priv fn keyboard_menu(mut s: SolState, hits: Vec<Target>, key: u32, mods: u32, r
         }
         return true
     }
-    if key == KEY_DOWN && alt && (mods & 0xcc0) == 0 && !s.connected && s.prefs.quick && s.menu is .None {
-        if !repeated { open_keyboard_menu(mut s, hits, .Transport) }
+    if key == KEY_DOWN && alt && (mods & 0xcc0) == 0 && s.menu is .None && (s.queue_focus || (!s.connected && s.prefs.quick)) {
+        if !repeated { open_keyboard_menu(mut s, hits, if s.queue_focus { .QueueFilter } else { .Transport }) }
         return true
     }
     let .Some(popup) = s.menu else { return false }

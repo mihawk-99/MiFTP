@@ -51,6 +51,33 @@ class FirstLaunchTest(DesktopTest):
         narrow = self.capture("welcome-narrow")
         self.assertIsNotNone(ImageChops.difference(home, narrow).crop((510, 250, 650, 315)).getbbox())
 
+    def test_keyboard_queue(self):
+        w, h = self.start(1024, 640, 1)
+        self.key("F6")  # Quickconnect to the local files
+        local = self.capture("focus-local")
+        self.key("F6")
+        tabs = (0, h - 52, 330, h - 24)
+        changed = lambda a, b, box: ImageChops.difference(a, b).crop(box).getbbox() is not None
+        queue = self.capture("focus-queue", until=lambda im: changed(local, im, tabs))
+        self.key("Right")
+        failed = self.capture("focus-failed", until=lambda im: changed(queue, im, tabs))
+        self.key("ctrl+f")
+        self.tool("type", "sample")
+        search = self.capture("queue-search", until=lambda im: changed(failed, im, (600, h - 52, w, h - 24)))
+        self.assertFalse(changed(failed, search, (0, 0, w, h // 2)), "Ctrl+F opened file search")
+        self.key("Escape", "alt+Down")
+        self.capture("queue-filter-menu", until=lambda im: changed(failed, im, (w - 200, h - 110, w, h - 60)))
+        self.key("Escape", "shift+F10")
+        self.capture("queue-actions", until=lambda im: changed(failed, im, (100, h - 110, 250, h - 60)))
+        self.key("Escape", "Left", "shift+F6", "ctrl+shift+n")
+        self.tool("type", "back-in-files")
+        self.key("Return")
+        for _ in range(50):
+            if (self.home / "back-in-files").is_dir():
+                break
+            time.sleep(.05)
+        self.assertTrue((self.home / "back-in-files").is_dir())
+
     def test_masked_clipboard(self):
         self.start(1600, 1000, 1)
         self.tool("type", "public")
