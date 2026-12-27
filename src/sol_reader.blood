@@ -1,0 +1,168 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Describe the control, never its input, placeholder, clipboard or value.
+priv fn field_label(s: SolState) -> str {
+    let label = match s.field {
+        .Host | .Site(.Host) => "Host",
+        .User | .Site(.User) => "Username",
+        .Port | .Site(.Port) | .Site(.ProxyPort) => "Port",
+        .Password | .Site(.Secret) => if s.page is .Manager && s.manager.draft.protocol == "sftp" { "Password or key passphrase" } else { "Password" },
+        .Directory | .RemotePath => "Remote site:",
+        .LocalPath => "Local site:",
+        .ItemName => "Name",
+        .QueueSearch => "Search transfers",
+        .Search => "Search",
+        .MinSize => "Min KiB", .MaxSize => "Max KiB",
+        .Mode => "Numeric value",
+        .Fingerprint => "Paste their fingerprint below. Cancel if you cannot confirm it.",
+        .MaxTransfers => "Maximum simultaneous transfers",
+        .UpLimit | .Limit(.Upload) | .Limit(.SiteUp) => "Upload",
+        .DownLimit | .Limit(.Download) | .Limit(.SiteDown) => "Download",
+        .Limit(.Timeout) => "Connection and inactivity timeout in seconds",
+        .Limit(.Retries) => "Maximum retries",
+        .Limit(.PortWait) => "Wait for passive FTP ports in seconds",
+        .ExcludeFiles => "Skip files   ·   e.g. *.tmp; .DS_Store",
+        .ExcludeFolders => "Skip folders and contents   ·   e.g. .git; cache",
+        .ScheduleTime => if s.schedule.clock { "Local time" } else { "After a delay" },
+        .Site(.Folder) => "Folder", .Site(.Find) => "Search sites   Ctrl+F",
+        .Site(.Name) => "Site name", .Site(.Local) => "Default local folder",
+        .Site(.Remote) => "Default remote folder", .Site(.Limit) => "Max transfers (0 = global)",
+        .Site(.Ca) => "CA certificate bundle   ·   Leave blank for system trust",
+        .Site(.Hosts) => "Host keys   ·   known_hosts",
+        .Site(.Identity) => "Private key file   ·   Optional",
+        .Site(.FilePath) => "File",
+        .Site(.ProxyHost) => "Proxy host", .Site(.ProxyUser) => "Proxy username   ·   Optional",
+        .Site(.ProxySecret) => "Proxy password",
+        .None => "",
+    }
+    tr(s, label)
+}
+
+priv fn menu_label(s: SolState, item: MenuEntry, index: u64) -> str {
+    // Saved-site captions can include the username and endpoint. Bookmarks
+    // and recent folders can contain full paths. Announce a position instead.
+    if item.action is .History(_) { return "${tr(s, "item")} ${index+1}" }
+    if item.key.starts_with("✓") { return "${item.caption}, ${tr(s, "On")}" }
+    if !item.key.is_empty() { return "${item.caption}, ${item.key}" }
+    item.caption.clone()
+}
+
+priv fn button_label(s: SolState, action: Action, caption: str) -> str {
+    // Supply context where a button shows only a sign or switch state.
+    if action is .Manage(.Encoding) { return tr(s, "Filename encoding") }
+    let label = match action {
+        .Tune(.WorkersDec) | .Tune(.WorkersInc) => "Maximum simultaneous transfers",
+        .Tune(.StreamsDec) | .Tune(.StreamsInc) => "Maximum streams per Turbo file",
+        .Tune(.ToggleTurbo) => "Turbo FTP", .Tune(.ToggleVerify) => "Verify SHA-256",
+        .ToggleFilters => "Apply exclusions to new transfers and sync",
+        .MatchCase => "Match case", .Notify | .Schedule(.Notify) => "Desktop notifications",
+        .Schedule(.Review) => "Show failures or successful transfers",
+        .Schedule(.Disconnect) => "Disconnect the idle transfer tab",
+        .PreserveTime => "Preserve file modification times", .Adaptive => "Adaptive concurrency",
+        .UploadTest => "Test small uploads in this folder",
+        .Manage(.SelectFile(.Identity)) => "Private key file   ·   Optional",
+        .Manage(.SelectFile(.Hosts)) => "Host keys   ·   known_hosts",
+        .Manage(.ClearFind) => "Search sites   Ctrl+F",
+        _ => "",
+    }
+    if label.is_empty() { return caption.clone() }
+    "${tr(s, label)}, $caption"
+}
+
+priv fn pane_label(s: SolState, pane: Browser, local: bool) -> str {
+    let side = tr(s, if local { "Local site:" } else { "Remote site:" })
+    if !local && s.busy is .Connect { return side }
+    if !local && !s.connected { return "$side ${tr(s, "Disconnected")}" }
+    let n = pane.items.len()
+    if pane.selected >= n { return "$side $n" }
+    let item = pane.items[pane.selected]
+    let kind = if item.is_symlink { tr(s, "Link or unsupported file") } else if item.is_dir { tr(s, "Folder") } else { fmt_bytes(item.size) }
+    let name = terminal.sanitize_visible(item.name)
+    let count = pane.marked.len()
+    let choice = if s.prefs.french { "Sélection : $count" } else { "$count selected" }
+    if count > 0 && !pane.marked.contains_str(item.name) {
+        choice = if s.prefs.french { "Non sélectionné. $choice" } else { "Not selected. $choice" }
+    }
+    let position = if s.prefs.french { "${pane.selected+1} sur $n" } else { "${pane.selected+1} of $n" }
+    "$side $name, $kind, $position, $choice"
+}
+
+priv fn queue_item_label(s: SolState, row: TransferRow, index: u64) -> str {
+    let op = tr(s, if row.op is .Upload { "Upload" } else { "Download" })
+    let name = terminal.sanitize_visible(basename_of(if row.op is .Upload { row.local } else { row.remote }))
+    let chosen = if row.selected { if s.prefs.french { "Sélectionné" } else { "Selected" } }
+                 else if s.prefs.french { "Non sélectionné" } else { "Not selected" }
+    "${index+1}. $op, $name, $chosen"
+}
+
+priv fn panel_focus(s: SolState) -> str {
+    if modal_open(s) {
+        let title = dialog_title(s)
+        if s.page is .Manager && s.manager.charset is .Some(index) {
+            let names = ftp_encodings()
+            if index < names.len() { return "${tr(s, "Filename encoding")}. ${names[index]}" }
+        }
+        if s.page is .SshHost && wants_text(s) && ssh_match(s) {
+            return "$title. ${tr(s, "Match. MiFTP will remember this key for this server and port.")}"
+        }
+        if wants_text(s) { return "$title. ${field_label(s)}" }
+        if s.dialog_focus is .None && s.page is .Delete && s.held is .Some(job) {
+            let warning = if job.change.permanent { tr(s, "This action cannot be undone.") }
+                          else { tr(s, "You can restore the selection from your desktop Trash.") }
+            let unit = tr(s, if job.paths.len() == 1 { "item" } else { "items" })
+            return "$title ${job.paths.len()} $unit. $warning"
+        }
+        if s.dialog_focus is .None && !(s.confirm is .Idle) {
+            return "$title. ${tr(s, "Conflicts")} ${s.conflicts.len()}. ${tr(s, "Enter")} ${tr(s, "Replace")}"
+        }
+        if s.dialog_focus is .ChooseSite(i) { return "$title. ${tr(s, "Selected site")} ${i+1}" }
+        if s.dialog_focus is .Manage(.FolderAt(i)) { return "$title. ${tr(s, "Folder")} ${i+1}" }
+        if s.dialog_focus is .Result(i) | .Edited(i) { return "$title. ${tr(s, "item")} ${i+1}" }
+        if s.page is .Delete && s.dialog_focus is .Confirm && s.held is .Some(job) && job.change.permanent {
+            return "$title ${tr(s, "Delete")}"
+        }
+        if s.dialog_focus is .PermissionBit(bit) {
+            let who = tr(s, if bit >= 64 { "Owner" } else if bit >= 8 { "Group" } else { "Others" })
+            let what = tr(s, if (bit & 0o444) != 0 { "Read" } else if (bit & 0o222) != 0 { "Write" } else { "Execute" })
+            return "$title. $who, $what"
+        }
+        if s.dialog_focus is .ApplyTo(.Selected) { return "$title. ${tr(s, "Recurse into subdirectories")}" }
+        return title
+    }
+    if s.menu is .Some(menu) {
+        let title = menu_caption(s, menu.menu)
+        if !title.is_empty() { return title }
+        if menu.menu is .Transport { return tr(s, "Connection protocol") }
+        if menu.menu is .Sites { return tr(s, "Saved sites") }
+        if menu.menu is .Queue | .QueueFilter { return tr(s, "Transfer queue") }
+        return "Menu"
+    }
+    if wants_text(s) { return field_label(s) }
+    if s.queue_focus {
+        let tab = match s.chosen_tab { .Waiting => "Queued files", .Failed => "Failed transfers", .Successful => "Successful transfers" }
+        let count = if filtering(s.queue_search) { s.queue_search.order.len() } else { tab_count(s, s.chosen_tab) }
+        return "${tr(s, tab)}, $count"
+    }
+    if s.active is .Local { return pane_label(s, s.local, true) }
+    pane_label(s, s.remote, false)
+}
+
+// Derive status from typed state. Neither server replies nor the raw status
+// bar are safe to broadcast, and live transfer counters can change every frame.
+priv fn panel_summary(s: SolState) -> str {
+    let focus = panel_focus(s)
+    if s.error || (!(s.naming is .Idle) && !s.naming_error.is_empty()) { return "${tr(s, "Error:")} $focus" }
+    if s.paused { return "${tr(s, "Queue paused")}. $focus" }
+    let state = match s.busy {
+        .Connect => if s.prefs.french { "Connexion en cours" } else { "Connecting" },
+        .Upload | .UploadEdit => tr(s, "Upload"), .Download => tr(s, "Download"),
+        .FindTree => tr(s, "Searching files…"), .CompareTree => tr(s, "Comparing folders…"),
+        .Create => tr(s, "Creating folder…"), .Rename => tr(s, "Renaming item…"),
+        _ => "",
+    }
+    if !state.is_empty() { return "$state. $focus" }
+    focus
+}

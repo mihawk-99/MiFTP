@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "AT-SPI labels do not echo input, credentials, history or raw errors" {
+    let secret = "never-send-this"
+    let s = SolState { input: secret.clone(), status: secret.clone(), error: true }
+    for field in [Field.Host, Field.User, Field.Password, Field.Fingerprint, Field.Site(.Secret),
+                  Field.Site(.ProxySecret), Field.Site(.ProxyUser), Field.QueueSearch, Field.ItemName] {
+        s.field = field
+        let label = panel_summary(s)
+        assert label.starts_with("Error: ") && !label.contains(secret)
+    }
+    s.field = .Site(.ProxySecret)
+    s.page = .Manager
+    assert panel_summary(s) == "Error: Site Manager. Proxy password"
+    s.error = false
+    s.prefs.french = true
+    assert panel_summary(s) == "Gestionnaire de sites. Mot de passe du proxy"
+    let entry = MenuEntry { caption: secret.clone(), key: secret.clone(), action: .History(5) }
+    assert !menu_label(s, entry, 4).contains(secret)
+}
+
+test "AT-SPI summarizes file focus, selection, queue rows and modal choices" {
+    let s = fixture()
+    assert panel_summary(s).contains("Desktop, Folder, 1 of 8, 1 selected")
+    select_row(mut s.local, 1, 8)
+    assert panel_summary(s).contains("Documents, Folder, 2 of 8, 1 selected")
+    s.active = .Remote
+    assert panel_summary(s).contains("Disconnected")
+    s.connected = true
+    s.remote.items = [RemoteEntry { name: "Delete\nRésumé", is_dir: true }]
+    s.prefs.french = true
+    let name = panel_summary(s)
+    assert name.contains("Site distant") && name.contains("Delete") && name.contains("Résumé") && !name.contains("\n")
+    s.prefs.french = false
+    s.queue_focus = true
+    s.paused = true
+    assert panel_summary(s) == "Queue paused. Queued files, 0"
+    let row = TransferRow { op: .Download, local: "/private/a", remote: "/private/notes", host: "private", port: 21, selected: true }
+    assert queue_item_label(s, row, 2) == "3. Download, notes, Selected"
+    s.paused = false
+    s.page = .Delete
+    let job = new_job(s, .Delete)
+    job.change.permanent = true
+    job.paths = ["/private/secret"]
+    s.held = .Some(move job)
+    assert panel_summary(s).contains("This action cannot be undone.") && !panel_summary(s).contains("private")
+    s.dialog_focus = .Confirm
+    assert panel_summary(s) == "Delete permanently? Delete"
+    assert button_label(s, .Notify, "Off") == "Desktop notifications, Off"
+}

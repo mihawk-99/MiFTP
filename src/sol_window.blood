@@ -44,6 +44,7 @@ priv struct Desktop {
     column: Option<ColumnGrip> = .None
     ew: u64 = 0
     ns: u64 = 0
+    reader: u64 = 0
     hits: Vec<Target> = []
     settings_file: str = ""
     saved_prefs: Preferences = Preferences {}
@@ -95,7 +96,13 @@ priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
     if d.dirty {
         let base = canvas(d.base, d.art, scale)
         defer drop_canvas(base)
+        // Publish only while focused, visible and not minimized.
+        if d.reader != 0 && (Sol.flags(d.window) & 0x248) == 0x200 { base.reader = d.reader }
         draw_dashboard(base, v, s, mut d.hits)
+        if d.reader != 0 {
+            let summary = if base.reader == 0 { "" } else { panel_summary(s) }
+            Sol.atspi_set(d.reader, terminated(summary))
+        }
         d.dirty = false
     }
     let frame = canvas(d.front, d.art, 1.0)
@@ -575,7 +582,9 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     defer { if beam != 0 { Sol.destroy_cursor(beam) } }
     let source = Sol.drag_source(window)
     defer Sol.drag_close(source)
-    let d = Desktop { window, renderer, art, hand, beam, ew, ns, drag_handle: source, start: std.perf.now_ns() }
+    let reader = if std.sys.Env.var("MIFTP_ATSPI") == .Some("1") { Sol.atspi_open() } else { 0u64 }
+    defer Sol.atspi_close(reader)
+    let d = Desktop { window, renderer, art, hand, beam, ew, ns, reader, drag_handle: source, start: std.perf.now_ns() }
     let home = std.sys.Env.var("HOME") ?? "/"
     let s = SolState {
         default_hosts: std.path.join(home, ".ssh/known_hosts"),
