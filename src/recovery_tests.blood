@@ -424,3 +424,36 @@ test "A blocked checkpoint leaves every waiting job in order and retries all chi
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-queue") { root => waiting_write_failure(root) }).is_ok()
     }
 }
+
+priv fn queue_window_test(root: str) needs { std.sys.Fs } {
+    let path = "$root/miftp/queue.json"
+    let main = fixture()
+    let second = fixture()
+    let third = fixture()
+    let .Some(a) = desktop_workspace(mut main, path, root) else { assert false; return }
+    let .Some(b) = desktop_workspace(mut second, path, root) else { std.sys.Fs.Lock.release(move a); assert false; return }
+    defer std.sys.Fs.Lock.release(move b)
+    assert main.queue_number == 1 && main.queue_path == path
+    assert second.queue_number == 2 && second.queue_path == "$root/miftp/queue-2.json"
+    assert main.editor.index == "$root/miftp/edited-files.json"
+    assert second.editor.index == "$root/miftp/edited-files-2.json"
+    main.connected = true
+    main.paused = true
+    enqueue(mut main, .Download, ["/data/example"], "/tmp")
+    checkpoint_queue(mut main, true)
+    assert !main.queue_dirty
+    let .Some(c) = desktop_workspace(mut third, path, root) else { std.sys.Fs.Lock.release(move a); assert false; return }
+    assert third.queue_number == 3 && waiting_count(third) == 0
+    std.sys.Fs.Lock.release(move c)
+    std.sys.Fs.Lock.release(move a)
+    let again = fixture()
+    let .Some(d) = desktop_workspace(mut again, path, root) else { assert false; return }
+    defer std.sys.Fs.Lock.release(move d)
+    assert again.queue_path == path && waiting_count(again) == 1 && again.paused
+}
+
+test "Concurrent desktop queues retain their locks across checkpoint replacement" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-windows") { root => queue_window_test(root) }).is_ok()
+    }
+}

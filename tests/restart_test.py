@@ -148,6 +148,46 @@ def integration(root):
                 assert (local / name).read_bytes() == (remote / name).read_bytes()
             print("PASS", "damaged prefixes detected and replaced" if corrupt else
                   "resumed both directions from persisted offsets", lengths)
+        # A second desktop in the same account must never resume a live
+        # window's queue or touch its in-progress staging files.
+        primary = remote / "first-window"
+        secondary = remote / "second-window"
+        primary.write_bytes(os.urandom(SIZE))
+        secondary.write_bytes(b"independent queue")
+
+        def window_job(path):
+            return dict(row(False, path.name), started=False, policy="overwrite", verify=False,
+                        size=path.stat().st_size)
+
+        other_queue = queue.with_name("queue-2.json")
+        queue.write_text(json.dumps(dict(rows=[window_job(primary)])))
+        other_queue.write_text(json.dumps(dict(rows=[window_job(secondary)])))
+        reads.clear()
+        owner = start("--download-limit", "512")
+        try:
+            wait_for(owner, lambda: primary in reads and bool(partial(local)), "the first window's transfer")
+            second = start()
+            try:
+                wait_for(second, lambda: (local / secondary.name).exists() or reads.count(primary) > 1,
+                         "the second window's transfer")
+                assert reads.count(primary) == 1, "second window replayed a live queue"
+                assert (local / secondary.name).read_bytes() == secondary.read_bytes()
+                assert not (local / primary.name).exists() and saved()[0]["outcome"] == 0
+                wait_for(second, lambda: json.loads(other_queue.read_text())["rows"][0]["outcome"] == 1,
+                         "second window history")
+            finally:
+                stop(second)
+        finally:
+            stop(owner, crash=True)
+        owner = start()
+        try:
+            wait_for(owner, lambda: saved()[0]["outcome"] == 1, "the first queue after a crash")
+            assert (local / primary.name).read_bytes() == primary.read_bytes()
+            assert reads.count(secondary) == 1
+        finally:
+            stop(owner)
+        print("PASS concurrent desktop windows isolate queue ownership and release it after a crash")
+
         # An upload owns its final path until publication. A dependent
         # download must wait, but not an independent drop behind it.
         (local / "copy").mkdir()

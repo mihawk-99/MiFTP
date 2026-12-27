@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Lock a stable sibling for the window's lifetime. Locking the manifest
+// itself would lose ownership at the first atomic replacement. The kernel
+// releases the lock even on a crash. Never unlink a live lock file.
+priv fn desktop_workspace(mut s: SolState, queue: str, cache: str) -> Option<std.sys.Fs.Lock>
+    needs { std.sys.Fs }
+{
+    s.editor.root = cache.clone()
+    if queue.is_empty() { return .None }
+    let folder = parent_remote_dir(queue)
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() {
+        log_line(mut s, true, "Could not create $folder. This window cannot save its queue or list of edited files.")
+        return .None
+    }
+    let number = 1u64
+    loop {
+        let suffix = if number == 1 { "" } else { "-$number" }
+        let path = if number == 1 { queue.clone() } else { std.path.join(folder, "queue$suffix.json") }
+        let .Ok(owner) = move (try std.sys.Fs.try_lock_path("$path.lock")) else {
+            log_line(mut s, true, "Could not lock $path. This window cannot restore or save its queue or list of edited files.")
+            return .None
+        }
+        if move owner is .Some(lock) {
+            s.queue_number = number
+            if number > 1 {
+                log_line(mut s, false, "Another window is using the main queue. This window uses $path.")
+            }
+            load_edits(mut s, std.path.join(folder, "edited-files$suffix.json"), cache)
+            load_queue(mut s, path)
+            return .Some(move lock)
+        }
+        number += 1
+    }
+}
