@@ -32,6 +32,7 @@ def run(root):
     saved = config / "sync.json"
     queue = config / "queue.json"
     visits = []
+    work, mirror = root / "work", server / "mirror"
     write(client / "notes/page", b"upload", MIDDLE)
     write(remote / "other/edition", b"download", MIDDLE)
     write(client / "both", b"before", EARLY)
@@ -45,6 +46,11 @@ def run(root):
 
     class Handler(FTPHandler):
         def ftp_MLSD(self, path):
+            # The local scan has finished. Simulate a save that retains
+            # the inode, length and modification time of both local files.
+            if Path(path) == mirror and mirror not in visits:
+                write(work / "incoming", b"edit", EARLY)
+                write(work / "outgoing", b"edit", LATE)
             visits.append(Path(path))
             return super().ftp_MLSD(path)
 
@@ -120,6 +126,26 @@ def run(root):
             assert not (remote / "local-after").exists()
             assert not (server / "paused").exists() and not (server / "other-account").exists()
         print("PASS directional updates preserve conflicting files and never delete the other side")
+
+        work.mkdir()
+        mirror.mkdir()
+        for name, stamp in (("incoming", EARLY), ("outgoing", LATE)):
+            write(work / name, b"home", stamp)
+            write(mirror / name, b"away", MIDDLE)
+        pair = dict(rule, local=str(work), remote="/mirror", checksum=False, new_only=False)
+        saved.write_text(json.dumps(dict(version=1, items=[pair])))
+
+        def outcomes():
+            return {row["remote"]: row["outcome"] for row in json.loads(queue.read_text())["rows"]
+                    if row["remote"].startswith("/mirror/")}
+
+        with open_client() as child:
+            wait_for(child, lambda: len(outcomes()) == 2 and all(outcomes().values()), "compared edits")
+            for name in ("incoming", "outgoing"):
+                assert (work / name).read_bytes() == b"edit", (name, outcomes())
+                assert (mirror / name).read_bytes() == b"away", (name, outcomes())
+            assert outcomes() == {"/mirror/incoming": 4, "/mirror/outgoing": 4}
+        print("PASS two-way metadata sync stops after same-length local saves with restored timestamps")
     finally:
         srv.close_all()
         thread.join(2)
