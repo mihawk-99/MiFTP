@@ -96,3 +96,82 @@ test "A short drag destination stays readable in English and French" {
         }
     }
 }
+
+test "Compact queue preserves the scheduled time and binary size units" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1920, 1280)
+        defer Sol.drop_surface(surface)
+        let cols = queue_columns(960.0, ColumnStops {})
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for fr in [false, true] {
+                let s = SolState {}
+                s.prefs.french = fr
+                for name in ["Scheduled", "Offline", "Paused"] {
+                    let text = "${tr(s, name)} · 2026-12-27 19:45"
+                    cell(c, box(0.0, 0.0, cols.status - 35.0, LINE_H), text, WHITE, .Left)
+                    assert Sol.ellipsized(c.layout) == 0
+                }
+            }
+        }
+    }
+}
+
+test "Compact size cells keep units on files from KiB through TiB" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 200, 60)
+        defer Sol.drop_surface(surface)
+        let cols = queue_columns(960.0, ColumnStops {})
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for bytes in [1048575u64, 268435456, 1073741823, 1099511627775, 10995116277760, 18446744073709551615] {
+                size_cell(c, box(0.0, 0.0, cols.size, LINE_H), bytes, WHITE)
+                assert Sol.ellipsized(c.layout) == 0
+                size_cell(c, box(0.0, 0.0, 70.0, LINE_H), bytes, WHITE)
+                assert Sol.ellipsized(c.layout) == 0
+            }
+        }
+    }
+}
+
+test "Long Site Manager paths keep the root and filename distinguishable" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 480, 80)
+        defer Sol.drop_surface(surface)
+        let s = SolState {}
+        let hits: Vec<Target> = []
+        let first = "/srv/"
+        let last = "unique.pem"
+        let path = "$first${std.text.repeat("long-folder/", 12)}$last"
+        for scale in [0.88f64, 1.0, 1.5] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            let head = ui_width(c, first)
+            let tail = ui_width(c, last)
+            for key in [SiteField.Local, .Remote, .Ca, .Hosts, .Identity, .FilePath, .Folder] {
+                change_site_value(mut s.manager, key, path)
+                text_field(c, s, mut hits, box(0.0, 0.0, 264.0, 32.0), .Site(key), "")
+                assert Sol.ellipsized(c.layout) != 0
+                // Pango compresses caret advances within the elided range.
+                // Both ends must keep the full advance of the visible text.
+                let a: PangoRect = std.Default.default()
+                let b: PangoRect = std.Default.default()
+                let end: PangoRect = std.Default.default()
+                Sol.caret(c.layout, first.len().to_i32(), mut a, 0)
+                Sol.caret(c.layout, (path.len() - last.len()).to_i32(), mut b, 0)
+                Sol.caret(c.layout, path.len().to_i32(), mut end, 0)
+                assert a.x.to_f64()/1024.0 >= head - 2.0
+                assert (end.x - b.x).to_f64()/1024.0 >= tail - 2.0
+                assert field_value(s, .Site(key)) == path
+            }
+        }
+    }
+}

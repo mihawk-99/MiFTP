@@ -132,6 +132,34 @@ priv fn cell(c: Canvas, r: Rect, text: str, fg: u32, align: Align) needs { Sol }
     ui_text(c, text, box(r.x + 4.0, r.y, r.w - 9.0, r.h), fg, align)
 }
 
+// File and queue columns must keep the unit visible. Use a larger unit for
+// multi-terabyte files and round the displayed amount only in narrow columns.
+priv fn size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32) needs { Sol } {
+    if bytes < 1024 || (r.w >= 108.0 && bytes < 1099511627776) {
+        cell(c, r, fmt_bytes(bytes), fg, .Right)
+        return
+    }
+    let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let i = 0u64
+    let n = bytes
+    while n >= 1048576 { n /= 1024; i += 1 }
+    let unit = units[i]
+    let text = if i < 3 { fmt_bytes(bytes) } else { "${fmt_fixed2(n, 1024)} $unit" }
+    let room = box(r.x + 4.0, r.y, r.w - 9.0, r.h)
+    let width = ui_width(c, text)
+    if width > room.w {
+        let tenths = (n*10 + 512)/1024
+        text = "${tenths/10}.${tenths%10} $unit"
+        width = ui_width(c, text)
+        if width > room.w {
+            text = "${(n+512)/1024} $unit"
+            width = ui_width(c, text)
+        }
+    }
+    let size = std.f64.clamp(14.3*(room.w - 3.0)/width, 11.0, 14.3)
+    type_line(c, text, room, size, c.art.regular, fg, .Right)
+}
+
 priv fn file_icon(item: RemoteEntry, extension: str) -> Icon {
     if item.is_dir { return .Folder }
     if item.is_symlink { return .Link }
@@ -175,8 +203,9 @@ priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i
     let x = row.x + cols.name
     if !item.is_dir && !item.is_symlink {
         let bytes = grouped(item.size)
-        let value = if ui_width(c, bytes) > cols.size - 9.0 { fmt_bytes(item.size) } else { bytes }
-        cell(c, box(x, y, cols.size, h), value, text, .Right)
+        let bounds = box(x, y, cols.size, h)
+        if ui_width(c, bytes) > cols.size - 9.0 { size_cell(c, bounds, item.size, text) }
+        else { cell(c, bounds, bytes, text, .Right) }
     }
     x += cols.size
     let kind = if item.is_dir { tr(s, "Directory") } else if item.is_symlink { tr(s, "Link") }
