@@ -19,6 +19,22 @@ static void check_files(void)
     assert(mkdir("platform-test", 0700) == 0 && chdir("platform-test") == 0);
 #endif
     uint64_t unit, blocks, available;
+    uint64_t dev = 0, ino = 0;
+    int identity = miftp_folder_identity(".", &dev, &ino);
+    assert(identity == 1 || identity == -1);
+#ifndef _WIN32
+    if (identity == 1) {
+        struct stat parent;
+        assert(stat(".", &parent) == 0);
+        assert(dev == (uint64_t)parent.st_dev && ino == (uint64_t)parent.st_ino);
+        assert(mkdir("real", 0700) == 0 && mkdir("real/sub", 0700) == 0);
+        assert(symlink("real", "redirect") == 0);
+        assert(miftp_folder_identity("real/sub", &dev, &ino) == 1);
+        assert(miftp_folder_identity("redirect/sub", &dev, &ino) == 0);
+        assert(miftp_folder_identity("redirect", &dev, &ino) == 0);
+        assert(miftp_folder_identity("missing", &dev, &ino) == 0);
+    }
+#endif
     assert(miftp_local_space(".", &unit, &blocks, &available) == 0);
     assert(unit && blocks && available <= blocks);
     assert(miftp_local_space("missing", &unit, &blocks, &available) != 0);

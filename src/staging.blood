@@ -339,23 +339,46 @@ priv fn remove_local_partial(path: str) needs { std.sys.Fs } {
     }
 }
 
-// Compare the folder identity across retries and adjacent siblings. The
-// same directory can be reached through a substituted ancestor, so check
-// every component even if the immediate parent is unchanged.
-priv fn transfer_parent(path: str, saved: Option<std.sys.Stat>) -> std.sys.Stat
-    needs { std.sys.Fs } fails { FtpError }
+@derive(Copy, Eq)
+priv struct FolderIdentity {
+    dev: u64
+    inode: u64
+    high: u64 = 0
+}
+
+priv fn folder_identity(dir: str) -> FolderIdentity
+    needs { std.sys.Fs, SecureIO } fails { FtpError }
 {
-    let dir = (try std.path.parent(path)).ok() ?? "."
-    walk_local_folder(dir, false)?
-    if (try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind is .Dir &&
-       (saved is .None || (saved is .Some(before) && same_node(before, st))) {
-        return st
+    let dev = 0u64
+    let inode = 0u64
+    let result = SecureIO.folder_identity(terminated(dir), mut dev, mut inode)
+    if result == 1 { return FolderIdentity { dev, inode } }
+    if result < 0 {
+        walk_local_folder(dir, false)?
+        if (try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind is .Dir {
+            return FolderIdentity { dev: st.dev, inode: st.inode, high: st.inode_hi }
+        }
     }
     fail FtpError { msg: "Missing or unsafe folder in transfer: $dir" }
 }
 
+// Compare the folder identity across retries and adjacent siblings. The
+// same directory can be reached through a substituted ancestor, so check
+// every component even if the immediate parent is unchanged.
+priv fn transfer_parent(path: str, saved: Option<FolderIdentity>) -> FolderIdentity
+    needs { std.sys.Fs, SecureIO } fails { FtpError }
+{
+    if path.contains("\0") { fail FtpError { msg: "Invalid local transfer path" } }
+    let dir = (try std.path.parent(path)).ok() ?? "."
+    let current = folder_identity(dir)?
+    if saved is .Some(before) && before != current {
+        fail FtpError { msg: "Missing or unsafe folder in transfer: $dir" }
+    }
+    current
+}
+
 priv struct AttemptGuard {
-    local_parent: Option<std.sys.Stat> = .None
+    local_parent: Option<FolderIdentity> = .None
     remote_parent: str = ""
     local: Option<Option<std.sys.Stat>> = .None
     remote: str = ""
@@ -404,7 +427,7 @@ priv fn discard_owned_download(cfg: ServerConfig, path: str, saved: Option<std.s
 }
 
 priv fn attempt_local_guard(job: FileJob, upload: bool, mut first: AttemptGuard)
-    -> Option<std.sys.Stat> needs { std.sys.Fs } fails { FtpError }
+    -> Option<std.sys.Stat> needs { std.sys.Fs, SecureIO } fails { FtpError }
 {
     // Keep the initial observation, including a missing file, across
     // reconnects and the full restart after a bad resume prefix.

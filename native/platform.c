@@ -36,7 +36,47 @@ static wchar_t *wide_path(const char *name)
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
 #endif
+#endif
+#endif
+
+// Return 1 with the directory identity, 0 for an unsafe or missing path,
+// or -1 to use the portable per-component walk. Resolve the whole path and
+// inspect that same directory, including when an ancestor was redirected.
+int miftp_folder_identity(const char *path, uint64_t *dev, uint64_t *ino)
+{
+#if defined(SYS_openat2) && defined(RESOLVE_NO_SYMLINKS)
+    const struct open_how how = {
+        .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+        .resolve = RESOLVE_NO_SYMLINKS,
+    };
+    int fd;
+    do {
+        fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof how);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        if (errno == ENOSYS || errno == EINVAL || errno == EPERM) return -1;
+        return 0;
+    }
+    struct stat st;
+    int result = fstat(fd, &st);
+    close(fd);
+    if (result || !S_ISDIR(st.st_mode)) return 0;
+    *dev = st.st_dev;
+    *ino = st.st_ino;
+    return 1;
+#else
+    (void)path;
+    (void)dev;
+    (void)ino;
+    return -1;
+#endif
+}
 
 // A preflight existence check cannot make an ordinary rename exclusive.
 int miftp_rename_new(const char *from, const char *to)
