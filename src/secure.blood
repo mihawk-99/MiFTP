@@ -3,31 +3,31 @@
 
 namespace miftp
 
-// Linux 64-bit timeval, used for bounded waits on blocking FTP data sockets.
-@repr(C)
-priv struct SocketInterval {
-    seconds: i64
-    micros: i64
-}
-
 priv shareable extern service SecureIO {
     fn transcode(@ptr from: [u8], @ptr to: [u8], @ptr input: [u8], size: u64, @ptr mut out: [u8], capacity: u64)
         -> i64 = "miftp_transcode"
-    fn set_mode(dir: i32, @ptr path: [u8], mode: u32, flags: i32)
-        -> i32 fails { std.os.Errno } = "fchmodat"
-    fn publish_new(from_fd: i32, @ptr source: [u8], to_fd: i32, @ptr target: [u8], flags: u32)
-        -> i32 fails { std.os.Errno } = "renameat2"
-    fn volume(@ptr path: [u8], mut st: VolumeStats) -> i32 = "statvfs"
+    fn set_mode(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "miftp_set_mode"
+    fn publish_new(@ptr source: [u8], @ptr target: [u8]) -> i32 fails { std.os.Errno } = "miftp_rename_new"
+    fn volume(@ptr path: [u8], mut unit: u64, mut blocks: u64, mut available: u64) -> i32 = "miftp_local_space"
     fn remote_volume(sftp: u64, @ptr path: [u8], length: u64, mut st: VolumeStats) -> i32 = "libssh2_sftp_statvfs"
+    @target(os: "linux", os: "macos")
     fn local_address(fd: i32, mut addr: std.os.SockAddrIn, mut length: u32) -> i32 = "getsockname"
+    @target(os: "linux", os: "macos")
     fn peer_address(fd: i32, mut addr: std.os.SockAddrIn, mut length: u32) -> i32 = "getpeername"
-    fn set_interval(fd: i32, level: i32, key: i32, mut interval: SocketInterval, size: u32) -> i32 = "setsockopt"
+    @target(os: "windows")
+    fn win_local_address(socket: u64, mut addr: std.os.SockAddrIn, mut length: u32) -> i32 = "getsockname"
+    @target(os: "windows")
+    fn win_peer_address(socket: u64, mut addr: std.os.SockAddrIn, mut length: u32) -> i32 = "getpeername"
+    fn set_interval(socket: u64, upload: bool) -> i32 = "miftp_data_timeout"
     fn ssh_init(flags: i32) -> i32 = "libssh2_init"
     fn ssh_exit() = "libssh2_exit"
     fn ssh_session(alloc: u64, free: u64, realloc: u64, opaque: u64) -> u64 = "libssh2_session_init_ex"
     fn blocking(ssh: u64, on: i32) = "libssh2_session_set_blocking"
     fn timeout(ssh: u64, ms: i64) = "libssh2_session_set_timeout"
+    @target(os: "linux", os: "macos")
     fn ssh_handshake(ssh: u64, fd: i32) -> i32 = "libssh2_session_handshake"
+    @target(os: "windows")
+    fn win_ssh_handshake(ssh: u64, socket: u64) -> i32 = "libssh2_session_handshake"
     fn ssh_error(ssh: u64) -> i32 = "libssh2_session_last_errno"
     fn host_key(ssh: u64, mut size: u64, mut kind: i32) -> u64 = "libssh2_session_hostkey"
     fn host_hash(ssh: u64, kind: i32) -> u64 = "libssh2_hostkey_hash"
@@ -171,7 +171,14 @@ priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64, timeout:
     let tls = SecureIO.tls(ctx)
     if tls == 0 { fail FtpError { msg: "Cannot initialize TLS" } }
     errdefer SecureIO.release(tls)
-    if SecureIO.fd(tls, fd.borrow().raw_fd()) != 1 {
+    // SSL_set_fd takes int even on Windows. Reject a handle that cannot
+    // round-trip through this API instead of attaching a different socket.
+    let attached = if std.os.target() is .Windows {
+        std.os.with_win32_socket(fd.borrow()) { socket =>
+            if socket > std.i32.MAX.to_u64() { 0i32 } else { SecureIO.fd(tls, socket.to_i32()) }
+        } ?? 0
+    } else { SecureIO.fd(tls, fd.borrow().raw_fd()) }
+    if attached != 1 {
         fail FtpError { msg: "Cannot attach TLS to the socket" }
     }
     let name = terminated(host)
@@ -218,9 +225,10 @@ priv fn watch_data_socket(fd: std.os.Fd, tls: u64, upload: bool)
     needs { SecureIO } fails { FtpError }
 {
     if tls != 0 { return }
-    let t = SocketInterval { seconds: 0, micros: 100000 }
-    let key = if upload { 21i32 } else { 20i32 } // SO_SNDTIMEO / SO_RCVTIMEO
-    if SecureIO.set_interval(fd.borrow().raw_fd(), 1, key, mut t, 16) != 0 {
+    let rc = if std.os.target() is .Windows {
+        std.os.with_win32_socket(fd.borrow()) { socket => SecureIO.set_interval(socket, upload) } ?? -1
+    } else { SecureIO.set_interval(fd.borrow().raw_fd().to_u64(), upload) }
+    if rc != 0 {
         fail FtpError { msg: "Cannot set the FTP data timeout" }
     }
 }

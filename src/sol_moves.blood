@@ -3,7 +3,7 @@
 
 namespace miftp
 
-// Linux's no-replace rename covers the gap between preflight and the
+// The native no-replace rename covers the gap between preflight and the
 // actual drop, including a destination created by another program.
 priv shareable extern service LocalFiles {
     fn editor(mime: std.ffi.CStr, uris: i32) -> u64 = "g_app_info_get_default_for_type"
@@ -11,15 +11,12 @@ priv shareable extern service LocalFiles {
     fn file(@ptr path: [u8]) -> u64 = "g_file_new_for_path"
     fn trash(file: u64, cancel: u64, error: u64) -> i32 = "g_file_trash"
     fn release(file: u64) = "g_object_unref"
-    fn rename(old_dir: i32, @ptr old_path: [u8], new_dir: i32, @ptr new_path: [u8], flags: u32)
-        -> i32 fails { std.os.Errno } = "renameat2"
-    fn permissions(dir: i32, @ptr path: [u8], mode: u32, flags: i32)
-        -> i32 fails { std.os.Errno } = "fchmodat"
+    fn rename(@ptr old_path: [u8], @ptr new_path: [u8]) -> i32 fails { std.os.Errno } = "miftp_rename_new"
+    fn permissions(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "miftp_set_mode"
 }
 
 priv fn move_local(source: str, target: str) needs { LocalFiles, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
-    let dir = std.os.AT_FDCWD
-    if (try LocalFiles.rename(dir, terminated(source), dir, terminated(target), std.os.RENAME_NOREPLACE)) is .Err(err) {
+    if (try LocalFiles.rename(terminated(source), terminated(target))) is .Err(err) {
         if err.code == std.os.EXDEV { move_between_volumes(source, target)?; return }
         let reason = err.message()
         fail FtpError { msg: "Cannot move ${basename_of(source)} ($reason)" }

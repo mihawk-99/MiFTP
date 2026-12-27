@@ -10,8 +10,15 @@ priv fn socket_address(fd: std.os.Fd, peer: bool) -> std.sys.SocketAddr
 {
     let raw = std.os.sockaddr_in(0, 0)
     let length = 128u32
-    let rc = if peer { SecureIO.peer_address(fd.borrow().raw_fd(), mut raw, mut length) }
-             else { SecureIO.local_address(fd.borrow().raw_fd(), mut raw, mut length) }
+    let rc = if std.os.target() is .Windows {
+        std.os.with_win32_socket(fd.borrow()) { socket =>
+            if peer { SecureIO.win_peer_address(socket, mut raw, mut length) }
+            else { SecureIO.win_local_address(socket, mut raw, mut length) }
+        } ?? -1
+    } else {
+        if peer { SecureIO.peer_address(fd.borrow().raw_fd(), mut raw, mut length) }
+        else { SecureIO.local_address(fd.borrow().raw_fd(), mut raw, mut length) }
+    }
     if rc != 0 { fail FtpError { msg: "Cannot read FTP socket address" } }
     try { std.os.sockaddr_decode(raw, length)? }
     catch { _ => fail FtpError { msg: "Invalid FTP socket address" } }

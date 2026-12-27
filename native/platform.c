@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _GNU_SOURCE
+#endif
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <windows.h>
+
+static wchar_t *wide_path(const char *name)
+{
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, NULL, 0);
+    if (!count) { errno = EINVAL; return NULL; }
+    wchar_t *path = malloc((size_t)count * sizeof *path);
+    if (!path) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path, count) != count) {
+        free(path);
+        errno = EINVAL;
+        return NULL;
+    }
+    return path;
+}
+#else
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#endif
+
+// A preflight existence check cannot make an ordinary rename exclusive.
+int miftp_rename_new(const char *from, const char *to)
+{
+#ifdef _WIN32
+    wchar_t *source = wide_path(from);
+    if (!source) return -1;
+    wchar_t *target = wide_path(to);
+    if (!target) { free(source); return -1; }
+    // Neither REPLACE_EXISTING nor COPY_ALLOWED. Cross-volume moves must
+    // return to Blood's staged copy and verification path.
+    BOOL ok = MoveFileExW(source, target, 0);
+    DWORD code = GetLastError();
+    free(target);
+    free(source);
+    if (ok) return 0;
+    switch (code) {
+    case ERROR_NOT_SAME_DEVICE: errno = EXDEV; break;
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS: errno = EEXIST; break;
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND: errno = ENOENT; break;
+    case ERROR_ACCESS_DENIED: errno = EACCES; break;
+    default: errno = EIO; break;
+    }
+    return -1;
+#elif defined(__APPLE__)
+    return renameatx_np(AT_FDCWD, from, AT_FDCWD, to, RENAME_EXCL);
+#else
+    return renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE);
+#endif
+}
+
+int miftp_set_mode(const char *path, uint32_t mode)
+{
+#ifdef _WIN32
+    // Windows read-only attributes cannot preserve POSIX permissions.
+    (void)path;
+    (void)mode;
+    errno = ENOTSUP;
+    return -1;
+#else
+    return fchmodat(AT_FDCWD, path, mode, AT_SYMLINK_NOFOLLOW);
+#endif
+}
+
+// Keep native struct sizes, field order and alignment on the C side.
+int miftp_local_space(const char *path, uint64_t *unit, uint64_t *blocks, uint64_t *available)
+{
+#ifdef _WIN32
+    wchar_t *dir = wide_path(path);
+    if (!dir) return -1;
+    ULARGE_INTEGER bytes, total;
+    BOOL ok = GetDiskFreeSpaceExW(dir, &bytes, &total, NULL);
+    free(dir);
+    if (!ok) return -1;
+    *unit = 1;
+    *blocks = total.QuadPart;
+    *available = bytes.QuadPart;
+#else
+    struct statvfs st;
+    if (statvfs(path, &st)) return -1;
+    *unit = st.f_frsize ? st.f_frsize : st.f_bsize;
+    *blocks = st.f_blocks;
+    *available = st.f_bavail;
+#endif
+    return 0;
+}
+
+// A blocking FTP data socket gets one 100 ms interval per call.
+int miftp_data_timeout(uint64_t handle, uint8_t sending)
+{
+    int option = sending ? SO_SNDTIMEO : SO_RCVTIMEO;
+#ifdef _WIN32
+    DWORD ms = 100;
+    return setsockopt((SOCKET)handle, SOL_SOCKET, option, (const char *)&ms, sizeof ms);
+#else
+    if (handle > INT_MAX) return -1;
+    struct timeval interval = {0, 100000};
+    return setsockopt((int)handle, SOL_SOCKET, option, &interval, sizeof interval);
+#endif
+}
