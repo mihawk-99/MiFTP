@@ -124,6 +124,9 @@ priv fn match_parent(mut row: TransferRow, term: str, revision: u64) -> bool {
 
 priv fn match_transfer(mut out: QueueSearch, term: str, mut row: TransferRow, index: u64, paused: bool) {
     let state = out.mode is .Active | .Queued | .Paused
+    // A cancelling transfer stays in All until its worker acknowledges it.
+    // Settled folders can also stay in the table until their batch closes.
+    if state && (row.outcome != 0 || row.cancelled) { return }
     // History result filters reveal just the matching children, even in a
     // collapsed folder. A successful folder may include skipped files.
     let result = out.mode is .Errors | .Skipped
@@ -143,7 +146,7 @@ priv fn match_transfer(mut out: QueueSearch, term: str, mut row: TransferRow, in
     }
     for i in 0..row.children.len() {
         let file: view ChildFile = row.children[i]
-        if state && file.outcome != 0 { continue }
+        if state && (file.outcome != 0 || file.cancelled) { continue }
         if result {
             if file.outcome != (if out.mode is .Errors { FILE_FAILED } else { FILE_SKIPPED }) { continue }
         } else if !scoped(out.mode, row.op, file.active, paused || row.paused || file.paused, row.priority, false, row.start_utc) { continue }
@@ -303,6 +306,7 @@ priv fn apply_query(mut s: SolState, text: str, mode: QueueScope) {
     clear_queue_marks(mut s)
     s.queue_top = 0
     let revision = s.queue_search.revision + if s.queue_search.phrase == text { 0 } else { 1 }
+    s.queue_revision += 1
     s.queue_search = QueueSearch { revision, phrase: text.clone(), mode, dirty: true }
     refresh_matches(mut s)
 }
@@ -330,6 +334,7 @@ priv fn queue_search_bar(c: Canvas, s: SolState, mut hits: Vec<Target>, y: f64, 
 }
 
 priv fn queue_changed(mut s: SolState) {
+    s.queue_revision += 1
     s.queue_dirty = true
     s.queue_search.dirty = true
 }

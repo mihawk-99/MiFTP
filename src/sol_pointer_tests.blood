@@ -95,3 +95,102 @@ test "Mouse caret placement keeps a long path under the pointer" {
         assert origin == after && caret > 81.0 && caret < 95.0
     }
 }
+
+test "Queue action buttons keep Delete away from the browser selection" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        for action in [Action.Unqueue(0), .RemoveItem(0), .Retry(0), .RetryAll] {
+            let s = fixture()
+            let job = queue_test_job(s, .Download, "/data/a", "/tmp", 2)
+            if action is .Retry(_) | .RetryAll {
+                s.chosen_tab = .Failed
+                s.failed = transfer_rows(job)
+            } else if action is .RemoveItem(_) {
+                s.running = transfer_rows(job)
+                sync_queue_rows(mut s)
+            } else { s.queue.push_back(move job) }
+            select_row(mut s.local, 4, s.local_rows)
+            d.hits.clear()
+            queue_view(c, d.layout, s, mut d.hits)
+            click_action(mut d, mut s, action)
+            handle_key(mut s, 127, 0, false)
+            assert s.page is .None
+            assert s.queue_focus && s.local.marked.len() == 1
+        }
+    }
+}
+
+test "Queue clicks before repaint cannot cancel an unrelated hidden waiting file" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        enqueue(mut s, .Upload, ["/tmp/a.jpg", "/tmp/hidden.txt", "/tmp/b.jpg"], "/data")
+        apply_query(mut s, "*.jpg", .All)
+        queue_view(c, d.layout, s, mut d.hits)
+        let r = fit_target(d.hits, .Unqueue(0))
+        click_action(mut d, mut s, .Unqueue(0))
+        // SDL can drain multiple clicks before the next frame.
+        mouse_event(mut d, mut s, 0x401, 0x020101, r.x+5.0, r.y+5.0)
+        assert s.queue.get(0) is .Some(job) && job.paths == ["/tmp/hidden.txt", "/tmp/b.jpg"]
+        d.hits.clear()
+        refresh_matches(mut s)
+        queue_view(c, d.layout, s, mut d.hits)
+        click_action(mut d, mut s, .Unqueue(1))
+        assert s.queue.get(0) is .Some(job) && job.paths == ["/tmp/hidden.txt"]
+    }
+}
+
+test "Queue priority keyboard command retires stale pointer targets in the same frame" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        enqueue(mut s, .Upload, ["/tmp/a.jpg", "/tmp/hidden.txt", "/tmp/b.jpg"], "/data")
+        apply_query(mut s, "*.jpg", .All)
+        select_queue(mut s, 0, false, false)
+        queue_view(c, d.layout, s, mut d.hits)
+        let r = fit_target(d.hits, .Unqueue(0))
+        let key: SdlEvent = std.Default.default()
+        key.kind = 0x300
+        key.b = '1'
+        key.c = 0xc0
+        event(mut d, mut s, key)
+        assert s.queue.len() == 2 && queue_selected(s, 2)
+        mouse_event(mut d, mut s, 0x401, 0x010101, r.x+5.0, r.y+5.0)
+        assert waiting_count(s) == 3
+    }
+}
+
+test "Retry all in the Transfer menu cannot focus a hidden queue" {
+    provide { Sol } {
+        let s = fixture()
+        s.prefs.queue = false
+        let job = queue_test_job(s, .Download, "/data/report", "/tmp", 2)
+        s.failed = transfer_rows(job)
+        s.menu = .Some(Popup { menu: .Transfer, x: 1.0, y: 1.0 })
+        activate(mut s, .RetryAll, false)
+        assert s.failed.is_empty() && waiting_count(s) == 1
+        assert !s.queue_focus
+    }
+}

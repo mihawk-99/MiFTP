@@ -187,3 +187,60 @@ test "Queue suffix matching agrees with the full glob for aliases and Unicode na
     apply_query(mut s, "*.zip", .All)
     assert s.queue_search.order == [0u64, 2u64]
 }
+
+test "Queue state filters retire a cancelled child before acting on the rest of its folder" {
+    for scope in [QueueScope.Queued, .Active] {
+        let s = fixture()
+        s.connected = true
+        enqueue(mut s, .Download, ["/data/tree"], "/local")
+        s.running[0].started = true
+        s.running[0].children = [
+            ChildFile { name: "cancel.txt", size: 2, active: scope is .Active },
+            ChildFile { name: "keep.jpg", size: 3, active: true },
+        ]
+        apply_query(mut s, "*.txt", scope)
+        assert queue_lines(s) == 2
+        queue_key(mut s, KEY_HOME, false, false, false)
+        change_child(mut s, 0, 0, true)
+        // The worker has not acknowledged the cancellation yet.
+        queue_key(mut s, 127, false, false, false)
+        assert s.running[0].children[0].cancelled && !s.running[0].cancelled
+        assert queue_lines(s) == 0 && queue_marked(s) == 0
+        apply_query(mut s, "*.txt", .All)
+        assert queue_lines(s) == 2
+    }
+}
+
+test "Queue state filters omit settled folders awaiting the rest of a batch" {
+    for paused in [false, true] {
+        let s = fixture()
+        s.connected = true
+        enqueue(mut s, .Download, ["/data/a", "/data/tree", "/data/b"], "/local")
+        s.running[1].children = [ChildFile { name: "one.txt", size: 2, outcome: FILE_OK }]
+        s.paused = paused
+        apply_query(mut s, "", if paused { .Paused } else { .Queued })
+        assert queue_lines(s) == 3
+        // A flat file leaves immediately. The folder stays in the desktop
+        // table until the final transfer finishes and its notices settle.
+        s.running[0].outcome = FILE_OK
+        s.running[1].outcome = FILE_OK
+        update_pending_rows(mut s, RowChanges { finished: [0u64, 1u64] })
+        queue_key(mut s, 'a', true, false, false)
+        queue_key(mut s, 127, false, false, false)
+        assert !s.running[1].cancelled && s.running[2].cancelled
+        apply_query(mut s, "", .All)
+        assert queue_lines(s) == 2
+    }
+}
+
+test "Queue state filters retire a cancellation before another command" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b"], "/data")
+    apply_query(mut s, "", .Queued)
+    queue_key(mut s, KEY_HOME, false, false, false)
+    queue_key(mut s, 127, false, false, false)
+    queue_key(mut s, '1', true, false, false)
+    assert s.running[0].cancelled && s.running[0].priority == 2
+    assert queue_lines(s) == 1 && queue_marked(s) == 0
+}
