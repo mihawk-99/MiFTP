@@ -574,3 +574,67 @@ test "Concurrent desktop queues retain their locks across checkpoint replacement
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-windows") { root => queue_window_test(root) }).is_ok()
     }
 }
+
+test "Windows queue recovery preserves both drive roots and remote POSIX paths" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["D:/étude.txt"], "/inbox")
+    enqueue(mut s, .Download, ["/photos/水.jpg"], "C:/")
+    let text = queue_text(s)
+    let t = fixture()
+    assert !restore_queue(mut t, text, .Linux)
+    assert restore_queue(mut t, text, .Windows) && t.offline.len() == 2
+    let upload = row_job(t, t.offline[0])
+    let download = row_job(t, t.offline[1])
+    assert upload.source_parent == "D:/" && upload.destination == "/inbox"
+    assert download.source_parent == "/photos" && download.destination == "C:/"
+    let reread = fixture()
+    assert restore_queue(mut reread, queue_text(t), .Windows)
+    assert reread.offline[0].local == "D:/étude.txt" && reread.offline[1].local == "C:/水.jpg"
+}
+
+test "Windows queue recovery rejects ambiguous local paths and inventory aliases without applying partial state" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/remote/folder"], "D:/data")
+    s.running[0].stage_id = "13-15"
+    s.running[0].scanned = true
+    s.running[0].remaining_dirs = ["pending"]
+    s.running[0].children = [ChildFile { name: "done/first", size: 1 }, ChildFile { name: "done/second", size: 2 }]
+    let text = queue_text(s)
+    for bad in ["D:relative", "D:/", "/dir/file", "D:/../file", "D:/data//file", "D:/a/./file",
+                "D:/data/file:stream", "D:/data/name.", "D:/temp/COM1.log", "D:/nul/file"] {
+        let invalid = text.replace("D:/data/folder", bad)
+        let t = fixture()
+        assert invalid != text && !restore_queue(mut t, invalid, .Windows)
+        assert t.offline.is_empty()
+    }
+    for bad in ["../outside", "dir\\\\..\\\\outside", "folder:stream", "DIR/NUL.txt", "DONE/FIRST", "pending", "DONE/first/sub"] {
+        let t = fixture()
+        assert !restore_queue(mut t, text.replace("done/second", bad), .Windows)
+        assert t.offline.is_empty()
+    }
+    let t = fixture()
+    assert !restore_queue(mut t, text.replace("/remote/folder", "D:/remote/folder"), .Windows)
+    assert restore_queue(mut t, text, .Windows)
+    assert t.offline.len() == 1 && t.offline[0].children.len() == 2
+}
+
+test "Windows queue recovery binds a saved sync plan to its original drive" {
+    let s = fixture()
+    s.local.path = "E:/photos"
+    s.remote.path = "/backups"
+    let job = new_job(s, .Upload)
+    job.destination = "/backups"
+    job.paths = ["E:/photos/alpha"]
+    job.guards.insert_str_view("alpha", Difference {
+        path: "alpha", local: .Some(TreeItem { path: "alpha", dir: false, size: 5, modified: "20261225000000" }),
+    })
+    s.queue.push_back(move job)
+    let text = queue_text(s)
+    let t = fixture()
+    assert !restore_queue(mut t, text.replace("E:/photos/alpha", "F:/photos/alpha"), .Windows)
+    assert restore_queue(mut t, text, .Windows)
+    let restored = row_job(t, t.offline[0])
+    assert restored.approved && restored.local == "E:/photos" && restored.remote == "/backups"
+}

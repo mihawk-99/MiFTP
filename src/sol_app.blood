@@ -529,22 +529,32 @@ priv fn connect_server(mut s: SolState) {
     }
 }
 
-priv fn navigate(mut s: SolState, pane: ActivePane, path: str) {
+priv fn navigate(mut s: SolState, pane: ActivePane, path: str, os: std.os.Os = std.os.target()) {
     if pane is .Remote && !s.connected { return }
     s.active = pane
     let local = pane is .Local
     let from = if local { s.local.path.clone() } else { s.remote.path.clone() }
-    let dest = std.path.normalize(join_remote_path(from, path))
+    let dest = if local && os is .Windows { windows_navigation(from, path) }
+               else { std.path.normalize(join_remote_path(from, path)) }
+    if dest.is_empty() {
+        problem(mut s, tr(s, "Choose a folder on a local drive."))
+        return
+    }
     if !s.synced || !s.connected || dest == from {
         request(mut s, if local { .Local } else { .Remote }, dest)
         return
     }
     // The two panes may have different roots. Apply the same relative
     // change to the other side and commit the two listings together.
-    let relative = std.path.relative(from, dest)
+    let relative = if local && os is .Windows { std.path.relative_in(.Windows, from, dest).replace("\\", "/") }
+                   else { std.path.relative(from, dest) }
     let peer = if local { s.remote.path.clone() } else { s.local.path.clone() }
-    let other = std.path.normalize(std.path.join(peer, relative))
-    if std.path.relative(peer, other) != relative {
+    // A different volume yields an absolute Windows path. A literal
+    // backslash on the server must never become a local separator.
+    let other = if os is .Windows && (relative.contains(":") || relative.contains("\\")) { "" }
+                else if os is .Windows && !local { windows_navigation(peer, relative) }
+                else { std.path.normalize(std.path.join(peer, relative)) }
+    if other.is_empty() || std.path.relative(peer, other) != relative {
         problem(mut s, tr(s, "Cannot follow this path. Turn off synchronized browsing to move one side."))
         return
     }

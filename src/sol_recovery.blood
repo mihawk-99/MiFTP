@@ -23,10 +23,10 @@ priv fn transfer_guard(job: SolJob, path: str) -> Vec<SavedPlan> {
                  local_root: job.local.clone(), remote_root: job.remote.clone(), folders_only: job.folders_only }]
 }
 
-priv fn valid_plan(r: SavedTransfer) -> bool {
+priv fn valid_plan(r: SavedTransfer, os: std.os.Os) -> bool {
     let .Some(p) = r.plan else { return true }
     if p.path.starts_with("/") || !valid_queue_path("/${p.path}") ||
-       !p.local_root.starts_with("/") || !p.remote_root.starts_with("/") ||
+       !absolute_local(os, p.local_root) || !p.remote_root.starts_with("/") ||
        std.path.join(p.local_root, p.path) != r.local || std.path.join(p.remote_root, p.path) != r.remote { return false }
     if p.local is .Some(item) {
         if item.link || item.path != p.path || item.dir != p.folders_only { return false }
@@ -184,16 +184,50 @@ priv fn valid_queue_path(path: str) -> bool {
     path.starts_with("/") && valid_setting(path) && std.path.normalize(path) == path && listing_name(basename_of(path))
 }
 
+// Saved Windows paths use the browser's canonical slash spelling.
+// Reject ambiguous components before restoring either side of the queue.
+priv fn windows_queue_name(path: str) -> bool {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c < 32 || c == '\\' || c == ':' || c == '<' || c == '>' || c == '"' ||
+           c == '|' || c == '?' || c == '*' { return false }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") { return false }
+        // Win32 reserves device names even when they have an extension.
+        let stem = to_upper_ascii(part.split(".")[0].trim())
+        if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
+           stem == "CONIN$" || stem == "CONOUT$" { return false }
+        if stem.starts_with("COM") || stem.starts_with("LPT") {
+            let suffix = stem[3..stem.len()]
+            if (suffix.len() == 1 && suffix.byte(0) >= '1' && suffix.byte(0) <= '9') ||
+               suffix == "¹" || suffix == "²" || suffix == "³" { return false }
+        }
+    }
+    true
+}
+
+priv fn valid_local_queue_path(os: std.os.Os, path: str) -> bool {
+    if !(os is .Windows) { return valid_queue_path(path) }
+    path.len() > 3 && path.byte(2) == '/' && absolute_local(os, path) && windows_queue_name(path[3..path.len()])
+}
+
+priv fn add_inventory_name(mut names: std.Set<str>, os: std.os.Os, name: str) -> bool {
+    if name.starts_with("/") || !valid_queue_path("/$name") { return false }
+    if os is .Windows { return windows_queue_name(name) && names.insert(std.text.upper(name)) }
+    names.insert(name.clone())
+}
+
 priv fn valid_outcome(outcome: u8) -> bool {
     outcome == 0 || outcome == FILE_OK || outcome == FILE_SKIPPED || outcome == FILE_FAILED
 }
 
-priv fn restore_queue(mut s: SolState, text: str) -> bool {
+priv fn restore_queue(mut s: SolState, text: str, os: std.os.Os = std.os.target()) -> bool {
     let .Ok(saved) = move (try std.json.decode<SavedQueue>(text)) else { return false }
-    restore_snapshot(mut s, move saved)
+    restore_snapshot(mut s, move saved, os)
 }
 
-priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
+priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os = std.os.target()) -> bool {
     if saved.version != 1 || !saved.pages.is_empty() { return false }
     for r in saved.rows {
         if std.tasks.scope_cancelled() { return false }
@@ -207,14 +241,13 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
         if !r.scanned && (!r.remaining_dirs.is_empty() || (r.outcome == 0 && !r.children.is_empty())) { return false }
         let names = std.Set.new<str>()
         for dir in r.remaining_dirs {
-            if dir.starts_with("/") || !valid_queue_path("/$dir") || !names.insert(dir.clone()) { return false }
+            if !add_inventory_name(mut names, os, dir) { return false }
         }
         for child in r.children {
             if std.tasks.scope_cancelled() { return false }
             if (child.cancelled && child.paused) || (child.paused && child.outcome != 0) ||
                (child.cancelled && child.outcome != 0 && child.outcome != FILE_FAILED) { return false }
-            if !valid_outcome(child.outcome) || child.name.starts_with("/") || !valid_queue_path("/${child.name}") ||
-               !names.insert(child.name.clone()) { return false }
+            if !valid_outcome(child.outcome) || !add_inventory_name(mut names, os, child.name) { return false }
         }
         // Neither a file nor an unscanned directory can be an ancestor of
         // another recorded path. Replaying both would target one stage twice.
@@ -225,7 +258,7 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
                 }
             }
         }
-        if !valid_plan(r) || !valid_stage_id(r.stage_id) || !valid_queue_path(r.local) || !valid_queue_path(r.remote) ||
+        if !valid_plan(r, os) || !valid_stage_id(r.stage_id) || !valid_local_queue_path(os, r.local) || !valid_queue_path(r.remote) ||
             !valid_setting(r.user) || r.user.is_empty() || !valid_setting(r.host) || r.host.is_empty() ||
             r.host.contains("/") || r.host.contains("@") || r.port == 0 ||
             !valid_protocol(r.protocol) || !valid_encoding(r.protocol, r.encoding) || policy_text(saved_policy(r.policy)) != r.policy ||
@@ -304,7 +337,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     let upload = row.op is .Upload
     let source = if upload { row.local.clone() } else { row.remote.clone() }
     let dest = if upload { row.remote.clone() } else { row.local.clone() }
-    job.destination = parent_remote_dir(dest)
+    job.destination = browser_parent(dest)
     job.filters = row.filters.clone() ?? TransferFilters {}
     job.priority = row.priority
     job.opts.conflict = row.policy
@@ -312,7 +345,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     job.opts.verify_sha256 = job.opts.verify_sha256 || row.verify || job.opts.verify_existing
     job.opts.preserve_mtime = row.preserve_time
     job.stage_id = row.stage_id.clone()
-    job.source_parent = parent_remote_dir(source)
+    job.source_parent = browser_parent(source)
     if !row.plan.is_empty() {
         let p: view SavedPlan = row.plan[0]
         job.local = p.local_root.clone()

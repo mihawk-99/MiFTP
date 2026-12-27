@@ -224,3 +224,43 @@ test "Windows saved sites allow local drives and keep remote paths POSIX" {
         assert !valid_site_for(.Windows, site)
     }
 }
+
+test "Windows navigation keeps drives rooted across typed paths and refreshes" {
+    let s = SolState { local: Browser { path: "C:/Users/José" } }
+    for (input, expected) in [("..\\..", "C:/"), ("", "C:/Users/José"), ("../水", "C:/Users/水"),
+                              ("D:\\data\\..\\", "D:/"), ("C:/Users", "C:/Users"), ("\\tmp", "C:/tmp")] {
+        navigate(mut s, .Local, input, .Windows)
+        assert s.pending is .Some(job) && job.local == expected
+    }
+    for input in ["D:relative", "\\\\host\\shared", "\\\\?\\C:\\secret", "file:stream"] {
+        s.pending = .None
+        navigate(mut s, .Local, input, .Windows)
+        assert s.pending is .None && s.error
+    }
+}
+
+test "Windows folder trees start at the volume and keep root selection" {
+    let tree = FolderTree {}
+    let pane = Browser { path: "D:/Data", items: [RemoteEntry { name: "nested", is_dir: true }] }
+    populate_tree(mut tree, pane, true)
+    assert tree.nodes.len() == 3 && tree.nodes[0].path == "D:/"
+    assert tree.nodes[1].path == "D:/Data" && tree.nodes[2].path == "D:/Data/nested"
+    let parent = Browser { path: "D:/", items: [RemoteEntry { name: "A" }, RemoteEntry { name: "Data", is_dir: true }] }
+    replace_listing(mut pane, move parent, 5)
+    assert pane.marked.contains_str("Data")
+}
+
+test "Windows synchronized browsing rejects drive changes and backslash names on the server" {
+    let s = SolState { connected: true, synced: true,
+        local: Browser { path: "C:/Users" }, remote: Browser { path: "/files" } }
+    navigate(mut s, .Remote, "水", .Windows)
+    assert s.pending is .Some(job) && job.local == "C:/Users/水" && job.remote == "/files/水"
+    s.pending = .None
+    navigate(mut s, .Local, "D:/data", .Windows)
+    assert s.error && s.pending is .None
+    navigate(mut s, .Remote, "one\\two", .Windows)
+    assert s.pending is .None
+    s.synced = false
+    navigate(mut s, .Remote, "one\\two", .Windows)
+    assert s.pending is .Some(job) && job.remote == "/files/one\\two"
+}

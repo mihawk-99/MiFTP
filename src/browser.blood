@@ -244,11 +244,20 @@ priv fn sort_column(mut pane: Browser, column: Column, rows: u64) {
     reveal(mut pane, i, rows)
 }
 
+// Both panes store slash-separated absolute paths. Keep the slash on
+// drive roots so going up from C:/Users never produces drive-relative C:.
+priv fn browser_parent(path: str) -> str {
+    if !path.starts_with("/") && absolute_local(.Windows, path) {
+        return (try std.path.parent_in(.Windows, path)).ok() ?? path.clone()
+    }
+    parent_remote_dir(path)
+}
+
 // Keep the selection by name on refresh, including after sorting. When moving
 // up, take the user back to the folder they just left.
 priv fn replace_listing(mut pane: Browser, move next: Browser, rows: u64) {
     count_items(mut next)
-    if next.folder_mode.is_empty() && parent_remote_dir(next.path) == pane.path && next.path != pane.path {
+    if next.folder_mode.is_empty() && browser_parent(next.path) == pane.path && next.path != pane.path {
         let leaf = basename_of(next.path)
         for e in pane.items {
             if e.is_dir && e.name == leaf { next.folder_mode = e.mode.clone(); break }
@@ -267,7 +276,7 @@ priv fn replace_listing(mut pane: Browser, move next: Browser, rows: u64) {
         // Do not silently select an unrelated row when a marked file disappears.
         reveal(mut next, i, rows)
     } else {
-        let name = if next.path == parent_remote_dir(pane.path) { basename_of(pane.path) } else { "" }
+        let name = if next.path == browser_parent(pane.path) { basename_of(pane.path) } else { "" }
         let i = locate(next, name, 0)
         if !name.is_empty() && i < next.items.len() && next.items[i].name == name {
             select_row(mut next, i, rows)
