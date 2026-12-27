@@ -902,10 +902,12 @@ class PublicationTest(unittest.TestCase):
     def test_resume_keeps_a_replacement_when_the_server_copy_is_short(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"cli", EARLY)
-        for replace_at in ("copy", "delete"):
+        for replace_at in ("copy", "delete", "same prefix", "shorter prefix"):
             with self.subTest(replace_at=replace_at):
                 copies = []
                 deletes = []
+                observations = []
+                replacement = {"same prefix": b"cl", "shorter prefix": b"c"}.get(replace_at, b"xx")
 
                 class Handler(FTPHandler):
                     proto_cmds = {**FTPHandler.proto_cmds,
@@ -920,8 +922,17 @@ class PublicationTest(unittest.TestCase):
 
                     def ftp_SITE_CPTO(self, path):
                         copies.append(Path(path))
-                        Path(path).write_bytes(b"xx" if replace_at == "copy" else b"cl")
+                        write(Path(path), b"xx" if replace_at == "copy" else b"cl", EARLY)
                         self.respond("250 Copied.")
+
+                    def ftp_MLST(self, path):
+                        if copies and Path(path) == copies[0]:
+                            if len(observations) == 1 and replace_at.endswith("prefix"):
+                                other = copies[0].with_name("replacement")
+                                write(other, replacement, LATE)
+                                other.replace(copies[0])
+                            observations.append(path)
+                        return super().ftp_MLST(path)
 
                     def ftp_DELE(self, path):
                         deletes.append(Path(path))
@@ -937,8 +948,52 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(self.target.read_bytes(), b"cli")
                 self.assertEqual(len(copies), 1, result)
                 self.assertEqual(len(deletes), int(replace_at == "delete"), result)
-                self.assertEqual(copies[0].read_bytes(), b"xx", result)
+                self.assertEqual(copies[0].read_bytes(), replacement, result)
                 copies[0].unlink()
+
+    def test_rename_refusal_keeps_a_replacement_that_matches_a_short_prefix(self):
+        write(self.client, b"client", MIDDLE)
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                stores, deletes, changes = [], [], []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        if legacy:
+                            return self.respond("211 End")
+                        return super().ftp_FEAT(line)
+
+                    def ftp_SIZE(self, path):
+                        if legacy:
+                            return self.respond("502 SIZE unsupported.")
+                        return super().ftp_SIZE(path)
+
+                    def ftp_STOR(self, path, mode="w"):
+                        stores.append(Path(path))
+                        return super().ftp_STOR(path, mode)
+
+                    def ftp_RNTO(self, path):
+                        if not changes:
+                            changes.append(stores[0])
+                            other = stores[0].with_name("replacement")
+                            write(other, b"cl", LATE)
+                            other.replace(stores[0])
+                            return self.respond("550 Rename denied.")
+                        return super().ftp_RNTO(path)
+
+                    def ftp_DELE(self, path):
+                        deletes.append(path)
+                        return super().ftp_DELE(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--retries", "1", "upload", self.client, "/")
+                self.assertEqual(len(changes), 1, result)
+                self.assertEqual(deletes, [], result)
+                self.assertEqual(len(stores), 1, result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertFalse(self.target.exists(), result)
+                self.assertEqual(stores[0].read_bytes(), b"cl")
+                stores[0].unlink()
 
     def test_resume_checks_the_copied_prefix_without_size(self):
         write(self.client, b"client", MIDDLE)

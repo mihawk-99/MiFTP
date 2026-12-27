@@ -125,6 +125,7 @@ priv fn failed_upload_snapshot(mut cli: FtpClient, path: str) -> Option<UploadSn
 priv enum PartialProof {
     Source
     Complete
+    Copied(u64, Option<UploadSnapshot>)
     Allocation(str)
     Sent(str)
 }
@@ -147,6 +148,7 @@ priv fn owns_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.
     }
     let size = saved.entry.size
     if proof is .Complete && size != stage.size { return false }
+    if proof is .Copied(bytes, version) && (bytes != size || (version is .Some(prior) && prior != saved)) { return false }
     if size > DATA_CHUNK_BYTES || size > stage.size || (size == 0 && stage.size != 0) { return false }
     if proof is .Sent(digest) {
         if size != stage.size || hash_remote_size(mut cli, stage.remote_path, .Some(size), slots, slot)? != digest { return false }
@@ -211,7 +213,7 @@ priv fn finish_upload_metadata(mut cli: FtpClient, stage: FileJob, job: FileJob,
 }
 
 priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
-                       guard: RemoteGuard, proof: UploadCheck, slots: TransferSlots, slot: FileMeter,
+                       guard: RemoteGuard, mut proof: UploadCheck, slots: TransferSlots, slot: FileMeter,
                        first: AttemptGuard, mut owned: bool)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio, std.sys.Fs } fails { FtpError }
 {
@@ -233,6 +235,8 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
         let pending: Option<ListedStage> = if proof is .Listed(check) { .Some(check.clone()) } else { .None }
         check_remote_facts(mut cli, job.remote_path, guard, pending)?
     }
+    // A LIST-only server has now confirmed the complete stage too.
+    if proof is .Listed(_) { proof = .Ready }
     let _ = transfer_parent(job.local_path, first.local_parent)?
     check_local_guard(job.local_path, before)?
     let renamed = try {
@@ -281,24 +285,31 @@ priv fn upload_prefix_size(mut cli: FtpClient, path: str, mut saved: Option<Uplo
     .None
 }
 
-priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, size: u64, mut writing: bool)
+priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, size: u64,
+                    mut writing: bool, mut first: AttemptGuard, mut seeded: PartialProof)
     -> u64 needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     if size == 0 || size >= job.size || !cli.feat.rest_stream { return 0 }
     if upload {
         if !cli.feat.site_copy { return 0 }
         copy_remote(mut cli, job.remote_path, stage.remote_path)?
-        writing = true
-        let copied: Option<UploadSnapshot> = .None
-        if upload_prefix_size(mut cli, stage.remote_path, mut copied)? != .Some(size) {
-            fail FtpError { msg: "Cannot resume from incomplete remote copy" }
+        let .Ok(.Some(bytes)) = try upload_prefix_size(mut cli, stage.remote_path, mut first.partial) else {
+            fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
         }
+        // A matching prefix alone cannot identify a second file placed
+        // at this name after CPTO. Keep the original observation too.
+        seeded = .Copied(bytes, first.partial.clone())
+        writing = true
+        if bytes != size { fail FtpError { msg: "Cannot resume from incomplete remote copy" } }
     } else {
         let copied = try {
             std.sys.Fs.copy_file_with(job.local_path, stage.local_path, std.sys.CopyOptions { overwrite: .FailIfExists })?
         } catch { e => fail FtpError { msg: "Cannot stage partial download: $e" } }
+        first.local_partial = local_snapshot(stage.local_path)?
+        if copied != size || !(first.local_partial is .Some(st) && st.len == size && st.nlink == 1) {
+            fail FtpError { msg: "Partial download changed while resuming. Left unchanged: ${stage.local_path}" }
+        }
         writing = true
-        if copied != size { fail FtpError { msg: "Partial download changed while resuming" } }
     }
     size
 }
@@ -646,6 +657,7 @@ priv fn checked_file(
     let checked_upload = false
     let sending = false
     let sent = false
+    let seeded = PartialProof.Source
     let received = ""
     let observed = ""
     errdefer {
@@ -659,7 +671,7 @@ priv fn checked_file(
                 !discard_interrupted_upload(cli.cfg, cli.feat, stage, before, slots, slot, "")
             } else {
                 let complete = sent && pending is .Ready
-                let proof = if complete { PartialProof.Complete } else { PartialProof.Source }
+                let proof = if complete { PartialProof.Complete } else { seeded.clone() }
                 if complete && cli.io_buf.len() == stage.size {
                     let hash = std.crypto.Sha256.new()
                     hash.update(cli.io_buf.view_of())
@@ -738,7 +750,8 @@ priv fn checked_file(
                     let path = if upload { parent_remote_dir(job.remote_path) } else { parent_remote_dir(job.local_path) }
                     require_space(destination_capacity(mut cli, path, upload), job.size, upload)?
                 }
-                offset = seed_resume(mut cli, job, stage, upload, bytes, mut writing)?
+                offset = seed_resume(mut cli, job, stage, upload, bytes, mut writing, mut first, mut seeded)?
+                if !upload && offset > 0 { downloaded = first.local_partial }
             }
         }
     }
@@ -747,7 +760,10 @@ priv fn checked_file(
         let path = if upload { parent_remote_dir(job.remote_path) } else { parent_remote_dir(job.local_path) }
         require_space(destination_capacity(mut cli, path, upload), job.size - offset, upload)?
     }
-    if offset > 0 && !writing {
+    if offset > 0 {
+        // A space check can run after copying the prefix. Adopt only the
+        // version seen when making or recovering the temporary file.
+        writing = false
         if !upload { downloaded = first.local_partial }
         claim_prefix(mut cli, stage, upload, offset, mut first)?
         writing = true
@@ -806,7 +822,7 @@ priv fn checked_file(
     }
     if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
     if upload {
-        publish_upload(mut cli, stage, job, before, guard, pending, slots, slot, first, mut writing)?
+        publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, first, mut writing)?
     } else {
         if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
         else if guard.size is .Some(_) || guard.stamp is .Some(_) {
@@ -880,7 +896,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
             verify_sha256_parallel(mut cli, stage.local_path, stage.remote_path, job.size, job.expected_hash, slots, slot, mut observed)?
         }
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-        publish_upload(mut cli, stage, job, before, guard, pending, slots, slot, first, mut created)?
+        publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, first, mut created)?
     } else {
         let downloaded: Option<std.sys.Stat> = .None
         errdefer {
