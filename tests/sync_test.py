@@ -33,6 +33,11 @@ def races(root):
     (root / "remote/editor-short").mkdir()
     for name in ("edited", "unchanged"):
         (root / "remote/editor-short" / name).write_text("base plus new work")
+    for case in ("clean", "ignored", "corrupt"):
+        file = root / "remote" / f"editor-{case}" / "notes"
+        file.parent.mkdir()
+        file.write_text("base")
+        file.chmod(0o600)
     for name in ("upload-source", "upload-target", "download-source", "download-target",
                  "folder", "appeared", "inflight", "download-reverted", "upload-link", "download-link"):
         for side in ("local", "remote"):
@@ -45,6 +50,18 @@ def races(root):
     reads = []
 
     class Handler(FTPHandler):
+        def on_file_received(self, path):
+            if Path(path).parent.name in ("editor-clean", "editor-ignored", "editor-corrupt"):
+                Path(path).chmod(0o644)
+
+        def ftp_SITE_CHMOD(self, path, mode):
+            folder = Path(path).parent.name
+            if folder == "editor-ignored":
+                return self.respond("200 Command acknowledged.")
+            if folder == "editor-corrupt":
+                Path(path).write_bytes(b"oops")
+            return super().ftp_SITE_CHMOD(path, mode)
+
         def ftp_RETR(self, path):
             target = Path(path)
             if target.parent.name == "short-compare":

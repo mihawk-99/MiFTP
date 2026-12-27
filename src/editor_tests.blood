@@ -249,3 +249,38 @@ test "Edited copies wait for an outstanding cut confirmation before automatic up
         }).is_ok()
     }
 }
+
+test "Sync editor verifies legacy FTP permissions before the final readback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let .Some(root) = std.sys.Env.var("MIFTP_SYNC_ROOT") else {
+            assert std.sys.Env.var("MIFTP_SYNC_PORT") is .None
+            std.test.skip("Requires tests/sync_test.py")
+            return
+        }
+        let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
+        assert port > 0 && root.starts_with("/tmp/miftp-sync-")
+        let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
+        let s = SolState { cfg, connected: true, feat: ServerFeatures { probed: true, size: true } }
+        let correct = 0u64
+        for name in ["clean", "ignored", "corrupt"] {
+            let local = "$root/editor-$name"
+            let remote = "/editor-$name/notes"
+            let target = "$root/remote$remote"
+            assert (try std.sys.Fs.write_atomic(local, "work")).is_ok()
+            let job = new_job(s, .UploadEdit)
+            job.edit = .Some(EditedFile {
+                local: local.clone(), remote, host: s.cfg.host.clone(), user: s.cfg.user.clone(),
+                port, protocol: "ftp", base: (try compute_local_sha256(target)).ok() ?? "", size: 4, stamp: 1,
+            })
+            let result = try upload_edit(job, transfer_slots(1), TransferMeter {})
+            let .Ok(st) = try std.sys.Fs.lstat(target) else { assert false; return }
+            assert (try std.sys.Fs.read_text(local)).ok() == .Some("work")
+            let current = (try std.sys.Fs.read_text(target)).ok() ?? ""
+            let expected = if name == "clean" { "work" } else { "base" }
+            if current == expected && (st.mode & 0o777) == 0o600 && result.is_ok() == (name == "clean") {
+                correct += 1
+            } else { std.sys.Stdio.eprintln("$name server contents: $current, mode: ${mode_text(st.mode.to_u32())}") }
+        }
+        assert correct == 3
+    }
+}

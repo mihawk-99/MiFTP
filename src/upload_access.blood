@@ -35,6 +35,20 @@ priv fn access_bits(mode: str) -> Option<u32> {
     .None
 }
 
+// A legacy editor may have learned the permissions from LIST even
+// when the server cannot supply UNIX.mode in a targeted MLST.
+priv fn staged_access(mut cli: FtpClient, stage: str, size: u64) -> u32
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let current = if cli.sftp != 0 || cli.feat.unix_mode { upload_info(mut cli, stage)? }
+                  else { remote_child(mut cli, stage, false)? }
+    if current is .Some(entry) && !entry.is_symlink && !entry.is_dir && entry.size_known {
+        if entry.size != size { fail FtpError { msg: "Incomplete upload. The original file was kept." } }
+        if access_bits(entry.mode) is .Some(bits) { return bits }
+    }
+    fail FtpError { msg: "Cannot verify permissions on the temporary upload" }
+}
+
 priv fn set_upload_access(mut cli: FtpClient, stage: str, bits: u32, size: u64)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
@@ -47,11 +61,7 @@ priv fn set_upload_access(mut cli: FtpClient, stage: str, bits: u32, size: u64)
         fail FtpError { msg: problem }
     }
     // Some servers acknowledge a change but ignore it.
-    let .Some(entry) = upload_info(mut cli, stage)? else { fail FtpError { msg: problem } }
-    if access_bits(entry.mode) != .Some(bits) { fail FtpError { msg: problem } }
-    if entry.size != size {
-        fail FtpError { msg: "Upload size changed while setting permissions. The original file was kept." }
-    }
+    if staged_access(mut cli, stage, size)? != bits { fail FtpError { msg: problem } }
 }
 
 priv struct ListedStage {
@@ -86,7 +96,7 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
     -> Option<ListedStage> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let bad = "Incomplete upload of ${job.remote_path}"
-    if cli.sftp != 0 || cli.feat.unix_mode {
+    if cli.sftp != 0 || cli.feat.unix_mode || (!job.previous_hash.is_empty() && guard.mode is .Some(_)) {
         // Use the observed mode for staging. The final stat must still
         // match it, even if another program changed only the access bits.
         let mode = guard.mode
@@ -98,11 +108,7 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
         // while also retaining restrictions on private source files.
         let source = if before is .Some(st) { st.mode.to_u32() & 0o777 } else { 0o777u32 }
         if mode is .Some(_) || (source & 0o644) != 0o644 {
-            let .Some(entry) = upload_info(mut cli, stage.remote_path)? else { fail FtpError { msg: bad } }
-            if entry.size != job.size { fail FtpError { msg: bad } }
-            let .Some(current) = access_bits(entry.mode) else {
-                fail FtpError { msg: "Cannot verify permissions on the temporary upload" }
-            }
+            let current = staged_access(mut cli, stage.remote_path, job.size)?
             let desired = mode ?? (current & source)
             if desired != current { set_upload_access(mut cli, stage.remote_path, desired, job.size)? }
             return .None

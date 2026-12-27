@@ -179,41 +179,36 @@ priv fn download_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -
 
 // Check immediately before RNTO/posix-rename. A deletion, link, missing
 // permission or a changed remote file leaves both copies untouched.
-priv fn check_edit_target(mut cli: FtpClient, path: str, base: str, stage: str)
+priv fn check_edit_target(mut cli: FtpClient, job: FileJob, stage: str)
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
+    let path = job.remote_path
     let original_size: Option<u64> = .None
-    let mode = ""
-    let staged = ""
+    let mode: Option<u32> = .None
+    let staged: Option<u32> = .None
     let regular = false
     let parent = parent_remote_dir(path)
     require_remote_folder(mut cli, parent)?
     for e in cli.list_dir(parent)? {
         if e.name == basename_of(path) {
             if !e.is_symlink && !e.is_dir && e.size_known { original_size = .Some(e.size) }
-            mode = entry_mode(e.mode)
+            mode = access_bits(e.mode)
         }
         if e.name == basename_of(stage) {
-            regular = !e.is_symlink && !e.is_dir
-            staged = entry_mode(e.mode)
+            regular = !e.is_symlink && !e.is_dir && e.size_known && e.size == job.size
+            staged = access_bits(e.mode)
         }
     }
     if original_size is .None { fail FtpError { msg: "The original remote file was moved or removed. Your local copy is safe." } }
     if !regular { fail FtpError { msg: "Cannot confirm the temporary upload. Your local copy is safe." } }
-    if !mode.is_empty() && mode != staged {
-        if cli.sftp != 0 {
-            let attrs = SftpAttrs { flags: 4, permissions: (parse_mode(mode) ?? 0u32).to_u64() }
-            sftp_stat(cli.sftp, cli.cfg.timeout, stage, 2, mut attrs)?
-        } else {
-            if !cli.send_command("SITE CHMOD $mode $stage")?.ok() {
-                fail FtpError { msg: "Cannot preserve the remote file’s permissions. Your local copy is safe." }
-            }
-        }
+    // All permission changes must precede the staged digest check.
+    if mode != job.target_mode || (mode is .Some(_) && mode != staged) {
+        fail FtpError { msg: "Cannot preserve the remote file’s permissions. Your local copy is safe." }
     }
     // A larger file may still begin with all of the original bytes.
     // Reject a partial read even if the server reports completion.
     let slots = TransferSlots { limit: std.sync.Atomic.new<u64>(1) }
-    if hash_remote_size(mut cli, path, original_size, slots, FileMeter {})? != base {
+    if hash_remote_size(mut cli, path, original_size, slots, FileMeter {})? != job.previous_hash {
         fail FtpError { msg: "The remote file changed. Your local copy was kept. Neither version was overwritten." }
     }
 }
@@ -258,7 +253,7 @@ priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
     } else {
         let file = FileJob {
             local_path: saved.local.clone(), remote_path: saved.remote.clone(), size: st.len,
-            previous_hash: saved.base.clone(), expected_hash: digest.clone(),
+            previous_hash: saved.base.clone(), expected_hash: digest.clone(), target_mode: access_bits(entry.mode),
         }
         let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
         let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, true, opts)?
