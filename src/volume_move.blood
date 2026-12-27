@@ -42,7 +42,7 @@ priv fn copy_checked_file(src: str, dst: str, before: std.sys.Stat) -> str
         let buf = std.bytes.Bytes.with_capacity(std.num.min(before.len, DATA_CHUNK_BYTES))
         scope {
             while off < before.len {
-                if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+                if std.tasks.scope_cancelled() { fail FtpError { msg: "Copy cancelled." } }
                 buf.clear()
                 let n = std.sys.Fs.read_at(input, off, std.num.min(DATA_CHUNK_BYTES, before.len-off), mut buf)?
                 if n == 0 || std.sys.Fs.write_at(output, off, buf.view_of())? != n {
@@ -61,7 +61,7 @@ priv fn copy_checked_file(src: str, dst: str, before: std.sys.Stat) -> str
     digest
 }
 
-priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
+priv fn stage_local_copy(source: str, stage: str, moving: bool) -> Vec<MoveEntry>
     needs { LocalFiles, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, FtpError }
 {
     let dev = std.sys.Fs.lstat(source)?.dev
@@ -72,12 +72,12 @@ priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
     let total = 0u64
     scope {
         while (try pending.pop()).ok() is .Some(relative) {
-            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Copy cancelled." } }
             let src = move_path(source, relative)
             let dst = move_path(stage, relative)
             let st = std.sys.Fs.lstat(src)?
             let digest = ""
-            if st.dev != dev { fail FtpError { msg: "Cannot move a nested mount: $src" } }
+            if st.dev != dev { fail FtpError { msg: "Cannot copy a nested mount: $src" } }
             if st.kind is .Dir {
                 std.sys.Fs.create_dir_mode(dst, 0o700)?
                 for item in std.sys.Fs.list(src)? {
@@ -85,6 +85,7 @@ priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
                     pending.push(std.path.join(relative, item.name))
                 }
             } else if st.kind is .Symlink {
+                if !moving { fail FtpError { msg: "Cannot copy a symbolic link: $src" } }
                 let link = std.sys.Fs.read_link(src)?
                 std.sys.Fs.symlink(link, dst)?
                 if std.sys.Fs.read_link(dst)? != link { fail FtpError { msg: "Cannot preserve link: $src" } }
@@ -103,12 +104,12 @@ priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
                     if relative.is_empty() || st.nlink > 1 { digest = move checked }
                     if st.nlink > 1 { hardlinks.insert(key, entries.len()) }
                 }
-            } else { fail FtpError { msg: "Cannot move a special file between drives: $src" } }
+            } else { fail FtpError { msg: "Cannot copy a special file: $src" } }
             entries.push(MoveEntry { relative, before: st, after: std.sys.Fs.lstat(dst)?, digest })
         }
         // Apply directory times and permissions after populating them.
         for n in 0..entries.len() {
-            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Copy cancelled." } }
             let i = entries.len() - n - 1
             let dst = move_path(stage, entries[i].relative)
             let st = entries[i].before
@@ -136,16 +137,16 @@ priv fn check_move(source: str, target: str, entries: Vec<MoveEntry>)
 {
     scope {
         for entry in entries {
-            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Copy cancelled." } }
             let src = move_path(source, entry.relative)
             let dst = move_path(target, entry.relative)
             let current = std.sys.Fs.lstat(src)?
             if !intact_node(entry.before, current) || current.changed.ns != entry.before.changed.ns {
-                fail FtpError { msg: "An entry changed during the move: $src. Originals kept." }
+                fail FtpError { msg: "An entry changed while copying: $src. Originals kept." }
             }
             let result = std.sys.Fs.lstat(dst)?
             if !intact_copy(entry.after, result) {
-                fail FtpError { msg: "Destination changed during the move: $dst. Originals kept." }
+                fail FtpError { msg: "Destination changed while copying: $dst. Originals kept." }
             }
         }
     }
@@ -187,15 +188,22 @@ priv fn remove_copied_sources(source: str, target: str, entries: Vec<MoveEntry>)
 priv fn move_between_volumes(source: str, target: str)
     needs { LocalFiles, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
+    publish_local_copy(source, target, true)?
+}
+
+priv fn publish_local_copy(source: str, target: str, moving: bool)
+    needs { LocalFiles, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
     let parent = parent_remote_dir(target)
     let (pid, seed) = std.sys.Fs.temp_seed(target)
     let tmp = std.path.join(parent, ".miftp-move-$pid-$seed")
     let stage = std.path.join(tmp, "copy")
     let published = false
     try {
+        if std.sys.Fs.exists(target)? { fail FtpError { msg: "Already exists: $target" } }
         std.sys.Fs.create_dir_mode(tmp, 0o700)?
         defer { let _ = try std.sys.Fs.remove_tree(tmp) }
-        let entries = copy_for_move(source, stage)?
+        let entries = stage_local_copy(source, stage, moving)?
         check_move(source, stage, entries)?
         if (try LocalFiles.rename(terminated(stage), terminated(target))) is .Err(err) {
             fail FtpError { msg: "Cannot publish $target (${err.message()}). Originals kept." }
@@ -210,15 +218,16 @@ priv fn move_between_volumes(source: str, target: str)
             let current = std.sys.Fs.lstat(target)?
             if !intact_node(entries[0].after, current) ||
                (current.changed.ns != entries[0].after.changed.ns && compute_local_sha256(target)? != entries[0].digest) {
-                fail FtpError { msg: "Destination changed during the move: $target. Originals kept." }
+                fail FtpError { msg: "Destination changed while copying: $target. Originals kept." }
             }
             entries[0].after = current
         }
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
         check_move(source, target, entries)?
-        remove_copied_sources(source, target, entries)?
+        if moving { remove_copied_sources(source, target, entries)? }
     } catch {
         std.sys.IoError { kind, path } => {
+            if !moving { fail FtpError { msg: "Cannot copy $path ($kind)" } }
             let state = if published { "Copy published. Check the remaining source files." } else { "Originals kept." }
             fail FtpError { msg: "Cannot move $path ($kind). $state" }
         },

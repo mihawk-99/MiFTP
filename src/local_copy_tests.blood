@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Local paste leaves no partial folder when a nested link prevents copying" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-paste") { root =>
+            assert (try std.sys.Fs.make_dir_all("$root/source/nested")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/source/.hidden", "keep")).is_ok()
+            assert (try std.sys.Fs.symlink("../.hidden", "$root/source/nested/link")).is_ok()
+            assert (try copy_local_tree("$root/source", "$root/copy")).is_err()
+            assert (try std.sys.Fs.lstat("$root/copy")).is_err()
+            assert (try std.sys.Fs.list(root)).ok() is .Some(items) && items.len() == 1
+            assert (try std.sys.Fs.read_text("$root/source/.hidden")).ok() == .Some("keep")
+        }).is_ok()
+    }
+}
+
+test "Local paste preserves directory permissions and timestamps including hidden files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-copy") { root =>
+            assert (try std.sys.Fs.create_dir_mode("$root/source", 0o700)).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/source/.hidden", "keep")).is_ok()
+            let .Ok(before) = try std.sys.Fs.lstat("$root/source") else { assert false; return }
+            assert (try copy_local_tree("$root/source", "$root/copy")).is_ok()
+            assert (try std.sys.Fs.read_text("$root/copy/.hidden")).ok() == .Some("keep")
+            let .Ok(after) = try std.sys.Fs.lstat("$root/copy") else { assert false; return }
+            assert after.mode == before.mode && after.modified.ns == before.modified.ns
+        }).is_ok()
+    }
+}
+
+test "Local paste refuses a collision without staging a read-only directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-copy") { root =>
+            assert (try std.sys.Fs.make_dir_all("$root/source")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/source/file", "keep")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/copy", "existing")).is_ok()
+            let job = new_job(fixture(), .Permissions)
+            job.side = .Local
+            job.local = root.clone()
+            job.paths = ["$root/source"]
+            let _ = job.change.folders.insert(job.paths[0].clone())
+            job.change.mode = "500"
+            let reply = SolReply {}
+            assert (try change_local(job, mut reply)).is_ok()
+            let failed = (try copy_local_tree("$root/source", "$root/copy")).is_err()
+            job.change.mode = "700"
+            assert (try change_local(job, mut reply)).is_ok()
+            assert failed && (try std.sys.Fs.read_text("$root/copy")).ok() == .Some("existing")
+            assert (try std.sys.Fs.list(root)).ok() is .Some(items) && items.len() == 2
+        }).is_ok()
+    }
+}

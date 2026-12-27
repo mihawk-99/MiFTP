@@ -156,29 +156,12 @@ priv fn show_cut_prompt(mut s: SolState) {
     blur(mut s)
 }
 
-priv fn copy_local_tree(source: str, target: str) needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
-    let stack: Vec<ScanDir> = [ScanDir { local: source.clone(), remote: target.clone() }]
-    try {
-        scope {
-            while (try stack.pop()).ok() is .Some(item) {
-                if std.tasks.scope_cancelled() { fail FtpError { msg: "Copy cancelled" } }
-                let st = std.sys.Fs.lstat(item.local)?
-                if st.kind is .Dir {
-                    std.sys.Fs.create_dir_mode(item.remote, 0o755)?
-                    for child in std.sys.Fs.list(item.local)? {
-                        stack.push(ScanDir {
-                            local: std.path.join(item.local, child.name), remote: std.path.join(item.remote, child.name),
-                        })
-                    }
-                } else if st.kind is .File {
-                    let _ = std.sys.Fs.copy_file_with(item.local, item.remote, std.sys.CopyOptions { overwrite: .FailIfExists })?
-                } else { fail FtpError { msg: "Unsupported entry: ${item.local}" } }
-            }
-        }
-    } catch {
-        std.sys.IoError { kind, path } => fail FtpError { msg: "Cannot copy $path ($kind)" },
-        FtpError { msg } => fail FtpError { msg },
-    }
+// Use the same private, verified, no-replace publication as a drive move.
+// A failed or cancelled paste must not look like a complete folder.
+priv fn copy_local_tree(source: str, target: str)
+    needs { LocalFiles, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    publish_local_copy(source, target, false)?
 }
 
 priv struct RelayItem {
