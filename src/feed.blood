@@ -123,15 +123,28 @@ priv struct ScanDir {
     remote: str
 }
 
-// SFTP and ftpsrv inspect the target with lstat during publication.
-// Other servers may dereference MLST. Use the batch's directory index
-// before queuing a replacement, also for files inside an uploaded tree.
-priv fn check_upload_link(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str)
-    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+// Keep evidence from the same inventory that checks for links. A
+// reconnect or a resume fallback must not approve a different file.
+priv fn remember_target(mut job: FileJob, entry: Option<RemoteEntry>) fails { FtpError } {
+    let .Some(e) = entry else { job.must_create = true; return }
+    if e.is_symlink { fail FtpError { msg: "Destination is a link: ${job.remote_path}" } }
+    if e.is_dir { fail FtpError { msg: "Destination is a folder: ${job.remote_path}" } }
+    if e.size_known { job.target_size = .Some(e.size) }
+    job.target_ns = remote_time_ns(e.modify)
+    job.target_mode = access_bits(e.mode)
+}
+
+priv fn inspect_upload(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, mut job: FileJob, direct: bool,
+                       retries: u64, slots: TransferSlots)
+    needs { std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if cli.sftp != 0 || (cli.feat.turbo && cli.feat.mlst) { return }
-    if cached_entry(mut cli, queue, path)? is .Some(entry) && entry.is_symlink {
-        fail FtpError { msg: "Destination is a link: $path" }
+    if !direct {
+        remember_target(mut job, cached_entry(mut cli, queue, job.remote_path)?)?
+    } else if cli.sftp != 0 || (cli.feat.turbo && cli.feat.mlst && cli.cfg.encoding == "UTF-8") {
+        remember_target(mut job, upload_info(mut cli, job.remote_path)?)?
+    } else {
+        let result = scan_directory(mut cli, .CheckUpload, job.remote_path, retries, slots)?
+        remember_target(mut job, (try result.pop()).ok())?
     }
 }
 
@@ -154,13 +167,13 @@ priv fn enqueue_children(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
         }
         let local = std.path.join(root.local, file.name)
         let remote = join_remote_path(root.remote, file.name)
-        if upload && !job.recovering { check_upload_link(mut cli, queue, remote)? }
         if report.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let item = FileJob {
             local_path: move local, remote_path: move remote, size: file.size, child: file.name.clone(),
             source_ns: file.modified, row, child_index: first + n,
             suspended: saved && (file.cancelled || file.paused), deferred_check: saved && file.paused,
         }
+        if upload && !job.recovering { remember_target(mut item, cached_entry(mut cli, queue, item.remote_path)?)? }
         if job.recovering {
             if saved { recovery_folder(mut cli, queue, root, parent_remote_dir(item.local_path), upload, mut checked)? }
             // Cancelled work still goes through the normal worker for stage cleanup.
@@ -414,11 +427,6 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         }
         scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote }, job, slots, notices, mut report)?
     } else {
-        if upload && !job.recovering {
-            if job.paths.len() == 1 && cli.sftp == 0 && !(cli.feat.turbo && cli.feat.mlst) {
-                let _ = scan_directory(mut cli, .CheckUpload, remote, job.opts.max_retries, slots)?
-            } else { check_upload_link(mut cli, queue, remote)? }
-        }
         reserve_size(mut report, size, upload)?
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }
@@ -428,6 +436,9 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         }
         let item = FileJob {
             local_path: local, remote_path: remote, size, source_ns: if upload { local_ns } else { remote_ns }, row: i,
+        }
+        if upload && !job.recovering && job.guards.is_empty() {
+            inspect_upload(mut cli, queue, mut item, job.paths.len() == 1, job.opts.max_retries, slots)?
         }
         if job.guards.get_cloned_str(basename_of(path)) is .Some(pair) {
             item.must_create = if upload { pair.remote is .None } else { pair.local is .None }

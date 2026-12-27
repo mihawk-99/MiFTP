@@ -37,13 +37,19 @@ priv fn check_local_guard(path: str, before: Option<std.sys.Stat>) needs { std.s
     }
 }
 
-// Only replacement decisions require a second metadata check. A normal
-// transfer to a new name can still use a single listing for the batch.
+// A directory inventory can be shared by the entire batch. Validate the
+// affected name against this evidence immediately before publication.
 priv struct RemoteGuard {
     missing: bool = false
-    inspect_mode: bool = true
+    confirm_mdtm: bool = false
+    mode: Option<u32> = .None
+    size: Option<u64> = .None
     stamp: Option<i64> = .None
     digest: str = ""
+}
+
+priv fn remote_guard(job: FileJob) -> RemoteGuard {
+    RemoteGuard { missing: job.must_create, size: job.target_size, stamp: job.target_ns, mode: job.target_mode }
 }
 
 priv fn remote_modified(mut cli: FtpClient, path: str) -> Option<i64>
@@ -129,6 +135,27 @@ priv fn check_remote_guard(mut cli: FtpClient, path: str, guard: RemoteGuard, sl
     if guard.missing { require_remote_absent(mut cli, path)?; return }
     if !guard.digest.is_empty() && hash_remote(mut cli, path, slots, slot)? != guard.digest {
         fail FtpError { msg: "Remote contents changed during transfer: $path" }
+    }
+    if guard.size is .Some(expected) {
+        // Prefer a single live stat to another full directory listing.
+        // A second-precision timestamp alone can miss a concurrent edit.
+        let permissions = (cli.sftp != 0 || cli.feat.unix_mode) && guard.mode is .Some(_)
+        if permissions || cli.feat.mlst || !cli.feat.size || (!cli.feat.mdtm && guard.stamp is .Some(_)) {
+            let .Some(entry) = upload_info(mut cli, path)? else {
+                fail FtpError { msg: "Remote file disappeared during transfer: $path" }
+            }
+            if entry.size != expected || (permissions && access_bits(entry.mode) != guard.mode) {
+                fail FtpError { msg: "Remote file changed during transfer: $path" }
+            }
+            if guard.stamp is .Some(stamp) && remote_time_ns(entry.modify) is .Some(now) {
+                if now != stamp { fail FtpError { msg: "Remote modification time changed during transfer: $path" } }
+                // An overwrite-if-newer decision made with MDTM requires
+                // another MDTM even when MLST reports a matching date.
+                if !guard.confirm_mdtm { return }
+            }
+        } else if cli.file_size(path)? != expected {
+            fail FtpError { msg: "Remote file changed during transfer: $path" }
+        }
     }
     if guard.stamp is .Some(expected) {
         // Perform this check after any slow readback. Touching a file

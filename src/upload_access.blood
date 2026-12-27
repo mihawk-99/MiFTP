@@ -12,7 +12,8 @@ priv fn upload_info(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
         match try sftp_info(cli.sftp, cli.cfg.timeout, path) {
             .Ok(attrs) => {
                 if (attrs.flags & 5) == 5 && (attrs.permissions & 0o170000) == 0o100000 {
-                    return .Some(RemoteEntry { name: path.clone(), size: attrs.filesize, mode: sftp_mode(attrs) })
+                    return .Some(RemoteEntry { name: path.clone(), size: attrs.filesize, mode: sftp_mode(attrs),
+                                               modify: sftp_time(attrs) })
                 }
             },
             .Err(FtpError { msg }) => {
@@ -56,8 +57,10 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
 {
     let bad = "Incomplete upload of ${job.remote_path}"
     if cli.sftp != 0 || cli.feat.unix_mode {
-        let mode: Option<u32> = .None
-        if guard.inspect_mode && !guard.missing && upload_info(mut cli, job.remote_path)? is .Some(target) {
+        // Use the observed mode for staging. The final stat must still
+        // match it, even if another program changed only the access bits.
+        let mode = guard.mode
+        if mode is .None && !guard.missing && upload_info(mut cli, job.remote_path)? is .Some(target) {
             mode = access_bits(target.mode)
             if mode is .None { fail FtpError { msg: "Cannot verify remote permissions for ${job.remote_path}" } }
         }

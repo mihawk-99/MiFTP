@@ -113,6 +113,109 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(len(stores), 1, result)
         self.assertFalse(list((self.remote / self.local.name).iterdir()), result)
 
+    def test_remote_changes_after_scan(self):
+        target = self.target
+        write(self.client, b"client", MIDDLE)
+        for policy in ([], ["--newer"], ["--resume"], ["--skip"]):
+            for case in ("appeared", "same-second", "timestamp", "interrupted"):
+                with self.subTest(policy=policy, case=case):
+                    target.unlink(missing_ok=True)
+                    if case != "appeared":
+                        write(target, b"old", EARLY)
+                    stores = []
+                    renames = []
+
+                    class Handler(FTPHandler):
+                        def ftp_STOR(self, path, mode="w"):
+                            stores.append(path)
+                            if len(stores) == 1:
+                                if case == "timestamp":
+                                    os.utime(target, (LATE, LATE))
+                                else:
+                                    write(target, b"another edit", EARLY)
+                                if case == "interrupted":
+                                    return self.respond("451 Please retry.")
+                            return super().ftp_STOR(path, mode)
+
+                        def ftp_RNTO(self, path):
+                            renames.append(path)
+                            return super().ftp_RNTO(path)
+
+                    with server(self.remote, Handler) as run:
+                        retries = "1" if case == "interrupted" else "0"
+                        result = run("--retries", retries, *policy, "upload", self.client, "/")
+                    self.assertTrue(stores, result)
+                    self.assertFalse(renames, result)
+                    self.assertEqual(target.read_bytes(), b"old" if case == "timestamp" else b"another edit", result)
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertEqual(list(self.remote.iterdir()), [target])
+
+    def test_upload_tree_keeps_one_inventory_and_rechecks_new_names(self):
+        target = self.remote / self.local.name
+        for i in range(32):
+            write(self.local / str(i), b"upload", MIDDLE)
+        commands = []
+
+        class Handler(FTPHandler):
+            def process_command(self, cmd, *args, **kwargs):
+                commands.append(cmd)
+                return super().process_command(cmd, *args, **kwargs)
+
+            def ftp_STOR(self, path, mode="w"):
+                if commands.count("STOR") == 1:
+                    for i in range(32):
+                        write(target / str(i), b"other writer", LATE)
+                return super().ftp_STOR(path, mode)
+
+        with server(self.remote, Handler) as run:
+            result = run("-j", "1", "upload", self.local, "/")
+        self.assertIn("STOR", commands)
+        self.assertNotIn("RNTO", commands)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(len(list(target.iterdir())), 32)
+        for entry in target.iterdir():
+            self.assertEqual(entry.read_bytes(), b"other writer")
+        self.assertLessEqual(commands.count("MLSD"), 2)
+        self.assertLessEqual(commands.count("LIST"), 2)
+
+    def test_newer_does_not_trust_stale_mlst_over_mdtm(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"old", EARLY)
+        target = self.target
+
+        class Handler(FTPHandler):
+            def ftp_STOR(self, path, mode="w"):
+                write(target, b"new", LATE)
+                return super().ftp_STOR(path, mode)
+
+            def ftp_MLST(self, path):
+                if Path(path) == target:
+                    self.push("250-Listing\r\n type=file;size=3;modify=20150101000000;unix.mode=0644; /report\r\n")
+                    return self.respond("250 End.")
+                return super().ftp_MLST(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("--newer", "upload", self.client, "/")
+        self.assertEqual(target.read_bytes(), b"new", result)
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_changed_permissions_block_publication(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"private", EARLY)
+        self.target.chmod(0o644)
+        target = self.target
+
+        class Handler(FTPHandler):
+            def ftp_MFMT(self, path, timeval):
+                target.chmod(0o600)
+                return super().ftp_MFMT(path, timeval)
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", self.client, "/")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600, result)
+        self.assertEqual(target.read_bytes(), b"private", result)
+        self.assertEqual(result.returncode, 1, result)
+
     def test_newer_download_source_replaced(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"server", LATE)

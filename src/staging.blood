@@ -228,7 +228,7 @@ priv fn transfer_checked_batch(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool,
     opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, before: Option<std.sys.Stat>,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    let guard = RemoteGuard { missing: job.must_create }
+    let guard = remote_guard(job)
     if (opts.conflict is .Newer || job.revalidate) &&
        !source_is_newer(mut cli, job, upload, queue, before, mut guard, slots, slot)? {
         if job.revalidate { fail FtpError { msg: "Destination changed during recovery. Original kept." } }
@@ -239,11 +239,6 @@ priv fn transfer_checked_batch(
         credit_existing(slot, job.size)
         return true
     }
-    // Share the directory inventory for fresh trees. Only existing
-    // targets need another lookup for their current access bits.
-    if upload && cli.feat.unix_mode && !guard.missing && guard.stamp is .None && !job.child.is_empty() {
-        guard.inspect_mode = cached_entry(mut cli, queue, job.remote_path)? is .Some(_)
-    }
     checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard)?
 }
 
@@ -251,7 +246,7 @@ priv fn standard_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool, opts: EngineOptions,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let before = local_guard(job, upload)?
-    checked_file(mut cli, job, slot, slots, current, upload, opts, before, RemoteGuard { missing: job.must_create })?
+    checked_file(mut cli, job, slot, slots, current, upload, opts, before, remote_guard(job))?
 }
 
 priv fn checked_file(
@@ -350,7 +345,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
-        publish_upload(mut cli, stage, job, before, RemoteGuard { missing: job.must_create }, opts.preserve_mtime, slots, slot)?
+        publish_upload(mut cli, stage, job, before, remote_guard(job), opts.preserve_mtime, slots, slot)?
     } else {
         errdefer { if created { remove_local_partial(stage.local_path) } }
         download_single_turbo(cfg, before is .Some(_), feat, opts, stage, slot, slots, current, mut created)?
