@@ -153,3 +153,33 @@ test "Path shortcuts can reselect a draft and switch languages without losing it
         assert s.field is .None && s.local.path == "/home/mihawk" && s.pending is .None
     }
 }
+
+test "Switching connection tabs keeps the unfinished folder and selection in the originating pane" {
+    provide { Sol } {
+        for side in [ActivePane.Local, .Remote] {
+            let s = fixture()
+            s.connected = true
+            s.active = side
+            s.remote.path = "/data"
+            handle_key(mut s, 'l', 0x40, false)
+            insert_text(mut s, "travail/étéx")
+            handle_key(mut s, KEY_LEFT, 1, false)
+            let field = s.field
+            let caret = s.cursor
+            s.edit_scroll = 17.0
+            handle_key(mut s, 't', 0x40, false)
+            assert s.field is .Host && s.input.is_empty() && s.tab == 1
+            handle_key(mut s, 9, 0x41, false)
+            assert s.field == field && s.input == "travail/étéx" && s.tab == 0
+            assert s.cursor == caret && s.edit_anchor == .Some(s.input.len()) && s.edit_scroll == 17.0
+            activate(mut s, .CloseTab(1), false)
+            assert s.tabs.is_empty()
+            for key in [9u32, 'w'] { handle_key(mut s, key, 0x40, false) }
+            insert_text(mut s, "s")
+            assert s.input == "travail/étés" && s.pending is .None
+            handle_key(mut s, 13, 0, false)
+            if side is .Local { assert s.pending is .Some(job) && job.local == "/home/mihawk/travail/étés" }
+            else { assert s.pending is .Some(job) && job.remote == "/data/travail/étés" }
+        }
+    }
+}

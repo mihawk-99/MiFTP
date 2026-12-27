@@ -3,6 +3,15 @@
 
 namespace miftp
 
+priv struct TabPath {
+    field: Field
+    input: str
+    cursor: u64
+    anchor: Option<u64>
+    all_selected: bool
+    scroll: f64
+}
+
 // The active tab's browsers live in SolState. Move them into their parking
 // slot when switching, so large listings and selections need no copying.
 // Jobs retain a stable id even when an earlier tab is closed.
@@ -20,6 +29,7 @@ priv struct SiteTab {
     remote: Browser = Browser {}
     local_tree: FolderTree = FolderTree {}
     remote_tree: FolderTree = FolderTree {}
+    path_edit: Option<TabPath> = .None
     active: ActivePane = .Local
     log: Vec<LogLine> = []
     log_offset: u64 = 0
@@ -41,8 +51,16 @@ priv fn tab_in_use(s: SolState, id: u64) -> bool {
 }
 
 priv fn put_away(mut s: SolState) -> SiteTab {
+    let path_edit: Option<TabPath> = .None
+    if s.field is .LocalPath | .RemotePath {
+        path_edit = .Some(TabPath {
+            field: s.field, input: std.mem.replace(mut s.input, ""), cursor: s.cursor,
+            anchor: s.edit_anchor, all_selected: s.all_selected, scroll: s.edit_scroll,
+        })
+    }
     blur(mut s)
     SiteTab {
+        path_edit: move path_edit,
         id: s.tab_id, cfg: std.mem.replace(mut s.cfg, ServerConfig {}),
         port: std.mem.replace(mut s.port, ""), feat: s.feat, connected: s.connected,
         label: std.mem.replace(mut s.site_label, ""), directory: std.mem.replace(mut s.site_local, ""),
@@ -90,7 +108,14 @@ priv fn take_tab(mut s: SolState, index: u64) {
         s.speed = ""
         s.status = if s.connected { tr_value(s, "Connected to %1", endpoint(s.cfg.host, s.cfg.port)) } else { tr(s, "Ready to connect") }
     }
-    if s.active is .Remote && !s.connected && s.cfg.host.is_empty() && s.prefs.quick { edit(mut s, .Host) }
+    if item.path_edit is .Some(path) && (path.field is .LocalPath || s.connected) {
+        s.field = path.field
+        s.input = move path.input
+        s.cursor = path.cursor
+        s.edit_anchor = path.anchor
+        s.all_selected = path.all_selected
+        s.edit_scroll = path.scroll
+    } else if s.active is .Remote && !s.connected && s.cfg.host.is_empty() && s.prefs.quick { edit(mut s, .Host) }
 }
 
 priv fn switch_tab(mut s: SolState, index: u64) {
