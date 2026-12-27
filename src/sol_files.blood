@@ -164,6 +164,25 @@ priv fn change_local(job: SolJob, mut reply: SolReply)
     }
 }
 
+// Discover before committing. Reversing the order visits children before
+// parents, and a failed listing anywhere leaves every selected tree intact.
+priv fn expand_remote_changes(mut cli: FtpClient, mut pending: Vec<FileNode>)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let index = 0u64
+    while index < pending.len() {
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+        let node = pending[index].clone()
+        index += 1
+        if !node.dir || node.link { continue }
+        for e in cli.list_dir(node.path)? {
+            let path = join_remote_path(node.path, e.name)
+            if !valid_queue_path(path) { fail FtpError { msg: "Unsupported path in ${node.path}" } }
+            pending.push(FileNode { path: move path, dir: e.is_dir && !e.is_symlink, link: e.is_symlink })
+        }
+    }
+}
+
 priv fn change_remote(job: SolJob, mut reply: SolReply)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
@@ -185,18 +204,13 @@ priv fn change_remote(job: SolJob, mut reply: SolReply)
         }
         if !wanted.is_empty() { fail FtpError { msg: "The server could not confirm the selection. Refresh and try again." } }
     }
+    if job.op is .Delete || !(job.change.apply_to is .Selected) {
+        expand_remote_changes(mut cli, mut pending)?
+    }
     scope {
         while (try pending.pop()) is .Ok(node) {
             if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
             if node.link && job.op is .Permissions { reply.skipped_links += 1; continue }
-            if descend(job, node) {
-                pending.push(FileNode { path: node.path.clone(), dir: true, visited: true })
-                for e in cli.list_dir(node.path)? {
-                    let path = join_remote_path(node.path, e.name)
-                    pending.push(FileNode { path: move path, dir: e.is_dir && !e.is_symlink, link: e.is_symlink })
-                }
-                continue
-            }
             if job.op is .Delete {
                 if node.dir { cli.remove_dir(node.path)? } else { cli.remove_file(node.path)? }
             } else {

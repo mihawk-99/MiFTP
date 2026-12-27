@@ -464,38 +464,32 @@ pub fn FtpClient.remove_dir(mut cli: FtpClient, path: str)
     }
 }
 
-pub fn FtpClient.remove_recursive(mut cli: FtpClient, path: str)
+// Resolve the item through its parent and validate the entire tree before
+// sending any mutation. Never fall back from a failed DELE to an unchecked
+// recursive server extension.
+pub fn FtpClient.remove_recursive(mut cli: FtpClient, requested: str)
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks }
     fails { FtpError }
 {
-    if cli.feat.rmda {
-        let r = cli.send_command("RMDA $path")?
-        if r.ok() {
-            // drakmor/ftpsrv executes RMDA on a background thread tied to the control session;
-            // wait until the directory disappears before closing the control socket.
-            if r.text.contains("background") {
-                let prev = (try cli.pwd()).ok() ?? "/"
-                let waits: u64 = 0
-                while waits < 600 {
-                    if (try cli.cwd(path)).is_err() { break }
-                    if (try cli.cwd(prev)).is_err() {}
-                    if (try std.tasks.sleep(std.time.millis(25))).is_err() { break }
-                    waits += 1
-                }
-            }
-            return
+    let path = if requested.starts_with("/") { requested.clone() }
+               else { join_remote_path(cli.pwd()?, requested) }
+    if !valid_queue_path(path) || path == "/" || requested.is_empty() {
+        fail FtpError { msg: "Select a file or folder inside the server root." }
+    }
+    let parent = parent_remote_dir(path)
+    let leaf = basename_of(path)
+    let pending: Vec<FileNode> = []
+    for e in cli.list_dir(parent)? {
+        if e.name == leaf {
+            pending.push(FileNode { path: path.clone(), dir: e.is_dir && !e.is_symlink, link: e.is_symlink })
         }
     }
-    let entries = cli.list_dir(path)?
-    for e in entries {
-        let child = join_remote_path(path, e.name)
-        if e.is_dir {
-            cli.remove_recursive(child)?
-        } else {
-            cli.remove_file(child)?
-        }
+    if pending.len() != 1 { fail FtpError { msg: "Cannot confirm deletion target: $path" } }
+    expand_remote_changes(mut cli, mut pending)?
+    while (try pending.pop()) is .Ok(node) {
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+        if node.dir { cli.remove_dir(node.path)? } else { cli.remove_file(node.path)? }
     }
-    cli.remove_dir(path)?
 }
 
 pub fn FtpClient.file_size(mut cli: FtpClient, path: str) -> u64

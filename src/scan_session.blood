@@ -48,6 +48,23 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
         cli.mkdir_recursive(path)?
         return []
     }
+    if cli.sftp != 0 {
+        let attrs = sftp_info(cli.sftp, cli.cfg.timeout, path)?
+        let kind = attrs.permissions & 0o170000
+        if (attrs.flags & 4) == 0 || (kind != 0o040000 && kind != 0o120000 &&
+           (kind != 0o100000 || (attrs.flags & 1) == 0)) {
+            fail FtpError { msg: "Cannot verify the type and size of $path" }
+        }
+        return [RemoteEntry { name: basename_of(path), size: attrs.filesize, modify: sftp_time(attrs),
+            is_dir: sftp_dir(attrs), is_symlink: kind == 0o120000 }]
+    }
+    if !cli.feat.mlsd && path.starts_with("/") && path != "/" {
+        let leaf = basename_of(path)
+        for entry in cli.list_dir(parent_remote_dir(path))? {
+            if entry.name == leaf { return [entry.clone()] }
+        }
+        fail FtpError { msg: "Cannot confirm remote source: $path" }
+    }
     let old = (try cli.pwd()).ok() ?? "/"
     if (try cli.cwd(path)).is_ok() {
         cli.cwd(old)?
