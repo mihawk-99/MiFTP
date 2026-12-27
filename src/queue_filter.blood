@@ -108,27 +108,41 @@ priv fn append_hit(mut out: QueueSearch, hit: QueueHit) {
 // lowercase copy and keep the grapheme matcher for Unicode and CRLF.
 priv struct QueuePattern {
     text: str
+    all: bool
     ascii: bool
     glob: bool
-    suffix: bool
+    has_star: bool
+    suffix: str
     slash: bool
+    common: Option<QueueLabels> = .None
+}
+
+priv struct QueueLabels {
+    host: str
+    user: str
+    status: str
+    account_hit: bool
+    status_hit: bool
 }
 
 priv fn queue_pattern(text: str) -> QueuePattern {
-    let glob = text.contains("*") || text.contains("?")
-    let suffix = text.starts_with("*") && !text[1..].contains("*") && !text.contains("?")
-    QueuePattern { text: text.clone(), ascii: std.text.is_ascii(text), glob, suffix, slash: text.contains("/") }
+    let has_star = text.contains("*")
+    let question = text.contains("?")
+    let suffix = if text.starts_with("*") && !text[1..].contains("*") && !question { text[1..].clone() } else { "" }
+    QueuePattern { text: text.clone(), all: text.is_empty() || text == "*", ascii: std.text.is_ascii(text),
+                   glob: has_star || question, has_star, suffix: move suffix, slash: text.contains("/") }
 }
 
 priv fn queue_match(term: QueuePattern, name: str) -> bool {
-    if term.text.is_empty() || term.text == "*" { return true }
+    if term.all { return true }
     if !term.ascii || !std.text.is_ascii(name) { return matches_pattern(term.text, name) }
     if !term.glob { return ascii_contains(name, term.text) }
-    if name.contains("\r") { return matches_pattern(term.text, name) }
-    if term.suffix {
-        let suffix = term.text[1..]
-        return suffix.len() <= name.len() &&
-               std.bytes.eq_ignore_ascii_case(name, name.len()-suffix.len(), name.len(), suffix)
+    if std.bytes.find_byte(name, 0, name.len(), '\r') < name.len() { return matches_pattern(term.text, name) }
+    // Without a star, each ASCII character or '?' consumes exactly one byte.
+    if !term.has_star && name.len() != term.text.len() { return false }
+    if !term.suffix.is_empty() {
+        return term.suffix.len() <= name.len() &&
+               std.bytes.eq_ignore_ascii_case(name, name.len()-term.suffix.len(), name.len(), term.suffix)
     }
     glob_match(term.text, name, true)
 }
@@ -142,14 +156,36 @@ priv fn queue_path_match(term: QueuePattern, path: str) -> bool {
     queue_match(term, basename_of(path))
 }
 
+// Adjacent rows often share their account and status. Keep one example
+// for this scan only. A different host, user or status gets its own match.
+priv fn queue_labels(term: QueuePattern, row: TransferRow) -> QueueLabels {
+    QueueLabels {
+        host: row.host.clone(), user: row.user.clone(), status: row.status.clone(),
+        account_hit: queue_match(term, row.host) || queue_match(term, row.user),
+        status_hit: queue_match(term, row.status),
+    }
+}
+
+priv fn queue_sources(term: QueuePattern, row: TransferRow) -> bool {
+    // A matching account covers both paths. For filename searches, only
+    // compare account labels if neither path matched.
+    if term.common is .Some(first) && first.account_hit &&
+       first.host == row.host && first.user == row.user { return true }
+    if queue_path_match(term, row.local) || queue_path_match(term, row.remote) { return true }
+    if term.common is .Some(first) && !first.account_hit &&
+       first.host == row.host && first.user == row.user { return false }
+    queue_match(term, row.host) || queue_match(term, row.user)
+}
+
 priv fn match_parent(mut row: TransferRow, term: QueuePattern, revision: u64) -> bool {
-    if term.text.is_empty() { return true }
+    if term.all { return true }
     if row.search.revision != revision {
-        let parent = queue_path_match(term, row.local) || queue_path_match(term, row.remote) ||
-                     queue_match(term, row.host) || queue_match(term, row.user)
+        let parent = queue_sources(term, row)
         row.search = PathMatches { revision, parent }
     }
-    row.search.parent || (!row.status.is_empty() && queue_match(term, row.status))
+    if row.search.parent || row.status.is_empty() { return row.search.parent }
+    if term.common is .Some(first) && first.status == row.status { return first.status_hit }
+    queue_match(term, row.status)
 }
 
 priv fn match_transfer(mut out: QueueSearch, term: QueuePattern, mut row: TransferRow, index: u64, paused: bool) {
@@ -167,9 +203,9 @@ priv fn match_transfer(mut out: QueueSearch, term: QueuePattern, mut row: Transf
     let parent = matched && in_scope
     let added = false
     if parent { append_hit(mut out, QueueHit { index, revealed: result }); added = true }
-    if !result && !row.expanded && (parent || (term.text.is_empty() && !state)) { return }
+    if !result && !row.expanded && (parent || (term.all && !state)) { return }
     // A live scan only appends children. Their ordinals remain stable.
-    if !matched && !term.text.is_empty() {
+    if !matched && !term.all {
         for i in row.search.names.len()..row.children.len() {
             row.search.names.push(queue_path_match(term, row.children[i].name))
         }
@@ -180,7 +216,7 @@ priv fn match_transfer(mut out: QueueSearch, term: QueuePattern, mut row: Transf
         if result {
             if file.outcome != (if out.mode is .Errors { FILE_FAILED } else { FILE_SKIPPED }) { continue }
         } else if !scoped(out.mode, row.op, file.active, paused || row.paused || file.paused, row.priority, false, row.start_utc) { continue }
-        if !matched && !term.text.is_empty() && !row.search.names[i] &&
+        if !matched && !term.all && !row.search.names[i] &&
            (file.error.is_empty() || !queue_match(term, file.error)) { continue }
         if !added { append_hit(mut out, QueueHit { index, revealed: true }); added = true }
         append_hit(mut out, QueueHit { index, child: .Some(i) })
@@ -225,25 +261,25 @@ priv fn match_waiting(mut out: QueueSearch, term: QueuePattern, mut job: SolJob,
     let in_scope = scoped(out.mode, job.op, false, paused || job.paused, job.priority, false, job.start_utc)
     if !in_scope && !(out.mode is .Paused) { return }
     if job.resume_tree is .Some(tree) && !tree.files.is_empty() {
-        if !term.text.is_empty() && job.search.revision != out.revision {
+        if !term.all && job.search.revision != out.revision {
             let row = transfer_header(job, 0)
             let _ = match_parent(mut row, term, out.revision)
             job.search = move row.search
         }
-        let matched = term.text.is_empty() || job.search.parent
+        let matched = term.all || job.search.parent
         match_inventory(mut out, term, QueueHit { index: base, job: .Some(j) }, in_scope, matched,
                         job.expanded, tree.files, mut job.search)
         return
     }
     if !in_scope { return }
     if job.search.revision != out.revision {
-        let parent = term.text.is_empty() || queue_match(term, job.cfg.host) || queue_match(term, job.cfg.user) ||
+        let parent = term.all || queue_match(term, job.cfg.host) || queue_match(term, job.cfg.user) ||
                      (!term.glob && queue_match(term, job.destination))
         job.search = PathMatches { revision: out.revision, parent }
         if !parent {
             // Match the same two paths as offline and live rows. A suffix
             // like "*.log" must not select an entire directory named logs.log.
-            let target = term.slash || (term.glob && !term.suffix) || !job.target_name.is_empty() || !job.aliases.is_empty()
+            let target = term.slash || (term.glob && term.suffix.is_empty()) || !job.target_name.is_empty() || !job.aliases.is_empty()
             for path in job.paths {
                 let hit = queue_path_match(term, path) ||
                           (target && queue_path_match(term, std.path.join(job.destination, transfer_name(job, path))))
@@ -264,6 +300,9 @@ priv fn append_history(mut search: QueueSearch, mut rows: Vec<TransferRow>) {
     search.dirty = false
     if search.examined == rows.len() { return }
     let term = queue_pattern(std.text.lower(search.phrase.trim()))
+    if !term.all && rows.len()-search.examined > 1 {
+        term.common = .Some(queue_labels(term, rows[search.examined]))
+    }
     for i in search.examined..rows.len() { match_transfer(mut search, term, mut rows[i], i, false) }
     search.examined = rows.len()
 }
@@ -284,6 +323,10 @@ priv fn queue_projection(mut s: SolState) -> QueueSearch {
     }
     let term = queue_pattern(std.text.lower(out.phrase.trim()))
     let base = s.pending_rows.len()
+    if !term.all {
+        if base > 1 { term.common = .Some(queue_labels(term, s.running[s.pending_rows[0]])) }
+        else if s.offline.len() > 1 { term.common = .Some(queue_labels(term, s.offline[0])) }
+    }
     for i in 0..base {
         let row = s.pending_rows[i]
         match_transfer(mut out, term, mut s.running[row], i, s.paused)

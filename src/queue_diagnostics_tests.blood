@@ -246,3 +246,40 @@ test "Queue state filters retire a cancellation before another command" {
     assert s.running[0].cancelled && s.running[0].priority == 2
     assert queue_lines(s) == 1 && queue_marked(s) == 0
 }
+
+test "Queue searches respect different accounts and status changes in one batch" {
+    for tab in [TransferTab.Successful, .Failed, .Waiting] {
+        let s = fixture()
+        s.chosen_tab = tab
+        for i in 0..6 {
+            let row = TransferRow {
+                op: .Download, port: 21,
+                host: if i == 4 { "ALPHA" } else if i == 0 || i == 2 { "alpha" } else { "beta" },
+                user: if i == 4 { "MIRA" } else if i < 2 { "mira" } else { "ren" },
+                status: if i == 2 || i == 3 { "Denied" } else { "Timeout" },
+                local: if i == 5 { "/local/alpha.txt" } else { "/local/$i.txt" },
+                remote: if i == 5 { "/remote/mira.txt" } else { "/remote/$i.txt" },
+            }
+            if tab is .Waiting { s.running.push(move row) }
+            else if tab is .Failed { s.failed.push(move row) }
+            else { s.succeeded.push(move row) }
+        }
+        if tab is .Waiting { sync_queue_rows(mut s) }
+        apply_query(mut s, "alpha", .All)
+        assert s.queue_search.order == [0u64, 2, 4, 5]
+        apply_query(mut s, "mira", .All)
+        assert s.queue_search.order == [0u64, 1, 4, 5]
+        apply_query(mut s, "beta", .All)
+        assert s.queue_search.order == [1u64, 3, 5]
+        apply_query(mut s, "denied", .All)
+        assert s.queue_search.order == [2u64, 3]
+        apply_query(mut s, "timeout", .All)
+        assert s.queue_search.order == [0u64, 1, 4, 5]
+        if tab is .Waiting {
+            s.running[0].status = "Denied"
+            queue_changed(mut s)
+            refresh_matches(mut s)
+            assert s.queue_search.order == [1u64, 4, 5]
+        }
+    }
+}
