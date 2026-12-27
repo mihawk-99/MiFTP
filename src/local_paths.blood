@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Remote paths stay POSIX on every host. A rooted path without a drive
+// depends on the current volume, and a UNC path can access the network.
+priv fn absolute_local(os: std.os.Os, path: str) -> bool {
+    if !(os is .Windows) { return path.starts_with("/") }
+    if !(std.path.parse_win_prefix(path).kind is .DriveAbs) { return false }
+    !path[3..path.len()].contains(":") && valid_setting(path)
+}
+
+priv fn windows_folder(key: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(key) else { return .None }
+    if !absolute_local(.Windows, value) { return .None }
+    // Keep the slash form used by the browser. Blood converts separators
+    // to backslashes at the Win32 UTF-16 boundary.
+    let path = value.replace("\\", "/")
+    for part in path.split("/") {
+        if part.ends_with(".") || part.ends_with(" ") { return .None }
+    }
+    .Some(std.path.trim_dir_in(.Windows, path))
+}
+
+priv fn user_home(os: std.os.Os) -> Option<str> needs { std.sys.Env } {
+    if os is .Windows { return windows_folder("USERPROFILE") }
+    std.sys.Env.var("HOME")
+}
+
+priv fn settings_path(os: std.os.Os, name: str) -> str needs { std.sys.Env } {
+    if os is .Windows {
+        let .Some(base) = windows_folder("LOCALAPPDATA") else { return "" }
+        return std.path.join(base, "miftp/$name")
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(base) && base.starts_with("/") {
+        return std.path.join(base, "miftp/$name")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return std.path.join(home, ".config/miftp/$name")
+    }
+    ""
+}
+
+priv fn valid_setting(value: str) -> bool {
+    value.len() <= 4096 && !value.contains("\0") && !value.contains("\r") && !value.contains("\n")
+}

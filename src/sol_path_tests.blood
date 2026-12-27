@@ -183,3 +183,44 @@ test "Switching connection tabs keeps the unfinished folder and selection in the
         }
     }
 }
+
+test "Windows profile paths require a drive and preserve Unicode" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/example")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/settings")
+        assert user_home(.Linux) == .Some("/home/example")
+        assert user_home(.MacOs) == .Some("/home/example")
+        assert user_home(.Windows) is .None
+        assert settings_path(.Linux, "desktop.json") == "/settings/miftp/desktop.json"
+        assert settings_path(.Windows, "desktop.json").is_empty()
+        std.sys.Env.Test.set("USERPROFILE", "D:\\Users\\Joséphine 水\\")
+        std.sys.Env.Test.set("LOCALAPPDATA", "D:\\Users\\Joséphine 水\\AppData\\Local")
+        let home = user_home(.Windows) ?? ""
+        assert home == "D:/Users/Joséphine 水"
+        assert std.sys.to_win32_wide_path(home) == std.sys.to_win32_wide_path("D:\\Users\\Joséphine 水")
+        assert settings_path(.Windows, "desktop.json") == "$home/AppData/Local/miftp/desktop.json"
+        for path in ["/Users/test", "D:user", "user", "\\\\host\\share", "\\\\?\\D:\\folder", "D:/path/../user"] {
+            std.sys.Env.Test.set("USERPROFILE", path)
+            std.sys.Env.Test.set("LOCALAPPDATA", path)
+            assert user_home(.Windows) is .None
+            assert settings_path(.Windows, "queue.json").is_empty()
+        }
+    }
+}
+
+test "Windows saved sites allow local drives and keep remote paths POSIX" {
+    let site = Site { host: "test", local: "D:\\Projects\\水", remote: "/remote" }
+    assert !valid_site_for(.Linux, site)
+    assert valid_site_for(.Windows, site)
+    site.remote = "C:/remote"
+    assert !valid_site_for(.Windows, site)
+    site.remote = ""
+    for path in ["D:/local", "d:\\", "Z:\\Archive"] {
+        site.local = path.clone()
+        assert valid_site_for(.Windows, site)
+    }
+    for path in ["/local", "C:", "C:relative", "\\\\host\\share", "\\\\.\\pipe\\name", "C:/dir:stream"] {
+        site.local = path.clone()
+        assert !valid_site_for(.Windows, site)
+    }
+}
