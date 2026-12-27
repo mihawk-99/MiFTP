@@ -66,3 +66,37 @@ test "Failed manifest publication removes only new queue pages and permits retry
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => failed_publication(root) }).is_ok()
     }
 }
+
+test "Queue recovery requires rows even in an empty legacy manifest" {
+    let s = fixture()
+    assert restore_queue(mut s, "{\"rows\":[]}")
+    assert !restore_queue(mut s, "{\"version\":1,\"paused\":true}")
+    assert !s.paused
+}
+
+test "Queue recovery never discards a pending folder's paused children" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/home/mihawk/Documents"], "/data")
+    s.running[0].scanned = true
+    s.running[0].children = [ChildFile { name: "hold", size: 12, paused: true }]
+    let text = queue_text(s)
+    let t = fixture()
+    assert !restore_queue(mut t, text.replace("\"scanned\":true", "\"scanned\":false"))
+    assert t.offline.is_empty()
+    assert restore_queue(mut t, text)
+    t.connected = true
+    restore_connected_queue(mut t)
+    assert t.queue.get(0) is .Some(job) && job.resume_tree is .Some(tree) && tree.files[0].paused
+}
+
+test "Queue recovery requires at least one page for a version two manifest" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root =>
+            let path = "$root/queue.json"
+            assert (try std.sys.Fs.make_dir_all("$path.parts")).is_ok()
+            let t = fixture()
+            assert !restore_disk_queue(mut t, path, "{\"version\":2,\"rows\":[],\"pages\":[]}")
+        }).is_ok()
+    }
+}
