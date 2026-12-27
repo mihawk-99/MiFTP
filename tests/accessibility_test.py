@@ -128,7 +128,20 @@ class AccessibilityTest(DesktopTest):
         self.assertGreaterEqual(h, 1180)
         self.check_manager("large-manager", w, h, 1.5)
 
-    def check_manager(self, name, width, height, scale):
+    def test_resize_open_dialog(self):
+        w, h = self.start(2560, 1440, 1.5)
+        scale = 1.5
+        for width, height in [(920, 560), (1800, 1200)]:
+            with self.subTest(width=width, height=height):
+                self.tool("key", "ctrl+s")
+                self.manager_frame(None, w, h, scale)
+                self.tool("windowsize", "--sync", self.window, str(width), str(height))
+                w, h = self.geometry()
+                self.assertEqual((w, h), (width, height))
+                scale = min(1.5, w / 960, h / 636)
+                self.check_manager(f"resized-{w}", w, h, scale, opened=True)
+
+    def manager_frame(self, name, width, height, scale):
         # Both visible edges of the Site Manager must follow the same scale
         # as its hit targets. Click Cancel at the physical pixel coordinate.
         left = (width - 876 * scale) / 2
@@ -137,8 +150,13 @@ class AccessibilityTest(DesktopTest):
         color = (12, 33, 81)
         point = (round(left + 10 * scale), round(top + 10 * scale))
         opposite = (width - point[0], height - point[1])
-        self.tool("key", "ctrl+s")
         self.capture(name, until=lambda im: im.getpixel(point) == im.getpixel(opposite) == color)
+        return left, top, point, color
+
+    def check_manager(self, name, width, height, scale, *, opened=False):
+        if not opened:
+            self.tool("key", "ctrl+s")
+        left, top, point, color = self.manager_frame(name, width, height, scale)
         x, y = round(left + 584 * scale), round(top + 530 * scale)
         self.tool("mousemove", "--window", self.window, str(x), str(y), "click", "1")
         self.capture(f"closed-{width}", until=lambda im: im.getpixel(point) != color)

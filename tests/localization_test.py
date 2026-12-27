@@ -4,6 +4,7 @@
 """Switch desktop languages and restart in an isolated home and X display."""
 
 import json
+import time
 import unittest
 
 from PIL import ImageChops
@@ -37,9 +38,16 @@ class LocalizationTest(DesktopTest):
         self.assertIsNotNone(difference.crop((220, 342, 285, 413)).getbbox())
         self.tool("key", "F1")
         self.capture("fr-shortcuts")
-        self.tool("key", "Escape", "ctrl+shift+n")
-        self.capture("fr-create")
-        self.tool("key", "Escape")
+        self.tool("key", "Escape", "Left", "ctrl+shift+n")
+        dialog = self.capture("fr-create")
+        self.assertIsNotNone(ImageChops.difference(french, dialog).crop((300, 185, 712, 413)).getbbox(),
+                             "The French folder dialog never appeared")
+        self.tool("key", "Return")
+        for _ in range(60):
+            if (self.home / "Nouveau dossier").is_dir():
+                break
+            time.sleep(.05)
+        self.assertTrue((self.home / "Nouveau dossier").is_dir())
         self.quit_and_check(True)
         self.launch()
         self.tool("key", "Escape")
