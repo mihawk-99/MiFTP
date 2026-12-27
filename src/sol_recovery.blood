@@ -340,10 +340,20 @@ priv fn connected_job(s: SolState, row: TransferRow) -> Option<SolJob> {
     .None
 }
 
+// A restored path belongs to a batch only if it is a direct child of
+// the exact directory. Borrow its name for the comparison and the set.
+priv fn restored_name(parent: str, path: str) -> Option<view str> {
+    let start = if parent == "/" { 1u64 } else { parent.len() + 1 }
+    if path.len() <= start || !path.starts_with(parent) || path.byte(start-1) != '/' { return .None }
+    let name: view str = path[start..]
+    if name.contains("/") { return .None }
+    .Some(name)
+}
+
 // Only the first member of each restored batch needs a new job with a
 // cloned session and credentials. While this pass runs, the same account
 // and filename encoding always resolve to the same connected tab.
-priv fn append_restored_path(mut job: SolJob, row: TransferRow, options: EngineOptions, mut names: std.Set<str>) -> bool {
+priv fn append_restored_path(mut job: SolJob, mut row: TransferRow, options: EngineOptions, mut names: std.Set<str>) -> bool {
     if job.op != row.op || !same_server(row, job.cfg) || job.cfg.encoding != row.encoding ||
        job.resume_tree is .Some(_) || (row.scanned && row.recovering) ||
        job.opts.conflict != row.policy || job.priority != row.priority ||
@@ -359,16 +369,18 @@ priv fn append_restored_path(mut job: SolJob, row: TransferRow, options: EngineO
         let p: view SavedPlan = row.plan[0]
         if job.local != p.local_root || job.remote != p.remote_root || job.folders_only != p.folders_only { return false }
     }
-    let source = if row.op is .Upload { row.local } else { row.remote }
-    let dest = if row.op is .Upload { row.remote } else { row.local }
-    if job.source_parent != parent_remote_dir(source) || job.destination != parent_remote_dir(dest) { return false }
-    let name = basename_of(source)
-    if name != basename_of(dest) || !names.insert(name.clone()) { return false }
+    let upload = row.op is .Upload
+    let source: view str = if upload { row.local } else { row.remote }
+    let dest: view str = if upload { row.remote } else { row.local }
+    let .Some(name) = restored_name(job.source_parent, source) else { return false }
+    let .Some(target) = restored_name(job.destination, dest) else { return false }
+    if name != target || !names.insert_str_view(name) { return false }
     if !row.plan.is_empty() {
         job.guards.insert_str_view(name, restored_guard(row.plan[0], row.op))
     }
-    if row.selected { let _ = job.picks.insert(source.clone()) }
-    job.paths.push(source.clone())
+    if row.selected { let _ = job.picks.insert_str_view(source) }
+    if upload { job.paths.push(std.mem.replace(mut row.local, "")) }
+    else { job.paths.push(std.mem.replace(mut row.remote, "")) }
     job.sizes.push(row.size)
     job.origins.push(row.origin)
     true
@@ -379,25 +391,22 @@ priv fn append_restored_path(mut job: SolJob, row: TransferRow, options: EngineO
 priv fn restore_connected_queue(mut s: SolState) {
     if s.offline.is_empty() { return }
     let rows = std.mem.replace(mut s.offline, [])
-    let current: Option<SolJob> = .None
+    // Keep a single job in place while adding its paths.
+    let current: Vec<SolJob> = []
     // Separate drops can target the same name. Keep their order across a
     // restart or Retry all, since each batch needs one meter per target.
     let names = std.Set.new<str>()
     for row in move rows {
-        if std.mem.replace(mut current, .None) is .Some(job) {
-            let added = append_restored_path(mut job, row, s.opts, mut names)
-            current = .Some(move job)
-            if added { continue }
-        }
+        if !current.is_empty() && append_restored_path(mut current[0], mut row, s.opts, mut names) { continue }
         let .Some(next) = connected_job(s, row) else { s.offline.push(move row); continue }
-        if std.mem.replace(mut current, .None) is .Some(job) {
+        if move (try current.pop()) is .Ok(job) {
             s.queue.push_back(move job)
             names.clear()
         }
         let _ = names.insert(basename_of(next.paths[0]))
-        current = .Some(move next)
+        current.push(move next)
     }
-    if move current is .Some(job) { s.queue.push_back(move job) }
+    if move (try current.pop()) is .Ok(job) { s.queue.push_back(move job) }
     queue_changed(mut s)
 }
 

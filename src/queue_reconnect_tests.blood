@@ -70,3 +70,42 @@ test "Reconnect a flat queue only merges compatible adjacent paths" {
     }
     assert i == 15
 }
+
+test "Reconnect long paths in either direction without copying each source and destination" {
+    for upload in [true, false] {
+        let s = fixture()
+        s.connected = true
+        let root = "/répertoire de travail aux noms longs"
+        let op: Operation = if upload { .Upload } else { .Download }
+        let first = transfer_row(queue_test_job(s, op, "$root/first", "/", 2), 0)
+        let count = 1024u64
+        for i in 0..count {
+            let row = first.clone()
+            let name = "document-avec-un-nom-très-long-$i"
+            row.local = if upload { "$root/$name" } else { "/$name" }
+            row.remote = if upload { "/$name" } else { "$root/$name" }
+            row.origin = .Some(QueueOrigin { dir: false, modified: .Some(i.to_i64()) })
+            row.selected = i == count-1
+            s.offline.push(move row)
+        }
+        // Matching relative paths in a subdirectory still need a separate listing.
+        let nested = queue_test_job(s, op, "$root/sub/file", "/sub", 2)
+        s.offline.push(transfer_row(nested, 0))
+        let before = std.perf.heap_allocs()
+        restore_connected_queue(mut s)
+        // Only the duplicate-name set needs to own a new string per row.
+        // Allow room for the batch, vectors and hash-table growth.
+        assert std.perf.heap_allocs() - before < 2*count
+        assert s.offline.is_empty() && s.queue.len() == 2
+        let .Some(job) = s.queue.pop_front() else { assert false; return }
+        assert job.paths.len() == count && job.picks.len() == 1
+        for i in 0..count {
+            let name = "document-avec-un-nom-très-long-$i"
+            let row = transfer_header(job, i)
+            assert row.local == (if upload { "$root/$name" } else { "/$name" })
+            assert row.remote == (if upload { "/$name" } else { "$root/$name" })
+            assert row.selected == (i == count-1)
+            assert row.origin is .Some(origin) && origin.modified == .Some(i.to_i64())
+        }
+    }
+}
