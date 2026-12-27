@@ -4,6 +4,7 @@
 """Test data channel negotiation with isolated IPv4 and IPv6 FTP servers."""
 
 from contextlib import contextmanager
+import json
 import logging
 import os
 import sys
@@ -36,7 +37,7 @@ def run(host, port, *args, failure=None, env=None):
 
 
 @contextmanager
-def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None):
+def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, sessions=None):
     events = []
 
     class Handler(FTPHandler):
@@ -48,6 +49,8 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None):
 
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
+            if sessions is not None:
+                sessions.setdefault(self.remote_port, []).append(cmd)
             if cmd == "RETR" and delay_download:
                 time.sleep(delay_download)
             super().pre_process_command(line, cmd, arg)
@@ -123,6 +126,41 @@ def reuse_login(tmp, root):
     print("PASS CLI reuses its initial login for scans and single-session commands")
 
 
+def desktop_login(home, root):
+    from restart_test import stop, wait_for
+
+    source = home / "folder"
+    source.mkdir(parents=True)
+    (source / "one.txt").write_bytes(b"desktop")
+    journal = home / "config/miftp/queue.json"
+    journal.parent.mkdir(parents=True)
+    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
+               XDG_DATA_HOME=str(home / "data"), XDG_CACHE_HOME=str(home / "cache"),
+               SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
+               DBUS_SESSION_BUS_ADDRESS=f"unix:path={home}/no-session-bus")
+    sessions = {}
+    host = "127.0.0.1"
+    with ftp(root, host, sessions=sessions) as (port, _):
+        row = dict(host=host, port=port, protocol="ftp", user="client", local=str(source),
+                   remote="/folder", upload=True, size=0, priority=2, started=False, outcome=0,
+                   paused=False, verify=False, policy="overwrite")
+        journal.write_text(json.dumps(dict(version=1, paused=False, rows=[row])))
+        child = subprocess.Popen([BINARY, "-H", host, "-P", str(port), "-u", "client",
+                                  "-p", "loopback-test", "-j", "1", "gui", "/"], env=env)
+        try:
+            wait_for(child, lambda: any(r["outcome"] == 1 for r in json.loads(journal.read_text())["rows"]),
+                     "successful desktop upload")
+        finally:
+            stop(child)
+    assert (root / "folder/one.txt").read_bytes() == b"desktop"
+    # Preflight reads the destination before the scan creates the folder.
+    # The scanner must still check its contents before the worker starts.
+    scan, = [commands for commands in sessions.values() if "MKD" in commands]
+    split = scan.index("MKD")
+    assert "LIST" in scan[:split] and "LIST" in scan[split:] and "STOR" not in scan, sessions
+    print("PASS desktop upload shares a preflight login with the scan and keeps its worker independent")
+
+
 def slow_login(tmp, root):
     # A previously hard-coded desktop timer aborted every login after 15s.
     env = dict(os.environ, HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "cfg"),
@@ -157,6 +195,7 @@ def main():
         root.mkdir()
         passive_fallback(root)
         reuse_login(tmp, root)
+        desktop_login(tmp / "desktop", root)
         if "--slow-greeting" in sys.argv:
             slow_login(tmp, root)
         with ftp(root, "127.0.0.1") as (port, events):

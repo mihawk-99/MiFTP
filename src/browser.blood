@@ -343,21 +343,32 @@ priv fn fetch_remote(job: SolJob, mut reply: SolReply)
 
 // Use a fresh listing at execution time. A queued batch or an upload into
 // a subfolder may have a different destination than either visible pane.
-priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply)
+priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply) -> Option<FtpClient>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio } fails { FtpError }
+{
+    if job.op is .Upload {
+        let cli = scan_connection(job.cfg, job.feat, job.opts.max_retries)?
+        errdefer FtpClient.close(move cli)
+        let listing = scan_directory(mut cli, .List, job.destination, job.opts.max_retries, slots)?
+        inspect_destinations(job, listing, mut reply)?
+        // Reuse only the authenticated connection. The producer still
+        // checks each destination against a fresh directory snapshot.
+        return .Some(move cli)
+    }
+    inspect_destinations(job, [], mut reply)?
+    .None
+}
+
+priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: SolReply)
+    needs { std.sys.Fs } fails { FtpError }
 {
     let rules = compile_exclusions(job.filters)
     let seen = std.Set.new<str>()
     let existing = std.Set.new<str>()
     let links = std.Set.new<str>()
-    if job.op is .Upload {
-        let cli = scan_connection(job.cfg, job.feat, job.opts.max_retries)?
-        defer FtpClient.close(move cli)
-        let listing = scan_directory(mut cli, .List, job.destination, job.opts.max_retries, slots)?
-        for e in listing {
-            if e.is_symlink { let _ = links.insert(e.name.clone()) }
-            let _ = existing.insert(e.name.clone())
-        }
+    for e in listing {
+        if e.is_symlink { let _ = links.insert(e.name.clone()) }
+        let _ = existing.insert(e.name.clone())
     }
     for path in job.paths {
         let name = transfer_name(job, path)
@@ -459,9 +470,14 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
     let result = try {
         if job.op is .FindTree | .CompareTree { reply.report = tree_report(job)?; return reply }
         if !job.guards.is_empty() { check_sync_plan(job)? }
-        else if copying(job.op) { preflight(job, slots, mut reply)? }
-        if !reply.conflicts.is_empty() { return reply }
-        if copying(job.op) { reply.summary = .Some(stream_selection(job, slots, meter, notices)) }
+        if copying(job.op) {
+            let initial: Option<FtpClient> = if job.guards.is_empty() { move preflight(job, slots, mut reply)? } else { .None }
+            if !reply.conflicts.is_empty() {
+                if move initial is .Some(cli) { FtpClient.close(move cli) }
+                return reply
+            }
+            reply.summary = .Some(stream_with_session(job, slots, meter, notices, move initial))
+        }
         let change = changing || job.op is .Create | .Rename | .Move | .CopyItems
         if job.op is .Create | .Rename { change_name(job)? }
         if job.op is .Local | .ExpandLocal | .Refresh | .Download || (change && job.side is .Local) {
