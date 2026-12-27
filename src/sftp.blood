@@ -301,12 +301,33 @@ priv fn sftp_open(cli: FtpClient, path: str, dir: bool, write: bool, resume: boo
     }
 }
 
+priv fn stop_sftp_socket(fd: std.os.Fd) needs { SecureIO } {
+    // SHUT_RDWR on Unix and SD_BOTH on Windows.
+    if std.os.target() is .Windows {
+        let _ = std.os.with_win32_socket(fd.borrow()) { socket => SecureIO.win_stop_socket(socket, 2) }
+    } else { let _ = SecureIO.stop_socket(fd.borrow().raw_fd(), 2) }
+}
+
 priv fn sftp_close(cli: FtpClient, h: u64) needs { SecureIO, std.tasks.Tasks } fails { FtpError } {
+    close_sftp_handle(cli, h, FileMeter {})?
+}
+
+priv fn close_sftp_handle(cli: FtpClient, h: u64, slot: FileMeter)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
     let start = std.perf.now_ns()
     loop {
         let rc = SecureIO.close(h)
         if rc == 0 { return }
         if rc != SSH_AGAIN { fail FtpError { msg: "SFTP close failed ($rc)" } }
+        // A stalled request can also block CLOSE. After EAGAIN libssh2
+        // still owns the handle. Interrupt this discarded session and
+        // finish CLOSE so it releases the handle and outstanding requests.
+        errdefer {
+            stop_sftp_socket(cli.ctrl_fd)
+            let _ = SecureIO.close(h)
+        }
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
         await_sftp(cli, start)?
     }
 }
@@ -422,7 +443,7 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
     let h = sftp_open(cli, path, false, false, false)?
     let hash = std.crypto.Sha256.new()
     {
-        errdefer { let _ = try sftp_close(cli, h) }
+        errdefer { let _ = try close_sftp_handle(cli, h, slot) }
         let size = 0u64
         loop {
             cli.io_buf.clear()
@@ -437,6 +458,6 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
         }
         if size != expected { fail FtpError { msg: "Incomplete verification read: $path" } }
     }
-    sftp_close(cli, h)?
+    close_sftp_handle(cli, h, slot)?
     hex_of_digest(hash.finish())
 }

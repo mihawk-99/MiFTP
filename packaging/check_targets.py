@@ -35,6 +35,8 @@ def check_imports(sources, target):
     expected = {
         "getsockname": f"{socket}, ptr, ptr",
         "getpeername": f"{socket}, ptr, ptr",
+        "shutdown": f"{socket}, i32",
+        "libssh2_session_block_directions": "i64",
         "setsockopt": f"{socket}, i32, i32, ptr, i32",
         "libssh2_session_handshake": f"i64, {socket}",
         "SSL_set_fd": "i64, i32",

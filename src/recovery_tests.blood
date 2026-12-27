@@ -157,7 +157,7 @@ test "Pausing or cancelling discovery releases an unused upload login and its sl
     }
 }
 
-// The loopback fixture sends one byte and leaves the socket open.
+// The loopback fixtures leave a file transfer waiting for the server.
 test "Cancel one stalled socket without interrupting the rest of the queue" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
         // Always exercise the cancellation boundary, even when running
@@ -178,7 +178,14 @@ test "Cancel one stalled socket without interrupting the rest of the queue" {
         let .Some(value) = std.sys.Env.var("MIFTP_STALLED_SERVER") else { return }
         let .Some(root) = std.sys.Env.var("MIFTP_STALLED_ROOT") else { return }
         let port = ((try std.num.parse_u64(value)).ok() ?? 0).to_u16()
-        let cfg = ServerConfig { port }
+        let hosts = std.sys.Env.var("MIFTP_STALLED_SSH_HOSTS") ?? ""
+        let sftp = !hosts.is_empty()
+        if sftp { assert SecureIO.ssh_init(0) == 0 }
+        defer { if sftp { SecureIO.ssh_exit() } }
+        let cfg = if sftp {
+            ServerConfig { host: "127.0.0.1", port, user: "test", pass: "loopback-only",
+                           protocol: "sftp", known_hosts: hosts, timeout: 5 }
+        } else { ServerConfig { port } }
         let feat = ServerFeatures { probed: true, size: true }
         let files: Vec<FileJob> = [
             FileJob { local_path: "$root/target", remote_path: "/target", size: 131072 },
@@ -188,18 +195,22 @@ test "Cancel one stalled socket without interrupting the rest of the queue" {
         scope {
             let signal = fork {
                 let start = std.perf.now_ns()
-                while row_reading(meter, 0).done == 0 && std.perf.now_ns() - start < 3000000000 {
-                    if (try wait_for_data(meter.rows[0], start, 30)).is_err() { break }
+                // FTP sends a byte. SFTP stalls on the first READ and
+                // cannot answer CLOSE until that request has finished.
+                let started = false
+                while std.perf.now_ns() - start < 3000000000 {
+                    started = if sftp { (try std.sys.Fs.lstat("$root/reading")).is_ok() }
+                              else { row_reading(meter, 0).done == 1 }
+                    if started || (try wait_for_data(meter.rows[0], start, 30)).is_err() { break }
                 }
-                let received = row_reading(meter, 0).done
                 let row = transfer_row(job, 0)
                 row.cancelled = true
                 set_control(meter.rows[0], row)
-                (std.perf.now_ns(), received)
+                (std.perf.now_ns(), started)
             }
             let sum = run_file_pool(slots, meter, cfg, feat, opts, move files, false, std.perf.now_ns())
-            let (stopped, received) = std.tasks.Task.join_ok(move signal)
-            assert received == 1
+            let (stopped, started) = std.tasks.Task.join_ok(move signal)
+            assert started
             assert std.perf.now_ns() - stopped < 2000000000
             assert sum.completed_files == 1 && sum.failed_files == 1 && sum.transferred_bytes == 3
         }

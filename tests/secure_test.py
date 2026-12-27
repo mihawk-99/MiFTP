@@ -382,6 +382,29 @@ async def failed_sftp_close(port, args, root):
     print("PASS SFTP rejects incomplete readback and keeps the original after a failed close")
 
 
+async def cancelled_sftp_read(port, hosts, root):
+    target = root / "cancel"
+    target.mkdir()
+    (target / "target").write_bytes(b"original")
+    (root / "server" / "target").write_bytes(b"S" * 131072)
+    (root / "server" / "next").write_bytes(b"new")
+    env = dict(os.environ, MIFTP_STALLED_SERVER=str(port), MIFTP_STALLED_ROOT=str(target),
+               MIFTP_STALLED_SSH_HOSTS=str(hosts), BLOOD_NO_VERDICT_CACHE="1")
+    process = await asyncio.create_subprocess_exec(
+        "blood", "test", "--release", "-k", "Cancel one stalled socket",
+        cwd=BINARY.parent, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(process.communicate(), timeout=90)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        raise
+    assert process.returncode == 0, (out, err)
+    assert (target / "reading").exists() and (target / "target").read_bytes() == b"original"
+    assert (target / "next").read_bytes() == b"new" and not list(target.glob(".miftp-*.part"))
+    print("PASS cancelling a blocked SFTP read releases the worker for the next file")
+
+
 async def bounded_sftp_reads(port, args, root, reads):
     folder = root / "server" / "tiny"
     folder.mkdir()
@@ -627,8 +650,11 @@ async def ssh(root):
                     os.utime(target, (1612325106,) * 2)
             return super().write(file_obj, offset, data)
 
-        def read(self, file_obj, offset, size):
+        async def read(self, file_obj, offset, size):
             path = Path(os.fsdecode(file_obj.name))
+            if path == server_root / "target" and offset == 0:
+                (root / "cancel" / "reading").touch()
+                await asyncio.sleep(3.5)
             if path.parent.name == "tiny":
                 tiny_reads.append((path.name, offset))
                 if offset == 0 and path.name in ("grew", "was-empty"):
@@ -753,6 +779,7 @@ async def ssh(root):
         assert auth_attempts
         await mixed_sftp_entries(port, args, root, lookups)
         await failed_sftp_close(port, args, root)
+        await cancelled_sftp_read(port, hosts, root)
         await bounded_sftp_reads(port, args, root, tiny_reads)
         await short_sftp_reads(port, args, root)
         await changed_sftp_downloads(port, args, root)
