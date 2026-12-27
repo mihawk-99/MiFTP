@@ -279,6 +279,7 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
+    if cli.cfg.active { return open_listener(mut cli)? }
     if cli.feat.epsv || cli.peer.is_v6() {
         let r = cli.send_command("EPSV")?
         if r.code == 229 {
@@ -296,6 +297,27 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
         fail FtpError { msg: "Invalid PASV reply: ${pr.text}" }
     }
     dial_tcp(cli.peer.with_port(port), cli.cfg.timeout)?
+}
+
+// Send REST immediately before the transfer command. An intervening PORT or
+// PASV can clear the restart position on some servers.
+priv fn start_data(mut cli: FtpClient, command: str, label: str, upload: bool, offset: u64) -> std.os.Fd
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let pending = cli.open_data_socket()?
+    {
+        errdefer std.sys.Net.close_quiet(move pending)
+        if !upload { prepare_receiver(cli, pending) }
+        if offset != 0 {
+            let restart = cli.send_command("REST $offset")?
+            if restart.code != 350 { fail FtpError { msg: "REST failed: ${restart.text}" } }
+        }
+        let reply = cli.send_command(command)?
+        if reply.code != 150 && reply.code != 125 {
+            fail FtpError { msg: "$label rejected: ${reply.text}" }
+        }
+    }
+    connected_data(cli, move pending)?
 }
 
 pub fn FtpClient.pwd(mut cli: FtpClient) -> str
@@ -506,15 +528,10 @@ priv fn hash_remote(mut cli: FtpClient, path: str, slots: TransferSlots, slot: F
     if !cli.feat.xsha256 {
         // A server without XSHA256 can still verify by reading back the
         // object. Stream into the hash instead of storing a second copy.
-        let data = cli.open_data_socket()?
+        let data = start_data(mut cli, "RETR $path", "Verification read", false, 0)?
         let hash = std.crypto.Sha256.new()
         {
             defer std.sys.Net.close_quiet(move data)
-            prepare_receiver(cli, data)
-            let start = cli.send_command("RETR $path")?
-            if start.code != 150 && start.code != 125 {
-                fail FtpError { msg: "Verification read rejected: ${start.text}" }
-            }
             let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
             defer close_tls(tls)
             loop {
@@ -575,14 +592,8 @@ priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
     }
     let command = if cli.feat.pretr { "PRETR $offset $length $path" } else { "RETR $path" }
     {
-        let fd = cli.open_data_socket()?
+        let fd = start_data(mut cli, command, "Read probe", false, if cli.feat.pretr { 0 } else { offset })?
         defer std.sys.Net.close_quiet(move fd)
-        if !cli.feat.pretr && offset > 0 {
-            let restart = cli.send_command("REST $offset")?
-            if restart.code != 350 { fail FtpError { msg: "Read probe offset rejected" } }
-        }
-        let reply = cli.send_command(command)?
-        if reply.code != 150 && reply.code != 125 { fail FtpError { msg: "Read probe rejected" } }
         let tls = negotiate_tls(fd, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)
         cli.io_buf.clear()
@@ -610,7 +621,7 @@ pub fn FtpClient.list_dir(mut cli: FtpClient, path: str) -> Vec<RemoteEntry>
 // range in TIME_WAIT. Still consume the complete stream and final reply.
 // Other servers and TLS keep the normal bidirectional handshake.
 priv fn prepare_receiver(cli: FtpClient, data: std.os.Fd) needs { std.sys.Net } {
-    if cli.feat.turbo && cli.tls_ctx == 0 && cli.sftp == 0 {
+    if !cli.cfg.active && cli.feat.turbo && cli.tls_ctx == 0 && cli.sftp == 0 {
         let _ = try std.sys.Net.shutdown_write(data)
     }
 }
@@ -620,8 +631,8 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
     fails { FtpError }
 {
     if cli.sftp != 0 { return sftp_list(cli, path, mut folder_mode)? }
-    let data_fd = cli.open_data_socket()?
-    prepare_receiver(cli, data_fd)
+    let pending = cli.open_data_socket()?
+    prepare_receiver(cli, pending)
     let use_mlsd: bool = cli.feat.mlsd
     let cmd: str = if use_mlsd {
         if path.is_empty() { "MLSD" } else { "MLSD $path" }
@@ -633,13 +644,13 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
         cli.send_command(cmd)?
     } catch {
         FtpError { msg } => {
-            std.sys.Net.close_quiet(move data_fd)
+            std.sys.Net.close_quiet(move pending)
             fail FtpError { msg }
         }
     }
 
     if r.code != 150 && r.code != 125 {
-        std.sys.Net.close_quiet(move data_fd)
+        std.sys.Net.close_quiet(move pending)
         if use_mlsd {
             cli.feat.mlsd = false
             return list_with_mode(mut cli, path, mut folder_mode)?
@@ -647,6 +658,7 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
         fail FtpError { msg: "$cmd failed: ${r.text}" }
     }
 
+    let data_fd = connected_data(cli, move pending)?
     let data_tls = try {
         negotiate_tls(data_fd, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
     } catch {
@@ -766,24 +778,14 @@ priv fn transfer_payload(
         sftp_close(h, cli.cfg.timeout)?
         return
     }
-    if !p.ranged {
-        if p.offset != 0 {
-            let restart = cli.send_command("REST ${p.offset}")?
-            if restart.code != 350 { fail FtpError { msg: "REST failed: ${restart.text}" } }
-        } else if p.upload && cli.feat.allo && p.length > 0 {
-            let _ = try cli.send_command("ALLO ${p.length}")
-        }
+    if !p.ranged && p.offset == 0 && p.upload && cli.feat.allo && p.length > 0 {
+        let _ = try cli.send_command("ALLO ${p.length}")
     }
     let cmd = if p.upload { "STOR" } else { "RETR" }
     let request = if p.ranged { "P$cmd ${p.offset} ${p.length} $path" } else { "$cmd $path" }
     {
-        let data = cli.open_data_socket()?
+        let data = start_data(mut cli, request, cmd, p.upload, if p.ranged { 0 } else { p.offset })?
         defer std.sys.Net.close_quiet(move data)
-        if !p.upload { prepare_receiver(cli, data) }
-        let reply = cli.send_command(request)?
-        if reply.code != 150 && reply.code != 125 {
-            fail FtpError { msg: "$cmd rejected: ${reply.text}" }
-        }
         if p.upload { created = true }
         let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)

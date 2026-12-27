@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// The listening address is always the local end of the control socket.
+// This also selects the right interface on multi-homed clients.
+priv fn socket_address(fd: std.os.Fd, peer: bool) -> std.sys.SocketAddr
+    needs { SecureIO } fails { FtpError }
+{
+    let raw = std.os.sockaddr_in(0, 0)
+    let length = 128u32
+    let rc = if peer { SecureIO.peer_address(fd.borrow().raw_fd(), mut raw, mut length) }
+             else { SecureIO.local_address(fd.borrow().raw_fd(), mut raw, mut length) }
+    if rc != 0 { fail FtpError { msg: "Cannot read FTP socket address" } }
+    try { std.os.sockaddr_decode(raw, length)? }
+    catch { _ => fail FtpError { msg: "Invalid FTP socket address" } }
+}
+
+priv fn active_command(addr: std.sys.SocketAddr) -> str {
+    let port = addr.port().to_u64()
+    if addr.ip() is .V4(ip) {
+        let b = ip.octets()
+        return "PORT ${b[0]},${b[1]},${b[2]},${b[3]},${port / 256},${port % 256}"
+    }
+    "EPRT |2|${addr.ip().text()}|$port|"
+}
+
+priv fn open_listener(mut cli: FtpClient) -> std.os.Fd
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let local = socket_address(cli.ctrl_fd, false)?
+    let listener = try {
+        std.sys.Net.listen(local.with_port(0), std.sys.ListenOptions { reuse_addr: false, backlog: 4 })?
+    } catch { e => fail FtpError { msg: "Cannot listen for active FTP: $e" } }
+    errdefer std.sys.Net.close_quiet(move listener)
+    try { std.sys.Net.set_nonblocking(listener, true)? }
+    catch { e => fail FtpError { msg: "Cannot configure active FTP listener: $e" } }
+    let addr = socket_address(listener, false)?
+    let r = cli.send_command(active_command(addr))?
+    if r.code != 200 { fail FtpError { msg: "Server refused active FTP: ${r.text}" } }
+    move listener
+}
+
+// No accept until the server approves the request. Only accept a callback
+// from the control peer, with a bounded wait for firewalls that block it.
+priv fn connected_data(cli: FtpClient, move pending: std.os.Fd) -> std.os.Fd
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO } fails { FtpError }
+{
+    if !cli.cfg.active { return move pending }
+    defer std.sys.Net.close_quiet(move pending)
+    let start = std.perf.now_ns()
+    loop {
+        match move (try std.sys.Net.accept_nonblocking(pending)) {
+            .Ok(fd) => {
+                errdefer std.sys.Net.close_quiet(move fd)
+                if socket_address(fd, true)?.ip() != cli.peer.ip() {
+                    fail FtpError { msg: "Active data connection did not match the FTP server" }
+                }
+                try { std.sys.Net.set_nonblocking(fd, false)? }
+                catch { e => fail FtpError { msg: "Cannot configure active data socket: $e" } }
+                watch_data_socket(fd, 0, true)?
+                watch_data_socket(fd, 0, false)?
+                return move fd
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail FtpError { msg: "Active FTP accept failed: $e" } }
+                await_socket(start, cli.cfg.timeout)?
+            },
+        }
+    }
+}

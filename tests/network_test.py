@@ -83,9 +83,11 @@ def main():
         root.mkdir()
         with ftp(root, "127.0.0.1") as (port, events):
             transfer(tmp, "127.0.0.1", port, events, "PASV")
+            transfer(tmp, "127.0.0.1", port, events, "PORT", "--active")
             assert "sample" in run("localhost", port, "ls", "/")
         with ftp(root, "::1") as (port, events):
             transfer(tmp, "::1", port, events, "EPSV")
+            transfer(tmp, "::1", port, events, "EPRT", "--active")
             assert "sample" in run("[::1]", port, "ls", "/")
 
 

@@ -149,7 +149,9 @@ Run `./miftp --help` for all options. Use `--upload-workers` and `--download-wor
 
 Host accepts DNS names, IPv4 and bare or bracketed IPv6 addresses. For example, run `./miftp -H ::1 -P 2121 ls /`. IPv6 uses `EPSV` even when the server omits it from its feature list.
 
-FTP uses passive `EPSV` or `PASV` data connections, `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On compatible servers Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. The default transfer buffer is 2 MiB. Use `--no-turbo` to disable ranged transfers.
+FTP and explicit FTPS use passive `EPSV` or `PASV` by default. For a server that requires active connections, switch **Data mode** in Site Manager or use `--active`. MiFTP listens on the control connection’s local interface, advertises `PORT` on IPv4 or `EPRT` on IPv6 and accepts only the server’s IP. Your firewall and router must allow that inbound connection.
+
+FTP uses `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On compatible servers Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. The default transfer buffer is 2 MiB. Use `--no-turbo` to disable ranged transfers.
 
 ## Build and install
 

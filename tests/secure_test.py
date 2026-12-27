@@ -136,7 +136,7 @@ async def desktop(port, args, root):
     assert quick["protocol"] == protocol and quick["host"] == HOST and quick["port"] == port
     assert quick["user"] == USER and not quick["keyring"]
     if protocol == "ftps":
-        assert quick["ca_file"] == str(args[2])
+        assert quick["ca_file"] == str(args[2]) and quick["active"]
     else:
         assert quick["known_hosts"] == str(args[2]) and quick["identity"] == str(args[4])
     for name in ("desktop-up.txt", "desktop-down.txt"):
@@ -182,7 +182,7 @@ async def explicit_tls(root):
         assert not logins
         print("PASS FTPS rejects unknown CA and hostname mismatch before login")
         await roundtrip(port, args, root)
-        await desktop(port, args, root)
+        await desktop(port, [*args, "--active"], root)
         assert logins
     finally:
         server.close_all()
