@@ -10,6 +10,33 @@ import tempfile
 from integrity_test import FTPHandler, config_logging, server
 
 
+def control_replies(tmp):
+    class Handler(FTPHandler):
+        def ftp_FEAT(self, line):
+            self.push(reply)
+
+    # A multibyte character crosses the 8 KiB receive boundary. The
+    # maximum-length line ends in CR and the next read starts with LF.
+    prefix = "211-" + "x" * (8191 - 4) + "é"
+    first = prefix + "y" * (65535 - len(prefix.encode()))
+    reply = first + "\r\n EPSV\n211 Done\r\n"
+    with server(tmp, Handler) as run:
+        result = run("-v", "ls", "/")
+        assert result.returncode == 0 and first in result.stderr and ">> EPSV" in result.stderr, result
+        reply = first + "x\r\n211 Done\r\n"
+        result = run("ls", "/")
+        assert result.returncode == 1 and "FTP reply line exceeded 64 KiB" in result.stderr, result
+
+    Handler.encoding = "latin-1"
+    reply = "211 Café\r\n"
+    with server(tmp, Handler) as run:
+        result = run("ls", "/")
+        assert result.returncode == 1 and "Invalid UTF-8 in FTP reply" in result.stderr, result
+        result = run("-v", "--encoding", "latin1", "ls", "/")
+        assert result.returncode == 0 and "211 Café" in result.stderr, result
+    print("PASS fragmented, multiline, oversized and legacy FTP control replies")
+
+
 def run_case(tmp, codec, label, name):
     here = tmp / codec
     dest, root = here / "client", here / "server"
@@ -56,6 +83,7 @@ def run_case(tmp, codec, label, name):
 if __name__ == "__main__":
     config_logging(level=logging.ERROR)
     with tempfile.TemporaryDirectory(prefix="miftp-charset-") as tmp:
+        control_replies(Path(tmp))
         for args in (("cp1252", "windows-1252", "Café €"), ("latin-1", "latin1", "Français"),
                      ("cp850", "CP850", "Größe"), ("cp1251", "CP1251", "Привет"),
                      ("shift_jis", "SHIFT_JIS", "こんにちは"), ("gb18030", "GB18030", "文件"),

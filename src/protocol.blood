@@ -235,24 +235,31 @@ priv fn FtpClient.read_line(mut cli: FtpClient) -> str
     needs { std.sys.Net, std.tasks.Tasks, SecureIO }
     fails { FtpError }
 {
-    let line = std.bytes.Bytes.with_capacity(256)
+    let line = std.bytes.Bytes.new()
     loop {
-        while cli.rx_pos < cli.rx_buf.len() {
-            let bs = cli.rx_buf.view_of()
-            let c: u8 = bs[cli.rx_pos]
-            cli.rx_pos += 1
-            if c == '\n' {
-                if line.len() > 0 {
-                    let lb = line.view_of()
-                    if lb[line.len() - 1] == '\r' {
-                        line.truncate(line.len() - 1)
-                    }
+        if cli.rx_pos < cli.rx_buf.len() {
+            let start = cli.rx_pos
+            let end = std.bytes.find_byte(cli.rx_buf.view_of(), start, cli.rx_buf.len(), '\n')
+            // Count CR toward the limit, including a CR split from its LF.
+            if line.len() + (end - start) > 65536 {
+                fail FtpError { msg: "FTP reply line exceeded 64 KiB" }
+            }
+            // Most replies already fit in this read. Keep any later lines
+            // buffered and decode split or legacy replies only once complete.
+            if end < cli.rx_buf.len() && line.len() == 0 && cli.cfg.encoding == "UTF-8" {
+                let last = if end > start && cli.rx_buf.view_of()[end - 1] == '\r' { end - 1 } else { end }
+                if (try std.text.from_utf8_slice(cli.rx_buf.view_range(start, last))) is .Ok(text) {
+                    cli.rx_pos = end + 1
+                    return text
+                }
+            }
+            line.push_bytes(cli.rx_buf.view_range(start, end))
+            if end < cli.rx_buf.len() {
+                cli.rx_pos = end + 1
+                if line.len() > 0 && line.view_of()[line.len() - 1] == '\r' {
+                    line.truncate(line.len() - 1)
                 }
                 return decode_ftp(line, cli.cfg.encoding, "FTP reply")?
-            }
-            line.push_byte(c)
-            if line.len() > 65536 {
-                fail FtpError { msg: "FTP reply line exceeded 64 KiB" }
             }
         }
         cli.rx_buf.clear()
@@ -280,20 +287,19 @@ pub fn FtpClient.read_reply(mut cli: FtpClient) -> FtpReply
     let code: u64 = (fb[0] - '0').to_u64() * 100 +
                     (fb[1] - '0').to_u64() * 10 +
                     (fb[2] - '0').to_u64()
+    if fb.len() < 4 || fb[3] != '-' { return FtpReply { code, text: move first } }
     let full = std.bytes.Bytes.with_capacity(first.len() + 64)
     full.push_str(first)
 
-    if fb.len() >= 4 && fb[3] == '-' {
-        let end_prefix: str = "${first[0..3]} "
-        loop {
-            let next = cli.read_line()?
-            if cli.cfg.verbose {
-                std.sys.Stdio.eprintln("<< $next")
-            }
-            full.push_byte('\n')
-            full.push_str(next)
-            if next.starts_with(end_prefix) { break }
+    let end_prefix: str = "${first[0..3]} "
+    loop {
+        let next = cli.read_line()?
+        if cli.cfg.verbose {
+            std.sys.Stdio.eprintln("<< $next")
         }
+        full.push_byte('\n')
+        full.push_str(next)
+        if next.starts_with(end_prefix) { break }
     }
     FtpReply { code, text: full.to_str() ?? first }
 }
