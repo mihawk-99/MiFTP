@@ -115,11 +115,11 @@ The queue keeps the filters that applied when each job was added. If a cut skips
 
 ### Find optimized settings
 
-Connect to the destination, open the folder you expect to use and wait for any current transfers to finish. Click **Find optimized settings**. MiFTP applies the smallest worker count within 10% of the best rate in the test. A site limit also caps every trial.
+Connect to the destination and open the folder you expect to use. To test a particular workload, select representative remote files first. Wait for active transfers to finish and click **Find optimized settings**. MiFTP reuses connections and excludes login time from the measurement. It chooses the smallest worker count within 10% of the best rate it measured. The overall, direction and Site Manager limits cap each trial.
 
 On a connected site, **Find optimized settings** saves a separate upload or download profile for the protocol, host, port and username. Review or clear it under **Concurrency**. Profiles apply to new batches. The global maximum, Site Manager limit, verification and speed caps remain in force. Offline estimates change the global defaults.
 
-- The default read-only test tries up to 16 workers. It samples up to 15.5 MiB from a suitable file, or times server responses if none is available. It adjusts simultaneous transfers, Turbo and streams. Offline, MiFTP uses a local CPU estimate.
+- The read-only test samples up to 15.5 MiB with up to 16 workers. It measures files per second when most eligible files are 64 KiB or smaller. Otherwise it measures bytes per second. Only a large-file test on a server that supports parallel reads changes the Turbo stream setting. If no file can be sampled, MiFTP tests server responses and leaves the profile unchanged. Offline, MiFTP uses a local CPU estimate.
 - For a folder with thousands of small files, enable **Test small uploads in this folder** before running the optimizer. It creates a temporary directory on the server and uploads two 4 KiB files per worker per trial. It increases the worker count until gains level off or the limit is reached. It adjusts only simultaneous transfers and cleans up its test files.
 - **Stop test** or Esc cancels the test without applying the results. Neither mode changes verification or bandwidth limits. If cleanup fails, the message log records the temporary directory.
 

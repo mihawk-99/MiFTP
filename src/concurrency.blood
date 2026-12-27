@@ -90,9 +90,14 @@ priv fn recover_capacity(flow: FlowLane, now: u64) {
 
 priv fn observe_failure(slots: TransferSlots, quota: SiteQuota, upload: bool, message: str) {
     if !slots.adaptive.load(.Acquire) { return }
-    if transient_connection(message) || port_pressure(message) || message.contains("Too many connections") {
-        pressure(lane(slots, quota, upload), std.perf.now_ns())
+    if !transient_connection(message) && !port_pressure(message) {
+        // Servers can reject USER or PASS with 530 for a per-IP cap. An
+        // authentication error alone is not evidence of congestion.
+        let reply = to_upper_ascii(message)
+        if !reply.contains("TOO MANY CONNECTIONS") && !reply.contains("TOO MANY USERS") &&
+           !reply.contains("CONNECTION LIMIT EXCEEDED") { return }
     }
+    pressure(lane(slots, quota, upload), std.perf.now_ns())
 }
 
 test "Adaptive transfer slots isolate accounts, share direction caps and recover gradually" {

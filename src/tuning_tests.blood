@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn probe_fixture(kind: str, feat: ServerFeatures) -> ProbeSample {
+    let pane = Browser { path: "/$kind", items: [RemoteEntry { name: "large", size: 67108864 }] }
+    if kind == "mixed" {
+        for i in 0..12 { pane.items.push(RemoteEntry { name: "file-$i", size: 4096 }) }
+    }
+    probe_sample(pane, feat)
+}
+
+// The Python fixture supplies only a port. Never accept a host, credentials
+// or paths from the environment. No file is created by the read-only test.
+test "Optimizer loopback measurements distinguish small and large workloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let feat = ServerFeatures { probed: true, pretr: true }
+        assert probe_fixture("mixed", feat).small.len() == 12
+        assert probe_fixture("large", feat).length == 262144
+        let .Some(port) = std.sys.Env.var("MIFTP_TUNING_PORT") else { return }
+        let cfg = ServerConfig { host: "127.0.0.1", port: ((try std.num.parse_u64(port)).ok() ?? 0).to_u16(), timeout: 3 }
+        let level = std.sync.Atomic.new<u64>(1)
+        for kind in ["mixed", "large", "serial"] {
+            let sample = probe_fixture(kind, feat)
+            let start = std.perf.now_ns()
+            let result = probe_server(cfg, feat, sample, level, 8)
+            let ms = (std.perf.now_ns() - start)/1000000
+            std.sys.Stdio.eprintln("probe $kind workers=${result.files} streams=${result.streams} tested=${result.tested} time=$ms ms")
+            assert result.files > 0 && result.files <= 8 && result.measured_data
+        }
+    }
+}
+
+test "Read probes honor selections and never infer streams from small files or response latency" {
+    let pane = Browser { path: "/data", items: [
+        RemoteEntry { name: "bulk", size: 67108864 },
+        RemoteEntry { name: "picked", size: 1024 },
+        RemoteEntry { name: "link", is_symlink: true, size: 1048576 },
+        RemoteEntry { name: "unknown", size_known: false, size: 1000000000 },
+    ] }
+    let feat = ServerFeatures { pretr: true }
+    assert probe_sample(pane, feat).path == "/data/bulk"
+    let _ = pane.marked.insert("link")
+    assert probe_sample(pane, feat).length == 0
+    let _ = pane.marked.insert("picked")
+    let selection = probe_sample(pane, feat)
+    assert selection.small.len() == 1 && selection.path == "/data/picked"
+    let s = SolState {}
+    s.connected = true
+    save_transfer_profile(mut s, false, 8, 4, true)
+    apply_tuning(mut s, Tuning { files: 6, streams: 0, small: true, tested: 8, measured_data: true })
+    assert s.profiles.len() == 1 && s.profiles[0].files == 6
+    assert s.profiles[0].streams == 4 && s.profiles[0].turbo
+    apply_tuning(mut s, Tuning { files: 2, streams: 0, tested: 4 })
+    assert s.profiles[0].files == 6 && s.profiles[0].streams == 4
+}
+
+test "Adaptive admission recognizes server connection limits without penalizing other lanes" {
+    let slots = transfer_slots(10)
+    let site = SiteQuota {}
+    for _ in 0..8 { assert take_transfer(slots, site, true) }
+    observe_failure(slots, site, true, "FTP USER rejected: 530 Authentication failed")
+    assert flow_limit(slots, site, true) == 10
+    observe_failure(slots, site, true, "FTP USER rejected: 530 Too Many Connections from this IP")
+    assert flow_limit(slots, site, true) == 4
+    assert flow_limit(slots, site, false) == 10
+    for _ in 0..8 { release_transfer(slots, site, true) }
+}
+
+test "Probe limits combine global, directional and site caps" {
+    let opts = EngineOptions { max_workers: 10, upload_workers: 3 }
+    assert probe_limit(opts, SiteQuota {}, false) == 10
+    assert probe_limit(opts, SiteQuota { maximum: 6 }, false) == 6
+    assert probe_limit(opts, SiteQuota { maximum: 6 }, true) == 3
+    assert probe_limit(opts, SiteQuota { maximum: 1 }, true) == 1
+    for cap in 1..17 {
+        let total = 0u64
+        for n in probe_widths(cap, 16) { total += n*2*262144 }
+        assert total <= 16252928
+    }
+}

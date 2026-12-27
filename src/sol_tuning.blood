@@ -3,35 +3,67 @@
 
 namespace miftp
 
-// Probe only the connected server. The five levels together can read at
-// most (1+2+4+8+16) * 2 * 256 KiB, with no server writes or local files.
+// Read only from the current selection (or the folder if nothing is
+// selected). Keep a bounded sample even in a million-entry directory.
+priv struct ProbeFile {
+    path: str
+    length: u64
+}
+
 priv struct ProbeSample {
     path: str = ""
     offset: u64 = 0
     length: u64 = 0
+    size: u64 = 0
+    small: Vec<ProbeFile> = []
 }
 
 priv fn probe_sample(pane: Browser, feat: ServerFeatures) -> ProbeSample {
     let cap = 262144u64
-    let sample = ProbeSample {}
-    for entry in pane.items {
-        if entry.is_dir || entry.is_symlink || entry.size <= sample.length || !listing_name(entry.name) { continue }
+    let largest = 0u64
+    let count = 0u64
+    let tiny = 0u64
+    let small: Vec<ProbeFile> = []
+    for i in 0..pane.items.len() {
+        let entry: view RemoteEntry = pane.items[i]
+        if !pane.marked.is_empty() && !pane.marked.contains_str(entry.name) { continue }
+        if entry.is_dir || entry.is_symlink || !entry.size_known || entry.size == 0 || !listing_name(entry.name) { continue }
         if !feat.pretr && !feat.rest_stream && entry.size > cap { continue }
-        let length = std.num.min(cap, entry.size)
-        let offset = if feat.pretr { 0u64 } else { entry.size - length }
-        sample = ProbeSample { path: join_remote_path(pane.path, entry.name), offset, length }
-        if sample.length == cap { break }
+        count += 1
+        if entry.size <= 65536 {
+            if tiny < 16 { small.push(ProbeFile { path: join_remote_path(pane.path, entry.name), length: entry.size }) }
+            tiny += 1
+        }
+        if count == 1 || entry.size > pane.items[largest].size { largest = i }
     }
-    sample
+    if tiny*2 > count {
+        return ProbeSample { path: small[0].path.clone(), length: small[0].length, small: move small }
+    }
+    if count == 0 { return ProbeSample {} }
+    let entry: view RemoteEntry = pane.items[largest]
+    let length = std.num.min(cap, entry.size)
+    let offset = if feat.pretr { 0u64 } else { entry.size - length }
+    ProbeSample { path: join_remote_path(pane.path, entry.name), offset, length, size: entry.size }
 }
 
-priv fn probe_client(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample)
-    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+// At 16 workers, two 256 KiB reads per level total at most 15.5 MiB.
+// Small files use two operations (at most 64 KiB each) per worker.
+priv fn probe_reads(mut cli: FtpClient, sample: ProbeSample, worker: u64)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    let cli = FtpClient.connect(cfg, feat)?
-    defer FtpClient.close(move cli)
-    if sample.length > 0 {
-        for _ in 0..2 { probe_read(mut cli, sample.path, sample.offset, sample.length)? }
+    if !sample.small.is_empty() {
+        for i in 0..2 {
+            let file: view ProbeFile = sample.small[(worker*2 + i)%sample.small.len()]
+            probe_read(mut cli, file.path, 0, file.length)?
+        }
+    } else if sample.length > 0 {
+        for i in 0..2 {
+            let offset = sample.offset
+            if cli.feat.pretr && sample.size > sample.length {
+                offset = ((worker*2 + i)%(sample.size/sample.length))*sample.length
+            }
+            probe_read(mut cli, sample.path, offset, sample.length)?
+        }
     } else {
         for _ in 0..4 {
             if cli.sftp != 0 { let _ = sftp_info(cli.sftp, cli.cfg.timeout, "/")? }
@@ -40,29 +72,75 @@ priv fn probe_client(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSampl
     }
 }
 
+priv fn probe_client(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+{
+    let cli = FtpClient.connect(cfg, feat)?
+    defer FtpClient.close(move cli)
+    probe_reads(mut cli, sample, 0)?
+}
+
 @derive(Copy)
 priv struct Trial {
     width: u64
     rate: f64
 }
 
-priv fn measure_width(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, width: u64) -> Trial
+// The transfer engine keeps authenticated sessions between files. Grow
+// the test pool only as needed and exclude login time from all samples.
+priv fn park_probe(pool: std.sync.Channel<FtpClient>, move cli: FtpClient) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO }
+{
+    match move pool.try_send(move cli) {
+        .Ok(_) => true,
+        .Err(.Full { item }) => { FtpClient.close(move item); false },
+        .Err(.Closed { item }) => { FtpClient.close(move item); false },
+    }
+}
+
+priv fn open_probe(pool: std.sync.Channel<FtpClient>, cfg: ServerConfig, feat: ServerFeatures) -> bool
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
-    let start = std.perf.now_ns()
+    let .Ok(cli) = move (try FtpClient.connect(cfg, feat)) else { return false }
+    park_probe(pool, move cli)
+}
+
+priv fn run_probe(pool: std.sync.Channel<FtpClient>, sample: ProbeSample, id: u64, local: str, remote: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks }
+{
+    let .Ok(cli) = move pool.try_recv() else { return false }
+    let ok = if local.is_empty() { (try probe_reads(mut cli, sample, id)).is_ok() }
+             else { (try small_file_trial(mut cli, local, remote, id)).is_ok() }
+    if !ok { FtpClient.close(move cli); return false }
+    park_probe(pool, move cli)
+}
+
+priv fn measure_width(pool: std.sync.Channel<FtpClient>, cfg: ServerConfig, feat: ServerFeatures,
+                      sample: ProbeSample, local: str, remote: str, previous: u64, width: u64) -> Trial
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+{
     let passed = true
     scope {
+        let sessions: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+        for _ in previous..width {
+            let task = fork { open_probe(pool, cfg, feat) }
+            sessions.push_linear(move task)
+        }
+        for t in move sessions { if !std.tasks.Task.join_ok(move t) { passed = false } }
+    }
+    if !passed { return Trial { width, rate: 0.0 } }
+    let start = std.perf.now_ns()
+    scope {
         let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..width {
-            let t = fork { (try probe_client(cfg, feat, sample)).is_ok() }
-            tasks.push_linear(move t)
+        for id in 0..width {
+            let task = fork { run_probe(pool, sample, id, local, remote) }
+            tasks.push_linear(move task)
         }
-        for t in move tasks {
-            if !std.tasks.Task.join_ok(move t) { passed = false }
-        }
+        for t in move tasks { if !std.tasks.Task.join_ok(move t) { passed = false } }
     }
     let duration = std.num.max(1, std.perf.now_ns() - start)
-    Trial { width, rate: if passed { width.to_f64()*1000000000.0/duration.to_f64() } else { 0.0 } }
+    let ops = if local.is_empty() && sample.length == 0 { 4.0 } else { 2.0 }
+    Trial { width, rate: if passed { ops*width.to_f64()*1000000000.0/duration.to_f64() } else { 0.0 } }
 }
 
 // Prefer the smallest setting close to peak throughput. Avoid doubling
@@ -81,6 +159,8 @@ priv struct Tuning {
     streams: u64 = 1
     turbo: bool = false
     measured_data: bool = false
+    small: bool = false
+    rate: u64 = 0
     tested: u64 = 0
 }
 
@@ -94,32 +174,61 @@ priv fn probe_widths(site_limit: u64, ceiling: u64) -> Vec<u64> {
     widths
 }
 
-priv fn probe_server(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, level: std.sync.Atomic<u64>, limit: u64) -> Tuning
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+priv fn probe_workload(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, local: str, remote: str,
+                       level: std.sync.Atomic<u64>, limit: u64) -> Tuning
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 {
+    let upload = !local.is_empty()
+    let ceiling = if upload { 128u64 } else { 16u64 }
     let trials: Vec<Trial> = []
     let selected = sample.clone()
-    let measured = Tuning {}
-    for width in probe_widths(limit, 16) {
+    let measured = Tuning { upload, streams: 0 }
+    let best = 0.0
+    let flat = 0u64
+    let pool = std.sync.Channel.unbounded<FtpClient>()
+    defer std.sync.Channel.close_drain(move pool) { move cli => FtpClient.close(move cli) }
+    let start = std.perf.now_ns()
+    for width in probe_widths(limit, ceiling) {
+        let began = std.perf.now_ns()
         level.store(width, .Release)
-        let trial = measure_width(cfg, feat, selected, width)
+        let trial = measure_width(pool, cfg, feat, selected, local, remote, measured.tested, width)
         if width == 1 && selected.length > 0 && trial.rate == 0.0 {
-            // A listing can be readable even if the files themselves are not.
+            // A listing can be readable even when files cannot be opened.
             selected = ProbeSample {}
-            trial = measure_width(cfg, feat, selected, width)
+            trial = measure_width(pool, cfg, feat, selected, local, remote, 0, width)
         }
-        if trial.rate == 0.0 { break }
+        if trial.rate <= 0.0 { break }
         measured.tested = width
         trials.push(trial)
+        // Without a data sample, report one control-channel measurement.
+        // More logins cannot teach us a reliable data throughput limit.
+        if !upload && selected.length == 0 { break }
+        if trial.rate > best*1.05 { best = trial.rate; flat = 0 } else { flat += 1 }
+        let now = std.perf.now_ns()
+        if flat >= 2 || now - start + (now - began) >= 14000000000 { break }
     }
-    measured.files = efficient_width(trials, 16)
+    measured.files = efficient_width(trials, ceiling)
     measured.measured_data = selected.length > 0
-    let supported = feat.pretr || (feat.alloc && feat.pstor)
-    if supported && measured.files > 1 {
+    measured.small = !selected.small.is_empty()
+    for t in trials {
+        if t.width == measured.files {
+            measured.rate = if upload || measured.small || selected.length == 0 { t.rate.to_u64() }
+                            else { (t.rate*selected.length.to_f64()).to_u64() }
+        }
+    }
+    // Neither a control response nor many small independent reads can
+    // tell us whether striping a large download helps.
+    if feat.pretr && selected.size >= 8388608 && measured.files > 0 {
         measured.streams = std.num.max(1, efficient_width(trials, std.num.min(8, measured.files)))
         measured.turbo = measured.streams > 1
     }
     measured
+}
+
+priv fn probe_server(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSample, level: std.sync.Atomic<u64>, limit: u64) -> Tuning
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+{
+    probe_workload(cfg, feat, sample, "", "", level, limit)
 }
 
 priv fn apply_tuning(mut s: SolState, result: Tuning) {
@@ -127,23 +236,41 @@ priv fn apply_tuning(mut s: SolState, result: Tuning) {
         s.tuning_note = "Could not measure the server. Settings unchanged."
         return
     }
+    let protocol = std.text.upper(s.cfg.protocol)
+    let unit = if result.files == 1 { "file" } else { "files" }
+    let files = "${result.files} $unit"
     if s.connected {
         s.settings_tab = .Parallel
-        save_transfer_profile(mut s, result.upload, result.files, if result.upload { 0 } else { result.streams }, result.turbo)
+        if !result.upload && !result.measured_data && result.streams == 0 {
+            // Response latency alone cannot predict a useful file limit.
+            s.tuning_note = "$protocol response test   ·   ${result.rate} replies/s   ·   Profile unchanged."
+            log_line(mut s, false, s.tuning_note.clone())
+            return
+        }
+        save_measured_profile(mut s, result)
+        if result.upload {
+            s.tuning_note = "Small uploads   ·   $files   ·   tested up to ${result.tested} workers"
+        } else if result.small {
+            s.tuning_note = "Read test   ·   Small files   ·   $files   ·   ${result.rate} files/s"
+        } else {
+            let rate = fmt_bytes(result.rate)
+            let streams = if result.turbo { "   ·   ${result.streams} streams" } else { "" }
+            s.tuning_note = "Read test   ·   $files   ·   $rate/s$streams"
+        }
     } else {
         set_transfer_limit(mut s, result.files)
         s.opts.streams_per_file = result.streams
         s.opts.prefer_turbo = result.turbo
         s.prefs.streams = result.streams
         s.prefs.turbo = result.turbo
+        s.tuning_note = "Local estimate   ·   $files   ·   ${result.streams} streams per file"
     }
-    let protocol = std.text.upper(s.cfg.protocol)
-    let source = if result.tested == 0 { "Local estimate" } else if result.measured_data { "Read test" } else { "$protocol response test" }
-    let unit = if result.files == 1 { "file" } else { "files" }
-    let streams = if result.turbo { "${result.streams} streams per file" } else if protocol == "FTP" { "standard FTP" } else { protocol.clone() }
-    s.tuning_note = if result.upload { "Small uploads   ·   ${result.files} $unit   ·   tested up to ${result.tested} workers" }
-                    else { "$source   ·   ${result.files} $unit   ·   $streams" }
     log_line(mut s, false, s.tuning_note.clone())
+}
+
+priv fn probe_limit(opts: EngineOptions, quota: SiteQuota, upload: bool) -> u64 {
+    let direction = if upload { opts.upload_workers } else { opts.download_workers }
+    std.num.min(opts.max_workers, std.num.min(bounded_workers(direction), bounded_workers(quota.maximum)))
 }
 
 priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
@@ -159,9 +286,9 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
     let cfg = s.cfg.clone()
     apply_connection_limits(mut cfg, s.prefs)
     let feat = s.feat
-    let sample = probe_sample(s.remote, feat)
     let upload = s.upload_test
-    let limit = s.quota.maximum
+    let sample = if upload { ProbeSample {} } else { probe_sample(s.remote, feat) }
+    let limit = probe_limit(s.opts, s.quota, upload)
     let protocol = std.text.upper(cfg.protocol)
     let local = std.path.join("/tmp", scratch_leaf("probe"))
     let remote = join_remote_path(s.remote.path, scratch_leaf("probe"))
@@ -216,11 +343,9 @@ priv fn optimize_transfers(mut d: Desktop, mut s: SolState)
 
 // Upload measurements are opt-in. Each trial sends two small files per
 // worker to a new, exclusively created directory. No user path is reused.
-priv fn small_file_trial(cfg: ServerConfig, feat: ServerFeatures, local: str, folder: str, id: u64)
-    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+priv fn small_file_trial(mut cli: FtpClient, local: str, folder: str, id: u64)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    let cli = FtpClient.connect(cfg, feat)?
-    defer FtpClient.close(move cli)
     let slot = FileMeter {}
     let slots = transfer_slots(1)
     let counter = std.sync.Atomic.new<u64>(0)
@@ -228,26 +353,9 @@ priv fn small_file_trial(cfg: ServerConfig, feat: ServerFeatures, local: str, fo
         let path = join_remote_path(folder, "probe-$id-$i")
         let created = false
         cli.upload_file_standard(local, path, 0, 4096, slot, slots, counter, mut created)?
-        if feat.size && cli.file_size(path)? != 4096 { fail FtpError { msg: "Probe upload incomplete" } }
+        if cli.feat.size && cli.file_size(path)? != 4096 { fail FtpError { msg: "Probe upload incomplete" } }
         cli.remove_file(path)?
     }
-}
-
-priv fn test_upload_width(cfg: ServerConfig, feat: ServerFeatures, local: str, remote: str, width: u64)
-    -> Trial needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
-{
-    let start = std.perf.now_ns()
-    let ok = true
-    scope {
-        let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
-        for i in 0..width {
-            let task = fork { (try small_file_trial(cfg, feat, local, remote, i)).is_ok() }
-            tasks.push_linear(move task)
-        }
-        for task in move tasks { if !std.tasks.Task.join_ok(move task) { ok = false } }
-    }
-    let duration = std.num.max(1, std.perf.now_ns() - start)
-    Trial { width, rate: if !ok { 0.0 } else { 2000000000.0*width.to_f64()/duration.to_f64() } }
 }
 
 priv fn probe_uploads(cfg: ServerConfig, feat: ServerFeatures, local: str, remote: str,
@@ -261,20 +369,7 @@ priv fn probe_uploads(cfg: ServerConfig, feat: ServerFeatures, local: str, remot
         if (try cli.make_dir(remote)).is_err() { return tuning }
         created.store(true, .Release)
     }
-    let trials: Vec<Trial> = []
-    let best = 0.0
-    let flat = 0u64
-    for n in probe_widths(limit, 128) {
-        level.store(n, .Release)
-        let trial = test_upload_width(cfg, feat, local, remote, n)
-        if trial.rate <= 0.0 { break }
-        if trial.rate > best*1.05 { best = trial.rate; flat = 0 } else { flat += 1 }
-        trials.push(trial)
-        tuning.tested = n
-        if flat >= 2 { break }
-    }
-    tuning.files = efficient_width(trials, 128)
-    tuning
+    probe_workload(cfg, feat, ProbeSample {}, local, remote, level, limit)
 }
 
 priv fn clear_upload_probe(cfg: ServerConfig, feat: ServerFeatures, remote: str)
