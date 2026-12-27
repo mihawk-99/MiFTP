@@ -26,6 +26,9 @@ def run(root):
             (base / name).mkdir(parents=True)
             (base / name / "first").write_bytes(b"data")
             (base / name / "second").write_bytes(b"more")
+        for name in ("last-check", "short-read"):
+            (base / name).mkdir()
+            (base / name / "file").write_bytes(b"data")
         (base / "cancel").mkdir()
         (base / "chain/dir").mkdir(parents=True)
         (base / "chain/dir/first").write_bytes(b"first")
@@ -57,6 +60,7 @@ def run(root):
 
     class Handler(FTPHandler):
         authorizer = auth
+        readbacks = 0
 
         def ftp_MLSD(self, path):
             if Path(path) == remote / "blocked/folder/inner":
@@ -65,6 +69,12 @@ def run(root):
             return super().ftp_MLSD(path)
 
         def ftp_LIST(self, path):
+            if self.readbacks == 2 and "last-check" not in edited:
+                item = local / "last-check/file"
+                stamp = item.stat().st_mtime_ns
+                item.write_bytes(b"edit")
+                os.utime(item, ns=(stamp, stamp))
+                edited.add("last-check")
             if Path(path) == remote / "blocked/folder/inner":
                 self.respond("550 Folder unavailable.")
                 return
@@ -77,6 +87,15 @@ def run(root):
             return super().ftp_RNTO(path)
 
         def ftp_RETR(self, path):
+            if Path(path) == remote / "short-read/file":
+                # The source grew after the initial inventory. The server
+                # still ends each short read with a positive completion.
+                if "short-read" not in edited:
+                    Path(path).write_bytes(b"data and more")
+                    edited.add("short-read")
+                return self.push_dtp_data(b"data", isproducer=False, cmd="RETR")
+            if Path(path) == remote / "last-check/file":
+                self.readbacks += 1
             if Path(path) == remote / "paste-copy/src/second":
                 (remote / "paste-copy/dst/second").write_text("late")
                 edited.add("paste-copy")
@@ -107,7 +126,12 @@ def run(root):
                    DBUS_SESSION_BUS_ADDRESS="disabled:")
         result = subprocess.run(["blood", "test", "-k", "Cut review"], env=env,
                                 cwd=Path(__file__).resolve().parents[1], timeout=120)
-        assert edited == {"local-edit", "remote-edit", "chain", "paste-copy", "paste-move"}, edited
+        assert edited == {"local-edit", "remote-edit", "chain", "paste-copy", "paste-move",
+                          "last-check", "short-read"}, edited
+        assert (local / "last-check/file").read_bytes() == b"edit"
+        assert (remote / "last-check/file").read_bytes() == b"data"
+        assert (local / "short-read/file").read_bytes() == b"data"
+        assert (remote / "short-read/file").read_bytes() == b"data and more"
         pasted = {name: (remote / name / "dst/second").read_text()
                   for name in ("paste-copy", "paste-move")}
         assert pasted == {"paste-copy": "late", "paste-move": "late"}, pasted

@@ -195,3 +195,28 @@ test "Cut review refuses late remote paste collisions during moves and relay cop
         assert blocked == 2
     }
 }
+
+test "Cut review keeps server originals after late local edits and incomplete final readbacks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+        let s = fixture()
+        s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+        let blocked = 0u64
+        for name in ["last-check", "short-read"] {
+            let job = new_job(s, .Delete)
+            job.cut = true
+            job.approved = true
+            job.side = .Remote
+            job.remote = "/$name"
+            job.local = "$root/$name"
+            job.source_parent = job.remote.clone()
+            job.destination = job.local.clone()
+            job.paths = ["/$name/file"]
+            job.receipt = [CutItem { local: "$root/$name/file", remote: "/$name/file" }]
+            let reply = SolReply {}
+            if (try change_files(job, mut reply)).is_err() && reply.changed == 0 { blocked += 1 }
+        }
+        assert blocked == 2
+    }
+}
