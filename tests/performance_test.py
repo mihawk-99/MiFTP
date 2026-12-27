@@ -165,7 +165,7 @@ def miftp(client, home, local, port, workers, upload, cli):
     return args + ["gui", "/"]
 
 
-def trial(root, client, case, workers, upload, cli):
+def trial(root, client, case, workers, upload, cli, policy):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -190,6 +190,8 @@ def trial(root, client, case, workers, upload, cli):
     with endpoint(remote, stats, delay, rate, case) as port:
         fz = client == "FileZilla"
         cmd = filezilla(home, local, port, workers) if fz else miftp(client, home, local, port, workers, upload, cli)
+        if policy != "overwrite":
+            cmd.insert(1, "--" + policy)
         started = time.perf_counter()
         child = subprocess.Popen(cmd, env=env, cwd=local, stdout=subprocess.PIPE if cli else None)
 
@@ -259,7 +261,7 @@ def trial(root, client, case, workers, upload, cli):
         if stats.get("published", 0) < stats["last"]:
             raise AssertionError(f"Missing final upload metadata or publication: {stats}")
         timing["publish_s"] = round(stats["published"] - stats["first"], 6)
-    return dict(client=client, case=case, direction="upload" if upload else "download",
+    return dict(client=client, case=case, direction="upload" if upload else "download", policy=policy,
                 files=count, bytes=count * size, seconds=round(seconds, 6), files_s=round(count / seconds, 2),
                 mib_s=round(count * size / MIB / seconds, 2), workers=workers,
                 sessions=len(stats["connections"]), commands=stats["commands"], **timing)
@@ -280,7 +282,8 @@ def inside(opts):
                 offset = n % len(clients)
                 for client in clients[offset:] + clients[:offset]:
                     with tempfile.TemporaryDirectory(dir="/bench") as tmp:
-                        record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"])
+                        record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
+                                       opts["policy"])
                         results.append(record)
                         print(json.dumps(record), flush=True)
     for client in opts["clients"]:
@@ -302,7 +305,11 @@ def main():
     args.add_argument("--direction", choices=("download", "upload"), action="append")
     args.add_argument("--no-filezilla", action="store_true")
     args.add_argument("--cli", action="store_true", help="Measure MiFTP command launch through exit (no desktop clients)")
+    args.add_argument("--policy", choices=("overwrite", "skip", "resume"), default="overwrite",
+                      help="MiFTP conflict policy for CLI trials")
     opts = args.parse_args()
+    if not opts.cli and opts.policy != "overwrite":
+        args.error("Alternate conflict policies require --cli")
     if not opts.cli and "private" in (opts.case or []):
         args.error("Private replacement trials require --cli to avoid desktop conflict prompts")
     import pyftpdlib
@@ -323,7 +330,7 @@ def main():
             args.error("Provide executable paths with unique basenames")
         clients.append(path.name)
         binds += ["--ro-bind", path.resolve(), "/clients/" + path.name]
-    data = dict(clients=clients, workers=opts.workers, runs=opts.runs, cli=opts.cli,
+    data = dict(clients=clients, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
                 case=opts.case or ["small", "delay", "limited"], direction=opts.direction or ["download", "upload"])
     # Do not inherit any sockets, processes, saved sites, credentials, home or
     # desktop from the host. The tested binaries have only loopback networking.

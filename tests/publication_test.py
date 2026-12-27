@@ -124,6 +124,41 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(len(stores), 1, result)
         self.assertFalse(list((self.remote / self.local.name).iterdir()), result)
 
+    def test_fresh_upload_does_not_skip_or_resume_a_late_file(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for policy in ("--resume", "--skip"):
+            for late in (False, True):
+                with self.subTest(policy=policy, late=late):
+                    target.unlink(missing_ok=True)
+                    probes = []
+
+                    class Handler(FTPHandler):
+                        def ftp_LIST(self, path):
+                            result = super().ftp_LIST(path)
+                            if late:
+                                # Both directory views have captured the empty folder.
+                                write(target, b"client" if policy == "--resume" else b"server", LATE)
+                            return result
+
+                        def ftp_SIZE(self, path):
+                            if Path(path) == target:
+                                probes.append("SIZE")
+                            return super().ftp_SIZE(path)
+
+                        def ftp_MLST(self, path):
+                            if Path(path) == target:
+                                probes.append("MLST")
+                            return super().ftp_MLST(path)
+
+                    with server(self.remote, Handler) as run:
+                        result = run(policy, "upload", self.client, "/")
+                    self.assertEqual(result.returncode, int(late), result)
+                    self.assertEqual(probes, ["MLST"])
+                    self.assertEqual(target.read_bytes(), b"server" if late and policy == "--skip" else b"client")
+                    self.assertEqual(target.stat().st_mtime, LATE if late else MIDDLE)
+                    self.assertEqual(list(self.remote.iterdir()), [target])
+
     def test_remote_changes_after_scan(self):
         target = self.target
         write(self.client, b"client", MIDDLE)
