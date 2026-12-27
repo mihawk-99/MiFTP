@@ -261,3 +261,42 @@ test "Literal searches in ASCII paths agree with Unicode lowercase and substring
         }
     }
 }
+
+test "Keyboard navigation scrolls past expanded children to the selected transfer" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        let job = new_job(s, .Download)
+        job.paths = ["/data/folder", "/data/second", "/data/third"]
+        job.destination = "/tmp"
+        s.succeeded = transfer_rows(job)
+        activate(mut s, .QueueTab(.Successful), false)
+        sync_rows(mut s, layout_for(1360, 810))
+        for i in 0..s.queue_visible+1 {
+            s.succeeded[0].children.push(ChildFile { name: "item-$i", size: i })
+        }
+        s.succeeded[0].expanded = true
+        for scope in [QueueScope.All, QueueScope.Downloads] {
+            apply_query(mut s, "", scope)
+            queue_key(mut s, KEY_HOME, false, false, false)
+            queue_key(mut s, KEY_DOWN, false, false, false)
+            assert s.queue_caret == .Some(1) && queue_selected(s, 1)
+            let hits = sample_frame(art, 1360, 810, s, "queue-keyboard-focus")
+            let visible = false
+            for h in hits { if h.action == .QueueItem(1) { visible = true } }
+            assert visible
+            queue_key(mut s, KEY_UP, false, false, false)
+            assert s.queue_top == 0 && s.queue_caret == .Some(0)
+        }
+        // Active rows may precede offline rows on the waiting tab.
+        apply_query(mut s, "", .All)
+        s.running.push(s.succeeded[0].clone())
+        s.pending_rows.push(0)
+        s.offline.push(s.succeeded[1].clone())
+        activate(mut s, .QueueTab(.Waiting), false)
+        queue_key(mut s, KEY_END, false, false, false)
+        assert s.queue_caret == .Some(1) && s.offline[0].selected
+        assert s.queue_top + s.queue_visible == queue_lines(s)
+    }
+}

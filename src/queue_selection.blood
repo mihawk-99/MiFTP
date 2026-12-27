@@ -14,9 +14,9 @@ priv struct QueueRange {
 }
 
 priv fn in_selection(search: QueueSearch, range: QueueRange, previous: bool, index: u64) -> bool {
-    if filtering(search) && !search.included.contains(index) { return false }
-    if index >= range.start && index < range.end { return !range.toggle || !previous }
-    range.keep && previous
+    let selected = if index >= range.start && index < range.end { !range.toggle || !previous }
+                   else { range.keep && previous }
+    selected && (!filtering(search) || search.included.contains(index))
 }
 
 priv fn queue_marked(s: SolState) -> u64 {
@@ -48,16 +48,29 @@ priv fn queue_selected(s: SolState, index: u64) -> bool {
     n < s.offline.len() && s.offline[n].selected
 }
 
-priv fn mark_rows(mut rows: Vec<TransferRow>, search: QueueSearch, range: QueueRange, base: u64) {
-    for i in 0..rows.len() { rows[i].selected = in_selection(search, range, rows[i].selected, base + i) }
+// Count the expanded children above the caret while updating selection.
+// Walking a large transfer history a second time would slow every arrow key.
+priv fn mark_rows(mut rows: Vec<TransferRow>, search: QueueSearch, range: QueueRange, base: u64, before: u64) -> u64 {
+    let extra = 0u64
+    for i in 0..rows.len() {
+        rows[i].selected = in_selection(search, range, rows[i].selected, base + i)
+        if i < before && rows[i].expanded { extra += rows[i].children.len() }
+    }
+    extra
 }
 
 priv fn mark_queue(mut s: SolState, range: QueueRange) {
-    if s.chosen_tab is .Failed { mark_rows(mut s.failed, s.queue_search, range, 0); return }
-    if s.chosen_tab is .Successful { mark_rows(mut s.succeeded, s.queue_search, range, 0); return }
+    let _ = mark_queue_rows(mut s, range, 0)
+}
+
+priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 {
+    if s.chosen_tab is .Failed { return mark_rows(mut s.failed, s.queue_search, range, 0, before) }
+    if s.chosen_tab is .Successful { return mark_rows(mut s.succeeded, s.queue_search, range, 0, before) }
+    let extra = 0u64
     for i in 0..s.pending_rows.len() {
         let row = s.pending_rows[i]
         s.running[row].selected = in_selection(s.queue_search, range, s.running[row].selected, i)
+        if i < before && s.running[row].expanded { extra += s.running[row].children.len() }
     }
     let base = s.pending_rows.len()
     let n = s.queue.len()
@@ -81,7 +94,8 @@ priv fn mark_queue(mut s: SolState, range: QueueRange) {
         base = end
         s.queue.push_back(move job)
     }
-    mark_rows(mut s.offline, s.queue_search, range, base)
+    let _ = mark_rows(mut s.offline, s.queue_search, range, base, 0)
+    extra
 }
 
 priv fn clear_queue_marks(mut s: SolState) {
@@ -91,16 +105,21 @@ priv fn clear_queue_marks(mut s: SolState) {
 }
 
 priv fn select_queue(mut s: SolState, index: u64, ctrl: bool, shift: bool) {
+    let _ = select_queue_row(mut s, index, ctrl, shift)
+}
+
+priv fn select_queue_row(mut s: SolState, index: u64, ctrl: bool, shift: bool) -> u64 {
     blur(mut s)
     let count = tab_count(s, s.chosen_tab)
-    if index >= count { return }
+    if index >= count { return 0 }
     s.queue_focus = true
     if !shift || s.queue_anchor is .None { s.queue_anchor = .Some(index) }
     let from = if shift { std.num.min(s.queue_anchor ?? index, count-1) } else { index }
-    mark_queue(mut s, QueueRange {
+    let extra = mark_queue_rows(mut s, QueueRange {
         start: std.num.min(from, index), end: std.num.max(from, index)+1, keep: ctrl, toggle: ctrl && !shift,
-    })
+    }, if filtering(s.queue_search) { 0 } else { index })
     s.queue_caret = .Some(index)
+    index + extra
 }
 
 priv fn remove_history(mut rows: Vec<TransferRow>) {
@@ -115,6 +134,19 @@ priv fn remove_selected(mut s: SolState) {
     s.queue_caret = .None
     s.queue_anchor = .None
     queue_changed(mut s)
+}
+
+// Both filtered lists are ordered by logical parent index. The first
+// matching line is the parent, even when the filter reveals its children.
+priv fn filtered_position(search: QueueSearch, index: u64, include_children: bool) -> u64 {
+    let start = 0u64
+    let end = if include_children { search.lines.len() } else { search.order.len() }
+    while start < end {
+        let mid = start + (end-start)/2
+        let parent = if include_children { search.lines[mid].index } else { search.order[mid] }
+        if parent < index { start = mid+1 } else { end = mid }
+    }
+    start
 }
 
 priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: bool) {
@@ -147,8 +179,7 @@ priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: 
              else if key == KEY_DOWN || key == KEY_PAGE_DOWN { if s.queue_caret is .None { 0 } else { std.num.min(count-1, i+step) } }
              else { return }
     if filtering(s.queue_search) {
-        let rank = 0u64
-        while rank+1 < s.queue_search.order.len() && s.queue_search.order[rank] < i { rank += 1 }
+        let rank = filtered_position(s.queue_search, i, false)
         let last = s.queue_search.order.len()-1
         if key == KEY_END { rank = last }
         else if key == KEY_HOME || s.queue_caret is .None { rank = 0 }
@@ -156,12 +187,8 @@ priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: 
         else { rank = std.num.min(last, rank+step) }
         to = s.queue_search.order[rank]
     }
-    select_queue(mut s, to, false, shift)
-    if filtering(s.queue_search) {
-        let line = 0u64
-        while line < s.queue_search.lines.len() && s.queue_search.lines[line].index < to { line += 1 }
-        to = line
-    }
-    if to < s.queue_top { s.queue_top = to }
-    else if to >= s.queue_top + s.queue_visible { s.queue_top = to+1-s.queue_visible }
+    let line = select_queue_row(mut s, to, false, shift)
+    if filtering(s.queue_search) { line = filtered_position(s.queue_search, to, true) }
+    if line < s.queue_top { s.queue_top = line }
+    else if line >= s.queue_top + s.queue_visible { s.queue_top = line+1-s.queue_visible }
 }
