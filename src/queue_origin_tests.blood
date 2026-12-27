@@ -134,3 +134,66 @@ test "Destination approval protects new upload names" {
 test "Destination approval protects new download names" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { race_after_preflight(false, false) }
 }
+
+priv fn pause_download(root: str, port: u16, name: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, SecureIO }
+{
+    let s = fixture()
+    s.connected = true
+    s.cfg = ServerConfig { port }
+    let job = new_job(s, .Download)
+    job.opts = EngineOptions { max_workers: 1, prefer_turbo: false, download_kib: 1024, max_retries: 0, show_progress: false }
+    job.paths = ["/$name"]
+    job.remote = "/"
+    job.destination = "$root/local"
+    job.approved = true
+    let target = "$root/local/$name/child"
+    let meter = TransferMeter { stage_id: "2-54" }
+    watch_rows(mut meter, transfer_rows(job), 0)
+    let slots = transfer_slots(1)
+    update_limits(slots, job.opts)
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    scope {
+        let sending = fork { stream_selection(job, slots, meter, notices) }
+        let start = std.perf.now_ns()
+        while row_reading(meter, 0).done < 50000 && std.perf.now_ns() - start < 4000000000 {
+            let _ = try std.tasks.sleep(std.time.millis(10))
+        }
+        assert row_reading(meter, 0).done > 0 && row_reading(meter, 0).outcome == 0
+        notices.with { mut board =>
+            set_child_command(mut board, meter.id, 0, 0, true, false)
+            sync_child_controls(board, meter)
+        }
+        let paused = false
+        while !paused && std.perf.now_ns() - start < 6000000000 {
+            paused = notices.with { mut board => board.events.len() >= 3 && board.events[board.events.len()-1].suspended }
+            let _ = try std.tasks.sleep(std.time.millis(10))
+        }
+        if name != "unchanged" { assert (try std.sys.Fs.write_atomic(target, "edited")).is_ok() }
+        set_rate(slots.receive, 0)
+        notices.with { mut board =>
+            set_child_command(mut board, meter.id, 0, 0, false, false)
+            sync_child_controls(board, meter)
+        }
+        let sum = std.tasks.Task.join_ok(move sending)
+        assert paused && sum.total_files == 1
+        if name == "unchanged" {
+            assert sum.completed_files == 1
+            assert (try compute_local_sha256("$root/remote/$name/child")).ok() == (try compute_local_sha256(target)).ok()
+        } else {
+            assert (try std.sys.Fs.read_text(target)).ok() == .Some("edited")
+            assert sum.failed_files == 1
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move notices)
+}
+
+test "Paused child download preserves the first observed destination" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_PAUSED_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_PAUSED_PORT") ?? "")).ok() ?? 0).to_u16()
+            assert port > 0 && root.starts_with("/tmp/miftp-lifecycle-")
+            for name in ["unchanged", "changed", "appeared"] { pause_download(root, port, name) }
+        }
+    }
+}

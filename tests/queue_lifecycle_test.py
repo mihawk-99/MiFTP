@@ -91,6 +91,19 @@ class DesktopQueue(unittest.TestCase):
         path.write_bytes(data)
         os.utime(path, (modified, modified))
 
+    def test_paused_child_download_keeps_the_original_approval(self):
+        for name in ("unchanged", "changed", "appeared"):
+            (self.local / name).mkdir()
+            (self.remote / name).mkdir()
+            self.put(self.remote / name / "child", b"x" * (2 * 1024 * 1024))
+            if name != "appeared":
+                self.put(self.local / name / "child", b"before")
+        env = dict(os.environ, MIFTP_PAUSED_PORT=str(self.port),
+                   MIFTP_PAUSED_ROOT=str(self.local.parent), BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run(["blood", "test", "-k", "Paused child download"], env=env,
+                       cwd=Path(__file__).resolve().parents[1], timeout=120, check=True)
+        self.assertEqual(list(self.local.rglob(".miftp-*.part")), [])
+
     def test_approval_after_preflight(self):
         for name in ("send-new", "get-new", "send-prompt", "get-prompt"):
             source, target = (self.local, self.remote) if name.startswith("send") else (self.remote, self.local)

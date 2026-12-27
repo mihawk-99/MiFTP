@@ -200,6 +200,7 @@ priv fn file_worker(
         // checks as overwrite-if-newer in the standard worker.
         let wanted = if job.revalidate || job.deferred_check { 1 } else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
+        let first = AttemptGuard {}
         let ok = false
         let skipped = false
         let error = ""
@@ -218,7 +219,7 @@ priv fn file_worker(
             session = .None
             let turbo = EngineOptions { streams_per_file: streams, max_workers: streams, ..opts }
             ok = try {
-                turbo_file(cfg, feat, job, slot, slots, current, pool.upload, turbo)?
+                turbo_file(cfg, feat, job, slot, slots, current, pool.upload, turbo, mut first)?
                 true
             } catch {
                 FtpError { msg } => { observe_failure(slots, meter.quota, pool.upload, msg); error = msg; false }
@@ -226,7 +227,6 @@ priv fn file_worker(
         } else {
             let since = 0u64
             let attempts = 0u64
-            let first = AttemptGuard {}
             while attempts <= opts.max_retries && !token.is_cancelled() {
                 if !wait_ready(slots, slot) { error = "Cancelled"; break }
                 if attempts > 0 && !passive_retry(error) {
@@ -289,6 +289,16 @@ priv fn file_worker(
             session = .None
             // The file is already counted in discovered and remaining.
             // Reinsert on the ready side to cover a racing Resume click.
+            // A paused child can resume on a different worker. Keep
+            // the original approval even inside a merged directory.
+            if !pool.upload && first.local is .Some(previous) {
+                if previous is .Some(st) {
+                    job.target_size = .Some(st.len)
+                    job.target_ns = .Some(st.modified.ns)
+                    job.target_changed = .Some(st.changed.ns)
+                } else { job.must_create = true }
+                if job.expected_hash.is_empty() { job.expected_hash = first.remote.clone() }
+            }
             job.suspended = true
             job.reuse_stage = true
             queue.with { mut ready => ready.files.push_back(move job) }
