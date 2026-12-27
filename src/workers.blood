@@ -165,17 +165,82 @@ priv fn wait_for_port(slots: TransferSlots, mut since: u64, seconds: u64) -> boo
     (try std.tasks.sleep(std.time.millis(delay.to_i64()))).is_ok()
 }
 
+priv struct UploadStart {
+    ready: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    scanner: std.sync.Mutex<Option<FtpClient>> = std.sync.Mutex.new<Option<FtpClient>>(.None)
+}
+
+priv fn close_startup(move startup: UploadStart) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
+    let UploadStart { ready, scanner } = move startup
+    std.sync.WaitFlag.close(move ready)
+    if move std.sync.Mutex.into_inner(move scanner) is .Some(cli) { FtpClient.close(move cli) }
+}
+
+// Worker zero owns the scanner only after discovery has completed.
+// Other workers can authenticate in parallel, but claim a real file
+// before joining their login so even a slow refusal consumes an attempt.
+priv fn start_file_worker(
+    token: std.tasks.CancelToken, slots: TransferSlots, pool: FilePool, meter: TransferMeter, cfg: ServerConfig,
+    feat: ServerFeatures, opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, errors: std.sync.Mutex<Vec<str>>,
+    notices: std.sync.Mutex<ChildBoard>, worker: u64, refresh: UploadRefresh,
+    startup: UploadStart,
+) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let width = meter.preparing.load(.Acquire)
+    loop {
+        // Only cancel the scope owning this worker's unused login. A
+        // paused or skipped file must leave a worker available on resume.
+        scope {
+            let pending: Vec<std.tasks.Task<Result<FtpClient, FtpError>, std.tasks.NoError>> = Vec.new_linear()
+            if worker > 0 && worker < width && meter.scanning.load(.Acquire) && !token.is_cancelled() &&
+               !file_stopped(row_meter(meter, 0)) && take_transfer(slots, meter.quota, true) {
+                let login = fork { try FtpClient.connect(cfg, feat) }
+                pending.push_linear(move login)
+            }
+            if width > 0 { let _ = startup.ready.wait_cancel(.None) }
+            let initial: Option<FtpClient> = if width > 0 && worker == 0 {
+                startup.scanner.with { mut saved => std.mem.replace(mut saved, .None) }
+            } else { .None }
+            file_worker(token, slots, pool, meter, cfg, feat, opts, queue, errors, notices, worker, refresh,
+                        move initial, mut pending)
+            let unused = !pending.is_empty()
+            for login in move pending {
+                std.tasks.scope_token().cancel()
+                if move std.tasks.Task.join_ok(move login) is .Ok(cli) { FtpClient.close(move cli) }
+                release_transfer(slots, meter.quota, true)
+            }
+            if !unused || token.is_cancelled() { return }
+        }
+        width = 0
+    }
+}
+
+// A deferred login uses exactly the same error handling and retry
+// budget as an ordinary first attempt.
+priv fn worker_login(cfg: ServerConfig, feat: ServerFeatures,
+                     mut login: Vec<std.tasks.Task<Result<FtpClient, FtpError>, std.tasks.NoError>>) -> FtpClient
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if move (try login.pop_linear()) is .Ok(opening) {
+        match move std.tasks.Task.join_ok(move opening) {
+            .Ok(cli) => return move cli,
+            .Err(FtpError { msg }) => fail FtpError { msg },
+        }
+    }
+    move FtpClient.connect(cfg, feat)?
+}
+
 // Each worker reuses its session and buffer for the lifetime of the feed.
 priv fn file_worker(
     token: std.tasks.CancelToken, slots: TransferSlots, pool: FilePool, meter: TransferMeter, cfg: ServerConfig,
     feat: ServerFeatures, opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, errors: std.sync.Mutex<Vec<str>>,
     notices: std.sync.Mutex<ChildBoard>, worker: u64, refresh: UploadRefresh,
+    move session: Option<FtpClient>, mut pending: Vec<std.tasks.Task<Result<FtpClient, FtpError>, std.tasks.NoError>>,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let session: Option<FtpClient> = .None
     let last_dir = ""
     let last_parent: Option<FolderIdentity> = .None
     let late_conflict = false
-    while !token.is_cancelled() {
+    let working = true
+    while working && !token.is_cancelled() {
         let scanning = meter.scanning.load(.Acquire)
         let count = meter.discovered.load(.Acquire)
         if pool.next.load(.Relaxed) >= count {
@@ -183,7 +248,7 @@ priv fn file_worker(
             if (try std.tasks.sleep(std.time.millis(4))).is_err() { break }
             continue
         }
-        if !take_transfer(slots, meter.quota, pool.upload) {
+        if pending.is_empty() && !take_transfer(slots, meter.quota, pool.upload) {
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             if (try std.tasks.sleep(std.time.millis(12))).is_err() { break }
@@ -191,13 +256,19 @@ priv fn file_worker(
         }
         let item = claim_file(queue, meter)
         let .Some(job) = move item else {
+            if !pending.is_empty() { break }
             release_transfer(slots, meter.quota, pool.upload)
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             if (try std.tasks.sleep(std.time.millis(15))).is_err() { break }
             continue
         }
-        defer release_transfer(slots, meter.quota, pool.upload)
+        defer {
+            // An unused login still owns its slot. Return it to the
+            // scope that can cancel and drain the connection attempt.
+            if pending.is_empty() { release_transfer(slots, meter.quota, pool.upload) }
+            else { working = false }
+        }
         job.stage_id = meter.stage_id.clone()
         job.reuse_stage = job.reuse_stage || meter.reuse_stage
         if worker < meter.workers.len() { reset_counter(worker_counter(meter, worker)) }
@@ -276,7 +347,7 @@ priv fn file_worker(
                 }
                 let cli = match move session {
                     .Some(c) => move c,
-                    .None => match (try FtpClient.connect(cfg, feat)) {
+                    .None => match (try worker_login(cfg, feat, mut pending)) {
                         .Ok(c) => move c,
                         .Err(FtpError { msg }) => {
                             session = .None
@@ -447,6 +518,7 @@ priv fn file_worker(
 priv fn consume_files(
     slots: TransferSlots, meter: TransferMeter, cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions,
     queue: std.sync.Mutex<ReadyFiles>, upload: bool, started: u64, notices: std.sync.Mutex<ChildBoard>, refresh: UploadRefresh,
+    startup: UploadStart,
 ) -> TransferSummary needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let pool = FilePool { upload }
     let errors = std.sync.Mutex.new<Vec<str>>([])
@@ -459,11 +531,15 @@ priv fn consume_files(
             let count = meter.discovered.load(.Acquire)
             let complete = meter.completed.load(.Acquire)
             if !scanning && complete >= count { break }
-            let wanted = std.num.min(count, std.num.min(128, worker_ceiling(slots, meter.quota)))
+            let demand = if scanning { std.num.max(count, meter.preparing.load(.Acquire)) } else { count }
+            let wanted = std.num.min(demand, std.num.min(128, worker_ceiling(slots, meter.quota)))
             while tasks.len() < wanted {
                 let id = tasks.len()
                 let worker = fork {
-                    scope { file_worker(std.tasks.scope_token(), slots, pool, meter, cfg, feat, opts, queue, errors, notices, id, refresh) }
+                    scope {
+                        start_file_worker(std.tasks.scope_token(), slots, pool, meter, cfg, feat, opts,
+                                          queue, errors, notices, id, refresh, startup)
+                    }
                 }
                 tasks.push_linear(move worker)
             }
@@ -534,16 +610,18 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
     if job.cut { opts.verify_sha256 = true }
     let summary = TransferSummary {}
     scope {
-        // Keep the linear control socket on the producer task. Workers
-        // continue opening their own sessions as files become available.
+        let startup = UploadStart {}
+        defer close_startup(move startup)
         let transfers = fork {
-            consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices, refresh)
+            consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices, refresh, startup)
         }
         let report = ScanReport { cut: job.cut, exclude: compile_exclusions(job.filters) }
-        if (try produce_files(job, queue, meter, slots, notices, mut report, move initial)) is .Err(FtpError { msg }) {
+        if (try produce_files(job, queue, meter, slots, notices, mut report, move initial, startup)) is .Err(FtpError { msg }) {
             report.issues.push(msg)
         }
+        if meter.preparing.load(.Acquire) > 0 { release_transfer(slots, meter.quota, true) }
         meter.scanning.store(false, .Release)
+        startup.ready.notify_all()
         summary = std.tasks.Task.join_ok(move transfers)
         summary.restored_files = report.restored
         summary.skipped_files += report.ignored
@@ -571,7 +649,9 @@ priv fn run_file_pool(
     let notices = std.sync.Mutex.new(ChildBoard {})
     let refresh = UploadRefresh {}
     defer close_refresh(move refresh)
-    let summary = consume_files(slots, meter, cfg, feat, opts, queue, upload, started, notices, refresh)
+    let startup = UploadStart {}
+    defer close_startup(move startup)
+    let summary = consume_files(slots, meter, cfg, feat, opts, queue, upload, started, notices, refresh, startup)
     let _ = std.sync.Mutex.into_inner(move queue)
     let _ = std.sync.Mutex.into_inner(move notices)
     summary

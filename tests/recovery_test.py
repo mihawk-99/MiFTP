@@ -212,6 +212,11 @@ def check_limits(server, root):
     elapsed = time.monotonic() - start
     assert result.returncode and "Timed out" in result.stderr, result
     assert server.logins == 2 and 2 <= elapsed < 6, (server.logins, elapsed)
+    env = dict(os.environ, MIFTP_STALLED_LOGIN=str(server.server_address[1]), BLOOD_NO_VERDICT_CACHE="1")
+    result = subprocess.run(["blood", "test", "--release", "-k", "Pausing or cancelling discovery"],
+                            cwd=BINARY.parent, env=env, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, (result.stdout, result.stderr[-1200:])
+    print("PASS pausing or cancelling discovery releases a stalled upload login")
     server.fault = "no-retry"
     server.writes = 0
     server.files = {"/target": ORIGINAL}

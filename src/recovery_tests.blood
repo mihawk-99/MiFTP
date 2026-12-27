@@ -94,6 +94,69 @@ priv fn desktop_pause_test(s: SolState, root: str)
     assert events.len() == 5 && events[0].page is .Some(_) && events[2].suspended && events[3].suspended && events[4].outcome == FILE_OK
 }
 
+test "Pausing or cancelling discovery releases an unused upload login and its slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        // Exercise an immediate local refusal offline. The recovery
+        // fixture also holds a real login open without a greeting.
+        let cfg = ServerConfig { host: "", timeout: 5 }
+        if std.sys.Env.var("MIFTP_STALLED_LOGIN") is .Some(value) {
+            cfg.host = "127.0.0.1"
+            cfg.port = ((try std.num.parse_u64(value)).ok() ?? 0).to_u16()
+            assert cfg.port != 0
+        }
+        for pause in [false, true] {
+            let slots = transfer_slots(2)
+            let meter = TransferMeter { quota: SiteQuota { maximum: 2 } }
+            meter.preparing.store(2, .Release)
+            meter.scanning.store(true, .Release)
+            let startup = UploadStart {}
+            let refresh = UploadRefresh {}
+            let pool = FilePool { upload: true }
+            let queue = std.sync.Mutex.new(ReadyFiles {})
+            let errors = std.sync.Mutex.new<Vec<str>>([])
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            scope {
+                let worker = fork {
+                    scope {
+                        start_file_worker(std.tasks.scope_token(), slots, pool, meter, cfg, ServerFeatures {},
+                                          EngineOptions {}, queue, errors, notices, 1, refresh, startup)
+                    }
+                }
+                let start = std.perf.now_ns()
+                while slots.active.load(.Acquire) == 0 {
+                    if (try await_socket(start, 2)).is_err() { break }
+                }
+                assert slots.active.load(.Acquire) == 1
+                meter.batch.paused.store(pause, .Release)
+                meter.batch.cancelled.store(!pause, .Release)
+                let file = FileJob { local_path: "pending", remote_path: "/pending", size: 1 }
+                assert (try feed_file(queue, meter, move file)).is_ok()
+                meter.scanning.store(false, .Release)
+                startup.ready.notify_all()
+                let stop = std.perf.now_ns()
+                while slots.active.load(.Acquire) != 0 {
+                    if (try await_socket(stop, 2)).is_err() { break }
+                }
+                let released = slots.active.load(.Acquire) == 0
+                // Retire a paused file after checking its worker yielded.
+                meter.batch.cancelled.store(true, .Release)
+                let _ = meter.reorder.fetch_add(1, .Release)
+                std.tasks.Task.join_ok(move worker)
+                assert released
+            }
+            assert pool.failed.load(.Acquire) == 1 && pool.completed.load(.Acquire) == 0
+            assert slots.active.load(.Acquire) == 0 && slots.streams.load(.Acquire) == 0
+            assert slots.outgoing.active.load(.Acquire) == 0 && sampled_bytes(site_counter(slots, 0)) == 0
+            assert sampled_bytes(lane(slots, meter.quota, true).active) == 0
+            close_startup(move startup)
+            close_refresh(move refresh)
+            let _ = std.sync.Mutex.into_inner(move queue)
+            let _ = std.sync.Mutex.into_inner(move errors)
+            let _ = std.sync.Mutex.into_inner(move notices)
+        }
+    }
+}
+
 // The loopback fixture sends one byte and leaves the socket open.
 test "Cancel one stalled socket without interrupting the rest of the queue" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {

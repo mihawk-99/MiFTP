@@ -3,6 +3,8 @@
 
 namespace miftp
 
+priv const READY_LIMIT: u64 = 4096
+
 // A producer enumerates each tree while a fixed number of persistent
 // sessions drain it. Only a priority change needs to reorder existing work.
 priv struct ReadyFiles {
@@ -90,7 +92,7 @@ priv fn feed_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, move 
         let _ = meter.discovered.fetch_add(1, .Release)
         ready.files.len()
     }
-    if queued >= 4096 {
+    if queued >= READY_LIMIT {
         // Limit look-ahead on very large directories. Sleeping here yields
         // to the consumers even on a single-core Blood task pool.
         while (queue.with { mut ready => ready.files.len() }) >= 3072 {
@@ -284,10 +286,17 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
         // Only this directory's live comparisons need permissions.
         // Recovered files get them from a fresh listing on reconnect.
         let modes: Vec<Option<u32>> = []
+        // Only a single approved, ordinary FTP folder can hand its scan
+        // session to a worker. Check local files and space before opening
+        // other sessions, then overlap their logins with MKD and both views.
+        let prepare = upload && !job.recovering && job.resume_tree is .None && !meter.reuse_stage &&
+            !job.cut && job.guards.is_empty() && job.opts.conflict is .Overwrite &&
+            job.paths.len() == 1 && relative.is_empty() && dir.remote.starts_with("/") &&
+            cli.cfg.protocol == "ftp" && cli.cfg.proxy.kind == "direct" && !cli.cfg.active &&
+            cli.feat == job.feat && cli.feat.probed && cli.feat.mlsd && cli.feat.mlst &&
+            !cli.feat.turbo && !cli.list_unsupported && !(job.opts.prefer_turbo && cli.feat.pstor && cli.feat.alloc)
         if upload {
-            // The destination and each queued parent were checked on
-            // descent. Recovery already created or verified this folder.
-            if !job.recovering { let _ = scan_directory(mut cli, .CreateChild, dir.remote, retries, slots)? }
+            if !job.recovering && !prepare { let _ = scan_directory(mut cli, .CreateChild, dir.remote, retries, slots)? }
             let entries = try { std.sys.Fs.list(dir.local)? }
                           catch { e => fail FtpError { msg: "Cannot list ${dir.local} ($e)" } }
             for ent in entries {
@@ -324,6 +333,17 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
             for file in page.files { bytes = add_size(bytes, file.size) }
             reserve_size(mut report, bytes, upload)?
         }
+        if prepare {
+            // A flat folder smaller than the ready queue can finish
+            // discovery without any consumer draining the queue.
+            if page.dirs.is_empty() && page.files.len() >= 2 && page.files.len() < READY_LIMIT && !file_stopped(slot) {
+                let width = std.num.min(page.files.len(), flow_limit(slots, meter.quota, true))
+                if width > 0 && take_transfer(slots, meter.quota, true) {
+                    meter.preparing.store(width, .Release)
+                }
+            }
+            let _ = scan_directory(mut cli, .CreateChild, dir.remote, retries, slots)?
+        }
         for dir_name in page.dirs { stack.push(dir_name.clone()) }
         if !meter.rows.is_empty() {
             post_notice(notices, ChildNotice { batch: meter.id, row, worker: 0, page: .Some(page.clone()) })
@@ -344,7 +364,8 @@ priv fn finish_discovery(slot: FileMeter, complete: bool, files: u64) {
 }
 
 priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots,
-                      notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport, move initial: Option<FtpClient>)
+                      notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport, move initial: Option<FtpClient>,
+                      startup: UploadStart)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let upload = job.op is .Upload
@@ -352,7 +373,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
         .Some(session) => move session,
         .None => move scan_connection(job.cfg, job.feat, job.opts.max_retries)?,
     }
-    defer FtpClient.close(move cli)
+    errdefer FtpClient.close(move cli)
     let entries = std.Map.new<str, RemoteEntry>()
     if upload {
         let parents = std.Set.new<str>()
@@ -408,6 +429,11 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
             report.issues.push("${job.paths[i]}: $msg")
         }
     }
+    if meter.preparing.load(.Acquire) > 0 && report.issues.is_empty() &&
+       cli.feat == job.feat && !cli.list_unsupported && cli.rx_pos == cli.rx_buf.len() {
+        let previous = startup.scanner.with { mut saved => std.mem.replace(mut saved, .Some(move cli)) }
+        if move previous is .Some(old) { FtpClient.close(move old) }
+    } else { FtpClient.close(move cli) }
 }
 
 priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<str, RemoteEntry>,

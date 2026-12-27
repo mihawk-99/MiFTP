@@ -10,6 +10,7 @@ import os
 import sys
 import time
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import tempfile
@@ -19,7 +20,7 @@ from pyftpdlib.authorizers import DummyAuthorizer
 from pyftpdlib.handlers import FTPHandler
 from pyftpdlib.ioloop import IOLoop
 from pyftpdlib.log import config_logging
-from pyftpdlib.servers import FTPServer
+from pyftpdlib.servers import FTPServer, ThreadedFTPServer
 
 BINARY = Path(os.environ.get("MIFTP_BIN", Path(__file__).resolve().parents[1] / "miftp")).resolve()
 
@@ -178,6 +179,84 @@ def reuse_login(tmp, root):
     print("PASS CLI reuses its initial login for scans and single-session commands")
 
 
+def upload_start(tmp, workers, fault=None):
+    # Only authentication may overlap discovery. Hold MLSD until the
+    # second login arrives, and a rejected login until its peers finish,
+    # so these orderings do not depend on the speed of the loopback link.
+    local = tmp / "source"
+    root = tmp / "server"
+    local.mkdir(parents=True)
+    root.mkdir()
+    for i in range(8):
+        path = local / str(i)
+        path.write_bytes(bytes([i]) * 128)
+        os.utime(path, (1600000000 + i,) * 2)
+    commands = []
+    sessions = {}
+    logged_in = threading.Event()
+    published = threading.Event()
+    disconnected = threading.Event()
+
+    class Handler(FTPHandler):
+        authorizer = DummyAuthorizer()
+
+        def pre_process_command(self, line, cmd, arg):
+            commands.append(cmd)
+            sessions.setdefault(self.remote_port, []).append(cmd)
+            if cmd == "USER" and len(sessions) > 1:
+                logged_in.set()
+                if fault == "listing":
+                    # Failed discovery leaves no file for this login. The
+                    # client must close it without waiting for a USER reply.
+                    if select.select([self.socket], [], [], 2)[0] and not self.socket.recv(1):
+                        disconnected.set()
+                        return
+                    return self.respond("530 Login refused.")
+                if fault == "login":
+                    published.wait(2)
+                    return self.respond("530 Login refused.")
+            if cmd == "MLSD" and workers > 1 and not logged_in.wait(2):
+                return self.respond("451 No concurrent login.")
+            if cmd == "LIST" and fault == "listing":
+                return self.respond("550 Listing denied.")
+            super().pre_process_command(line, cmd, arg)
+            if cmd == "RNTO" and commands.count("RNTO") == 7:
+                published.set()
+
+    Handler.authorizer.add_user("client", "loopback-test", str(root), perm="elradfmwMT")
+    server = ThreadedFTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
+    thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+    thread.start()
+    try:
+        failure = {"login": "530 Login refused", "listing": "550 Listing denied"}.get(fault)
+        run("127.0.0.1", server.socket.getsockname()[1], "-j", str(workers), "--fixed-workers",
+            "upload", local, "/", failure=failure)
+        if fault == "listing":
+            assert disconnected.wait(2), "Waited for an unused login after discovery failed"
+    finally:
+        server.close_all()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+    assert len(sessions) == workers and commands.count("USER") == workers, sessions
+    assert commands.index("MKD") < commands.index("MLSD") < commands.index("LIST"), commands
+    count = 0 if fault == "listing" else 7 if fault == "login" else 8
+    if count:
+        assert commands.index("LIST") < commands.index("STOR"), commands
+    files = list((root / "source").iterdir())
+    assert len(files) == count, files
+    for name in files:
+        source = local / name.name
+        assert source.read_bytes() == name.read_bytes() and source.stat().st_mtime == name.stat().st_mtime
+    for cmd in ("STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"):
+        assert commands.count(cmd) == count, commands
+    for trace in sessions.values():
+        for i, cmd in enumerate(trace):
+            if cmd == "STOR":
+                assert trace[i:i+6] == ["STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"], trace
+    print("PASS upload startup with", workers, "workers,", fault or "success")
+
+
 def desktop_login(home, root, refresh_error=None):
     from restart_test import stop, wait_for
 
@@ -267,6 +346,9 @@ def main():
         allocation(tmp, root)
         incomplete_commands(tmp, root)
         reuse_login(tmp, root)
+        upload_start(tmp / "single", 1)
+        for case in (None, "login", "listing"):
+            upload_start(tmp / ("start-" + (case or "ok")), 2, case)
         desktop_login(tmp / "desktop", root)
         for code in (421, 550):
             server = tmp / f"server-{code}"
