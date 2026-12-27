@@ -191,27 +191,29 @@ priv fn file_type(e: RemoteEntry) -> str {
     if ext.is_empty() { "File" } else { to_upper_ascii(ext) }
 }
 
+priv fn entry_order(a: RemoteEntry, b: RemoteEntry, column: Column, reverse: bool) -> std.Ordering {
+    // Both directions keep the directories first.
+    if a.is_dir != b.is_dir {
+        return if a.is_dir { .Less } else { .Greater }
+    }
+    let order = if column is .Size && a.size != b.size {
+        if a.size < b.size { std.Ordering.Less } else { std.Ordering.Greater }
+    } else if column is .Modified {
+        std.text.cmp(a.modify, b.modify)
+    } else if column is .Mode {
+        std.text.cmp(a.mode, b.mode)
+    } else if column is .Type {
+        std.text.cmp(file_type(a), file_type(b))
+    } else { std.Ordering.Equal }
+    if order is .Equal { order = std.text.cmp(a.name, b.name) }
+    if !reverse || order is .Equal { order }
+    else if order is .Less { .Greater } else { .Less }
+}
+
 priv fn order_items(mut pane: Browser) {
     let column = pane.column
     let reverse = pane.reverse
-    pane.items.sort_by { a, b =>
-        if a.is_dir != b.is_dir {
-            if a.is_dir { .Less } else { .Greater }
-        } else {
-            let order = if column is .Size && a.size != b.size {
-                if a.size < b.size { std.Ordering.Less } else { std.Ordering.Greater }
-            } else if column is .Modified {
-                std.text.cmp(a.modify, b.modify)
-            } else if column is .Mode {
-                std.text.cmp(a.mode, b.mode)
-            } else if column is .Type {
-                std.text.cmp(file_type(a), file_type(b))
-            } else { std.Ordering.Equal }
-            if order is .Equal { order = std.text.cmp(a.name, b.name) }
-            if !reverse || order is .Equal { order }
-            else if order is .Less { .Greater } else { .Less }
-        }
-    }
+    pane.items.sort_by { a, b => entry_order(a, b, column, reverse) }
 }
 
 priv fn locate(pane: Browser, name: str, fallback: u64) -> u64 {

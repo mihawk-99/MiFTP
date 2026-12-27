@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Directory comparison keeps exact names, sizes and kinds across sort orders" {
+    let s = SolState { connected: true, compare: true }
+    let entries: Vec<RemoteEntry> = [
+        RemoteEntry { name: "Ω", size: 1, is_dir: true },
+        RemoteEntry { name: "A", size: 2, is_dir: true },
+        RemoteEntry { name: ".hidden", size: 2, mode: "700" },
+        RemoteEntry { name: "a", size: 1, mode: "400" },
+        RemoteEntry { name: "app.txt", size: 2, mode: "640" },
+        RemoteEntry { name: "app.TXT", size: 1, modify: "20250101010101" },
+        RemoteEntry { name: "été", size: 2, is_symlink: true },
+    ]
+    sort_items(mut entries)
+    s.remote.items = entries.clone()
+    s.local.items = entries.clone()
+    for column in [Column.Name, .Size, .Modified, .Mode, .Type] {
+        for reverse in [false, true] {
+            s.local.column = column
+            s.local.reverse = reverse
+            order_items(mut s.local)
+            for side in [ActivePane.Remote, .Local] {
+                for entry in entries {
+                    let probe = entry.clone()
+                    // Comparison ignores timestamps, permissions, and link attributes.
+                    probe.modify = "20261201120000"
+                    probe.mode = "755"
+                    probe.is_symlink = !probe.is_symlink
+                    assert !missing_peer(s, side, probe)
+                    probe.size += 1
+                    assert missing_peer(s, side, probe)
+                    probe.size -= 1
+                    probe.is_dir = !probe.is_dir
+                    assert missing_peer(s, side, probe)
+                }
+                assert missing_peer(s, side, RemoteEntry { name: "APP.txt", size: 2 })
+            }
+        }
+    }
+}
+
+test "Directory comparison reads the current listing after hidden file refresh and tab changes" {
+    let s = SolState { connected: true, compare: true }
+    let hidden = RemoteEntry { name: ".hidden", size: 20 }
+    s.remote.items.push(hidden.clone())
+    assert missing_peer(s, .Remote, hidden)
+    for column in [Column.Name, .Size] {
+        sort_column(mut s.local, column, 3)
+        replace_listing(mut s.local, Browser { items: [hidden.clone(), RemoteEntry { name: "visible" }] }, 3)
+        assert !missing_peer(s, .Remote, hidden)
+        new_tab(mut s)
+        assert !s.compare && missing_peer(s, .Local, hidden)
+        switch_tab(mut s, 0)
+        assert s.compare && !missing_peer(s, .Local, hidden)
+        replace_listing(mut s.local, Browser { items: [RemoteEntry { name: "visible" }] }, 3)
+        assert missing_peer(s, .Remote, hidden)
+    }
+}
+
+test "Measure directory comparison across disjoint panes" {
+    provide { Sol, std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 512u64 }
+        let s = SolState { connected: true, compare: true }
+        s.local.items.reserve(n)
+        s.remote.items.reserve(n)
+        for i in 0..n {
+            let number = 1000000+i
+            s.local.items.push(RemoteEntry { name: "local-$number.txt", size: i })
+            s.remote.items.push(RemoteEntry { name: "other-$number.txt", size: i })
+        }
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 900)
+        defer Sol.drop_surface(surface)
+        let v = layout_custom(1280, 900, s.prefs)
+        sync_rows(mut s, v)
+        let c = canvas(surface, art, v.scale)
+        defer drop_canvas(c)
+        let hits: Vec<Target> = []
+        draw_dashboard(c, v, s, mut hits)
+        let samples = 5u64
+        for enabled in [false, true] {
+            s.compare = enabled
+            let start = std.perf.now_ns()
+            for j in 0..samples {
+                s.local.top = j
+                s.remote.top = n-s.remote_rows-j
+                draw_dashboard(c, v, s, mut hits)
+            }
+            let elapsed = (std.perf.now_ns()-start)/samples
+            assert Sol.status(surface) == 0
+            if n > 512 {
+                std.sys.Stdio.eprintln("Directory comparison $enabled, $n per pane, ${s.local_rows} rows visible, ${elapsed/1000} us per dashboard")
+                if enabled && std.sys.Env.var("MIFTP_CHECK_LATENCY") == .Some("1") { assert elapsed < 50000000 }
+            }
+        }
+    }
+}
