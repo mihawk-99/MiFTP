@@ -169,44 +169,55 @@ priv fn copy_local_tree(source: str, target: str)
     publish_local_copy(source, target, false)?
 }
 
-priv struct RelayItem {
-    source: str
-    target: str
-    dir: bool
-    size: u64
-}
-
 // A server without server-side copying can still paste a directory.
+// Retain the listing's metadata while earlier siblings are in flight.
 // Relay a single file at a time so scratch storage stays bounded.
 priv fn relay_copy(mut cli: FtpClient, source: str, target: str, first: RemoteEntry, opts: EngineOptions)
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    let stack: Vec<RelayItem> = [RelayItem { source: source.clone(), target: target.clone(), dir: first.is_dir, size: first.size }]
+    let stack: Vec<FileNode> = [FileNode { path: source.clone(), entry: first.clone() }]
     let slots = transfer_slots(1)
     update_limits(slots, opts)
-    while (try stack.pop()).ok() is .Some(item) {
-        if item.dir {
-            let children = cli.list_dir(item.source)?
-            for entry in children {
+    while (try stack.pop()) is .Ok(item) {
+        // move_selection already checked the root. Recheck each child
+        // and its ancestry before opening a directory or reading a file.
+        if item.path != source { recheck_remote_change(mut cli, item, false)? }
+        let dest = "${target}${item.path[source.len()..]}"
+        let parent = parent_remote_dir(dest)
+        if item.entry.is_dir {
+            let children = cli.list_dir(item.path)?
+            recheck_remote_change(mut cli, item, false)?
+            let empty = children.is_empty()
+            for entry in move children {
                 if entry.is_symlink { fail FtpError { msg: "Cannot copy a symbolic link: ${entry.name}" } }
-                stack.push(RelayItem {
-                    source: join_remote_path(item.source, entry.name), target: join_remote_path(item.target, entry.name),
-                    dir: entry.is_dir, size: entry.size,
-                })
+                let path = join_remote_path(item.path, entry.name)
+                stack.push(FileNode { path: move path, entry: move entry })
             }
-            cli.make_dir(item.target)?
+            require_remote_folder(mut cli, parent)?
+            cli.make_dir(dest)?
+            // Nonempty folders are checked again by their children.
+            if empty { require_remote_folder(mut cli, dest)? }
         } else {
             let tmp = std.path.join("/tmp", scratch_leaf("relay"))
             let slot = FileMeter {}
             let counter = std.sync.Atomic.new<u64>(0)
             // Both the relay scratch file and the paste destination must
             // still be unused when the staged transfer is published.
-            let file = FileJob { local_path: tmp.clone(), remote_path: move item.source, size: item.size, must_create: true }
+            let file = FileJob { local_path: tmp.clone(), remote_path: item.path.clone(), size: item.entry.size,
+                                 source_ns: remote_time_ns(item.entry.modify), must_create: true }
             let options = EngineOptions { conflict: .Overwrite, ..opts }
             let _ = standard_file(mut cli, file, slot, slots, counter, false, options)?
-            defer remove_local_partial(tmp)
-            file.remote_path = move item.target
-            let _ = standard_file(mut cli, file, slot, slots, counter, true, options)?
+            let saved = local_snapshot(tmp)?
+            defer discard_owned_download(cli.cfg, tmp, saved)
+            recheck_remote_change(mut cli, item, false)?
+            require_remote_folder(mut cli, parent)?
+            // Pin the scratch file across those lookups and make the
+            // staged upload repeat the parent check before publication.
+            file.remote_path = move dest
+            file.source_ns = .None
+            let attempt = AttemptGuard { local: .Some(saved), remote_parent: move parent }
+            let before = attempt_local_guard(file, true, mut attempt)?
+            let _ = checked_file(mut cli, file, slot, slots, counter, true, options, before, remote_guard(file), mut attempt)?
         }
     }
 }

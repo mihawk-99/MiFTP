@@ -46,6 +46,25 @@ def run(root):
             (item / "nested/empty").mkdir(parents=True)
             (item / "nested/.hidden").write_bytes(b"keep")
             (item / "nested/水").touch()
+    relay_changes = ("relay-leaf", "relay-folder", "relay-save", "relay-target",
+                     "relay-late", "relay-upload", "relay-empty")
+    relayed = set()
+    for name in (*relay_changes, "relay-clean", "relay-zero"):
+        case = remote / name
+        (case / "src/item/nested").mkdir(parents=True)
+        (case / "dst").mkdir()
+        (case / "other").mkdir()
+        if name == "relay-target":
+            (case / "other/nested").mkdir()
+        else:
+            (case / "other/.data").write_bytes(b"else")
+        if name == "relay-empty":
+            continue
+        leaf = case / "src/item/nested/.data"
+        leaf.write_bytes(b"" if name == "relay-zero" else b"keep")
+        os.utime(leaf, (1600000000,) * 2)
+        if name == "relay-clean":
+            (leaf.parent / "empty").mkdir()
     changed_sources = ("save-move", "save-copy", "save-relay")
     for name in ("paste-copy", "paste-move", "clean-copy", *changed_sources):
         folder = remote / name
@@ -291,7 +310,51 @@ def run(root):
                 edited.add("paste-move")
             return super().ftp_RNTO(path)
 
+        def ftp_MKD(self, path):
+            if Path(path) == remote / "relay-empty/dst/item/nested":
+                relayed.add("relay-empty")
+                self.respond('257 "nested" created.')
+                return
+            result = super().ftp_MKD(path)
+            for name in relay_changes:
+                case = remote / name
+                folder = case / "src/item/nested"
+                if name == "relay-folder" and Path(path) == case / "dst/item":
+                    folder.rename(case / "saved")
+                    folder.symlink_to(case / "other", target_is_directory=True)
+                    relayed.add(name)
+                if name in ("relay-leaf", "relay-save") and Path(path) == case / "dst/item/nested":
+                    leaf = folder / ".data"
+                    if name == "relay-save":
+                        leaf.write_bytes(b"edit")
+                        os.utime(leaf, (1600000120,) * 2)
+                    else:
+                        leaf.rename(case / "saved")
+                        leaf.symlink_to(case / "other/.data")
+                    relayed.add(name)
+            return result
+
+        def ftp_STOR(self, path, mode="w"):
+            result = super().ftp_STOR(path, mode)
+            case = remote / "relay-upload"
+            folder = case / "dst/item/nested"
+            if Path(path).parent == folder and case.name not in relayed:
+                folder.rename(case / "saved")
+                folder.symlink_to(case / "saved", target_is_directory=True)
+                relayed.add(case.name)
+            return result
+
         def ftp_RETR(self, path):
+            case = remote / "relay-target"
+            if Path(path) == case / "src/item/nested/.data" and case.name not in relayed:
+                folder = case / "dst/item"
+                folder.rename(case / "saved")
+                folder.symlink_to(case / "other", target_is_directory=True)
+                relayed.add(case.name)
+            if Path(path) == remote / "relay-late/src/item/nested/.data" and "relay-late" not in relayed:
+                Path(path).write_bytes(b"edit")
+                os.utime(path, (1600000120,) * 2)
+                relayed.add("relay-late")
             if Path(path).parent.name in facts:
                 self.last_file = Path(path)
             if Path(path) == remote / "short-read/file":
@@ -393,6 +456,21 @@ def run(root):
         assert (remote / "ack-clean/dst/item/nested/水").read_bytes() == b""
         assert (remote / "ack-verify-file/dst/item").read_bytes() == b"bad!"
         assert (remote / "ack-verify-tree/dst/item/nested/.hidden").read_bytes() == b"bad!"
+        assert relayed == set(relay_changes), relayed
+        for name in relay_changes:
+            file = remote / name / "dst/item/nested/.data"
+            if file.exists():
+                damaged.append((file.relative_to(remote), file.read_bytes()))
+        assert (remote / "relay-folder/saved/.data").read_bytes() == b"keep"
+        assert (remote / "relay-leaf/saved").read_bytes() == b"keep"
+        for name in ("relay-late", "relay-save"):
+            assert (remote / name / "src/item/nested/.data").read_bytes() == b"edit"
+        for name in ("relay-target", "relay-upload"):
+            assert (remote / name / "src/item/nested/.data").read_bytes() == b"keep"
+        assert (remote / "relay-clean/dst/item/nested/.data").read_bytes() == b"keep"
+        assert (remote / "relay-clean/dst/item/nested/.data").stat().st_mtime == 1600000000
+        assert (remote / "relay-clean/dst/item/nested/empty").is_dir()
+        assert (remote / "relay-zero/dst/item/nested/.data").read_bytes() == b""
         assert not damaged, damaged
         assert (remote / "rename/changed").read_bytes() == b"replacement"
         assert not (remote / "rename/result").exists()
