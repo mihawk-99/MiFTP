@@ -311,3 +311,36 @@ test "Global shortcuts stay available while editing the transfer search" {
         assert s.page is .Shortcuts && s.queue_search.phrase == "*.txt"
     }
 }
+
+test "Type to select keeps filename punctuation and Shift inside a prefix" {
+    provide { Sol } {
+        let s = SolState { connected: true, remote: Browser {} }
+        for side in [ActivePane.Local, .Remote] {
+            s.active = side
+            let names = [".env", ".example", "-meta", "_meta", "env", "meta", "log", "log_été", "éclair"]
+            let entries: Vec<RemoteEntry> = []
+            for name in names { entries.push(RemoteEntry { name: name.clone() }) }
+            if side is .Local { s.local.items = move entries }
+            else { s.remote.items = move entries }
+            for prefix in [".env", "-meta", "_meta", "log_"] {
+                let want = if prefix == "log_" { "log_été" } else { prefix.clone() }
+                handle_key(mut s, KEY_HOME, 0, false)
+                let keys: [u8] = prefix
+                for ch in keys {
+                    if ch == '_' { handle_key(mut s, 0x400000e1, 1, false) }
+                    handle_key(mut s, ch.to_u32(), 0, false)
+                }
+                assert s.typeahead.prefix == prefix
+                assert active_paths(s).len() == 1
+                assert active_paths(s)[0] == "/$want"
+                assert s.pending is .None && waiting_count(s) == 0
+            }
+            handle_key(mut s, KEY_HOME, 0, false)
+            handle_key(mut s, '.', 0, false)
+            handle_key(mut s, '.', 0, false)
+            assert active_paths(s) == ["/.example"]
+            handle_key(mut s, 'a', 0x40, false)
+            assert selected_count(s, side) == names.len()
+        }
+    }
+}
