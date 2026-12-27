@@ -72,7 +72,27 @@ priv fn xml_escape(text: str) -> str {
 
 priv fn filezilla_export(sites: Vec<Site>) -> str {
     let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<FileZilla3>\n  <Servers>\n"
-    for site in sites {
+    // Group siblings together for a single Folder element per branch.
+    // Equal keys preserve the user's order inside a folder.
+    let ordered: Vec<u64> = []
+    for i in 0..sites.len() { ordered.push(i) }
+    ordered.sort_by { a, b =>
+        if sites[a].folder == sites[b].folder { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        else { std.text.cmp("${sites[a].folder}/", "${sites[b].folder}/") }
+    }
+    let branch: Vec<str> = []
+    for i in ordered {
+        let site = sites[i]
+        let groups: Vec<str> = if site.folder.is_empty() { [] } else { site.folder.split("/") }
+        let shared = 0u64
+        while shared < branch.len() && shared < groups.len() && branch[shared] == groups[shared] {
+            shared += 1
+        }
+        for _ in shared..branch.len() { out.push("    </Folder>\n") }
+        for j in shared..groups.len() {
+            out.push("    <Folder expanded=\"1\">${xml_escape(groups[j])}\n")
+        }
+        branch = move groups
         let proto = if site.protocol == "sftp" { 1u64 } else if site.protocol == "ftps" { 4u64 }
                     else if site.protocol == "ftps-implicit" { 3u64 } else { 6u64 }
         let anonymous = site.user == "anonymous" && proto != 1
@@ -99,6 +119,7 @@ priv fn filezilla_export(sites: Vec<Site>) -> str {
         if !site.remote.is_empty() { out.push("      <RemoteDir>${xml_escape(filezilla_path(site.remote))}</RemoteDir>\n") }
         out.push("    </Server>\n")
     }
+    for _ in 0..branch.len() { out.push("    </Folder>\n") }
     out.push("  </Servers>\n</FileZilla3>\n")
     out
 }
