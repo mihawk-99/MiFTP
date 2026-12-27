@@ -45,6 +45,9 @@ priv struct Desktop {
     ns: u64 = 0
     hits: Vec<Target> = []
     settings_file: str = ""
+    saved_prefs: Preferences = Preferences {}
+    last_save: u64 = 0
+    save_error: bool = false
     connection_file: str = ""
     layout: Layout = layout_for(1280, 760)
 }
@@ -369,6 +372,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
 }
 
 priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio } {
+    save_preferences(mut d, mut s)
     poll_outgoing(mut d, mut s)
     if poll_profile_picker(mut s) { d.dirty = true }
     refresh_matches(mut s)
@@ -540,10 +544,9 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
         local: Browser { path: home.clone() },
         remote: Browser { path: remote.clone() },
     }
-    let config = config_file("desktop.json")
+    let config = load_settings(mut s, config_file("desktop.json"))
     d.settings_file = config.clone()
     d.connection_file = config_file("quickconnect.json")
-    load_settings(mut s, config)
     load_edits(mut s, config_file("edited-files.json"), edits_folder(home))
     expire_drops(drop_root(s), std.time.wall_ns())
     load_queue(mut s, config_file("queue.json"))
@@ -560,7 +563,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     if opts.verify_sha256 { s.opts.verify_sha256 = true }
     if opts.upload_kib > 0 { s.opts.upload_kib = opts.upload_kib }
     if opts.download_kib > 0 { s.opts.download_kib = opts.download_kib }
-    let initial = s.prefs
+    d.saved_prefs = s.prefs
     if std.sys.Env.var("MIFTP_REDUCED_MOTION") == .Some("1") { s.still = true }
     if !resize(mut d, mut s) { destroy_layers(d); return desktop_failure() }
     if !auto_connect {
@@ -575,7 +578,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     while !s.quit {
         if !(s.manager.files.work is .Idle) { site_files_work(mut d, mut s, config) }
         if poll_edits(mut s) { d.dirty = true }
-        if s.sites_changed && store_settings(s, config) { s.sites_changed = false }
+        save_preferences(mut d, mut s)
         if std.mem.replace(mut s.secret_pending, .None) is .Some(secret) {
             if !store_profile_secrets(secret) { problem(mut s, "Site saved. The keyring could not store the password.") }
         }
@@ -605,7 +608,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     checkpoint_queue(mut s, true)
     save_edits(mut s)
     destroy_layers(d)
-    if (s.prefs != initial || s.sites_changed) && !store_settings(s, config) {
+    if (s.prefs != d.saved_prefs || s.sites_changed) && !store_settings(s, config) {
         std.sys.Stdio.eprintln("Could not save MiFTP desktop settings to $config")
     }
     0

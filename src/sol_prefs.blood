@@ -61,11 +61,11 @@ priv fn restore_settings(mut s: SolState, text: str) -> bool {
     if p.max_transfers < 1 || p.max_transfers > 128 || p.streams < 1 || p.streams > 32 { return false }
     if p.upload_kib > 100000000 || p.download_kib > 100000000 { return false }
     if p.upload_workers > 128 || p.download_workers > 128 { return false }
+    if p.retries > 20 || p.timeout < 1 || p.timeout > 600 || p.port_wait > 600 { return false }
     s.opts.upload_kib = p.upload_kib
     s.opts.download_kib = p.download_kib
     s.opts.upload_workers = p.upload_workers
     s.opts.download_workers = p.download_workers
-    if p.retries > 20 || p.timeout < 1 || p.timeout > 600 || p.port_wait > 600 { return false }
     s.opts.max_retries = p.retries
     s.opts.adaptive = p.adaptive
     s.filters = move cfg.filters
@@ -81,17 +81,55 @@ priv fn restore_settings(mut s: SolState, text: str) -> bool {
     true
 }
 
-priv fn load_settings(mut s: SolState, path: str) needs { std.sys.Fs } {
-    if path.is_empty() { return }
-    let .Some(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)).ok() else { return }
-    let text = (try bytes.to_str()).ok() ?? ""
-    if !restore_settings(mut s, text) {
-        log_line(mut s, true, "Could not load desktop settings. Using the default layout.")
+// Keep unreadable files intact. A replacement checkpoint must itself be
+// reopened on later launches, including its own directory of queue pages.
+priv fn load_state_file(mut s: SolState, source: str, queue: bool) -> str needs { std.sys.Fs } {
+    if source.is_empty() { return "" }
+    let path = source.clone()
+    let limit = if queue { 268435456u64 } else { 16777216u64 }
+    loop {
+        if (try std.sys.Fs.lstat(path)).is_err() && (try std.sys.Fs.exists(path)).ok() == .Some(false) { return path }
+        if (try std.sys.Fs.read_regular_bounded_nofollow(path, limit)).ok() is .Some(bytes) {
+            let text = (try bytes.to_str()).ok() ?? ""
+            let loaded = if queue { restore_disk_queue(mut s, path, text) } else { restore_settings(mut s, text) }
+            if loaded { return path }
+        }
+        let next = "$path.new"
+        if basename_of(next).len() > 255 || (try std.sys.Fs.exists(next)).is_err() {
+            log_line(mut s, true, "Cannot read $path or use a recovery file. Saving is disabled for this file.")
+            return ""
+        }
+        log_line(mut s, true, "Cannot restore $path. Keeping it intact and using $next.")
+        path = move next
     }
+}
+
+priv fn load_settings(mut s: SolState, path: str) -> str needs { std.sys.Fs } {
+    load_state_file(mut s, path, false)
 }
 
 priv fn store_settings(s: SolState, path: str) -> bool needs { std.sys.Fs } {
     if path.is_empty() { return false }
     if !(try std.sys.Fs.make_dir_all(parent_remote_dir(path))).is_ok() { return false }
-    (try std.sys.Fs.write_atomic(path, settings_text(s))).is_ok()
+    let text = settings_text(s)
+    text.len() <= 16777216 && (try std.sys.Fs.write_atomic(path, text)).is_ok()
+}
+
+// The transfer loop can stay active for hours. Persist settings there
+// too, without writing on every splitter motion or every frame.
+priv fn save_preferences(mut d: Desktop, mut s: SolState) needs { std.sys.Fs } {
+    if d.settings_file.is_empty() || (!s.sites_changed && d.saved_prefs == s.prefs) ||
+       d.column is .Some(_) || d.divider is .Some(_) { return }
+    let now = std.perf.now_ns()
+    if d.last_save != 0 && now - d.last_save < (if d.save_error { 10000000000u64 } else { 500000000u64 }) { return }
+    d.last_save = now
+    if store_settings(s, d.settings_file) {
+        d.saved_prefs = s.prefs
+        d.save_error = false
+        s.sites_changed = false
+    } else if !d.save_error {
+        d.save_error = true
+        d.dirty = true
+        log_line(mut s, true, "Could not save desktop settings to ${d.settings_file}. Will retry.")
+    }
 }

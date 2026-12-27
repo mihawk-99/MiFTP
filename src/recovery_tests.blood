@@ -214,6 +214,26 @@ priv fn page_roundtrip(root: str) needs { std.sys.Fs } {
     let bad = fixture()
     load_queue(mut bad, s.queue_path)
     assert bad.offline.is_empty() && bad.queue_path.ends_with(".new")
+    bad.connected = true
+    enqueue(mut bad, .Upload, ["/home/mihawk/library"], "/data")
+    bad.running[0].scanned = true
+    bad.running[0].stage_id = "48-900"
+    for i in 0..550 { bad.running[0].children.push(ChildFile { name: "new$i", size: 32 }) }
+    checkpoint_queue(mut bad, true)
+    let recovered = fixture()
+    load_queue(mut recovered, s.queue_path)
+    assert recovered.queue_path == bad.queue_path && recovered.offline.len() == 1
+    assert recovered.offline[0].children.len() == 550
+    let path = "$root/desktop.json"
+    assert (try std.sys.Fs.write_atomic(path, "corrupt data")).is_ok()
+    let prefs = load_settings(mut recovered, path)
+    assert prefs == "$path.new"
+    recovered.prefs.timeout = 99
+    assert store_settings(recovered, prefs)
+    let later = fixture()
+    assert load_settings(mut later, path) == prefs && later.prefs.timeout == 99
+    let .Ok(original) = try std.sys.Fs.read_regular_bounded_nofollow(path, 4096) else { assert false; return }
+    assert (try original.to_str()).ok() == .Some("corrupt data")
     let many = fixture()
     many.connected = true
     many.queue_path = "$root/flat.json"
@@ -304,4 +324,24 @@ priv fn individual_child_test(s: SolState, root: str)
             else { assert (try compute_local_sha256("$root/pause/children/$name")).ok() == (try compute_local_sha256(target)).ok() }
         }
     }
+}
+
+test "Reset layout preserves connection, capacity and direction preferences and rejects invalid settings atomically" {
+    let s = fixture()
+    s.prefs = Preferences {
+        left: 480, toolbar: false, queue: false, light: true,
+        upload_workers: 7, download_workers: 3, max_transfers: 11, upload_kib: 123,
+        adaptive: false, retries: 0, timeout: 105, port_wait: 8,
+    }
+    let t = fixture()
+    let before = t.opts
+    s.prefs.retries = 80
+    assert !restore_settings(mut t, settings_text(s)) && t.opts == before
+    s.prefs.retries = 0
+    view_action(mut s, .Reset)
+    assert restore_settings(mut t, settings_text(s))
+    assert t.prefs.left == 0 && t.prefs.toolbar && t.prefs.queue && t.prefs.light
+    assert t.opts.max_workers == 11 && t.opts.upload_workers == 7 && t.opts.download_workers == 3
+    assert t.opts.upload_kib == 123 && t.opts.max_retries == 0 && !t.opts.adaptive
+    assert t.prefs.timeout == 105 && t.prefs.port_wait == 8
 }
