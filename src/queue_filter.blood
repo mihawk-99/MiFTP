@@ -229,13 +229,17 @@ priv fn queue_match(term: QueuePattern, name: str) -> bool {
 }
 
 // Filename globs such as "report-?.txt" also apply to the leaf name.
-// A leading star already covers the directory prefix of an ASCII path.
+// A leading star already covers the directory prefix when the leaf
+// starts on a grapheme boundary. Combining marks can join the slash.
 priv fn queue_path_match(term: QueuePattern, path: str) -> bool {
     if queue_match(term, path) { return true }
     if !term.glob || term.slash { return false }
-    if term.text.starts_with("*") && !path.ends_with("/") &&
-       ((term.ascii && term.suffix) || std.text.is_ascii(path)) { return false }
-    queue_match(term, basename_of(path))
+    if path.ends_with("/") { return queue_match(term, basename_of(path)) }
+    let prefix = term.text.starts_with("*")
+    if prefix && ((term.ascii && term.suffix) || std.text.is_ascii(path)) { return false }
+    let .Ok(i) = try std.text.rfind(path, "/") else { return false }
+    if prefix && path.byte(i+1) < 128 { return false }
+    queue_match(term, path[i+1..])
 }
 
 // Adjacent rows often share their account and status. Keep one example
