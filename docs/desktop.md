@@ -12,15 +12,15 @@
 
 ## Connect
 
-Open **MiFTP** from your applications menu or run `./miftp`. Enter the server address in **Host** and click **Quickconnect**. For a PS5 running `ftpsrv`, start with anonymous FTP on port `2121` and the folder `/data`. Use `/` for the server root.
+Open **MiFTP** from your applications menu or run `./miftp`. For FTP, enter the server address in **Host**, fill in **Username**, **Password** and **Port**, then click **Quickconnect**. Use the port your server expects, often `21`. A blank FTP port uses `2121`. If the server has no `/data` folder, set the remote folder to `/` or your own starting folder in **Site Manager**.
 
-MiFTP remembers the last successful connection. The next launch fills in the protocol, host, port, username and starting folder and waits for **Quickconnect**. To connect on launch, use `./miftp -H 192.168.1.100 -P 2121 gui /data`.
+MiFTP remembers the last successful connection. The next launch fills in the protocol, host, port, username and starting folder and waits for **Quickconnect**. To connect on launch, use `./miftp -H ftp.example.org -P 21 gui /`.
 
 ### Site Manager
 
 Open [Site Manager](manager.png) with **Ctrl+S** to create, duplicate, edit or remove profiles. Each site can have its own local and remote folders, authentication settings and simultaneous transfer limit. A limit of `0` inherits the global setting. Use **Ctrl+T** for a [second connection tab](tabs.png). Each tab keeps its own folders, selection and log. All tabs share the transfer queue.
 
-| Protocol | Default port | What to configure |
+| Protocol | MiFTP default port | What to configure |
 |---|---:|---|
 | FTP | 2121 | Plain FTP for compatible servers on a trusted network. Use port 21 for a server listening there. |
 | FTPS | 21 | Explicit TLS for the control and data connections. Use the system trust store or supply a CA bundle. The certificate must match the hostname or IP address. |

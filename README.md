@@ -6,6 +6,7 @@
 </h1>
 
 <p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="docs/artwork/badges/blood.svg" alt="Programming language — Blood"></a>
   <a href="docs/linux.md#build-and-install"><img src="docs/artwork/badges/platform.svg" alt="Platform — Linux"></a>
   <a href="#your-first-transfer"><img src="docs/artwork/badges/controls.svg" alt="Controls — Drag and drop"></a>
   <a href="#the-transfer-queue"><img src="docs/artwork/badges/transfers.svg" alt="Transfer 1 to 128 files at once"></a>
@@ -13,7 +14,7 @@
 </p>
 
 <p align="center">
-  <strong>A free, open-source FTP app for Linux</strong><br>
+  <strong>A free, open-source FTP, FTPS and SFTP client for Linux</strong><br>
   Created by <a href="https://github.com/mihawk-99">mihawk-99</a> &nbsp;·&nbsp; <a href="https://x.com/Mihawk9_9">@Mihawk9_9 on X</a>
 </p>
 
@@ -26,10 +27,10 @@
   <a href="docs/desktop.md">Desktop guide</a>
 </p>
 
-MiFTP shows **your PC on the left** and **your PS5 or server on the right**. To save a copy of the backup shown below, drag `backup.zip` into **Downloads** on the left. The original stays on your PS5.
+MiFTP puts **your local files on the left** and **the server’s files on the right**. Drag the selected `backup.zip` into **Downloads** to save a copy on your computer. The original stays on the server.
 
 <a href="docs/sol.png">
-  <img src="docs/sol.png" width="100%" alt="MiFTP connected to a PS5. Local site on the left shows three selected files. Remote site on the right shows the folders in /data. The transfer queue sits below both.">
+  <img src="docs/sol.png" width="100%" alt="MiFTP with the local Downloads folder on the left, backup.zip selected on the server on the right, and the transfer queue below.">
 </a>
 
 <p align="center">
@@ -42,14 +43,12 @@ MiFTP shows **your PC on the left** and **your PS5 or server on the right**. To 
 
 Follow the [Linux setup guide](docs/linux.md#build-and-install), then open **MiFTP** from your applications menu.
 
-1. **Connect.** Enter the server address in **Host**. Add the port, username and password if required, then click **Quickconnect**.
-2. **Open a folder on each side.** Double-click folders under **Local site** on your PC and **Remote site** on the other device.
+1. **Connect.** For FTP, enter the server address in **Host**, fill in your login details and port, then click **Quickconnect**. For [FTPS or SFTP](docs/desktop.md#connect), choose the connection type in **Site Manager**.
+2. **Open a folder on each side.** Double-click a folder under **Local site** on your computer and another under **Remote site** on the server.
 3. **Drag a file or folder.** Drag left to right to **upload**, or right to left to **download**. Finished copies appear under **Successful transfers**.
 
 > [!TIP]
-> **Connecting to a PS5?** Start `ftpsrv` on the console and connect your PC to the same trusted network. With the default settings, enter just the console’s IP address in **Host** and click **Quickconnect**. MiFTP signs in anonymously on port `2121` and opens `/data`.
-
-MiFTP remembers your last connection. Next time, click **Quickconnect** and enter your password if asked. For [FTPS or SFTP](docs/desktop.md#connect), open **Site Manager** with <kbd>Ctrl</kbd> + <kbd>S</kbd>.
+> MiFTP remembers your last connection. Click **Quickconnect** to return and enter your password if asked. To save several servers, open [Site Manager](docs/manager.png) with <kbd>Ctrl</kbd> + <kbd>S</kbd>.
 
 ## The transfer queue
 
@@ -84,14 +83,14 @@ Yes. Open **Site Manager → Import**, choose your FileZilla XML file and [revie
 <details>
 <summary><strong>Can I drag files into Dolphin?</strong></summary>
 
-Yes. Drag it from **Remote site** into a local Dolphin folder. For other file managers, right-click the selection, choose **Prepare desktop copy** and wait for **Desktop copy ready** before dragging. [More about desktop drops](docs/desktop.md#move-copy-and-delete).
+Yes. Drag files from **Remote site** into a local Dolphin folder. For other file managers, right-click the selection, choose **Prepare desktop copy** and wait for **Desktop copy ready** before dragging. [More about desktop drops](docs/desktop.md#move-copy-and-delete).
 
 </details>
 
 <details>
-<summary><strong>Why won’t my device connect?</strong></summary>
+<summary><strong>Why can’t I connect to the server?</strong></summary>
 
-Check that the server is running and that **Host** and **Port** match what it shows. For a PS5, check that both devices are on the same network. The message log above the folders shows what went wrong. [Check your connection settings](docs/desktop.md#connect).
+Check the server address, port and connection type against the details your provider or administrator gave you. The message log above the folders shows what went wrong. [Check your connection settings](docs/desktop.md#connect).
 
 </details>
 

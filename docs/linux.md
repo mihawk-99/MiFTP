@@ -35,19 +35,21 @@ Keep [assets/sol](../assets/sol) next to the executable. The installer registers
 
 Run `./miftp tui` for the dual-pane terminal commander. Type a name to select, press **F2** for actions and choose a command with the arrows and Enter. **F5** refreshes and **Ctrl+Q** quits. With no display, an interactive terminal opens this interface automatically.
 
+Replace the sample server names, ports and paths with the ones for your account.
+
 ```bash
-# Connect to a PS5 in the terminal
-./miftp -H 192.168.1.100 -P 2121 tui /data
+# Open the server’s root folder in the terminal
+./miftp -H ftp.example.org -P 21 tui /
 
 # Upload a folder with 32 workers and up to 8 Turbo streams per large file
-./miftp -H 192.168.1.100 -j 32 -s 8 --verify upload ./my_folder /data
+./miftp -H ftp.example.org -P 21 -j 32 -s 8 --verify upload ./my_folder /shared
 
 # Resume a download with a shared 20 MiB/s download cap
-./miftp -H 192.168.1.100 --resume --download-limit 20480 download /data/my_folder ./local_dst
+./miftp -H ftp.example.org -P 21 --resume --download-limit 20480 download /shared/my_folder ./local_dst
 
 # Use standard FTP or test a writable folder with a 256 MiB round trip
-./miftp -H 192.168.1.100 --no-turbo -j 16 --newer upload ./file.bin /data
-./miftp -H 192.168.1.100 -j 16 -s 8 bench /data 256
+./miftp -H ftp.example.org -P 21 --no-turbo -j 16 --newer upload ./file.bin /shared
+./miftp -H ftp.example.org -P 21 -j 16 -s 8 bench /shared 256
 
 # Open the desktop with explicit FTPS or list a directory with SSH key authentication
 ./miftp --ftps --ca-file /path/to/ca.pem gui /
@@ -73,7 +75,7 @@ blood test
 blood lint
 ```
 
-The integration tests use temporary files and loopback endpoints. For the PS5-compatible tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl`, `ssh-keygen`, `ssh-agent` and `ssh-add` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`.
+The integration tests use temporary files and loopback endpoints. For the FTP integration tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl`, `ssh-keygen`, `ssh-agent` and `ssh-add` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`.
 
 ```bash
 export FTPSRV_BIN=/path/to/ftpsrv-posix.elf
@@ -105,7 +107,7 @@ The scale test uploads and downloads a tree, checks each file byte for byte and 
 
 The following results are medians of three runs from the original FTP engine benchmarks. They predate the new queue and staged replacements.
 
-The tests compared PS5 FTP server builds from `ps5-payload-dev/ftpsrv` and `drakmor/ftpsrv` with a tuned `ftpsrv` fork using coalesced 2 MiB I/O, progressive socket buffers, UFS `sendfile`, a PFS `O_CREAT` lock and Turbo extensions.
+The tests compared FTP server builds from `ps5-payload-dev/ftpsrv` and `drakmor/ftpsrv` with a tuned `ftpsrv` fork using coalesced 2 MiB I/O, progressive socket buffers, UFS `sendfile`, a PFS `O_CREAT` lock and Turbo extensions.
 
 ### 1 GiB Single File (Real NVMe)
 

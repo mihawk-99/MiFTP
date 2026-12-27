@@ -6,6 +6,7 @@
 </h1>
 
 <p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="docs/artwork/badges/blood.svg" alt="Langage de programmation — Blood"></a>
   <a href="docs/linux.md#build-and-install"><img src="docs/artwork/badges/platform.svg" alt="Plateforme — Linux"></a>
   <a href="#votre-premier-transfert"><img src="docs/artwork/badges/controls.svg" alt="Commandes — Glisser-déposer"></a>
   <a href="#la-file-de-transfert"><img src="docs/artwork/badges/transfers.svg" alt="De 1 à 128 fichiers à la fois"></a>
@@ -13,7 +14,7 @@
 </p>
 
 <p align="center">
-  <strong>Un client FTP libre et gratuit pour Linux</strong><br>
+  <strong>Un client FTP, FTPS et SFTP libre et gratuit pour Linux</strong><br>
   Créé par <a href="https://github.com/mihawk-99">mihawk-99</a> &nbsp;·&nbsp; <a href="https://x.com/Mihawk9_9">@Mihawk9_9 sur X</a>
 </p>
 
@@ -25,10 +26,10 @@
   <a href="#questions-fréquentes">Questions fréquentes</a>
 </p>
 
-MiFTP affiche **votre PC à gauche** et **votre PS5 ou votre serveur à droite**. Dans l’exemple ci-dessous, faites glisser `backup.zip` vers le dossier **Downloads** à gauche pour en garder une copie sur votre PC. L’original reste sur votre PS5.
+MiFTP affiche **votre ordinateur à gauche** et **le serveur à droite**. Faites glisser un fichier ou un dossier d’un côté à l’autre pour le copier. Dans l’exemple ci-dessous, déposez `backup.zip` dans **Downloads** pour en enregistrer une copie sur votre ordinateur. L’original reste sur le serveur.
 
 <a href="docs/sol.png">
-  <img src="docs/sol.png" width="100%" alt="MiFTP connecté à une PS5. À gauche, trois fichiers du PC sont sélectionnés. À droite, les dossiers de la console sont ouverts dans /data. La file de transfert apparaît en bas.">
+  <img src="docs/sol.png" width="100%" alt="MiFTP affiche le dossier Downloads à gauche, le fichier backup.zip sur le serveur à droite et la file de transfert en bas.">
 </a>
 
 <p align="center">
@@ -41,14 +42,12 @@ MiFTP affiche **votre PC à gauche** et **votre PS5 ou votre serveur à droite**
 
 Suivez le [guide d’installation sous Linux](docs/linux.md#build-and-install) en anglais, puis ouvrez **MiFTP** dans le menu des applications. Les noms des boutons ci-dessous reprennent ceux de l’interface.
 
-1. **Connectez-vous.** Saisissez l’adresse du serveur dans **Host**. Indiquez le port, le nom d’utilisateur et le mot de passe si nécessaire, puis cliquez sur **Quickconnect**.
-2. **Ouvrez un dossier de chaque côté.** Double-cliquez sur les dossiers sous **Local site** pour parcourir votre PC et sous **Remote site** pour parcourir l’autre appareil.
-3. **Faites glisser un fichier ou un dossier.** De gauche à droite, vous l’envoyez vers l’autre appareil. De droite à gauche, vous le téléchargez sur votre PC. Les copies terminées figurent sous **Successful transfers**.
+1. **Connectez-vous.** En FTP, saisissez l’adresse du serveur dans **Host**, indiquez vos identifiants et le port, puis cliquez sur **Quickconnect**. Pour [FTPS ou SFTP](docs/desktop.md#connect), choisissez le type de connexion dans **Site Manager**.
+2. **Ouvrez un dossier de chaque côté.** Double-cliquez sur un dossier sous **Local site** pour parcourir votre ordinateur et sous **Remote site** pour parcourir le serveur.
+3. **Faites glisser un fichier ou un dossier.** De gauche à droite, vous l’envoyez au serveur. De droite à gauche, vous le téléchargez sur votre ordinateur. Les copies terminées figurent sous **Successful transfers**.
 
 > [!TIP]
-> **Vous utilisez une PS5 ?** Lancez `ftpsrv` sur la console et reliez votre PC au même réseau de confiance. Avec les réglages par défaut, saisissez uniquement l’adresse IP de la console dans **Host** et cliquez sur **Quickconnect**. MiFTP se connecte en mode anonyme sur le port `2121` et ouvre `/data`.
-
-MiFTP mémorise votre dernière connexion. La prochaine fois, cliquez sur **Quickconnect** et saisissez votre mot de passe si MiFTP vous le demande. Pour [FTPS ou SFTP](docs/desktop.md#connect), ouvrez **Site Manager** avec <kbd>Ctrl</kbd> + <kbd>S</kbd>.
+> MiFTP mémorise votre dernière connexion. Cliquez sur **Quickconnect** et saisissez votre mot de passe si MiFTP vous le demande. Pour enregistrer plusieurs serveurs, ouvrez [Site Manager](docs/manager.png) avec <kbd>Ctrl</kbd> + <kbd>S</kbd>.
 
 ## La file de transfert
 
@@ -90,7 +89,7 @@ Oui. Faites glisser les fichiers depuis **Remote site** vers un dossier local da
 <details>
 <summary><strong>Pourquoi la connexion échoue-t-elle ?</strong></summary>
 
-Vérifiez que le serveur fonctionne et que les valeurs de **Host** et **Port** correspondent à celles qu’il affiche. Pour une PS5, vérifiez que les deux appareils sont sur le même réseau. Consultez les messages au-dessus des dossiers pour connaître la cause de l’échec. [Vérifier les réglages de connexion](docs/desktop.md#connect).
+Vérifiez l’adresse du serveur, le port et le type de connexion indiqués par votre hébergeur ou votre administrateur. Consultez les messages au-dessus des dossiers pour connaître la cause de l’échec. [Vérifier les réglages de connexion](docs/desktop.md#connect).
 
 </details>
 
