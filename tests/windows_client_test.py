@@ -6,6 +6,7 @@
 import argparse
 import asyncio
 import importlib.util
+import json
 import logging
 import os
 from pathlib import Path
@@ -37,6 +38,7 @@ def round_trip():
     with tempfile.TemporaryDirectory(dir=profile) as local, tempfile.TemporaryDirectory() as remote:
         auth = DummyAuthorizer()
         auth.add_user("fixture", "fixture", remote, perm="elradfmwMT")
+        auth.add_user("browser", "loopback", remote, perm="elradfmwMT")
         FTPHandler.authorizer = auth
         server = FTPServer(("127.0.0.1", 0), FTPHandler)
         port = server.socket.getsockname()[1]
@@ -56,6 +58,7 @@ def round_trip():
                 wine(*options, "download", "/" + name, base + slash + "back")
                 if (Path(local) / "back" / name).read_bytes() != data:
                     raise RuntimeError(f"Download mismatch for {name}")
+            desktop(profile, Path(remote), port)
         finally:
             server.close_all()
             thread.join(timeout=2)
@@ -191,7 +194,83 @@ def ftps(local, remote):
     print("PASS Wine FTPS unknown certificate and hostname rejection, verified folder replacement")
 
 
-def desktop():
+def desktop_transfers(window, profile, local, remote, port):
+    def key(*keys):
+        subprocess.run(["xdotool", "key", "--delay", "100", *keys], check=True, timeout=5)
+
+    def wait_for(test, operation):
+        deadline = time.monotonic() + 15
+        while not test():
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Windows desktop timed out during {operation}")
+            time.sleep(.1)
+
+    def contents(path):
+        return {file.name: file.read_bytes() for file in path.iterdir()
+                if file.is_file() and not file.name.startswith(".miftp-")}
+
+    settings = profile / "AppData/Local/miftp"
+    subprocess.run(["xdotool", "windowfocus", window], check=True, timeout=5)
+    # Wine maps the window before SDL accepts input. Toggle the language
+    # until MiFTP actually saves a preference in this fresh profile.
+    for _ in range(25):
+        key("ctrl+shift+l")
+        time.sleep(.5)
+        if (settings / "desktop.json").is_file():
+            break
+    else:
+        raise RuntimeError("Windows desktop never accepted keyboard input")
+
+    # Navigate to the Unicode folder from the user's profile by name.
+    key("F6", "x", "Return")
+    time.sleep(.5)
+    key("ctrl+n")
+    for field, value in enumerate(("127.0.0.1", "browser", "loopback", str(port))):
+        if field:
+            key("Tab")
+        subprocess.run(["xdotool", "type", "--delay", "40", value], check=True, timeout=5)
+    key("Return")
+    saved = settings / "quickconnect.json"
+    wait_for(saved.is_file, "Quickconnect")
+    raw = saved.read_text()
+    endpoint = json.loads(raw)
+    if (endpoint["host"], endpoint["port"], endpoint["user"]) != ("127.0.0.1", port, "browser") or "loopback" in raw:
+        raise RuntimeError("Unexpected saved Quickconnect endpoint")
+
+    initial = contents(local)
+    server = contents(remote)
+    downloaded = {name: server[name] for name in ("wán.bin", "x água.bin")}
+    uploaded = {name: initial[name] for name in ("dough 水.bin", "día β.bin")}
+    # Guard files on both sides make a stale anchor, a failed D cycle or
+    # an extra transfer visible in the directory comparisons.
+    key("w", "shift+Down", "Return")
+    wait_for(lambda: contents(local) == initial | downloaded, "range download")
+    key("Tab", "d", "d", "shift+Down", "Return")
+    wait_for(lambda: contents(remote) == server | uploaded, "repeated-letter range upload")
+    key("ctrl+c", "f", "Return")
+    time.sleep(.5)
+    key("ctrl+v")
+    target = local / "folder"
+    wait_for(lambda: contents(target) == uploaded, "multi-file local copy")
+    key("BackSpace")
+    time.sleep(.5)
+    key("e", "ctrl+x", "f", "Return")
+    time.sleep(.5)
+    key("ctrl+v")
+    moved = {"end.bin": initial.pop("end.bin")}
+    wait_for(lambda: contents(target) == uploaded | moved and contents(local) == initial | downloaded,
+             "local cut and paste")
+    if contents(remote) != server | uploaded or any(local.rglob(".miftp-*")) or any(remote.rglob(".miftp-*")):
+        raise RuntimeError("Unexpected remote files or unfinished desktop transfers")
+
+
+def desktop(profile, remote, port):
+    local = profile / "Xenon Córdoba"
+    (local / "folder").mkdir(parents=True)
+    for directory, names in [(local, ("alpha.bin", "da.dat", "día β.bin", "dough 水.bin", "end.bin")),
+                             (remote, ("victory.bin", "wán.bin", "x água.bin", "yard.bin"))]:
+        for name in names:
+            (directory / name).write_bytes(bytes(range(256)) * 79 + name.encode())
     with tempfile.TemporaryFile() as log:
         app = subprocess.Popen(["wine", "/app/miftp.exe"], stdout=log, stderr=log)
         try:
@@ -202,6 +281,7 @@ def desktop():
                     break
                 if result.returncode == 0 and result.stdout.strip():
                     window = result.stdout.splitlines()[0]
+                    desktop_transfers(window, profile, local, remote, port)
                     subprocess.run(["xdotool", "windowfocus", window, "key", "alt+F4"],
                                    check=True, timeout=5)
                     if app.wait(timeout=15) == 0:
@@ -240,12 +320,12 @@ def inside(secure):
                 asyncio.run(sftp(Path(local), Path(remote)))
             with tempfile.TemporaryDirectory(dir=profile) as local, tempfile.TemporaryDirectory() as remote:
                 ftps(Path(local), Path(remote))
-        desktop()
     finally:
         subprocess.run(["wineserver", "-k"], timeout=10)
         xvfb.terminate()
         xvfb.wait(timeout=10)
-    print("PASS isolated Wine CLI, verified Unicode FTP round trips and desktop open/close")
+    print("PASS isolated Wine CLI, verified Unicode FTP round trips, desktop Quickconnect, "
+          "range transfers and local copy/move")
 
 
 def run(root, app, tools, secure):
