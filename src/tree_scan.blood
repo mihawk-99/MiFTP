@@ -90,7 +90,13 @@ priv fn ascii_contains(name: str, pattern: str) -> bool {
 }
 
 priv fn wildcard(pattern: str, subject: str) -> bool {
-    let ascii = std.text.is_ascii(pattern) && std.text.is_ascii(subject) && !subject.contains("\r")
+    glob_match(pattern, subject, false)
+}
+
+// Queue filters already know which glob patterns are ASCII. Fold the
+// subject a byte at a time there, preserving exact matching for exclusions.
+priv fn glob_match(pattern: str, subject: str, fold_ascii: bool) -> bool {
+    let ascii = fold_ascii || (std.text.is_ascii(pattern) && std.text.is_ascii(subject) && !subject.contains("\r"))
     let p = 0u64
     let i = 0u64
     let star = 0u64
@@ -105,7 +111,10 @@ priv fn wildcard(pattern: str, subject: str) -> bool {
         if p < pattern.len() {
             let next = if ascii { i+1 } else { std.text.next_grapheme(subject, i) }
             let end = if ascii { p+1 } else { std.text.next_grapheme(pattern, p) }
-            if pattern.byte(p) == '?' || pattern[p..end] == subject[i..next] {
+            let equal = if ascii {
+                pattern.byte(p) == (if fold_ascii { std.text.ascii_lower(subject.byte(i)) } else { subject.byte(i) })
+            } else { pattern[p..end] == subject[i..next] }
+            if pattern.byte(p) == '?' || equal {
                 p = end
                 i = next
                 continue
@@ -113,6 +122,13 @@ priv fn wildcard(pattern: str, subject: str) -> bool {
         }
         if star == 0 || back >= subject.len() { return false }
         back = if ascii { back+1 } else { std.text.next_grapheme(subject, back) }
+        // A literal after a star can resume only at another occurrence
+        // of that byte. Skip the intervening bytes on long ASCII paths.
+        if fold_ascii && star < pattern.len() && pattern.byte(star) != '?' {
+            let first = pattern.byte(star)
+            back = std.bytes.find_byte2(subject, back, subject.len(), first, std.text.ascii_upper(first))
+            if back >= subject.len() { return false }
+        }
         i = back
         p = star
     }

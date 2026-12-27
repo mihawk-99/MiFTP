@@ -138,3 +138,69 @@ test "Filtered result folders do not toggle hidden children on a click" {
         }
     }
 }
+
+test "Narrowing history literals revisits collapsed folders and honors appends and scope changes" {
+    let s = fixture()
+    s.chosen_tab = .Successful
+    let job = new_job(s, .Download)
+    job.paths = ["/src/Mod", "/src/other", "/src/module", "/src/module.xz"]
+    job.destination = "/dest"
+    let row = transfer_row(job, 0)
+    row.children = [ChildFile { name: "nested/Module.zip", size: 1, outcome: FILE_OK }]
+    archive_row(mut s, move row, false, "")
+    for i in 1..3 { archive_row(mut s, transfer_row(job, i), false, "") }
+    apply_query(mut s, " Mod ", .All)
+    assert s.queue_search.order == [0u64, 2u64] && queue_lines(s) == 2
+    select_queue(mut s, 0, false, false)
+    apply_query(mut s, "module", .All)
+    assert queue_marked(s) == 0 && s.queue_caret is .None
+    assert queue_lines(s) == 3 && s.queue_search.lines[1].child == .Some(0)
+    assert !s.succeeded[0].expanded
+    apply_query(mut s, "module.x", .All)
+    assert queue_lines(s) == 0
+    archive_row(mut s, transfer_row(job, 3), false, "")
+    apply_query(mut s, "module.xz", .All)
+    assert s.queue_search.order == [3u64]
+    apply_query(mut s, "module", .Uploads)
+    assert queue_lines(s) == 0
+    apply_query(mut s, "module.", .Downloads)
+    assert s.queue_search.order == [0u64, 3u64] && queue_lines(s) == 3
+    apply_query(mut s, "*.zip", .Downloads)
+    assert s.queue_search.order == [0u64] && queue_lines(s) == 2
+    apply_query(mut s, "*", .Downloads)
+    assert queue_lines(s) == 4
+}
+
+test "Filtered history selections survive appends and forget shifted retries" {
+    provide { Sol } {
+        let s = fixture()
+        s.paused = true
+        let job = new_job(s, .Download)
+        job.destination = "/dest"
+        job.paths = ["/data/a.txt", "/data/b.bin", "/data/c.txt", "/data/d.txt"]
+        for i in 0..3 { archive_row(mut s, transfer_row(job, i), true, "failed") }
+        activate(mut s, .QueueTab(.Failed), false)
+        apply_query(mut s, "*.txt", .All)
+        queue_key(mut s, KEY_END, false, false, false)
+        archive_row(mut s, transfer_row(job, 3), true, "failed")
+        refresh_matches(mut s)
+        assert queue_marked(s) == 1 && queue_selected(s, 2)
+        queue_key(mut s, KEY_HOME, false, true, false)
+        assert queue_marked(s) == 2 && !queue_selected(s, 1)
+        queue_key(mut s, 32, true, false, false)
+        assert queue_marked(s) == 1 && queue_selected(s, 2)
+        queue_key(mut s, KEY_END, false, false, false)
+        assert !queue_selected(s, 2) && queue_selected(s, 3)
+        retry_row(mut s, 0)
+        activate(mut s, .QueueTab(.Failed), false)
+        assert queue_marked(s) == 0 && !queue_selected(s, 2)
+        queue_key(mut s, KEY_HOME, false, false, false)
+        remove_selected(mut s)
+        assert queue_marked(s) == 0 && s.failed.len() == 2
+        queue_key(mut s, KEY_END, false, false, false)
+        activate(mut s, .ClearHistory, false)
+        archive_row(mut s, transfer_row(job, 0), true, "failed")
+        refresh_matches(mut s)
+        assert queue_marked(s) == 0 && !queue_selected(s, 0)
+    }
+}

@@ -16,10 +16,19 @@ priv struct QueueRange {
 priv fn in_selection(search: QueueSearch, range: QueueRange, previous: bool, index: u64) -> bool {
     let selected = if index >= range.start && index < range.end { !range.toggle || !previous }
                    else { range.keep && previous }
-    selected && (!filtering(search) || search.included.contains(index))
+    selected && (!filtering(search) || includes_parent(search, index))
+}
+
+// Appending unselected history rows cannot change the count or move a
+// selection. Only history tabs use the cache. Waiting rows can reorder.
+priv struct HistoryMarks {
+    tab: TransferTab = .Waiting
+    count: u64 = 0
+    last: u64 = 0
 }
 
 priv fn queue_marked(s: SolState) -> u64 {
+    if !(s.chosen_tab is .Waiting) && s.history_marks.tab == s.chosen_tab { return s.history_marks.count }
     let count = 0u64
     if s.chosen_tab is .Waiting {
         for index in s.pending_rows { if s.running[index].selected { count += 1 } }
@@ -48,12 +57,33 @@ priv fn queue_selected(s: SolState, index: u64) -> bool {
     n < s.offline.len() && s.offline[n].selected
 }
 
-// Count the expanded children above the caret while updating selection.
-// Walking a large transfer history a second time would slow every arrow key.
+// Offline rows follow the live and waiting parents in the same selection.
 priv fn mark_rows(mut rows: Vec<TransferRow>, search: QueueSearch, range: QueueRange, base: u64, before: u64) -> u64 {
     let extra = 0u64
     for i in 0..rows.len() {
         rows[i].selected = in_selection(search, range, rows[i].selected, base + i)
+        if i < before && rows[i].expanded { extra += rows[i].children.len() }
+    }
+    extra
+}
+
+// Arrow keys and single clicks replace at most one mark in the common
+// case. Keep row flags authoritative for Ctrl toggles, ranges and retries.
+priv fn mark_history(mut rows: Vec<TransferRow>, search: QueueSearch, range: QueueRange, before: u64,
+                     tab: TransferTab, mut marks: HistoryMarks) -> u64 {
+    let first = 0u64
+    let end = rows.len()
+    let single = marks.count == 1 && marks.last < end && rows[marks.last].selected
+    if marks.tab == tab && (marks.count == 0 || single) && before == 0 && !range.keep && !range.toggle {
+        if single { rows[marks.last].selected = false }
+        first = std.num.min(range.start, end)
+        end = std.num.min(range.end, end)
+    }
+    marks = HistoryMarks { tab }
+    let extra = 0u64
+    for i in first..end {
+        rows[i].selected = in_selection(search, range, rows[i].selected, i)
+        if rows[i].selected { marks.count += 1; marks.last = i }
         if i < before && rows[i].expanded { extra += rows[i].children.len() }
     }
     extra
@@ -75,8 +105,11 @@ priv fn include_endpoint(mut choice: Option<RowChoice>, index: Option<u64>, rang
 }
 
 priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 {
-    if s.chosen_tab is .Failed { return mark_rows(mut s.failed, s.queue_search, range, 0, before) }
-    if s.chosen_tab is .Successful { return mark_rows(mut s.succeeded, s.queue_search, range, 0, before) }
+    if !(s.chosen_tab is .Waiting) {
+        let above = if s.queue_expanded { before } else { 0u64 }
+        if s.chosen_tab is .Failed { return mark_history(mut s.failed, s.queue_search, range, above, .Failed, mut s.history_marks) }
+        return mark_history(mut s.succeeded, s.queue_search, range, above, .Successful, mut s.history_marks)
+    }
     if !range.toggle && range.start < range.end {
         include_endpoint(mut s.anchor_row, s.queue_anchor, range)
         include_endpoint(mut s.caret_row, s.queue_caret, range)
@@ -96,12 +129,12 @@ priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 
         if base < before { extra += expanded_files(job) }
         if range.keep && filtering(s.queue_search) && !job.picks.is_empty() {
             for i in 0..job.paths.len() {
-                if !s.queue_search.included.contains(base + i) { let _ = job.picks.remove(job.paths[i].clone()) }
+                if !includes_parent(s.queue_search, base + i) { let _ = job.picks.remove(job.paths[i].clone()) }
             }
         }
         if base < range.end && end > range.start {
             for i in std.num.max(range.start, base)..std.num.min(range.end, end) {
-                if filtering(s.queue_search) && !s.queue_search.included.contains(i) { continue }
+                if filtering(s.queue_search) && !includes_parent(s.queue_search, i) { continue }
                 let path = job.paths[i - base]
                 if range.toggle && job.picks.contains_str(path) { let _ = job.picks.remove(path.clone()) }
                 else { let _ = job.picks.insert(path.clone()) }
@@ -114,6 +147,7 @@ priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 
 }
 
 priv fn clear_queue_cursor(mut s: SolState) {
+    s.history_marks = HistoryMarks { tab: s.chosen_tab }
     s.queue_caret = .None
     s.queue_anchor = .None
     s.caret_row = .None
@@ -128,7 +162,7 @@ priv fn same_position(row: TransferRow, old: RowChoice) -> bool {
 }
 
 priv fn waiting_position(s: SolState, old: RowChoice, index: u64) -> Option<u64> {
-    if (!filtering(s.queue_search) || s.queue_search.included.contains(index)) &&
+    if (!filtering(s.queue_search) || includes_parent(s.queue_search, index)) &&
        choose_waiting(s, index) is .Some(now) && now.selected == old.selected && now.op == old.op &&
        now.owner == old.owner && now.local == old.local && now.remote == old.remote { return .Some(index) }
     // Ctrl+Space can leave focus on an unselected file. Do not move that
@@ -257,7 +291,7 @@ priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: 
     }
     if filtering(s.queue_search) && s.queue_search.order.is_empty() { return }
     let i = std.num.min(s.queue_caret ?? 0, count-1)
-    if filtering(s.queue_search) && !s.queue_search.included.contains(i) { i = s.queue_search.order[0] }
+    if filtering(s.queue_search) && !includes_parent(s.queue_search, i) { i = s.queue_search.order[0] }
     if (key == 13 || key == 0x40000058) && !repeated {
         if s.chosen_tab is .Failed { retry_failed(mut s, true) } else { expand_transfer(mut s, i) }
         return

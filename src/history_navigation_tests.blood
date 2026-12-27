@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Large history navigation keeps the last match visible through literal and glob searches" {
+    provide { std.sys.Host, Sol } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 2048u64 }
+        let s = fixture()
+        s.chosen_tab = .Successful
+        s.succeeded.reserve(n)
+        for i in 0..n {
+            s.succeeded.push(TransferRow {
+                op: .Upload, host: "127.0.0.1", port: 21, user: "anonymous", outcome: FILE_OK, status: "Successful",
+                local: "/local/data/${i}.txt", remote: "/archive/files/${i}.txt",
+            })
+        }
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 900)
+        defer Sol.drop_surface(surface)
+        let v = layout_custom(1280, 900, s.prefs)
+        sync_rows(mut s, v)
+        let c = canvas(surface, art, v.scale)
+        defer drop_canvas(c)
+        let hits: Vec<Target> = []
+        for term in ["", "7", "77", "777", "7777", "absent", "*.txt", "1???.txt", "*9999*.txt", ""] {
+            let start = std.perf.now_ns()
+            apply_query(mut s, term, .All)
+            let filtered = std.perf.now_ns()
+            let lines = queue_lines(s)
+            if term.is_empty() || term == "7" || term == "*.txt" { assert lines == n }
+            if term == "1???.txt" { assert lines == 1000 }
+            if term == "absent" || (n < 10000 && (term == "7777" || term == "*9999*.txt")) {
+                assert lines == 0 && queue_marked(s) == 0 && s.queue_caret is .None
+                if n > 10000 { std.sys.Stdio.eprintln("Rows $n '$term' hits $lines, us filter=${(filtered-start)/1000}") }
+                continue
+            }
+            assert lines > 0
+            let keys = 0u64
+            let paint = 0u64
+            let bar = 0u64
+            for key in [KEY_END, KEY_UP, KEY_PAGE_UP, KEY_HOME, KEY_DOWN, KEY_END] {
+                let k = std.perf.now_ns()
+                queue_key(mut s, key, false, false, false)
+                let p = std.perf.now_ns()
+                hits.clear()
+                queue_view(c, v, s, mut hits)
+                let b = std.perf.now_ns()
+                status_bar(c, v, s)
+                keys += p-k
+                paint += b-p
+                bar += std.perf.now_ns()-b
+            }
+            let last = if filtering(s.queue_search) { s.queue_search.order[lines-1] } else { n-1 }
+            assert s.queue_caret == .Some(last) && queue_selected(s, last) && queue_marked(s) == 1
+            assert fit_target(hits, .QueueItem(last)).w > 0.0
+            if n > 10000 {
+                std.sys.Stdio.eprintln("Rows $n '$term' hits $lines, us filter=${(filtered-start)/1000}, six keys=${keys/1000}, paint=${paint/1000}, bar=${bar/1000}")
+            }
+        }
+    }
+}

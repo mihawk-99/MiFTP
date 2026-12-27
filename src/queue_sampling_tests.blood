@@ -336,6 +336,23 @@ test "Text matches follow archived positions across live, waiting and offline ro
     assert s.queue_search.lines[3].index == 3 && s.queue_search.lines[3].job == .Some(0)
     assert s.queue_search.lines[4].index == 5 && s.queue_search.lines[4].offline
     assert s.queue_caret == .Some(3) && queue_marked(s) == 1 && queue_selected(s, 3)
-    assert !s.queue_search.included.contains(7) && s.queue_search.included.contains(5)
+    assert !includes_parent(s.queue_search, 7) && includes_parent(s.queue_search, 5)
     for batch in move live { release_monitor(move batch) }
+}
+
+test "Filtered parent membership follows removals across word boundaries" {
+    let search = QueueSearch { phrase: "*.txt" }
+    for index in [0u64, 63, 64, 65, 127, 128, 191, 192] {
+        append_hit(mut search, QueueHit { index })
+        if index == 65 { append_hit(mut search, QueueHit { index, child: .Some(1) }) }
+    }
+    assert includes_parent(search, 63) && includes_parent(search, 64) && !includes_parent(search, 126)
+    shift_matches(mut search, [0, 64, 127, 190, 191])
+    assert search.order == [62u64, 63, 125, 187]
+    assert search.lines.len() == 5 && search.lines[2].index == 63 && search.lines[2].child == .Some(1)
+    for i in 0..194 {
+        assert includes_parent(search, i) == (i == 62 || i == 63 || i == 125 || i == 187)
+    }
+    shift_matches(mut search, [62, 63, 125, 187])
+    assert search.order.is_empty() && search.lines.is_empty() && !includes_parent(search, 0)
 }
