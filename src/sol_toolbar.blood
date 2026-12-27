@@ -184,13 +184,79 @@ priv fn quickconnect(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
     segment(c.cr, 0.0, bottom, v.w, bottom, palette(s).border, 1.0)
 }
 
+@derive(Copy)
+priv struct SkyCache {
+    image: u64 = 0
+    scale: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    height: f64 = 0.0
+}
+
+priv fn log_art(v: Layout) -> Rect {
+    box(v.w - 520.0, v.log.y, 520.0, v.log.h)
+}
+
+// Keep one scaled copy of the illustration in device pixels. The gradient,
+// messages and animated butterflies continue to be drawn separately.
+priv fn prepare_sky(mut cache: SkyCache, v: Layout, image: u64, base: u64, scale: f64, light: bool) needs { Sol } {
+    let r = log_art(v)
+    let visible = !light && r.h > 0.0 && image != 0 && Sol.status(image) == 0
+    if visible && cache.image != 0 && cache.scale == scale &&
+       cache.x == r.x && cache.y == r.y && cache.height == r.h { return }
+    if cache.image != 0 { Sol.drop_surface(cache.image) }
+    cache = SkyCache {}
+    if !visible { return }
+    let x = std.f64.floor(r.x*scale)
+    let y = std.f64.floor(r.y*scale)
+    let w = std.f64.ceil((r.x+r.w)*scale) - x
+    let h = std.f64.ceil((r.y+r.h)*scale) - y
+    let surface = Sol.surface(0, w.to_i32(), h.to_i32())
+    if Sol.status(surface) != 0 { Sol.drop_surface(surface); return }
+    // Render in the original device coordinates before the dashboard fills
+    // the base. Moving the origin changes Cairo's sampling at fractional
+    // scales. Keep the antialiased edges on transparency for compositing.
+    let cr = Sol.context(base)
+    defer Sol.drop_context(cr)
+    Sol.rect(cr, x, y, w, h)
+    Sol.clip(cr)
+    Sol.save(cr)
+    Sol.compositing(cr, 0) // CAIRO_OPERATOR_CLEAR
+    Sol.paint(cr)
+    Sol.restore(cr)
+    Sol.scale(cr, scale, scale)
+    sprite(cr, image, image_bounds(image), r, false)
+    let copy = Sol.context(surface)
+    defer Sol.drop_context(copy)
+    Sol.source(copy, base, -x, -y)
+    Sol.paint(copy)
+    if Sol.context_status(cr) != 0 || Sol.context_status(copy) != 0 { Sol.drop_surface(surface); return }
+    cache = SkyCache { image: surface, scale, x: r.x, y: r.y, height: r.h }
+}
+
+priv fn draw_sky(c: Canvas, r: Rect) needs { Sol } {
+    if c.sky.image == 0 {
+        sprite(c.cr, c.art.sky, image_bounds(c.art.sky), r, false)
+        return
+    }
+    Sol.save(c.cr)
+    Sol.identity_matrix(c.cr)
+    let x = std.f64.floor(r.x*c.sky.scale)
+    let y = std.f64.floor(r.y*c.sky.scale)
+    Sol.rect(c.cr, x, y, Sol.image_width(c.sky.image).to_f64(), Sol.image_height(c.sky.image).to_f64())
+    Sol.clip(c.cr)
+    Sol.source(c.cr, c.sky.image, x, y)
+    Sol.paint(c.cr)
+    Sol.restore(c.cr)
+}
+
 priv fn message_log(c: Canvas, v: Layout, s: SolState) needs { Sol } {
     let p = palette(s)
     let r = v.log
     fill(c.cr, r, 0.0, p.body, 1.0)
     if !s.prefs.light && Sol.status(c.art.sky) == 0 {
-        let art = box(v.w - 520.0, r.y, 520.0, r.h)
-        sprite(c.cr, c.art.sky, image_bounds(c.art.sky), art, false)
+        let art = log_art(v)
+        draw_sky(c, art)
         let pat = Sol.gradient(art.x, r.y, v.w, r.y)
         defer Sol.drop_pattern(pat)
         Sol.stop_alpha(pat, 0.0, red(p.body), green(p.body), blue(p.body), 1.0)

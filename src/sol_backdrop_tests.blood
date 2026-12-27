@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn check_sky(mut cache: SkyCache, art: SolArt, s: SolState, width: i32, height: i32, pixels: i32, display: f64)
+    needs { Sol, SolTest }
+{
+    let v = scaled_layout(width, height, s.prefs, false, display)
+    let scale = pixels.to_f64()/v.w
+    let h = std.f64.ceil(v.h*scale).to_i32()
+    let reference = Sol.surface(0, pixels, h)
+    let base = Sol.surface(0, pixels, h)
+    defer { Sol.drop_surface(reference); Sol.drop_surface(base) }
+    assert Sol.status(reference) == 0 && Sol.status(base) == 0
+    let expected = canvas(reference, art, scale)
+    let actual = canvas(base, art, scale)
+    defer { drop_canvas(expected); drop_canvas(actual) }
+    let hits: Vec<Target> = []
+    let bytes = Sol.stride(base).to_u64()*h.to_u64()
+    // The base may still contain the previous frame.
+    tint(actual.cr, WHITE, 1.0)
+    Sol.paint(actual.cr)
+    prepare_sky(mut cache, v, art.sky, base, scale, s.prefs.light)
+    assert (cache.image != 0) == (!s.prefs.light && v.log.h > 0.0)
+    // On a cache hit there must be no second rasterization into the base.
+    tint(actual.cr, PINK, 1.0)
+    Sol.paint(actual.cr)
+    tint(expected.cr, PINK, 1.0)
+    Sol.paint(expected.cr)
+    prepare_sky(mut cache, v, art.sky, base, scale, s.prefs.light)
+    Sol.flush(reference)
+    Sol.flush(base)
+    assert SolTest.compare(Sol.pixels(reference), Sol.pixels(base), bytes) == 0
+    actual.sky = cache
+    draw_dashboard(expected, v, s, mut hits)
+    draw_dashboard(actual, v, s, mut hits)
+    draw_motion(expected, v, s, 0.8)
+    draw_motion(actual, v, s, 0.8)
+    Sol.flush(reference)
+    Sol.flush(base)
+    assert SolTest.compare(Sol.pixels(reference), Sol.pixels(base), bytes) == 0
+}
+
+test "Sol cached log artwork matches direct painting at fractional, high and standard densities" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        log_line(mut s, false, "Connected to test.example")
+        let cache = SkyCache {}
+        for (width, height, pixels, display) in [
+            (1280i32, 900i32, 1280i32, 1.0f64), (920, 560, 920, 1.0),
+            (1920, 1080, 1920, 1.25), (2001, 1201, 2001, 1.5),
+            (1345, 815, 2017, 1.0), (1280, 900, 2560, 1.0),
+        ] {
+            check_sky(mut cache, art, s, width, height, pixels, display)
+            s.prefs.french = !s.prefs.french
+        }
+        s.prefs.log_height = 230
+        check_sky(mut cache, art, s, 1280, 900, 2560, 1.0)
+        s.prefs.quick = false
+        check_sky(mut cache, art, s, 1280, 900, 2560, 1.0)
+        s.prefs.light = true
+        check_sky(mut cache, art, s, 1280, 900, 2560, 1.0)
+        s.prefs.light = false
+        check_sky(mut cache, art, s, 1280, 900, 2560, 1.0)
+        // A tall viewport exercises a fractional source scale at both edges.
+        s.prefs.toolbar = false
+        s.prefs.log_height = 571
+        check_sky(mut cache, art, s, 1056, 1247, 2112, 1.625)
+        s.prefs.log = false
+        check_sky(mut cache, art, s, 1280, 900, 2560, 1.0)
+        assert cache.image == 0
+    }
+}
