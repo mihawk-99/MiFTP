@@ -79,3 +79,77 @@ test "Edited copies are bound to their account and require a stable save" {
         let _ = sample_frame(art, 1100, 690, s, "edited")
     }
 }
+
+priv fn watched_edit(root: str) -> EditedFile {
+    EditedFile {
+        local: "$root/edit-1/notes.txt", remote: "/notes.txt", host: "files.test",
+        user: "Editor", port: 22, protocol: "sftp", base: std.text.repeat("a", 64),
+        size: 4, stamp: 1, automatic: true,
+    }
+}
+
+test "Edited files retry a failed save without discarding pending changes or flooding the log" {
+    provide { std.sys.Host, Sol } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-editor-save") { root =>
+            let s = SolState {}
+            let index = "$root/edits.json"
+            load_edits(mut s, index, root)
+            s.editor.files.push(watched_edit(root))
+            s.editor.dirty = true
+            assert (try std.sys.Fs.make_dir_all(index)).is_ok()
+            save_edits(mut s)
+            assert s.editor.dirty && s.log.len() == 1
+            let _ = poll_edits(mut s)
+            assert s.log.len() == 1
+            assert (try std.sys.Fs.remove(index)).is_ok()
+            // A forced final save on close should retry immediately.
+            save_edits(mut s)
+            assert !s.editor.dirty
+            assert (try std.sys.Fs.read_text(index)).ok() == .Some(std.json.encode(s.editor.files))
+        }).is_ok()
+    }
+}
+
+test "Edited files preserve an unreadable index and reopen the recovery list" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-editor-restore") { root =>
+            let s = SolState {}
+            let index = "$root/edits.json"
+            let file = watched_edit(root)
+            assert (try std.sys.Fs.make_dir_all("$root/edit-1")).is_ok()
+            assert (try std.sys.Fs.write_atomic(file.local, "save")).is_ok()
+            assert (try std.sys.Fs.write_atomic(index, "[{")).is_ok()
+            load_edits(mut s, index, root)
+            s.editor.files.push(file.clone())
+            s.editor.dirty = true
+            save_edits(mut s)
+            assert (try std.sys.Fs.read_text(index)).ok() == .Some("[{")
+            let restored = SolState {}
+            load_edits(mut restored, index, root)
+            assert restored.editor.index == "$index.new"
+            assert restored.editor.files.len() == 1 && !restored.editor.files[0].automatic
+            assert (try std.sys.Fs.remove(file.local)).is_ok()
+            let stale = SolState {}
+            load_edits(mut stale, index, root)
+            assert stale.editor.index == "$index.new" && stale.editor.files.is_empty()
+        }).is_ok()
+    }
+}
+
+test "Edited files never replace the last readable index with an oversized snapshot" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-editor-limit") { root =>
+            let s = SolState {}
+            let index = "$root/edits.json"
+            assert (try std.sys.Fs.write_atomic(index, "[]")).is_ok()
+            load_edits(mut s, index, root)
+            let item = watched_edit(root)
+            item.saved_copy = std.text.repeat("x", 8388608)
+            s.editor.files.push(move item)
+            s.editor.dirty = true
+            save_edits(mut s)
+            assert s.editor.dirty
+            assert (try std.sys.Fs.read_text(index)).ok() == .Some("[]")
+        }).is_ok()
+    }
+}

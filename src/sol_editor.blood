@@ -58,6 +58,7 @@ priv struct EditWatch {
     top: u64 = 0
     checked: u64 = 0
     dirty: bool = false
+    retry_save: u64 = 0
     note: str = ""
 }
 
@@ -67,17 +68,21 @@ priv fn edits_folder(home: str) -> str needs { std.sys.Env } {
     std.path.join(home, ".cache/miftp/edits")
 }
 
+priv const EDIT_INDEX_LIMIT: u64 = 8388608
+
 priv fn load_edits(mut s: SolState, index: str, root: str) needs { std.sys.Fs } {
     s.editor.root = root.clone()
-    s.editor.index = index.clone()
-    if index.is_empty() { return }
-    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(index, 8388608) else { return }
-    let .Ok(files) = try std.json.decode<Vec<EditedFile>>((try data.to_str()).ok() ?? "") else { return }
+    let path = load_state_file(mut s, index, .Edits)
+    s.editor.index = move path
+}
+
+priv fn restore_edits(mut s: SolState, text: str) -> bool needs { std.sys.Fs } {
+    let .Ok(files) = try std.json.decode<Vec<EditedFile>>(text) else { return false }
     for item in move files {
         let dir = parent_remote_dir(item.local)
         if !valid_queue_path(item.local) || !valid_queue_path(item.remote) ||
            !valid_protocol(item.protocol) || !valid_setting(item.host) || !valid_setting(item.user) ||
-           parent_remote_dir(dir) != root || !basename_of(dir).starts_with("edit-") ||
+           parent_remote_dir(dir) != s.editor.root || !basename_of(dir).starts_with("edit-") ||
            basename_of(item.local) != basename_of(item.remote) || item.base.len() != 64 { continue }
         let .Ok(folder) = try std.sys.Fs.lstat(dir) else { continue }
         let .Ok(st) = try std.sys.Fs.lstat(item.local) else { continue }
@@ -88,16 +93,21 @@ priv fn load_edits(mut s: SolState, index: str, root: str) needs { std.sys.Fs } 
         item.since = 0
         s.editor.files.push(move item)
     }
+    true
 }
 
 priv fn save_edits(mut s: SolState) needs { std.sys.Fs } {
     if !s.editor.dirty || s.editor.index.is_empty() { return }
-    if (try std.sys.Fs.make_dir_all(parent_remote_dir(s.editor.index))).is_ok() &&
-       (try std.sys.Fs.write_atomic(s.editor.index, std.json.encode(s.editor.files))).is_ok() {
+    let text = std.json.encode(s.editor.files)
+    if text.len() <= EDIT_INDEX_LIMIT && (try std.sys.Fs.make_dir_all(parent_remote_dir(s.editor.index))).is_ok() &&
+       (try std.sys.Fs.write_atomic(s.editor.index, text)).is_ok() {
         s.editor.dirty = false
+        s.editor.retry_save = 0
     } else {
-        s.editor.dirty = false
-        log_line(mut s, true, "Could not save the list of edited files. Local copies remain in ${s.editor.root}.")
+        if s.editor.retry_save == 0 {
+            log_line(mut s, true, tr_value(s, "Could not save the list of edited files. Local copies remain in %1.", s.editor.root))
+        }
+        s.editor.retry_save = std.perf.now_ns() + 5000000000
     }
 }
 
@@ -401,7 +411,9 @@ priv fn changed_edit(mut file: EditedFile, now: u64) -> bool needs { std.sys.Fs 
 // Debounce atomic editor saves. No stored credential is consulted by the
 // watcher, and a disconnected or different endpoint can never receive it.
 priv fn poll_edits(mut s: SolState) -> bool needs { std.sys.Fs, Sol } {
-    save_edits(mut s)
+    // Back off between attempts in the frame loop. Closing the desktop
+    // calls save_edits directly so the final retry never waits.
+    if s.editor.dirty && std.perf.now_ns() >= s.editor.retry_save { save_edits(mut s) }
     if s.editor.files.is_empty() || !s.connected || !interactive(s) || !(s.busy is .Idle) ||
        !(s.field is .None) || s.drag is .Some(_) || s.menu is .Some(_) || s.pending is .Some(_) { return false }
     let now = std.perf.now_ns()

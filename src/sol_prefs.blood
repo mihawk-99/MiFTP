@@ -83,17 +83,26 @@ priv fn restore_settings(mut s: SolState, text: str) -> bool {
     true
 }
 
+@derive(Copy)
+priv enum StateFile { Settings, Queue, Edits }
+
 // Keep unreadable files intact. A replacement checkpoint must itself be
 // reopened on later launches, including its own directory of queue pages.
-priv fn load_state_file(mut s: SolState, source: str, queue: bool) -> str needs { std.sys.Fs } {
+priv fn load_state_file(mut s: SolState, source: str, kind: StateFile) -> str needs { std.sys.Fs } {
     if source.is_empty() { return "" }
     let path = source.clone()
-    let limit = if queue { 268435456u64 } else { 16777216u64 }
+    let limit = match kind {
+        .Queue => 268435456u64, .Settings => 16777216u64, .Edits => EDIT_INDEX_LIMIT,
+    }
     loop {
         if (try std.sys.Fs.lstat(path)).is_err() && (try std.sys.Fs.exists(path)).ok() == .Some(false) { return path }
         if (try std.sys.Fs.read_regular_bounded_nofollow(path, limit)).ok() is .Some(bytes) {
             let text = (try bytes.to_str()).ok() ?? ""
-            let loaded = if queue { restore_disk_queue(mut s, path, text) } else { restore_settings(mut s, text) }
+            let loaded = match kind {
+                .Queue => restore_disk_queue(mut s, path, text),
+                .Settings => restore_settings(mut s, text),
+                .Edits => restore_edits(mut s, text),
+            }
             if loaded { return path }
         }
         let next = "$path.new"
@@ -109,7 +118,7 @@ priv fn load_state_file(mut s: SolState, source: str, queue: bool) -> str needs 
 }
 
 priv fn load_settings(mut s: SolState, path: str) -> str needs { std.sys.Fs } {
-    load_state_file(mut s, path, false)
+    load_state_file(mut s, path, .Settings)
 }
 
 priv fn store_settings(s: SolState, path: str) -> bool needs { std.sys.Fs } {
