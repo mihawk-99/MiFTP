@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A selected file must never expand into a recursive job after a rename,
+// even before its first scan. A missing origin means an older queue or
+// an external drop whose source was not in the pane that made the job.
+@derive(Copy, Eq, std.Json)
+priv struct QueueOrigin {
+    dir: bool
+    size_known: bool = true
+    modified: Option<i64> = .None
+}
+
+priv fn capture_origins(mut job: SolJob, pane: Browser) {
+    let indices = std.Map.new<str, u64>()
+    for i in 0..pane.items.len() { indices.insert_str_view(pane.items[i].name, i) }
+    for path in job.paths {
+        if parent_remote_dir(path) == pane.path && indices.get_cloned_str(basename_of(path)) is .Some(i) {
+            let entry: view RemoteEntry = pane.items[i]
+            job.sizes.push(entry.size)
+            job.origins.push(.Some(QueueOrigin {
+                dir: entry.is_dir, size_known: entry.size_known,
+                modified: if entry.is_dir { .None } else { remote_time_ns(entry.modify) },
+            }))
+        } else {
+            job.sizes.push(0)
+            job.origins.push(.None)
+        }
+    }
+}
+
+priv fn selection_origin(job: SolJob, i: u64) -> Option<QueueOrigin> {
+    if i < job.origins.len() { job.origins[i] } else { .None }
+}
+
+// A waiting or scheduled file can be edited before its first transfer.
+// Once interrupted, recheck its original size (including zero) and time.
+// Local pane dates have second precision. Remote MLSD can have fractions.
+priv fn unchanged_source(job: SolJob, i: u64, size: u64, modified: Option<i64>) -> bool {
+    let .Some(origin) = selection_origin(job, i) else { return true }
+    if origin.size_known && i < job.sizes.len() && job.sizes[i] != size { return false }
+    let .Some(expected) = origin.modified else { return true }
+    let .Some(actual) = modified else { return false }
+    if job.op is .Upload { whole_seconds(actual) == whole_seconds(expected) }
+    else { actual == expected }
+}
+
+// The listing succeeded. Record a single failed source, not an incomplete
+// folder scan that would invite a recursive retry of the new contents.
+priv fn changed_origin(job: SolJob, i: u64, meter: TransferMeter, notices: std.sync.Mutex<ChildBoard>,
+                       mut report: ScanReport) {
+    let error = "Recovery failed: Source changed since selection. Select the item again."
+    report.issues.push("${job.paths[i]}: $error")
+    report.unqueued += 1
+    if meter.rows.is_empty() { return }
+    let slot = row_meter(meter, i)
+    expect_file(slot, 0)
+    post_notice(notices, ChildNotice {
+        batch: meter.id, row: i, worker: 0, standalone: true, outcome: FILE_FAILED, error: move error,
+    })
+    finish_file(slot, false, false)
+}

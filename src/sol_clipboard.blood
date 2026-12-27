@@ -9,6 +9,8 @@ priv struct FileClipboard {
     side: ActivePane
     source: str
     paths: Vec<str>
+    sizes: Vec<u64> = []
+    origins: Vec<Option<QueueOrigin>> = []
     text: str
     cut: bool = false
     host: str = ""
@@ -31,12 +33,13 @@ priv fn capture_clipboard(mut s: SolState, cut: bool) needs { Sol } {
     let text = std.text.join(paths, "\n")
     if !Sol.set_clipboard(terminated(text)) { problem(mut s, tr(s, "Cannot access the clipboard.")); return }
     let info = new_job(s, .Move)
-    if local { capture_targets(mut info, s.local) } else { capture_targets(mut info, s.remote) }
+    if local { capture_targets(mut info, s.local); capture_origins(mut info, s.local) }
+    else { capture_targets(mut info, s.remote); capture_origins(mut info, s.remote) }
     let notice = if cut { "Cut %1 items. Choose a folder and paste." } else { "Copied %1 items. Choose a folder and paste." }
     s.status = tr_value(s, notice, "${paths.len()}")
     s.clipboard = .Some(FileClipboard {
         side: s.active, source: if local { s.local.path.clone() } else { s.remote.path.clone() },
-        paths, cut, text, user: s.cfg.user.clone(), host: s.cfg.host.clone(),
+        paths, sizes: move info.sizes, origins: move info.origins, cut, text, user: s.cfg.user.clone(), host: s.cfg.host.clone(),
         protocol: s.cfg.protocol.clone(), encoding: s.cfg.encoding.clone(), port: s.cfg.port, folders: move info.change.folders,
     })
 }
@@ -105,6 +108,8 @@ priv fn paste_items(mut s: SolState) needs { Sol } {
     job.source_parent = clip.source.clone()
     job.destination = dest
     job.paths = move clip.paths
+    job.sizes = move clip.sizes
+    job.origins = move clip.origins
     job.change.folders = move clip.folders
     job.cut = cross && clip.cut
     if !cross && paths_in_use(s, job) { problem(mut s, tr(s, "An active transfer is using this selection.")); return }

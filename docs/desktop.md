@@ -159,6 +159,8 @@ MiFTP writes a sibling `.miftp-…part` file, checks the transfer and then renam
 
 MiFTP saves unfinished work, pauses, priorities and transfer history. Reopen it and connect with the same protocol, host, port and username to continue. Restored work stays offline until the matching site connects. Leave private partial files in place so MiFTP can resume interrupted transfers.
 
+For selections made in a file pane, MiFTP remembers which items were files and which were folders. A file replaced by a folder will fail instead of copying everything inside it. Recovery also checks the original file size and modification time when available. Older queues and items dropped from another application may lack this information. If a source changed, review it and make a fresh selection.
+
 When a folder resumes, MiFTP checks the saved files on both sides and continues scanning unfinished subfolders. It can copy a missing file again. If a source has changed or MiFTP cannot safely replace a destination, check **Failed transfers** before retrying. Other files can still finish. For verified transfers, MiFTP compares SHA-256 checksums. This can require reading the remote file again. Without verification, changes that preserve both size and modification time can go undetected. Run a fresh comparison to find files added to folders that were already scanned.
 
 If the queue or desktop settings file is unreadable, MiFTP preserves it, logs the replacement path ending in `.new` and reopens that replacement on subsequent launches. Large queues use checksummed pages of up to 512 rows in `queue.json.parts/`. MiFTP writes changed pages before atomically replacing `queue.json`. Keep the manifest and its pages together when backing up the queue.

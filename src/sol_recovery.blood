@@ -40,6 +40,7 @@ priv fn valid_plan(r: SavedTransfer) -> bool {
 // reply and the live ServerConfig must never reach the queue file.
 @derive(std.Json)
 priv struct SavedTransfer {
+    origin: Option<QueueOrigin> = .None
     schedule: Option<SavedSchedule> = .None
     filters: Option<TransferFilters> = .None
     parts: Vec<str> = []
@@ -128,6 +129,7 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
     // can still be waiting for a prompt, which must survive a restart.
     let staged = outcome == 0 && !row.stage_id.is_empty() && (row.policy is .Resume | .SkipSameSize)
     SavedTransfer {
+        origin: row.origin,
         schedule: if scheduled { .Some(SavedSchedule { start_utc: row.start_utc, paused: row.paused }) } else { .None },
         filters: row.filters.clone(),
         reason: if row.incomplete_scan { "Folder scan incomplete" }
@@ -212,6 +214,7 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
         // update. A stage id is the only durable sign of that dispatch.
         let recovering = r.started || (r.outcome == 0 && !r.stage_id.is_empty() && (r.policy == "resume" || r.policy == "skip"))
         let row = TransferRow {
+            origin: r.origin,
             filters: move r.filters,
             status: if r.outcome == FILE_FAILED { failure_hint(r.reason) } else { "" },
             op: if r.upload { .Upload } else { .Download },
@@ -284,6 +287,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     if row.selected { let _ = job.picks.insert(source.clone()) }
     job.paths.push(move source)
     job.sizes.push(row.size)
+    job.origins.push(row.origin)
     job
 }
 
@@ -339,6 +343,7 @@ priv fn restore_connected_queue(mut s: SolState) {
                 if row.selected { let _ = job.picks.insert(next.paths[0].clone()) }
                 job.paths.push(next.paths[0].clone())
                 job.sizes.push(row.size)
+                job.origins.push(row.origin)
                 current = .Some(move job)
                 continue
             }

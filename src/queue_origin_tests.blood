@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Queue snapshots remember selection types and timestamps even after a partial reschedule" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    enqueue(mut s, .Upload, ["/home/mihawk/Documents", "/home/mihawk/notes.txt", "/home/mihawk/readme.md"], "/data")
+    select_queue(mut s, 1, false, false)
+    assert schedule_rows(mut s, 1000)
+    let text = queue_text(s)
+    assert text.contains("\"origin\":{") && text.contains("\"dir\":true") && text.contains("\"dir\":false")
+    let restored = fixture()
+    assert restore_queue(mut restored, text)
+    restored.connected = true
+    restore_connected_queue(mut restored)
+    assert queue_text(restored) == text
+    let .Some(group) = restored.queue.get(0) else { assert false; return }
+    assert selection_origin(group, 0) is .Some(folder) && folder.dir
+    assert selection_origin(group, 1) is .Some(readme) && !readme.dir &&
+           readme.modified == remote_time_ns(s.local.items[6].modify)
+    let .Some(later) = restored.queue.get(1) else { assert false; return }
+    assert selection_origin(later, 0) is .Some(notes) && !notes.dir &&
+           notes.modified == remote_time_ns(s.local.items[5].modify)
+}
+
+test "Queue origin metadata follows separate conflicts, cancellation and a retry" {
+    let s = fixture()
+    s.connected = true
+    let paths: Vec<str> = ["/home/mihawk/notes.txt", "/home/mihawk/Documents", "/home/mihawk/readme.md"]
+    let batch = selection_job(s, .Upload, move paths, "/data")
+    s.held = .Some(move batch)
+    s.conflicts = ["Documents", "readme.md"]
+    s.apply_all = false
+    resolve_conflict(mut s, .Skip)
+    assert s.pending is .None && s.queue.len() == 1
+    adjust_waiting(mut s, 1, .High)
+    let .Some(first) = s.queue.get(0) else { assert false; return }
+    assert selection_origin(first, 0) is .Some(file) && file.modified == remote_time_ns(s.local.items[6].modify)
+    remove_waiting(mut s, 0)
+    let .Some(second) = next_ready(mut s) else { assert false; return }
+    assert selection_origin(second, 0) is .Some(other) && other.modified == remote_time_ns(s.local.items[5].modify)
+    let failed = transfer_row(second, 0)
+    let pending: Vec<TransferRow> = []
+    retry_targets(mut pending, move failed)
+    assert pending.len() == 1 && pending[0].origin == selection_origin(second, 0)
+}
+
+test "Queue origin metadata never comes from a different folder with the same name" {
+    let s = fixture()
+    let other = selection_job(s, .Upload, ["/external/notes.txt"], "/data")
+    assert selection_origin(other, 0) is .None && other.sizes[0] == 0
+    let job = selection_job(s, .Upload, ["/home/mihawk/notes.txt"], "/data")
+    let .Some(ns) = remote_time_ns(s.local.items[5].modify) else { assert false; return }
+    assert unchanged_source(job, 0, 1058, .Some(ns+300))
+    assert !unchanged_source(job, 0, 1058, .Some(ns+1000000000))
+    assert !unchanged_source(job, 0, 1058, .None)
+}

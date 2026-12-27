@@ -164,6 +164,36 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual(row["children"][0]["outcome"], 2)
         self.assertEqual(row["outcome"], 2)
 
+    def test_top_level_source_changes_leave_unrelated_work_intact(self):
+        jobs = []
+        expected = {}
+        for upload in (False, True):
+            source, target = (self.local, self.remote) if upload else (self.remote, self.local)
+            for case in ("folder", "file", "edited", "empty", "unchanged", "legacy"):
+                name = f"{case}-{upload}"
+                if case == "folder":
+                    (source / name).mkdir()
+                    self.put(source / name / "unselected", b"unselected")
+                else:
+                    self.put(source / name, b"data", 1_600_000_010 if case == "edited" else 1_600_000_000)
+                saved = dict(dir=case == "file", modified=1_600_000_000_000_000_000)
+                job = self.item(name, upload=upload, started=True, size=0 if case in ("empty", "legacy") else 4)
+                if case != "legacy":
+                    job["origin"] = saved
+                jobs.append(job)
+                expected[target / name] = case in ("unchanged", "legacy")
+        self.save(*jobs)
+        self.finish()
+        result = self.saved()
+        for target, copied in expected.items():
+            self.assertEqual(target.exists(), copied, target.name)
+            self.assertEqual(result[target.name]["outcome"], 1 if copied else 4, target.name)
+            if copied:
+                self.assertEqual(target.read_bytes(), b"data")
+            else:
+                self.assertFalse(result[target.name]["incomplete_scan"], target.name)
+                self.assertIn("Recovery failed", result[target.name]["reason"], target.name)
+
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.ERROR)

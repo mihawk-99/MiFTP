@@ -347,6 +347,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
     let dir = false
     let size = 0u64
     let listed: Option<str> = .None
+    let local_ns: Option<i64> = .None
     if job.resume_tree is .Some(_) { dir = true }
     else if upload {
         // A trailing separator makes lstat follow a directory link.
@@ -355,6 +356,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         dir = st.kind is .Dir
         if !dir && !(st.kind is .File) { fail FtpError { msg: "Unsupported source: $path" } }
         size = st.len
+        local_ns = .Some(st.modified.ns)
     } else if (parent_remote_dir(path) == job.remote || parent_remote_dir(path) == job.source_parent) && entries.get_cloned_str(basename_of(path)) is .Some(e) {
         if e.is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $path" } }
         dir = e.is_dir
@@ -367,6 +369,10 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         dir = probe[0].is_dir
         size = probe[0].size
         if !probe[0].modify.is_empty() { listed = .Some(probe[0].modify.clone()) }
+    }
+    if selection_origin(job, i) is .Some(origin) && dir != origin.dir {
+        changed_origin(job, i, meter, notices, mut report)
+        return
     }
     if !job.guards.is_empty() {
         if dir != job.folders_only || !job.guards.contains_str(basename_of(path)) || job.resume_tree is .Some(_) {
@@ -406,6 +412,10 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         reserve_size(mut report, size, upload)?
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }
+        if job.recovering && !unchanged_source(job, i, size, if upload { local_ns } else { remote_ns }) {
+            changed_origin(job, i, meter, notices, mut report)
+            return
+        }
         let item = FileJob { local_path: local, remote_path: remote, size, source_ns: remote_ns, row: i }
         if job.guards.get_cloned_str(basename_of(path)) is .Some(pair) {
             item.must_create = if upload { pair.remote is .None } else { pair.local is .None }
@@ -413,7 +423,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         }
         if job.recovering && job.guards.is_empty() {
             // Earlier queue versions used zero for an unknown top-level size.
-            let expected = if i < job.sizes.len() && job.sizes[i] > 0 { job.sizes[i] } else { size }
+            let expected = if selection_origin(job, i) is .None && i < job.sizes.len() && job.sizes[i] > 0 { job.sizes[i] } else { size }
             let file = ChildFile { name, size: expected, modified: remote_ns }
             if !recovery_pending(mut cli, queue, meter, slots, notices, mut item, file, upload, false,
                                  job.opts, mut report) { return }
