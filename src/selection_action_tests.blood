@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn measure_file_action(mut captured: SolState, count: u64) needs { std.sys.Stdio } {
+    let n = captured.local.items.len()
+    let start = std.perf.now_ns()
+    send_selection(mut captured, .Upload, "/backup")
+    let queued = std.perf.now_ns()
+    assert captured.queue.len() == 1
+    let source = new_job(captured, .Delete)
+    let .Some(job) = captured.queue.get(0) else { assert false; return }
+    assert job.paths.len() == count && job.sizes.len() == count && job.origins.len() == count
+    assert job.change.stamps.is_empty()
+    for i in 0..count {
+        let file = if count == 1 { n-1 } else { i }
+        assert job.sizes[i] == file && job.origins[i] == .Some(QueueOrigin { dir: file%12 == 1 })
+        assert job.paths[i] == "/photos/item-$file"
+    }
+    let begin = std.perf.now_ns()
+    capture_targets(mut source, captured.local)
+    let dialog = std.perf.now_ns()
+    assert source.paths == job.paths && source.origins == job.origins && source.sizes == job.sizes
+    assert source.change.stamps.len() == count
+    for i in 0..count {
+        assert source.change.stamps[i].inode == source.sizes[i] + 10
+        assert source.change.folders.contains_str(source.paths[i]) == (source.sizes[i]%12 == 1)
+    }
+    if n >= 100000 {
+        std.sys.Stdio.eprintln("Upload $count of $n in ${(queued-start)/1000} us")
+        std.sys.Stdio.eprintln("Delete selection $count of $n in ${(dialog-begin)/1000} us")
+    }
+}
+
+test "File actions preserve selection order and match local stamps, sizes and folder flags" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 500u64 }
+        let s = SolState { connected: true, paused: true, local: Browser { path: "/photos", selected: n-1 } }
+        s.local.items.reserve(n)
+        for i in 0..n {
+            s.local.items.push(RemoteEntry { name: "item-$i", is_dir: i%12 == 1, size: i, local_stamp: LocalStamp { inode: i+10 } })
+        }
+        let _ = s.local.marked.insert_str_view(s.local.items[n-1].name)
+        measure_file_action(mut s, 1)
+        let _ = s.queue.pop_front()
+        for row in s.local.items { let _ = s.local.marked.insert_str_view(row.name) }
+        measure_file_action(mut s, n)
+    }
+}

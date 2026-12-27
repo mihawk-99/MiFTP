@@ -3,6 +3,24 @@
 
 namespace miftp
 
+// Snapshot names and metadata from the same listing, in pane order.
+// Transfer jobs persist origins. Destructive commands additionally retain
+// the local identity and the exact sets of directories and links.
+priv fn capture_target(mut job: SolJob, prefix: str, e: RemoteEntry) {
+    let path = std.text.concat(prefix, e.name)
+    let transferring = job.op is .Upload | .Download
+    if e.is_symlink { let _ = job.change.links.insert(path.clone()) }
+    else if !transferring && e.is_dir { let _ = job.change.folders.insert(path.clone()) }
+    if !transferring && job.side is .Local { job.change.stamps.push(e.local_stamp) }
+    if job.op is .Permissions && !e.is_symlink {
+        let mode = entry_mode(e.mode)
+        if job.change.links.len() == job.paths.len() { job.change.mode = mode.clone() }
+        else if mode != job.change.mode { job.change.mode = "" }
+    }
+    record_origin(mut job, e)
+    job.paths.push(move path)
+}
+
 priv fn capture_targets(mut job: SolJob, pane: Browser) {
     if job.change.current {
         job.paths.push(pane.path.clone())
@@ -11,20 +29,19 @@ priv fn capture_targets(mut job: SolJob, pane: Browser) {
         if job.side is .Local { job.change.stamps.push(pane.folder_stamp) }
         return
     }
-    let first = true
-    if job.side is .Local { job.change.stamps.reserve(pane.marked.len()) }
+    let count = pane.marked.len()
+    if count == 0 { return }
+    let prefix = if pane.path.is_empty() || pane.path.ends_with("/") { pane.path.clone() } else { "${pane.path}/" }
+    if count == 1 {
+        if sole_selection(pane) is .Some(i) { capture_target(mut job, prefix, pane.items[i]) }
+        return
+    }
+    job.paths.reserve(count)
+    job.sizes.reserve(count)
+    job.origins.reserve(count)
+    if job.side is .Local && !(job.op is .Upload | .Download) { job.change.stamps.reserve(count) }
     for e in pane.items {
-        if !pane.marked.contains_str(e.name) { continue }
-        let path = std.path.join(pane.path, e.name)
-        if e.is_symlink { let _ = job.change.links.insert(path.clone()) }
-        else if e.is_dir { let _ = job.change.folders.insert(path.clone()) }
-        job.paths.push(move path)
-        if job.side is .Local { job.change.stamps.push(e.local_stamp) }
-        if job.op is .Permissions && !e.is_symlink {
-            let mode = entry_mode(e.mode)
-            if first { job.change.mode = mode.clone(); first = false }
-            else if mode != job.change.mode { job.change.mode = "" }
-        }
+        if pane.marked.contains_str(e.name) { capture_target(mut job, prefix, e) }
     }
 }
 
@@ -37,10 +54,6 @@ priv fn prompt_files(mut s: SolState, op: Operation, current: bool) {
     if job.side is .Local { capture_targets(mut job, s.local) }
     else { capture_targets(mut job, s.remote) }
     if job.paths.is_empty() { return }
-    if !current {
-        if job.side is .Local { capture_origins(mut job, s.local) }
-        else { capture_origins(mut job, s.remote) }
-    }
     if current && job.side is .Local && job.paths[0] == "/" {
         problem(mut s, tr(s, "To change permissions in the root folder, select the items to update."))
         return

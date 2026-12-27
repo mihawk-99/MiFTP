@@ -568,24 +568,38 @@ priv fn selection_job(s: SolState, op: Operation, move paths: Vec<str>, destinat
     move job
 }
 
-priv fn enqueue(mut s: SolState, op: Operation, move paths: Vec<str>, destination: str) {
-    if !s.connected || paths.is_empty() { return }
+priv fn queue_selection_job(mut s: SolState, move job: SolJob) {
     queue_changed(mut s)
-    let job = selection_job(s, op, move paths, destination)
     if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }
     else { begin_job(mut s, move job) }
 }
 
-priv fn send_selection(mut s: SolState, op: Operation, destination: str) {
-    let local = op is .Upload
-    if (local && selected_link(s.local)) || (!local && selected_link(s.remote)) {
+// External drops can include paths outside the displayed directory.
+priv fn enqueue(mut s: SolState, op: Operation, move paths: Vec<str>, destination: str) {
+    if !s.connected || paths.is_empty() { return }
+    let job = selection_job(s, op, move paths, destination)
+    queue_selection_job(mut s, move job)
+}
+
+priv fn prepare_selection(mut s: SolState, op: Operation, destination: str) -> Option<SolJob> {
+    if !s.connected { return .None }
+    let job = new_job(s, op)
+    job.side = if op is .Upload { .Local } else { .Remote }
+    if job.side is .Local { capture_targets(mut job, s.local) }
+    else { capture_targets(mut job, s.remote) }
+    if !job.change.links.is_empty() {
         problem(mut s, tr(s, "Remove symbolic links from the selection."))
-        return
+        return .None
     }
-    let paths = if local { selected_paths(s.local) } else { selected_paths(s.remote) }
-    if paths.is_empty() || !s.connected { return }
-    s.active = if local { .Local } else { .Remote }
-    enqueue(mut s, op, move paths, destination)
+    if job.paths.is_empty() { return .None }
+    job.destination = destination.clone()
+    .Some(move job)
+}
+
+priv fn send_selection(mut s: SolState, op: Operation, destination: str) {
+    let .Some(job) = move prepare_selection(mut s, op, destination) else { return }
+    s.active = job.side
+    queue_selection_job(mut s, move job)
 }
 
 priv fn transfer(mut s: SolState, op: Operation) {
@@ -598,8 +612,8 @@ priv fn prompt_name(mut s: SolState, op: Operation) {
     let name = tr(s, "New folder")
     if op is .Rename {
         let job = new_job(s, .Rename)
-        if job.side is .Local { capture_targets(mut job, s.local); capture_origins(mut job, s.local) }
-        else { capture_targets(mut job, s.remote); capture_origins(mut job, s.remote) }
+        if job.side is .Local { capture_targets(mut job, s.local) }
+        else { capture_targets(mut job, s.remote) }
         if job.paths.len() != 1 { return }
         name = basename_of(job.paths[0])
         s.held = .Some(move job)
