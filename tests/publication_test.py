@@ -1137,6 +1137,58 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result)
                 self.assertEqual(list(self.remote.iterdir()), [target])
 
+    def test_size_only_upload_checks_the_final_listing_before_rename(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for replacement, mlst in ((b"cl", False), (b"longer than the original", False), (None, False),
+                                  (b"cl", True), (None, True)):
+            with self.subTest(replacement=replacement, mlst=mlst):
+                target.unlink(missing_ok=True)
+                copies, listings, probes, removed = [], [], [], []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        optional = " MLST type*;size*;modify*;\r\n" if mlst else ""
+                        self.respond(f"211-Features\r\n SIZE\r\n{optional}211 End")
+
+                    def ftp_MLST(self, path):
+                        return self.respond("550 Cannot inspect file.")
+
+                    def ftp_STOR(self, path, mode="w"):
+                        copies.append(Path(path))
+                        return super().ftp_STOR(path, mode)
+
+                    def ftp_SIZE(self, path):
+                        probes.append(Path(path))
+                        if Path(path) == target and copies and replacement is not None:
+                            # A previous SIZE already proved the entire stage
+                            # was there, even if the new file shares a prefix.
+                            write(copies[-1], replacement, LATE)
+                        return super().ftp_SIZE(path)
+
+                    def ftp_LIST(self, path):
+                        listings.append(path)
+                        return super().ftp_LIST(path)
+
+                    def ftp_DELE(self, path):
+                        removed.append(path)
+                        return super().ftp_DELE(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--retries", "1", "upload", self.client, "/")
+                self.assertEqual(len(copies), 1, result)
+                self.assertEqual(probes[:2], [copies[0], target])
+                self.assertEqual(removed, [], result)
+                self.assertEqual(result.returncode, int(replacement is not None), result)
+                if replacement is None:
+                    self.assertEqual(len(listings), 2, listings)
+                    self.assertEqual(target.read_bytes(), b"client")
+                    target.unlink()
+                else:
+                    self.assertFalse(target.exists())
+                    self.assertEqual(copies[0].read_bytes(), replacement)
+                    copies[0].unlink()
+
     def test_legacy_upload_checks_temporary_and_final_name_together(self):
         for i in range(3):
             write(self.local / str(i), b"client", MIDDLE)
