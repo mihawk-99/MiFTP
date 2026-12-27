@@ -1,11 +1,47 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
+#include <errno.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+
+#ifdef __linux__
+static int missing_path(const char *path)
+{
+    struct stat st;
+    // Do not substitute a different root for an inaccessible path, a
+    // dangling symlink, a directory list or a provider URI.
+    return path && path[0] == '/' && !strchr(path, ':') &&
+           lstat(path, &st) < 0 && errno == ENOENT;
+}
+#endif
+
+int32_t miftp_certificate_defaults(SSL_CTX *ctx)
+{
+#ifdef __linux__
+    // An AppImage's OpenSSL can point at the build distribution's trust
+    // paths. OpenSSL reports success even when neither location exists.
+    if (!getenv(X509_get_default_cert_file_env()) && !getenv(X509_get_default_cert_dir_env()) &&
+        missing_path(X509_get_default_cert_file()) && missing_path(X509_get_default_cert_dir())) {
+        static const char *const bundles[] = {
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+        };
+        for (size_t i = 0; i < sizeof bundles / sizeof *bundles; ++i) {
+            if (!missing_path(bundles[i]))
+                return SSL_CTX_load_verify_locations(ctx, bundles[i], NULL);
+        }
+    }
+#endif
+    return SSL_CTX_set_default_verify_paths(ctx);
+}
 
 // Only expose fixed-format fields from an authenticated control session.
 // An arbitrary certificate subject must never inject lines into the log.
