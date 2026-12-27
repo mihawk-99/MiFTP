@@ -33,6 +33,17 @@ priv fn recovery_folder(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, r
     }
 }
 
+// Equal digests can refer to handles that no longer name the current
+// files. Check the two paths after both reads, without hashing them again.
+priv fn confirm_equal_file(mut cli: FtpClient, item: FileJob, before: Option<std.sys.Stat>,
+                           stamp: Option<i64>, mode: Option<u32>, slots: TransferSlots, slot: FileMeter)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let evidence = RemoteGuard { size: .Some(item.size), stamp, mode }
+    check_remote_guard(mut cli, item.remote_path, evidence, .None, slots, slot)?
+    check_local_guard(item.local_path, before)?
+}
+
 // Return zero to enqueue work. A saved outcome alone never grants credit.
 // A server without XSHA256 needs one verification read for a verified job.
 // Ordinary completed files can use matching source and destination metadata.
@@ -43,12 +54,14 @@ priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, s
 {
     let local_size: Option<u64> = .None
     let local_ns: Option<i64> = .None
-    if local_snapshot(item.local_path)? is .Some(st) {
+    let before = local_snapshot(item.local_path)?
+    if before is .Some(st) {
         local_size = .Some(st.len)
         local_ns = .Some(st.modified.ns)
     } else if upload { fail FtpError { msg: "Missing local source" } }
     let remote_size: Option<u64> = .None
     let remote_ns: Option<i64> = .None
+    let mode = item.source_mode
     if !upload && !saved {
         // This source was just inspected by the producer.
         remote_size = .Some(item.size)
@@ -56,7 +69,8 @@ priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, s
     } else if cached_entry(mut cli, queue, item.remote_path)? is .Some(entry) {
         if entry.is_dir || entry.is_symlink || !entry.size_known { fail FtpError { msg: "Unsafe remote file" } }
         remote_size = .Some(entry.size)
-        if upload { item.target_mode = access_bits(entry.mode) }
+        mode = access_bits(entry.mode)
+        if upload { item.target_mode = mode }
         remote_ns = download_stamp(mut cli, item.remote_path, .Some(entry.modify.clone()))?
     } else if !upload { fail FtpError { msg: "Missing remote source" } }
     let source_ns = if upload { local_ns } else { remote_ns }
@@ -84,6 +98,7 @@ priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, s
     // A crash can occur after publication but before the worker's result
     // reaches disk. Recognize that case without publishing the file twice.
     if same_size && hash_local(item.local_path, slot)? == hash_remote_size(mut cli, item.remote_path, .Some(item.size), slots, slot)? {
+        confirm_equal_file(mut cli, item, before, remote_ns, mode, slots, slot)?
         return if finished { file.outcome } else { FILE_SKIPPED }
     }
     if !finished && source_ns is .Some(src) && target_ns is .Some(dst) &&

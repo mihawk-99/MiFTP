@@ -40,6 +40,7 @@ class DesktopQueue(unittest.TestCase):
         self.replace_source = None
         self.on_first_read = None
         self.after_open = None
+        self.after_retr_started = None
         self.legacy_modes = False
         self.no_list = False
         self.late_mode = False
@@ -80,6 +81,8 @@ class DesktopQueue(unittest.TestCase):
                 if Path(path).parent.name == "upload-compare":
                     (fixture.local.parent / "comparing").touch()
                 result = super().ftp_RETR(path)
+                if fixture.after_retr_started:
+                    fixture.after_retr_started(Path(path))
                 if fixture.interrupt:
                     fixture.interrupt = False
                     fixture.child.kill()
@@ -510,6 +513,48 @@ class DesktopQueue(unittest.TestCase):
         self.assertTrue(tree["children"][0]["paused"])
         self.assertEqual((self.local / "tree/ready").read_bytes(), b"item")
         self.assertEqual((self.local / "other").read_bytes(), b"done")
+
+    def test_verified_recovery_rechecks_both_files_after_comparison(self):
+        # Replace one endpoint while RETR still serves the old, matching
+        # version. Both pending and previously completed children need proof.
+        def change(path):
+            if path.name == "mode":
+                path.chmod(0o600)
+            elif path.name != "same":
+                target = self.local / path.parent.name / path.name if path.name == "local" else path
+                replacement = target.with_name("replacement")
+                self.put(replacement, b"longer" if path.name == "size" else b"edit",
+                         1_700_000_000 if path.name == "time" else 1_600_000_000)
+                replacement.chmod(0o640)
+                replacement.replace(target)
+
+        self.after_retr_started = change
+        jobs = []
+        for upload in (True, False):
+            folder = "upload" if upload else "download"
+            children = []
+            for base in (self.local, self.remote):
+                (base / folder / "later").mkdir(parents=True)
+                path = base / folder / "later/mode"
+                self.put(path, b"same")
+                path.chmod(0o640)
+            for name in ("size", "time", "mode", "local", "same"):
+                children.append(dict(name=name, size=4, outcome=int(name != "size")))
+                for base in (self.local, self.remote):
+                    path = base / folder / name
+                    self.put(path, b"same")
+                    path.chmod(0o640)
+            jobs.append(self.item(folder, upload=upload, started=True, scanned=True, children=children,
+                                  remaining_dirs=["later"]))
+        self.save(*jobs)
+        self.finish()
+        for folder in ("upload", "download"):
+            row = self.saved()[folder]
+            outcomes = {entry["name"]: entry["outcome"] for entry in row["children"]}
+            self.assertEqual(outcomes, {"size": 4, "time": 4, "mode": 4, "local": 4, "same": 1, "later/mode": 4}, folder)
+            self.assertEqual(row["outcome"], 4)
+            for name in outcomes:
+                self.assertEqual(self.reads.count(self.remote / folder / name), 1)
 
     def test_folder_of_skips_keeps_its_result(self):
         for base in (self.local, self.remote):

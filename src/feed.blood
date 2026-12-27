@@ -163,7 +163,8 @@ priv fn inspect_upload(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, mu
 
 priv fn enqueue_children(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, row: u64,
                          root: ScanDir, job: SolJob, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>,
-                         files: Vec<ChildFile>, first: u64, saved: bool, mut checked: std.Set<str>, mut report: ScanReport)
+                         files: Vec<ChildFile>, modes: Vec<Option<u32>>, first: u64, saved: bool,
+                         mut checked: std.Set<str>, mut report: ScanReport)
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let slot = row_meter(meter, row)
@@ -183,7 +184,8 @@ priv fn enqueue_children(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
         if report.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let item = FileJob {
             local_path: move local, remote_path: move remote, size: file.size, child: file.name.clone(),
-            source_ns: file.modified, row, child_index: first + n, must_create: root.must_create,
+            source_ns: file.modified, source_mode: if modes.is_empty() { .None } else { modes[n] },
+            row, child_index: first + n, must_create: root.must_create,
             suspended: saved && (file.cancelled || file.paused), deferred_check: saved && file.paused,
         }
         if !job.recovering && (upload || !item.must_create) {
@@ -267,7 +269,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
         recovery_folder(mut cli, queue, root, root.local, upload, mut checked)?
         stack = saved.dirs.clone()
         enqueue_children(mut cli, queue, meter, row, root, job, slots, notices,
-                         saved.files, 0, true, mut checked, mut report)?
+                         saved.files, [], 0, true, mut checked, mut report)?
         first = saved.files.len()
     } else { stack.push("") }
     while (try stack.pop()).ok() is .Some(relative) {
@@ -279,6 +281,9 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
         let dir = scan_folder(root, relative, upload)?
         if report.cut { report.receipt.push(CutItem { local: dir.local.clone(), remote: dir.remote.clone(), dir: true }) }
         let page = FolderResume { files: [], dirs: [] }
+        // Only this directory's live comparisons need permissions.
+        // Recovered files get them from a fresh listing on reconnect.
+        let modes: Vec<Option<u32>> = []
         if upload {
             // The destination and each queued parent were checked on
             // descent. Recovery already created or verified this folder.
@@ -308,6 +313,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
                 if excluded(report.exclude, name, ent.is_dir) { scan_result(meter, mut report, FILE_SKIPPED); continue }
                 if ent.is_dir { page.dirs.push(move name); continue }
                 let path = join_remote_path(dir.remote, ent.name)
+                if job.recovering || job.opts.conflict is .Resume | .SkipSameSize { modes.push(access_bits(ent.mode)) }
                 page.files.push(ChildFile {
                     name, size: ent.size, modified: download_stamp(mut cli, path, .Some(ent.modify.clone()))?,
                 })
@@ -323,7 +329,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
             post_notice(notices, ChildNotice { batch: meter.id, row, worker: 0, page: .Some(page.clone()) })
         }
         enqueue_children(mut cli, queue, meter, row, root, job, slots, notices,
-                         page.files, first, false, mut checked, mut report)?
+                         page.files, modes, first, false, mut checked, mut report)?
         first += page.files.len()
     }
     complete = true
@@ -417,6 +423,8 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
     let dir = false
     let size = 0u64
     let listed: Option<str> = .None
+    let source_mode: Option<u32> = .None
+    let compare = job.recovering || job.opts.conflict is .Resume | .SkipSameSize
     let local_ns: Option<i64> = .None
     if job.resume_tree is .Some(_) { dir = true }
     else if upload {
@@ -432,12 +440,14 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         dir = e.is_dir
         size = e.size
         listed = .Some(e.modify.clone())
+        if compare { source_mode = access_bits(e.mode) }
     } else {
         if job.cut { fail FtpError { msg: "Cannot verify cut source: $path" } }
         let probe = scan_directory(mut cli, .Inspect, path, job.opts.max_retries, slots)?
         if probe[0].is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $path" } }
         dir = probe[0].is_dir
         size = probe[0].size
+        if compare { source_mode = access_bits(probe[0].mode) }
         if !probe[0].modify.is_empty() { listed = .Some(probe[0].modify.clone()) }
     }
     if selection_origin(job, i) is .Some(origin) && dir != origin.dir {
@@ -493,7 +503,8 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
             return
         }
         let item = FileJob {
-            local_path: local, remote_path: remote, size, source_ns: if upload { local_ns } else { remote_ns }, row: i, must_create,
+            local_path: local, remote_path: remote, size, source_mode, source_ns: if upload { local_ns } else { remote_ns },
+            row: i, must_create,
         }
         if upload && !job.recovering && job.guards.is_empty() {
             inspect_upload(mut cli, queue, mut item, job.paths.len() == 1, job.opts.max_retries, slots)?

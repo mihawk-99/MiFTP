@@ -645,9 +645,46 @@ class PublicationTest(unittest.TestCase):
                 self.assertTrue(any(path.endswith(".part") for path in commands), commands)
                 self.assertEqual(list(self.remote.iterdir()), [self.target])
 
+    def test_verified_skip_rechecks_both_paths_after_comparison(self):
+        target, client = self.target, self.client
+        reads = []
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                result = super().ftp_RETR(path)
+                reads.append(Path(path))
+                if len(reads) == 1:
+                    # RETR keeps the old inode and serves matching bytes.
+                    if change == "mode":
+                        target.chmod(0o600)
+                    else:
+                        replacement = target.with_name("replacement")
+                        payload = {"size": b"longer", "time": b"edit", "local": b"same"}[change]
+                        write(replacement, payload, LATE if change == "time" else MIDDLE)
+                        replacement.chmod(0o640)
+                        replacement.replace(client if change == "local" else target)
+                return result
+
+        with server(self.remote, Handler) as run:
+            for direction in ("upload", "download"):
+                args = [self.client, "/"] if direction == "upload" else ["/report", self.local]
+                for flags in (["--skip", "--verify"], ["--resume"]):
+                    for change in ("size", "time", "mode", "local"):
+                        with self.subTest(direction=direction, flags=flags, change=change):
+                            reads.clear()
+                            for path in (target, client):
+                                write(path, b"same", MIDDLE)
+                                path.chmod(0o640)
+                            result = run(*flags, "--retries", "1", direction, *args)
+                            self.assertEqual(reads, [target], result)
+                            self.assertEqual(result.returncode, 1, result)
+                            self.assertIn("skipped=0", result.stdout)
+                            self.assertEqual(client.read_bytes(), b"same")
+                            self.assertEqual(target.read_bytes(), {"size": b"longer", "time": b"edit"}.get(change, b"same"))
+
     def test_matching_uploads_without_size_leave_existing_files_alone(self):
         write(self.client, b"client", MIDDLE)
-        for profile in ("list", "mlst", "mlsd"):
+        for profile in ("list", "mlst", "mlsd", "mlst-mode"):
             for flags in (["--skip"], ["--skip", "--verify"], ["--resume"]):
                 with self.subTest(profile=profile, flags=flags):
                     original = b"server" if flags == ["--skip"] else b"client"
@@ -657,7 +694,7 @@ class PublicationTest(unittest.TestCase):
                     class Handler(FTPHandler):
                         def ftp_FEAT(self, line):
                             fact = {"list": "", "mlst": " MLST type*;size*;modify*;\r\n",
-                                    "mlsd": " MLSD\r\n"}[profile]
+                                    "mlsd": " MLSD\r\n", "mlst-mode": " MLST type*;size*;modify*;unix.mode;\r\n"}[profile]
                             self.respond(f"211-Features\r\n{fact}211 End")
 
                         def ftp_SIZE(self, path):
@@ -676,8 +713,14 @@ class PublicationTest(unittest.TestCase):
                     self.assertNotIn("STOR", commands)
                     self.assertNotIn("RNTO", commands)
                     self.assertEqual(commands.count("RETR"), int(flags != ["--skip"]), commands)
-                    self.assertLessEqual(commands.count("LIST"), 1, commands)
-                    self.assertLessEqual(commands.count("MLSD"), 1, commands)
+                    # Verified equality requires a fresh stat after RETR.
+                    # If only LIST supplies the mode, recheck the listing.
+                    verified = flags != ["--skip"]
+                    limit = 1 + int(verified and profile != "mlst-mode")
+                    self.assertLessEqual(commands.count("LIST"), limit, commands)
+                    self.assertLessEqual(commands.count("MLSD"), limit, commands)
+                    if verified and profile == "mlst-mode":
+                        self.assertEqual(commands.count("MLST"), 1, commands)
 
     def test_skip_never_overwrites_after_an_inconclusive_size_reply(self):
         write(self.client, b"client", MIDDLE)
