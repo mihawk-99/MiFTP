@@ -4,6 +4,7 @@
 """Exercise the release checks without downloading a runtime or running a desktop."""
 
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -25,6 +26,11 @@ class ReleaseTest(unittest.TestCase):
         build.copy(build.ROOT / "packaging/update.py", self.prefix / "share/miftp/update.py")
         self.launcher = self.prefix.parent / "AppRun"
         self.launcher.symlink_to("usr/bin/miftp")
+        self.entry = self.prefix / f"share/applications/{build.APP}.desktop"
+        self.icon = self.prefix / f"share/icons/hicolor/256x256/apps/{build.APP}.png"
+        for source in (self.entry, self.icon):
+            (self.prefix.parent / source.name).symlink_to(source.relative_to(self.prefix.parent))
+        (self.prefix.parent / ".DirIcon").symlink_to(self.icon.name)
         self.library = self.prefix / "lib/libexample.so.1"
         build.copy(self.image, self.library)
         manifest = self.prefix / "share/licenses/miftp/libraries.sha256"
@@ -39,7 +45,7 @@ class ReleaseTest(unittest.TestCase):
             return self.loader
         if args[-1] == "--help":
             return self.help
-        if args[-1] == "--appimage-extract":
+        if args[-1] == "--appimage-extract" or args[0] in ("ostree", "flatpak"):
             return ""  # Already staged in setUp.
         return self.check_output(args, **kwargs)
 
@@ -86,6 +92,40 @@ class ReleaseTest(unittest.TestCase):
         self.launcher.unlink()
         self.launcher.symlink_to(self.image)
         with self.assertRaisesRegex(RuntimeError, "AppRun"):
+            self.check()
+
+    def test_refuse_stale_desktop_command(self):
+        self.entry.write_text(self.entry.read_text().replace("Exec=miftp gui", "Exec=obsolete gui"))
+        subprocess.run(["desktop-file-validate", self.entry], check=True)
+        with self.assertRaisesRegex(RuntimeError, "desktop"):
+            self.check()
+
+    def test_require_appimage_icon(self):
+        (self.prefix.parent / ".DirIcon").unlink()
+        with self.assertRaisesRegex(RuntimeError, "DirIcon"):
+            self.check()
+
+    def flatpak(self):
+        self.image = self.image.rename(self.image.with_suffix(".flatpak"))
+        app = self.work / "extracted"
+        app.mkdir()
+        (app / "files").symlink_to(self.prefix)
+        shutil.copytree(self.prefix / "share", app / "export/share")
+
+    def test_flatpak(self):
+        self.flatpak()
+        self.check()
+
+    def test_require_flatpak_export(self):
+        self.flatpak()
+        (self.work / "extracted/export/share/applications" / self.entry.name).unlink()
+        with self.assertRaisesRegex(RuntimeError, "desktop"):
+            self.check()
+
+    def test_require_flatpak_inventory(self):
+        self.flatpak()
+        (self.prefix / "share/licenses/miftp/libraries.sha256").write_text("")
+        with self.assertRaisesRegex(RuntimeError, "inventory"):
             self.check()
 
     def test_refuse_stale_binary(self):

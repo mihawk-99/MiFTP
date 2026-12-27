@@ -12,6 +12,24 @@ import tempfile
 from build import APP, ARCH, ROOT, check_help, libraries, sha256
 
 
+def check_desktop(app, prefix):
+    # --help bypasses the exported launcher and its icons entirely.
+    entry = Path(f"share/applications/{APP}.desktop")
+    png = Path(f"share/icons/hicolor/256x256/apps/{APP}.png")
+    svg = Path(f"share/icons/hicolor/scalable/apps/{APP}.svg")
+    files = {entry: ROOT / "packaging" / entry.name,
+             png: ROOT / "assets/sol/miftp.png", svg: ROOT / "assets/sol/miftp.svg"}
+    expected = {prefix / name: source for name, source in files.items()}
+    if prefix == app / "usr":
+        expected.update({app / entry.name: files[entry], app / png.name: files[png],
+                         app / ".DirIcon": files[png]})
+    else:
+        expected.update({app / "export" / name: source for name, source in files.items()})
+    for path, source in expected.items():
+        if not path.is_file() or sha256(path) != sha256(source):
+            raise RuntimeError(f"Missing or changed desktop file: {path.relative_to(app)}")
+
+
 def verify(package, work):
     env = dict(os.environ, HOME=str(work), XDG_CONFIG_HOME=str(work / "config"),
                XDG_DATA_HOME=str(work / "data"), XDG_CACHE_HOME=str(work / "cache"),
@@ -54,6 +72,7 @@ def verify(package, work):
     for name in ("butterfly.png", "miftp.png", "tide.png"):
         if sha256(prefix / "bin/assets/sol" / name) != sha256(ROOT / "assets/sol" / name):
             raise RuntimeError(f"Changed artwork: {name}")
+    check_desktop(app, prefix)
     run("desktop-file-validate", prefix / "share/applications" / f"{APP}.desktop")
     inventory = set()
     for line in (prefix / "share/licenses/miftp/libraries.sha256").read_text().splitlines():
@@ -61,6 +80,8 @@ def verify(package, work):
         if sha256(prefix / "lib" / library) != digest:
             raise RuntimeError(f"Changed library: {library}")
         inventory.add(library)
+    if inventory != {path.name for path in (prefix / "lib").glob("*")}:
+        raise RuntimeError("Packaged libraries differ from the library inventory")
     if bundled is not None and (not bundled or set(bundled) != inventory):
         raise RuntimeError("AppImage dependencies differ from the library inventory")
     print(f"PASS {package.name}  {sha256(package)}")

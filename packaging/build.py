@@ -125,9 +125,10 @@ def appimage(work, binary, epoch, runtime):
             with source.open("rb") as file:
                 shutil.copyfileobj(file, output)
     image.chmod(0o755)
+    # The runtime caches a full extracted tree in TMPDIR. Clean it up with the build.
     help_text = subprocess.check_output([image, "--appimage-extract-and-run", "--help"],
                                         cwd=work, text=True, timeout=60,
-                                        env=dict(os.environ, LD_BIND_NOW="1"))
+                                        env=dict(os.environ, TMPDIR=str(work), LD_BIND_NOW="1"))
     check_help(help_text)
     return image
 
