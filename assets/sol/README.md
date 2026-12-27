@@ -14,3 +14,9 @@ Regenerate both icon textures from the project root with librsvg. Preserve the S
 rsvg-convert -z 2 assets/sol/butterfly.svg -o assets/sol/butterfly.png
 rsvg-convert -w 256 -h 256 assets/sol/miftp.svg -o assets/sol/miftp.png
 ```
+
+## README artwork
+
+The [MiFTP banner](../../docs/artwork/miftp.webp) is an original moonlit illustration made with OpenAI image generation. The [badges](../../docs/artwork/badges) adapt the badge design and license emblem from Mihawk’s PS5_Mariachii. The [blue butterfly divider](../../docs/artwork/butterfly-line.svg) echoes the two transfer arrows in the banner.
+
+The screenshots in the [desktop guide](../../docs/desktop.md) use sample data. To update them, follow the [preview instructions](../../docs/linux.md#test).

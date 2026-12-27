@@ -66,7 +66,7 @@ MiFTP exchanges common site fields using FileZilla XML for Unix remote paths. Us
 
 ## Reproducing the checks
 
-Use the [build and test instructions](../README.md#test) and temporary loopback servers. These checks measure MiFTP locally. They do not establish PS5 throughput or a speed advantage over FileZilla.
+Use the [build and test instructions](linux.md#test) and temporary loopback servers. These checks measure MiFTP locally. They do not establish PS5 throughput or a speed advantage over FileZilla.
 
 | Check | What to look for |
 |---|---|

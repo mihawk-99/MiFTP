@@ -1,0 +1,128 @@
+<!-- SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99> -->
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+
+# MiFTP on Linux
+
+[Back to MiFTP](../README.md) · [Desktop guide](desktop.md) · [Build and install](#build-and-install) · [Command line](#terminal-and-command-line) · [Tests](#test) · [Benchmarks](#historical-benchmarks-on-linux-nvme-loopback)
+
+## Build and install
+
+If you already have a working copy, open **MiFTP** from your applications menu or run `./miftp` from its folder. [Connect and copy your first file](../README.md#your-first-transfer).
+
+For a new installation, build the app on your Linux PC. You only need to do this once per version.
+
+1. In the [MiFTP repository](https://github.com/mihawk-99/MiFTP), select **Code → Download ZIP**. Extract the ZIP into a folder you want to keep. If you already have a Git checkout, use that folder.
+2. Install [Blood](https://github.com/anomalyco/blood), a C compiler and the libraries below. MiFTP has been tested on 64-bit Linux with Blood v0.0.23.
+3. In your file manager, open the folder containing `package.blood` and choose **Open Terminal Here**. Run the commands under [Build and launch](#build-and-launch).
+
+### Libraries
+
+MiFTP uses SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, libxml2, XCB, wayland-client, libsystemd, OpenSSL and libssh2 1.11.1. The C compiler builds the native file picker and drag adapters. The libssh2 build must export `libssh2_sftp_posix_rename_ex`.
+
+On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig libxml2 libxcb wayland systemd-libs openssl libssh2`. Install development packages where linker files are packaged separately.
+
+### Build and launch
+
+```bash
+blood build --opt 3 -o miftp
+bash ./install-desktop.sh
+./miftp
+```
+
+Keep [assets/sol](../assets/sol) next to the executable. The installer registers the application for your user and writes `MiFTP.desktop` in the project directory. Run it again if you move the build. The launcher and taskbar use the butterfly with white diagonal FTP lettering. Small window icons use the plain butterfly. The optional Arch packages `libsecret`, `libnotify` and `ttf-fira-sans` provide the keyring helper, notifications and preview fonts.
+
+## Terminal and command line
+
+Run `./miftp tui` for the dual-pane terminal commander. Type a name to select, press **F2** for actions and choose a command with the arrows and Enter. **F5** refreshes and **Ctrl+Q** quits. With no display, an interactive terminal opens this interface automatically.
+
+```bash
+# Connect to a PS5 in the terminal
+./miftp -H 192.168.1.100 -P 2121 tui /data
+
+# Upload a folder with 32 workers and up to 8 Turbo streams per large file
+./miftp -H 192.168.1.100 -j 32 -s 8 --verify upload ./my_folder /data
+
+# Resume a download with a shared 20 MiB/s download cap
+./miftp -H 192.168.1.100 --resume --download-limit 20480 download /data/my_folder ./local_dst
+
+# Use standard FTP or test a writable folder with a 256 MiB round trip
+./miftp -H 192.168.1.100 --no-turbo -j 16 --newer upload ./file.bin /data
+./miftp -H 192.168.1.100 -j 16 -s 8 bench /data 256
+
+# Open the desktop with explicit FTPS or list a directory with SSH key authentication
+./miftp --ftps --ca-file /path/to/ca.pem gui /
+./miftp --ssh-agent -H files.example.org -u alice ls /
+./miftp --sftp -H files.example.org -u alice --identity "$HOME/.ssh/id_ed25519" ls /
+```
+
+Run `./miftp --help` for all options. Use `--upload-workers` and `--download-workers` for direction caps or `--fixed-workers` to disable adaptive backoff. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
+
+Host accepts DNS names, IPv4 and bare or bracketed IPv6 addresses. For example, run `./miftp -H ::1 -P 2121 ls /`. IPv6 uses `EPSV` even when the server omits it from its feature list.
+
+FTP and explicit FTPS use passive `EPSV` or `PASV` by default. For a server that requires active connections, switch **Data mode** in Site Manager or use `--active`. MiFTP listens on the control connection’s local interface, advertises `PORT` on IPv4 or `EPRT` on IPv6 and accepts only the server’s IP. Your firewall and router must allow that inbound connection.
+
+FTP uses `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On compatible servers Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. The default transfer buffer is 2 MiB. Use `--no-turbo` to disable ranged transfers.
+
+## Test
+
+Run the local checks from the project folder.
+
+```bash
+blood check
+blood test
+blood lint
+```
+
+The integration tests use temporary files and loopback endpoints. For the PS5-compatible tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl`, `ssh-keygen`, `ssh-agent` and `ssh-add` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`.
+
+```bash
+export FTPSRV_BIN=/path/to/ftpsrv-posix.elf
+python3 tests/e2e_test.py --desktop
+python3 tests/terminal_test.py
+python3 tests/recovery_test.py
+python3 tests/restart_test.py
+python3 tests/network_test.py --slow-greeting
+python3 tests/proxy_test.py
+python3 tests/secure_test.py
+python3 tests/volume_move_test.py
+python3 tests/desktop_services_test.py
+python3 tests/scale_test.py --files 5000 --workers 16
+
+# Render the desktop previews with sample data, without a server
+mkdir -p build/previews
+BLOOD_NO_VERDICT_CACHE=1 MIFTP_TEST_DIR="$PWD/build/previews" blood test
+```
+
+Use `MIFTP_LARGE_TESTS=1 python3 tests/restart_test.py` to interrupt uploads and downloads during a scan of 4,200 files and one pending subfolder. It checks nine pages of saved child records, verifies the copies on disk and checks that completed files stay untouched.
+
+The optional Dolphin tests run inside a private session bus and temporary home. Use `python3 tests/native_drop_test.py` for X11 with Xvfb, xauth and xdotool. Add `--wayland` for a virtual KWin with qdbus6, pkg-config, a C++20 compiler, Qt 6 and KWaylandClient. Add `--folders` to include empty and nested directories, or `--slow` to delay the file data past mouse release. Use `--portable` to exercise the local file path fallback.
+
+For a separate 100,000-file waiting queue test, run `MIFTP_LARGE_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output -k 'Waiting batches'`. It times the first save and three subsequent checkpoints, changes one file’s priority and checks the restored queue. Use `-k 'Large queue searches'` to time searches as transfers finish, both inside a folder and in a flat selection.
+
+The scale test uploads and downloads a tree, checks each file byte for byte and verifies the queue history. Add `--flat` for a separate queue row per file. Large runs such as `--files 100000` create hundreds of thousands of temporary files and TCP connections. Allow the system to release those connections before another large run. Loopback rates measure the local test setup only.
+
+## Historical benchmarks on Linux NVMe loopback
+
+The following results are medians of three runs from the original FTP engine benchmarks. They predate the new queue and staged replacements.
+
+The tests compared PS5 FTP server builds from `ps5-payload-dev/ftpsrv` and `drakmor/ftpsrv` with a tuned `ftpsrv` fork using coalesced 2 MiB I/O, progressive socket buffers, UFS `sendfile`, a PFS `O_CREAT` lock and Turbo extensions.
+
+### 1 GiB Single File (Real NVMe)
+
+| Server Payload | Client Mode | Upload | Upload `syscw` | Download | Download `syscr` | Server DL CPU |
+|---|---|---:|---:|---:|---:|---:|
+| Stock `ps5-payload-dev/ftpsrv` | `curl` (1-stream) | 2,326.9 MiB/s | 1,240 | 1,300.1 MiB/s | 1,166 | 200 ms |
+| Upstream `drakmor/ftpsrv` | `curl` (1-stream) | 2,334.7 MiB/s | 1,035 | 1,219.5 MiB/s | 1,035 | 220 ms |
+| **Tuned `ftpsrv` Fork** | **MiFTP `--no-turbo -j1`** | 2,100.1 MiB/s | **531 (-57%)** | 2,046.9 MiB/s | **530 (-55%)** | **70 ms (-68%)** |
+| **Tuned `ftpsrv` Fork** | **MiFTP Turbo `-s8`** | 2,125.1 MiB/s | **588 (-53%)** | **2,606.0 MiB/s (2.0×)** | **572 (-51%)** | **70 ms (-68%)** |
+
+### 400-File Nested Folder Upload (20 dirs × 20 × 32 KiB = 12.5 MiB, Real NVMe)
+
+| Server Payload | Client Mode | Wall Time | File Rate | Throughput | Speedup |
+|---|---|---:|---:|---:|---:|
+| Stock `ps5-payload-dev/ftpsrv` | Python `ftplib` `-j1` | 0.159 s | 2,521 files/s | 78.8 MiB/s | 1.0× |
+| Stock `ps5-payload-dev/ftpsrv` | Python `ftplib` `-j10` (FileZilla cap) | 0.126 s | 3,174 files/s | 99.2 MiB/s | 1.3× |
+| Stock `ps5-payload-dev/ftpsrv` | MiFTP `-j10` (Blood) | 0.031 s | 12,937 files/s | 404.3 MiB/s | 5.1× |
+| **Tuned `ftpsrv` Fork** | **MiFTP `-j32 + MKDP`** | **0.022 s** | **18,568 files/s** | **580.3 MiB/s** | **7.4×** |
+
+The [FileZilla 3.72.1 source review](filezilla-review.md) explains the queue, recovery, transfer and Site Manager changes, including how to reproduce the tests.
