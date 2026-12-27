@@ -424,8 +424,8 @@ priv fn upload_single_turbo(
     cfg: ServerConfig,
     feat: ServerFeatures,
     opts: EngineOptions,
-    job: FileJob,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
+    job: FileJob, before: Option<std.sys.Stat>,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool, mut allocation: str,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
@@ -438,6 +438,9 @@ priv fn upload_single_turbo(
         defer FtpClient.close(move prep)
         prep.preallocate(job.remote_path, job.size)?
         created = true
+        if prep.feat.mlst && (try upload_snapshot(mut prep, job.remote_path)) is .Ok(.Some(saved)) {
+            allocation = saved.unique.clone()
+        }
     }
 
     // Open local file ONCE and borrow immutably across all parallel Blood `fork` tasks!
@@ -454,6 +457,7 @@ priv fn upload_single_turbo(
     let next_idx = std.sync.Atomic.new<u64>(0)
 
     let cfg_ref = cfg
+    let anchor = allocation.clone()
     let remote_ref = job.remote_path
     let max_retries = opts.max_retries
 
@@ -472,6 +476,9 @@ priv fn upload_single_turbo(
                     let step = try {
                         let wcli = FtpClient.connect(cfg_ref, feat)?
                         defer FtpClient.close(move wcli)
+                        if attempt > 0 && !owns_unpublished(mut wcli, job, before, slots, slot, anchor)? {
+                            fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: $remote_ref" }
+                        }
                         wcli.upload_slice_pstor(local_fd, remote_ref, sl.offset, sl.length, slot, slots, current)?
                         true
                     } catch {
@@ -484,6 +491,7 @@ priv fn upload_single_turbo(
                         ok = true
                         break
                     }
+                    if last_err.starts_with("Partial upload changed") { break }
                     attempt += 1
                 }
                 if !ok && !failed.load(std.sync.Ordering.Relaxed) {
@@ -502,6 +510,7 @@ priv fn upload_single_turbo(
 
     if failed.load(std.sync.Ordering.Relaxed) {
         let em = std.sync.Mutex.into_inner(move first_err)
+        if em.starts_with("Partial upload changed") { created = false }
         fail FtpError { msg: em }
     }
     let _ = std.sync.Mutex.into_inner(move first_err)

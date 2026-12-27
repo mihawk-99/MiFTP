@@ -122,14 +122,17 @@ priv fn failed_upload_snapshot(mut cli: FtpClient, path: str) -> Option<UploadSn
 // If the server fails while setting metadata or renaming a completed
 // upload, another writer can already own the name. Check the bytes on
 // this error path only. Bound unexpected readback to a single I/O buffer.
-priv fn discard_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
-                            slots: TransferSlots, slot: FileMeter) -> bool
+priv fn owns_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
+                         slots: TransferSlots, slot: FileMeter, allocation: str) -> bool
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     let folder = parent_remote_dir(stage.remote_path)
     let local = (try std.path.parent(stage.local_path)).ok() ?? "."
     require_remote_folder(mut cli, folder)?
     let .Some(saved) = failed_upload_snapshot(mut cli, stage.remote_path)? else { return false }
+    // Concurrent PSTOR streams update the timestamp independently. An
+    // MLST Unique fact recorded at ALLOC survives those writes.
+    if !allocation.is_empty() { return saved.unique == allocation && saved.entry.size == stage.size }
     let size = saved.entry.size
     if size > DATA_CHUNK_BYTES || size > stage.size || (size == 0 && stage.size != 0) { return false }
     check_local_guard(stage.local_path, before)?
@@ -142,6 +145,14 @@ priv fn discard_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<s
     if failed_upload_snapshot(mut cli, stage.remote_path)? != .Some(saved) { return false }
     walk_local_folder(local, false)?
     check_local_guard(stage.local_path, before)?
+    true
+}
+
+priv fn discard_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
+                            slots: TransferSlots, slot: FileMeter, allocation: str) -> bool
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    if !owns_unpublished(mut cli, stage, before, slots, slot, allocation)? { return false }
     cli.remove_file(stage.remote_path)?
     true
 }
@@ -149,13 +160,13 @@ priv fn discard_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<s
 // Failed STOR may have queued a final reply or lost the control
 // connection. Never delete a temporary name blindly on reconnect.
 priv fn discard_interrupted_upload(cfg: ServerConfig, feat: ServerFeatures, stage: FileJob,
-                                   before: Option<std.sys.Stat>, slots: TransferSlots, slot: FileMeter) -> bool
+                                   before: Option<std.sys.Stat>, slots: TransferSlots, slot: FileMeter, allocation: str) -> bool
     needs { std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
 {
     if file_stopped(slot) { return false }
     let .Ok(cleanup) = try FtpClient.connect(cfg, feat) else { return false }
     defer FtpClient.close(move cleanup)
-    if (try discard_unpublished(mut cleanup, stage, before, slots, slot)).ok() == .Some(true) { return true }
+    if (try discard_unpublished(mut cleanup, stage, before, slots, slot, allocation)).ok() == .Some(true) { return true }
     (try require_remote_absent(mut cleanup, stage.remote_path)).is_ok()
 }
 
@@ -166,7 +177,7 @@ priv fn upload_finish_error(mut cli: FtpClient, stage: FileJob, before: Option<s
     if !owned { return FtpError { msg: msg.clone() } }
     // Never attempt a second cleanup by name after this check.
     owned = false
-    if !file_stopped(slot) && (try discard_unpublished(mut cli, stage, before, slots, slot)).ok() == .Some(true) {
+    if !file_stopped(slot) && (try discard_unpublished(mut cli, stage, before, slots, slot, "")).ok() == .Some(true) {
         return FtpError { msg: msg.clone() }
     }
     FtpError { msg: "Partial upload changed or could not be verified. Check ${stage.remote_path} before retrying. $msg" }
@@ -619,7 +630,7 @@ priv fn checked_file(
         let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
                    (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
         if writing && sending && !keep {
-            first.unconfirmed_partial = !discard_interrupted_upload(cli.cfg, cli.feat, stage, before, slots, slot)
+            first.unconfirmed_partial = !discard_interrupted_upload(cli.cfg, cli.feat, stage, before, slots, slot, "")
             writing = false
         }
         if writing && checked_upload {
@@ -788,11 +799,18 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
     errdefer { undo_bytes(slot, current, current.load(.Acquire)) }
     let created = false
     if upload {
-        errdefer { if created { remove_staged_upload(cfg, feat, stage.remote_path) } }
-        upload_single_turbo(cfg, feat, opts, stage, slot, slots, current, mut created)?
+        let allocation = ""
+        errdefer {
+            if created { let _ = discard_interrupted_upload(cfg, feat, stage, before, slots, slot, allocation) }
+        }
+        upload_single_turbo(cfg, feat, opts, stage, before, slot, slots, current, mut created, mut allocation)?
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
+        if !allocation.is_empty() && !owns_unpublished(mut cli, stage, before, slots, slot, allocation)? {
+            created = false
+            fail FtpError { msg: "Partial upload changed during transfer. Left unchanged: ${stage.remote_path}" }
+        }
         let verify = opts.verify_sha256 || !job.expected_hash.is_empty()
         let pending = finish_upload_metadata(mut cli, stage, job, before, guard, opts.preserve_mtime, verify, slots, slot, mut created)?
         let observed = ""

@@ -1555,6 +1555,80 @@ class PublicationTest(unittest.TestCase):
                         self.assertEqual(len(stores), 2)
                         self.assertEqual(list(self.remote.iterdir()), [self.target])
 
+    def test_turbo_failed_slice_retains_changed_stage(self):
+        self.check_failed_slice(2, 1)
+        self.check_failed_slice(3, 2)
+
+    def check_failed_slice(self, mib, slices):
+        data = b"a" * (mib * 1024 * 1024)
+        write(self.client, data, MIDDLE)
+        for metadata in (True, False):
+            cases = [(0, "changed"), (1, "changed"), (1, "intact")]
+            if metadata:
+                cases.extend(((0, "identical"), (1, "identical"), (0, "completed")))
+            for retries, case in cases:
+                # Without a stable identifier, a failed upload beyond the
+                # bounded comparison limit must be left for review.
+                unconfirmed = not metadata and mib > 2 and case == "intact"
+                changed = case != "intact"
+                other = data if case == "identical" else b"z" * len(data)
+                with self.subTest(mib=mib, metadata=metadata, retries=retries, case=case):
+                    write(self.target, b"before", EARLY)
+                    stores, finished = [], []
+
+                    class Handler(FTPHandler):
+                        waiting = False
+
+                        def ftp_FEAT(self, line):
+                            facts = " MLST type*;size*;modify*;unique*;\r\n" if metadata else ""
+                            self.respond(f"211-Features\r\n SIZE\r\n ALLOC\r\n PSTOR\r\n{facts}211 End")
+
+                        def pre_process_command(self, line, cmd, arg):
+                            if self.authenticated and cmd == "ALLOC":
+                                size, path = arg.split(" ", 1)
+                                with self.fs.open(self.fs.ftp2fs(path), "wb") as out:
+                                    out.truncate(int(size))
+                                return self.respond("200 Allocated.")
+                            if self.authenticated and cmd == "PSTOR":
+                                start, length, path = arg.split(" ", 2)
+                                stores.append(Path(self.fs.ftp2fs(path)))
+                                self.waiting = True
+                                self._restart_position = int(start)
+                                return self.ftp_STOR(str(stores[-1]), mode="r+")
+                            return super().pre_process_command(line, cmd, arg)
+
+                        def respond(self, resp, *args, **kwargs):
+                            if self.waiting and resp.startswith("226"):
+                                self.waiting = False
+                                finished.append(True)
+                                if len(finished) != slices:
+                                    return super().respond(resp, *args, **kwargs)
+                                if changed:
+                                    stage = stores[0]
+                                    replacement = stage.with_name("replacement")
+                                    write(replacement, other, stage.stat().st_mtime)
+                                    replacement.replace(stage)
+                                if case != "completed":
+                                    resp = "426 Transfer aborted."
+                            return super().respond(resp, *args, **kwargs)
+
+                    with server(self.remote, Handler) as run:
+                        result = run("--verify", "--retries", str(retries), "-j", "2", "-s", "2", "-c", "1",
+                                     "upload", self.client, "/")
+                    self.assertTrue(stores, result)
+                    if changed or unconfirmed:
+                        self.assertTrue(stores[0].exists(), result)
+                        self.assertEqual(stores[0].read_bytes(), data if unconfirmed else other)
+                        self.assertEqual(self.target.read_bytes(), b"before")
+                        self.assertEqual(len(stores), slices)
+                        self.assertEqual(result.returncode, 1, result)
+                        stores[0].unlink()
+                    else:
+                        self.assertEqual(result.returncode, 0, result)
+                        self.assertEqual(self.target.read_bytes(), data)
+                        self.assertEqual(len(stores), slices + 1)
+                        self.assertEqual(list(self.remote.iterdir()), [self.target])
+
     def test_legacy_upload_keeps_file_changed_during_timestamp_update(self):
         write(self.client, b"client", MIDDLE)
         target = self.target
