@@ -53,6 +53,7 @@ class DesktopQueue(unittest.TestCase):
         self.before_mlsd = None
         self.late_mode = False
         self.workers = 2
+        self.retry_limit = None
         fixture = self
 
         class Handler(FTPHandler):
@@ -166,8 +167,9 @@ class DesktopQueue(unittest.TestCase):
         return {row["remote"][1:]: row for row in json.loads(self.queue.read_text())["rows"]}
 
     def start(self):
+        retries = [] if self.retry_limit is None else ["--retries", str(self.retry_limit)]
         self.child = subprocess.Popen([BINARY, "-H", "127.0.0.1", "-P", str(self.port),
-                                       "-j", str(self.workers), "--no-turbo", "gui", "/"], env=self.env)
+                                       "-j", str(self.workers), "--no-turbo", *retries, "gui", "/"], env=self.env)
         self.addCleanup(stop, self.child)
 
     def finish(self):
@@ -363,6 +365,38 @@ class DesktopQueue(unittest.TestCase):
         rows = read_queue(self.queue)
         self.assertEqual(len(rows), 513)
         self.assertTrue(all(row["paused"] for row in rows if row["remote"].startswith("/waiting-")))
+
+    def upload_refresh(self, retries, keep_changing):
+        name = "report"
+        self.put(self.local / name, b"new")
+        original = self.remote / name
+        sibling = self.remote / "other"
+        lists, stores = [], []
+
+        def before_list(path):
+            if path == self.remote and original.exists():
+                lists.append(path)
+                if len(lists) == 1 or keep_changing:
+                    self.put(sibling, b"x" * len(lists))
+
+        self.retry_limit = retries
+        self.before_list = before_list
+        self.on_file_command = lambda cmd, path: stores.append(path) if cmd == "STOR" else None
+        self.save(self.item(name, upload=True, policy="newer"))
+        self.finish()
+        self.assertEqual(self.saved()[name]["outcome"], 1)
+        self.assertEqual(original.read_bytes(), b"new")
+        self.assertEqual(len(stores), 1)
+        self.assertEqual(len(lists), 2 if retries else 1)
+
+    def test_upload_refresh_rechecks_one_concurrent_change(self):
+        self.upload_refresh(3, False)
+
+    def test_upload_refresh_bounds_repeated_changes(self):
+        self.upload_refresh(3, True)
+
+    def test_upload_refresh_respects_zero_retries(self):
+        self.upload_refresh(0, False)
 
     def upload_root_race(self, change, empty=False):
         folder = self.remote / "tree"
@@ -571,7 +605,8 @@ class DesktopQueue(unittest.TestCase):
         # Even a single inconsistent pair for the requested name is an
         # error. A second pair would see only the substituted older file.
         target = self.remote / "report"
-        self.upload_listing_race(["report"], lambda: self.put(target, b"replacement"), 4)
+        rows = self.upload_listing_race(["report"], lambda: self.put(target, b"replacement"), 4)
+        self.assertEqual(rows["report"]["reason"], "Server listings disagree. Refresh and retry.")
         self.assertEqual(target.read_bytes(), b"replacement")
         self.assertEqual(self.reads, [])
 

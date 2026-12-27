@@ -379,7 +379,19 @@ priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply)
 {
     let folder_mode = ""
     let folder = if job.remote.is_empty() { cli.pwd()? } else { job.remote.clone() }
-    let items = list_with_mode(mut cli, folder, mut folder_mode)?
+    let items = try { list_with_mode(mut cli, folder, mut folder_mode)? } catch {
+        FtpError { msg } => {
+            // Another upload may start or finish between the two views.
+            // Retry only the display refresh, never a transfer, a cut
+            // confirmation or a decision about replacing a file.
+            if !(job.op is .Upload) || job.cut || job.opts.max_retries == 0 || std.tasks.scope_cancelled() ||
+               msg != "MLSD and LIST disagree about the directory listing for $folder" {
+                fail FtpError { msg }
+            }
+            folder_mode = ""
+            list_with_mode(mut cli, folder, mut folder_mode)?
+        }
+    }
     sort_items(mut items)
     let disk = storage(mut cli, folder)
     let space = disk ?? Capacity { available: 0 }
