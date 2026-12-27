@@ -33,7 +33,8 @@ def run(root):
         (base / "chain/dir").mkdir(parents=True)
         (base / "chain/dir/first").write_bytes(b"first")
         (base / "chain/second").write_bytes(b"second")
-    for name in ("paste-copy", "paste-move"):
+    changed_sources = ("save-move", "save-copy", "save-relay")
+    for name in ("paste-copy", "paste-move", "clean-copy", *changed_sources):
         folder = remote / name
         (folder / "src").mkdir(parents=True)
         (folder / "dst").mkdir()
@@ -108,6 +109,9 @@ def run(root):
 
     class Handler(FTPHandler):
         authorizer = auth
+        proto_cmds = FTPHandler.proto_cmds.copy()
+        proto_cmds["SITE CPFR"] = dict(perm="r", auth=True, arg=True, help="SITE CPFR source")
+        proto_cmds["SITE CPTO"] = dict(perm="w", auth=True, arg=True, help="SITE CPTO target")
         readbacks = 0
         remote_reads = 0
         link_reads = 0
@@ -200,7 +204,26 @@ def run(root):
                 return
             return super().ftp_LIST(path)
 
+        def saved_during_paste(self, path):
+            for name in changed_sources:
+                if Path(path) == remote / name / "dst/first":
+                    file = remote / name / "src/second"
+                    stamp = file.stat().st_mtime + 120
+                    file.write_bytes(b"edited")
+                    os.utime(file, (stamp, stamp))
+                    edited.add(name)
+
+        def ftp_SITE_CPFR(self, path):
+            self.source = Path(path)
+            self.respond("350 Ready to copy.")
+
+        def ftp_SITE_CPTO(self, path):
+            Path(path).write_bytes(self.source.read_bytes())
+            self.saved_during_paste(path)
+            self.respond("250 Copied.")
+
         def ftp_RNTO(self, path):
+            self.saved_during_paste(path)
             if Path(path) == remote / "paste-move/dst/first":
                 (remote / "paste-move/dst/second").write_text("late")
                 edited.add("paste-move")
@@ -253,7 +276,7 @@ def run(root):
         result = subprocess.run(["blood", "test", "-k", "Cut review"], env=env,
                                 cwd=Path(__file__).resolve().parents[1], timeout=120)
         assert edited == {"local-edit", "remote-edit", "chain", "paste-copy", "paste-move",
-                          "last-check", "short-read", "remote-final", "redirect-leaf", "late-link", *redirected, *saved}, edited
+                          "last-check", "short-read", "remote-final", "redirect-leaf", "late-link", *redirected, *saved, *changed_sources}, edited
         damaged = []
         for name in saved:
             file = saved_file(name)
@@ -283,6 +306,14 @@ def run(root):
         assert not (trash / "link").is_symlink() and not (trash / "file").exists()
         assert (root / "xdg/Trash/files/link").is_symlink()
         assert (root / "xdg/Trash/files/file").read_bytes() == b"discard"
+        for name in changed_sources:
+            folder = remote / name
+            assert (folder / "dst/first").read_text() == "first", name
+            if (folder / "dst/second").exists():
+                damaged.append((folder / "dst/second").relative_to(remote))
+            else:
+                assert (folder / "src/second").read_text() == "edited"
+        assert (remote / "clean-copy/dst/second").read_text() == "second"
         assert not damaged, damaged
         assert (remote / "rename/changed").read_bytes() == b"replacement"
         assert not (remote / "rename/result").exists()

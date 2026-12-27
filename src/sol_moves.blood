@@ -174,7 +174,7 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         let selected = std.Map.new<str, u64>()
         for i in 0..job.paths.len() { selected.insert(basename_of(job.paths[i]), i) }
         let copying = job.op is .CopyItems
-        let relay = std.Map.new<str, RemoteEntry>()
+        let originals = std.Map.new<str, RemoteEntry>()
         let pending: Vec<FileNode> = []
         for item in move cli.list_dir(source)? {
             if duplicate { let _ = existing.insert(item.name.clone()) }
@@ -182,13 +182,12 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
             check_move_origin(job, i, item.is_dir, item.is_symlink, item.size, remote_time_ns(item.modify))?
             if copying {
                 if item.is_symlink { fail FtpError { msg: "Cannot copy a symbolic link: ${item.name}" } }
-                if !cli.feat.site_copy {
-                    let name = item.name.clone()
-                    relay.insert(move name, move item)
-                } else if item.is_dir {
-                    pending.push(FileNode { path: join_remote_path(source, item.name), entry: move item })
+                if cli.feat.site_copy && item.is_dir {
+                    pending.push(FileNode { path: join_remote_path(source, item.name), entry: item.clone() })
                 }
             }
+            let name = item.name.clone()
+            originals.insert(move name, move item)
         }
         if !selected.is_empty() { fail FtpError { msg: "The selection changed. Refresh and try again." } }
         if !duplicate {
@@ -207,16 +206,21 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         }
         for path in job.paths {
             let target = join_remote_path(job.destination, names.get_cloned_str(path) ?? basename_of(path))
-            // Earlier items can take minutes. Check again immediately
-            // before the RNFR/RNTO or CPFR/CPTO pair. The relay performs
-            // its own check after it finishes staging the upload.
+            // Earlier items can take minutes. Verify both parents and
+            // the original source before the adjacent RNFR/RNTO or
+            // CPFR/CPTO commands. The relay also checks publication.
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+            let .Some(entry) = originals.remove(basename_of(path)) else { fail FtpError { msg: "Missing source: $path" } }
+            require_remote_folder(mut cli, source)?
+            if !remote_item_unchanged(mut cli, path, entry, false)? {
+                fail FtpError { msg: "The selection changed. Refresh and try again." }
+            }
+            if !duplicate { require_remote_folder(mut cli, job.destination)? }
             if !copying || cli.feat.site_copy { require_remote_absent(mut cli, target)? }
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
             if job.op is .CopyItems {
                 if cli.feat.site_copy { copy_remote(mut cli, path, target)? }
-                else {
-                    let .Some(entry) = relay.get_cloned_str(basename_of(path)) else { fail FtpError { msg: "Missing source: $path" } }
-                    relay_copy(mut cli, path, target, entry, job.opts)?
-                }
+                else { relay_copy(mut cli, path, target, entry, job.opts)? }
             } else { move_remote(mut cli, path, target)? }
             reply.moved += 1
         }

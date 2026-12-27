@@ -424,3 +424,31 @@ test "Cut review changes unchanged dotfiles with DOS LIST and equivalent MLSD fa
         }
     }
 }
+
+test "Cut review checks remote move and copy sources again after the first paste" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let s = fixture()
+        s.cfg = cut_review_config(root)
+        let blocked = 0u64
+        for name in ["save-move", "save-copy", "save-relay", "clean-copy"] {
+            let job = new_job(s, if name == "save-move" { .Move } else { .CopyItems })
+            if name.ends_with("-copy") {
+                job.feat = ServerFeatures { probed: true, mlsd: true, size: true, site_copy: true }
+            }
+            job.side = .Remote
+            job.source_parent = "/$name/src"
+            job.destination = "/$name/dst"
+            job.paths = ["/$name/src/first", "/$name/src/second"]
+            let reply = SolReply {}
+            let failed = (try move_selection(job, mut reply)).is_err()
+            if name == "clean-copy" { assert !failed && reply.moved == 2 }
+            else if failed && reply.moved == 1 { blocked += 1 }
+        }
+        assert blocked == 3
+    }
+}
