@@ -110,3 +110,70 @@ test "Local change preflight skips permission changes on a replaced link" {
 test "Local change preflight keeps a file edited while confirmation was open" {
     provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles } { replaced_confirmation(.Delete, false) }
 }
+
+priv fn replaced_local_item(op: Operation, folder: bool)
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, LocalFiles, SecureIO, std.test.Asserts }
+{
+    assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-replace") { root =>
+        let item = "$root/item"
+        let child = if folder { "$item/.hidden" } else { item.clone() }
+        if folder { assert (try std.sys.Fs.make_dir_all(item)).is_ok() }
+        assert (try std.sys.Fs.write_atomic(child, "data")).is_ok()
+        let .Ok(before) = try std.sys.Fs.lstat(item) else { assert false; return }
+        let s = fixture()
+        s.local.path = root.clone()
+        let .Ok(items) = move (try read_local_items(root, false)) else { assert false; return }
+        s.local.items = move items
+        select_row(mut s.local, 0, s.local_rows)
+        prompt_files(mut s, op, false)
+        let .Some(job) = move s.held else { assert false; return }
+        job.approved = true
+        job.change.permanent = true
+        job.change.mode = "700"
+        job.change.apply_to = .All
+        // A replace-by-rename save can preserve size and modification time.
+        assert (try move_local(item, "$root/archive")).is_ok()
+        if folder { assert (try std.sys.Fs.make_dir_all(item)).is_ok() }
+        assert (try std.sys.Fs.write_atomic(child, "keep")).is_ok()
+        assert (try std.sys.Fs.set_times_nofollow(item, .Omit, .At { value: before.modified })).is_ok()
+        let .Ok(saved) = try std.sys.Fs.lstat(child) else { assert false; return }
+        let reply = SolReply {}
+        assert (try change_local(job, mut reply)).is_err() && reply.changed == 0
+        assert (try std.sys.Fs.lstat(child)).ok() == .Some(saved)
+        assert (try std.sys.Fs.read_text(child)).ok() == .Some("keep")
+    }).is_ok()
+}
+
+test "Local change preflight keeps a replacement folder after deletion was confirmed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { replaced_local_item(.Delete, true) }
+}
+
+test "Local change preflight preserves modes on replacement folders" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { replaced_local_item(.Permissions, true) }
+}
+
+test "Local change preflight keeps a replacement file with the same size and time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { replaced_local_item(.Delete, false) }
+}
+
+test "Local change preflight keeps files added to a selected folder after the prompt opens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-late-child") { root =>
+            let s = fixture()
+            s.local.path = root.clone()
+            assert (try std.sys.Fs.make_dir_all("$root/item")).is_ok()
+            let .Ok(items) = move (try read_local_items(root, false)) else { assert false; return }
+            s.local.items = move items
+            select_row(mut s.local, 0, s.local_rows)
+            prompt_files(mut s, .Delete, false)
+            let .Some(job) = move s.held else { assert false; return }
+            job.approved = true
+            job.change.permanent = true
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            assert (try std.sys.Fs.write_atomic("$root/item/.hidden", "keep")).is_ok()
+            let reply = SolReply {}
+            assert (try change_local(job, mut reply)).is_err() && reply.changed == 0
+            assert (try std.sys.Fs.read_text("$root/item/.hidden")).ok() == .Some("keep")
+        }).is_ok()
+    }
+}

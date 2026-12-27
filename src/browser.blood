@@ -25,13 +25,14 @@ priv fn read_local_items(path: str, hidden: bool) -> Vec<RemoteEntry>
         if !hidden && e.name.starts_with(".") { continue }
         let dir = e.kind is .Dir
         let item = RemoteEntry { name: e.name.clone(), is_dir: dir, is_symlink: e.kind is .Symlink }
-        if (try std.sys.Fs.stat(std.path.join(path, e.name))).ok() is .Some(st) {
+        if (try std.sys.Fs.lstat(std.path.join(path, e.name))).ok() is .Some(st) {
+            item.local_stamp = local_stamp(st)
             if !dir { item.size = st.len }
             item.mode = mode_text(st.mode.to_u32())
             // Use the same UTC sort key as MLSD. A disappearing entry has
             // no timestamp, so a failed stat never looks like Jan 1, 1970.
             item.modify = epoch_to_mfmt_utc(whole_seconds(st.modified.ns))
-        }
+        } else { item.size_known = false }
         items.push(move item)
     }
     sort_items(mut items)
@@ -44,6 +45,7 @@ priv enum Column { Name, Size, Type, Modified, Mode }
 priv struct Browser {
     path: str = "/"
     folder_mode: str = ""
+    folder_stamp: LocalStamp = LocalStamp {}
     items: Vec<RemoteEntry> = []
     // Keep focus and the Shift anchor separate from the set of selected names.
     selected: u64 = 0
@@ -508,7 +510,10 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
                 folder.total = space.total
                 folder.space_known = true
             }
-            if (try std.sys.Fs.lstat(job.local)).ok() is .Some(st) { folder.folder_mode = mode_text(st.mode.to_u32()) }
+            if (try std.sys.Fs.lstat(job.local)).ok() is .Some(st) {
+                folder.folder_mode = mode_text(st.mode.to_u32())
+                folder.folder_stamp = local_stamp(st)
+            }
             reply.local = .Some(move folder)
         }
         if job.op is .Connect | .Remote | .ExpandRemote | .Refresh | .Upload || (change && job.side is .Remote) {

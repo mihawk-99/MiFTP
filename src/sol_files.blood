@@ -6,10 +6,35 @@ namespace miftp
 @derive(Copy, Eq)
 priv enum PermissionScope { Selected, All, Files, Folders }
 
+// A replace-by-rename save may preserve the published size and timestamp.
+// Retain the original listing's inode and nanosecond change time through
+// the prompt or clipboard. These stamps never enter saved queues.
+@derive(Copy, Eq)
+priv struct LocalStamp {
+    inode: u64 = 0
+    changed: i64 = 0
+}
+
+priv fn local_stamp(st: std.sys.Stat) -> LocalStamp {
+    LocalStamp { inode: st.inode, changed: st.changed.ns }
+}
+
+priv fn check_local_origin(job: SolJob, i: u64, st: std.sys.Stat) fails { FtpError } {
+    if i < job.change.stamps.len() {
+        let saved = job.change.stamps[i]
+        if (saved != LocalStamp {} && saved != local_stamp(st)) ||
+           (selection_origin(job, i) is .Some(origin) && !origin.size_known) {
+            fail FtpError { msg: "The selection changed. Refresh and try again." }
+        }
+    }
+    check_move_origin(job, i, st.kind is .Dir, st.kind is .Symlink, st.len, .Some(st.modified.ns))?
+}
+
 // The prompt snapshots its targets. A background refresh cannot add a new
 // selection or turn a file confirmation into a recursive directory delete.
 priv struct FileChange {
     current: bool = false
+    stamps: Vec<LocalStamp> = []
     permanent: bool = false
     folders: std.Set<str> = std.Set.new<str>()
     links: std.Set<str> = std.Set.new<str>()
@@ -131,7 +156,7 @@ priv fn change_local(job: SolJob, mut reply: SolReply)
         for path in job.paths {
             let st = std.sys.Fs.lstat(path)?
             check_entry(job, path, st.kind is .Dir)?
-            check_move_origin(job, pending.len(), st.kind is .Dir, st.kind is .Symlink, st.len, .Some(st.modified.ns))?
+            check_local_origin(job, pending.len(), st)?
             pending.push(LocalChangeNode { path: path.clone(), dir: st.kind is .Dir, before: st })
         }
         scope {
