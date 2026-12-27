@@ -150,14 +150,18 @@ priv fn check_server_copy(mut cli: FtpClient, source: str, target: str, original
         if verify { verify_copy_pair(mut cli, source, target, item.size, slots)? }
         return
     }
-    let pending: Vec<str> = [target.clone()]
-    while (try pending.pop()) is .Ok(folder) {
+    let pending: Vec<FileNode> = [FileNode { path: target.clone(), entry: move item }]
+    while (try pending.pop()) is .Ok(node) {
         if std.tasks.scope_cancelled() { fail FtpError { msg: "Copy cancelled." } }
-        for child in move cli.list_dir(folder)? {
-            let path = join_remote_path(folder, child.name)
+        let children = cli.list_dir(node.path)?
+        // The pending folder or an ancestor may have become a link.
+        // Empty folders never get a child checksum to catch that change.
+        recheck_remote_change(mut cli, node, false)?
+        for child in move children {
+            let path = join_remote_path(node.path, child.name)
             let .Some(size) = tree.entries.remove(path[(target.len()+1)..].clone()) else { fail FtpError { msg: error } }
             if child.is_symlink || (size is .None) != child.is_dir { fail FtpError { msg: error } }
-            if child.is_dir { pending.push(move path) }
+            if child.is_dir { pending.push(FileNode { path: move path, entry: move child }) }
             else if !child.size_known || size != .Some(child.size) { fail FtpError { msg: error } }
             else if verify {
                 let original_path = join_remote_path(source, path[(target.len()+1)..].clone())

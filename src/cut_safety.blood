@@ -60,7 +60,14 @@ priv fn checked_copy_hash(mut cli: FtpClient, path: str, size: u64, slots: Trans
     if entry.is_symlink || entry.is_dir || !entry.size_known || entry.size != size {
         fail FtpError { msg: "Cannot verify $path. Original kept." }
     }
-    hash_remote_size(mut cli, path, .Some(entry.size), slots, FileMeter {})?
+    let digest = hash_remote_size(mut cli, path, .Some(entry.size), slots, FileMeter {})?
+    // A save by rename leaves RETR streaming the old open file. Bind the
+    // result to the current name before accepting a copy or removal.
+    require_remote_folder(mut cli, parent_remote_dir(path))?
+    if !(remote_child(mut cli, path, false)? is .Some(now) && same_change_item(now, entry, false)) {
+        fail FtpError { msg: "Item changed during verification: $path. Original kept." }
+    }
+    move digest
 }
 
 // A first pass validates the entire cut. Recheck content close to each

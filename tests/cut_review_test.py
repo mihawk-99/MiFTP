@@ -26,15 +26,17 @@ def run(root):
             (base / name).mkdir(parents=True)
             (base / name / "first").write_bytes(b"data")
             (base / name / "second").write_bytes(b"more")
-        for name in ("last-check", "short-read", "remote-final", "late-link"):
+        for name in ("last-check", "short-read", "remote-final", "late-link", "late-destination", "late-local"):
             (base / name).mkdir()
             (base / name / "file").write_bytes(b"data")
         (base / "cancel").mkdir()
         (base / "chain/dir").mkdir(parents=True)
         (base / "chain/dir/first").write_bytes(b"first")
         (base / "chain/second").write_bytes(b"second")
-    ack_files = ("ack-short", "ack-verify-file", "ack-verify-clean-file")
-    acknowledged = (*ack_files, "ack-child", "ack-empty", "ack-clean", "ack-verify-tree", "ack-verify-clean-tree")
+    copy_changes = set()
+    ack_files = ("ack-short", "ack-verify-file", "ack-verify-clean-file", "ack-verify-late")
+    acknowledged = (*ack_files, "ack-child", "ack-empty", "ack-clean", "ack-verify-tree", "ack-verify-clean-tree",
+                    "ack-redirect", "ack-verify-empty-link")
     for name in acknowledged:
         folder = remote / name
         (folder / "src").mkdir(parents=True)
@@ -160,6 +162,7 @@ def run(root):
         readbacks = 0
         remote_reads = 0
         link_reads = 0
+        cut_reads = 0
 
         def ftp_MLST(self, path):
             file = Path(path)
@@ -191,6 +194,15 @@ def run(root):
             return super().ftp_MLST(path)
 
         def ftp_MLSD(self, path):
+            for name, child, changed in (("ack-redirect", "nested", "dst"),
+                                         ("ack-verify-empty-link", "nested/empty", "dst/item/nested/empty")):
+                case = remote / name
+                if Path(path) == case / "dst/item" / child and name not in copy_changes:
+                    # The pending child is now reached through a link.
+                    # The listing still reports all the expected contents.
+                    (case / changed).rename(case / "saved")
+                    (case / changed).symlink_to(case / "saved", target_is_directory=True)
+                    copy_changes.add(name)
             for name in swapped:
                 if Path(path) == remote / name / "tree" and name not in edited:
                     # A complete, ordinary replacement subtree is present
@@ -345,6 +357,24 @@ def run(root):
             return result
 
         def ftp_RETR(self, path):
+            source = Path(path)
+            cut = source in (remote / "late-destination/file", remote / "late-local/file")
+            if cut:
+                self.cut_reads += 1
+            if source == remote / "ack-verify-late/dst/item" or (cut and self.cut_reads == 2):
+                # A save by rename leaves the transfer's open handle
+                # streaming the previous bytes to the client.
+                result = super().ftp_RETR(path)
+                file = local / "late-local/file" if source.parent.name == "late-local" else source
+                saved = file.with_name("edited")
+                saved.write_bytes(b"edit")
+                if file == source:
+                    os.utime(saved, (1600000000,) * 2)
+                else:
+                    os.utime(saved, ns=(file.stat().st_mtime_ns,) * 2)
+                saved.replace(file)
+                copy_changes.add(file.parent.name if cut else "ack-verify-late")
+                return result
             case = remote / "relay-target"
             if Path(path) == case / "src/item/nested/.data" and case.name not in relayed:
                 folder = case / "dst/item"
@@ -456,6 +486,15 @@ def run(root):
         assert (remote / "ack-clean/dst/item/nested/水").read_bytes() == b""
         assert (remote / "ack-verify-file/dst/item").read_bytes() == b"bad!"
         assert (remote / "ack-verify-tree/dst/item/nested/.hidden").read_bytes() == b"bad!"
+        assert copy_changes == {"ack-redirect", "ack-verify-empty-link", "ack-verify-late",
+                                "late-destination", "late-local"}, copy_changes
+        assert (remote / "ack-redirect/saved/item/nested/.hidden").read_bytes() == b"keep"
+        assert (remote / "ack-verify-empty-link/saved").is_dir()
+        assert (remote / "ack-verify-late/dst/item").read_bytes() == b"edit"
+        assert (remote / "late-destination/file").read_bytes() == b"edit"
+        assert (local / "late-destination/file").read_bytes() == b"data"
+        assert (local / "late-local/file").read_bytes() == b"edit"
+        assert (remote / "late-local/file").read_bytes() == b"data"
         assert relayed == set(relay_changes), relayed
         for name in relay_changes:
             file = remote / name / "dst/item/nested/.data"

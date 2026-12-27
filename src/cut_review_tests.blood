@@ -251,6 +251,35 @@ test "Cut review keeps server originals after late edits and incomplete final re
     }
 }
 
+test "Cut review keeps originals when either destination is replaced during the final readback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let s = fixture()
+        s.cfg = cut_review_config(root)
+        let blocked = 0u64
+        for name in ["late-local", "late-destination"] {
+            let job = new_job(s, .Delete)
+            job.cut = true
+            job.approved = true
+            let local = name == "late-destination"
+            job.side = if local { .Local } else { .Remote }
+            job.local = "$root/$name"
+            job.remote = "/$name"
+            job.source_parent = if local { job.local.clone() } else { job.remote.clone() }
+            job.destination = if local { job.remote.clone() } else { job.local.clone() }
+            job.paths = ["${job.source_parent}/file"]
+            job.receipt = [CutItem { local: "$root/$name/file", remote: "/$name/file" }]
+            let reply = SolReply {}
+            if (try change_files(job, mut reply)).is_err() && reply.changed == 0 { blocked += 1 }
+        }
+        assert blocked == 2
+    }
+}
+
 test "Cut review rejects remote tree changes redirected after discovery" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
         let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
@@ -514,7 +543,8 @@ test "Cut review catches acknowledged server copies with short files and missing
         s.cfg = cut_review_config(root)
         let blocked = 0u64
         for name in ["ack-short", "ack-child", "ack-empty", "ack-clean", "ack-verify-file", "ack-verify-tree",
-                     "ack-verify-clean-file", "ack-verify-clean-tree"] {
+                     "ack-verify-clean-file", "ack-verify-clean-tree", "ack-redirect", "ack-verify-empty-link",
+                     "ack-verify-late"] {
             let job = new_job(s, .CopyItems)
             job.side = .Remote
             job.feat = ServerFeatures { probed: true, mlsd: true, size: true, site_copy: true }
@@ -527,6 +557,6 @@ test "Cut review catches acknowledged server copies with short files and missing
             if name == "ack-clean" || name.starts_with("ack-verify-clean") { assert !failed && reply.moved == 1 }
             else if failed && reply.moved == 0 { blocked += 1 }
         }
-        assert blocked == 5
+        assert blocked == 8
     }
 }
