@@ -101,6 +101,7 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
         if !expected.contains_str(path) { fail FtpError { msg: "Incomplete cut. Originals kept." } }
     }
     for e in cli.list_dir(root)? { entries.insert(join_remote_path(root, e.name), e.clone()) }
+    let root_index = 0u64
     // Check all paths and both copies before the first removal. New entries
     // on the destination are fine. A changed source blocks the whole cut.
     for item in job.receipt {
@@ -113,6 +114,14 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
         if e.is_symlink || e.is_dir != item.dir || (item.dir && !(st.kind is .Dir)) ||
            (!item.dir && (!(st.kind is .File) || st.len != e.size)) {
             fail FtpError { msg: "Cut contents changed. Originals kept." }
+        }
+        // A save by replacement can produce exactly the copied bytes.
+        // Check every selected root before removing the first original.
+        if root_index < job.paths.len() && job.paths[root_index] == (if remote_source { item.remote } else { item.local }) {
+            if remote_source {
+                check_move_origin(job, root_index, e.is_dir, e.is_symlink, e.size, remote_time_ns(e.modify))?
+            } else { check_local_origin(job, root_index, st)? }
+            root_index += 1
         }
         if !item.dir {
             let _ = matching_cut_file(mut cli, item, remote_source)?
@@ -198,6 +207,14 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
             walk_local_folder(parent_remote_dir(item.local), false)?
             if local_snapshot(item.local)? is .None { fail FtpError { msg: "Missing ${item.local}. Original kept." } }
         }
+        // Roots occur in reverse selection order here. Later files can
+        // take minutes to verify, so repeat the check at the Trash step.
+        if root_index == 0 || job.paths[root_index-1] != item.local {
+            fail FtpError { msg: "Incomplete cut. Originals kept." }
+        }
+        root_index -= 1
+        let .Ok(now) = try std.sys.Fs.lstat(item.local) else { fail FtpError { msg: "Missing ${item.local}. Original kept." } }
+        check_local_origin(job, root_index, now)?
         if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
         trash_local(item.local, mut reply)?
         verified.clear()

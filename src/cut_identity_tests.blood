@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn replace_cut_source(path: str) needs { std.sys.Fs, std.test.Asserts } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { assert false; return }
+    assert (try std.sys.Fs.write_atomic(path, "data")).is_ok()
+    assert (try std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: st.modified })).is_ok()
+}
+
+test "Cut review checks the local selection before upload and again at removal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles, Sol, SolTest } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let kept = 0u64
+        for name in ["cut-queued", "cut-approved", "cut-clean"] {
+            let folder = "$root/$name"
+            let path = "$folder/$name"
+            assert (try std.sys.Fs.create_dir(folder)).is_ok()
+            assert (try std.sys.Fs.write_atomic(path, "data")).is_ok()
+            let .Ok(items) = move (try read_local_items(folder, false)) else { assert false; return }
+            let s = SolState { connected: true, paused: true, active: .Local, cfg: cut_review_config(root),
+                               remote: Browser { path: "/clean-up" }, local: Browser { path: folder, items: move items } }
+            select_row(mut s.local, 0, 8)
+            capture_clipboard(mut s, true)
+            s.active = .Remote
+            paste_items(mut s)
+            let .Some(job) = s.queue.pop_front() else { assert false; return }
+            assert job.cut && job.side is .Local && job.paths == [path.clone()]
+            if name == "cut-queued" { replace_cut_source(path) }
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            let sum = stream_selection(job, transfer_slots(2), TransferMeter {}, notices)
+            let _ = std.sync.Mutex.into_inner(move notices)
+            for error in sum.errors { std.sys.Stdio.eprintln("$name $error") }
+            confirm_cut(mut s, job, SolReply { summary: .Some(sum.clone()) })
+            if name == "cut-queued" {
+                if sum.failed_files == 1 && s.after_cut is .None && (try std.sys.Fs.read_text(path)).ok() == .Some("data") {
+                    kept += 1
+                }
+                continue
+            }
+            let .Some(removal) = move s.after_cut else { assert false; return }
+            if name == "cut-approved" { replace_cut_source(path) }
+            removal.approved = true
+            let reply = SolReply {}
+            let result = try change_files(removal, mut reply)
+            if name == "cut-approved" {
+                if result.is_err() && reply.changed == 0 && (try std.sys.Fs.read_text(path)).ok() == .Some("data") {
+                    kept += 1
+                }
+            } else {
+                assert result.is_ok() && reply.changed == 1 && (try std.sys.Fs.exists(path)).ok() == .Some(false)
+            }
+        }
+        if kept != 2 { std.sys.Stdio.eprintln("Kept $kept of two replacement files") }
+        assert kept == 2
+    }
+}

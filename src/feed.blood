@@ -433,6 +433,10 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
                  catch { e => fail FtpError { msg: "Cannot stat $path ($e)" } }
         dir = st.kind is .Dir
         if !dir && !(st.kind is .File) { fail FtpError { msg: "Unsupported source: $path" } }
+        if job.cut && (try check_local_origin(job, i, st)).is_err() {
+            changed_origin(job, i, meter, notices, mut report)
+            return
+        }
         size = st.len
         local_ns = .Some(st.modified.ns)
     } else if (parent_remote_dir(path) == job.remote || parent_remote_dir(path) == job.source_parent) && entries.get_cloned_str(basename_of(path)) is .Some(e) {
@@ -497,7 +501,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }
         // A journaled stage may predate the first progress sample. Keep
         // Overwrite prompts independent from the original source check.
-        if (job.recovering || meter.reuse_stage) &&
+        if (job.recovering || meter.reuse_stage || job.cut) &&
            !unchanged_source(job, i, size, if upload { local_ns } else { remote_ns }) {
             changed_origin(job, i, meter, notices, mut report)
             return
