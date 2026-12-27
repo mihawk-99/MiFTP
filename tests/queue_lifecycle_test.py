@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Run the desktop with generated queues and a disposable loopback site."""
+
+import json
+import logging
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import unittest
+import warnings
+
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.servers import FTPServer
+
+from restart_test import BINARY, stop, wait_for
+
+
+class DesktopQueue(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="miftp-lifecycle-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.local, self.remote = root / "local", root / "remote"
+        self.queue = root / "config/miftp/queue.json"
+        for directory in (self.local, self.remote, self.queue.parent):
+            directory.mkdir(parents=True)
+        auth = DummyAuthorizer()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            auth.add_anonymous(str(self.remote), perm="elradfmwMT")
+        self.interrupt = False
+        self.reads = []
+        fixture = self
+
+        class Handler(FTPHandler):
+            authorizer = auth
+
+            def ftp_RETR(self, path):
+                fixture.reads.append(Path(path))
+                result = super().ftp_RETR(path)
+                if fixture.interrupt:
+                    fixture.interrupt = False
+                    fixture.child.kill()
+                return result
+
+        server = FTPServer(("127.0.0.1", 0), Handler)
+        self.port = server.socket.getsockname()[1]
+        thread = threading.Thread(target=server.serve_forever, args=(.05,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.close_all)
+        self.env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
+                        XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"),
+                        XDG_RUNTIME_DIR=str(root), SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
+                        MIFTP_REDUCED_MOTION="1", DBUS_SESSION_BUS_ADDRESS="disabled:")
+
+    def item(self, name, **kwargs):
+        row = dict(host="127.0.0.1", port=self.port, user="anonymous", protocol="ftp",
+                   upload=False, local=str(self.local / name), remote="/" + name, size=0,
+                   priority=2, paused=False, started=False, outcome=0, verify=True, policy="resume")
+        row.update(kwargs)
+        return row
+
+    def save(self, *rows):
+        self.queue.write_text(json.dumps(dict(version=1, rows=rows)))
+
+    def saved(self):
+        return {row["remote"][1:]: row for row in json.loads(self.queue.read_text())["rows"]}
+
+    def start(self):
+        self.child = subprocess.Popen([BINARY, "-H", "127.0.0.1", "-P", str(self.port),
+                                       "-j", "2", "--no-turbo", "gui", "/"], env=self.env)
+        self.addCleanup(stop, self.child)
+
+    def finish(self):
+        self.start()
+        wait_for(self.child, lambda: all(row["outcome"] for row in self.saved().values()),
+                 "queue completion")
+        stop(self.child)
+
+    def put(self, path, data, modified=1_600_000_000):
+        path.write_bytes(data)
+        os.utime(path, (modified, modified))
+
+    def test_crash_before_the_first_progress_update(self):
+        # Kill immediately upon opening the first data stream. The last
+        # checkpoint can predate both the first byte and meter.started.
+        data = b"source" * 400000
+        self.put(self.remote / "early", data)
+        self.save(self.item("early", size=len(data)))
+        self.interrupt = True
+        self.start()
+        self.child.wait(timeout=10)
+        self.assertFalse(self.interrupt)
+        snapshot = self.saved()["early"]
+        self.assertEqual(snapshot["outcome"], 0)
+        self.assertTrue(snapshot["stage_id"])
+        self.put(self.local / "early", b"newer edits", 1_900_000_000)
+        self.finish()
+        self.assertEqual((self.local / "early").read_bytes(), b"newer edits")
+        self.assertEqual(self.saved()["early"]["outcome"], 4)
+
+    def test_previous_unstarted_stages_recheck_both_destinations(self):
+        jobs = []
+        destinations = []
+        for upload in (False, True):
+            for policy in ("resume", "skip"):
+                name = f"{policy}-{upload}"
+                source, dest = (self.local, self.remote) if upload else (self.remote, self.local)
+                self.put(source / name, b"original contents")
+                self.put(dest / name, b"newer edits", 1_900_000_000)
+                destinations.append(dest / name)
+                jobs.append(self.item(name, upload=upload, policy=policy, stage_id="123-456"))
+        self.save(*jobs)
+        self.finish()
+        for path in destinations:
+            self.assertEqual(path.read_bytes(), b"newer edits", path.name)
+            self.assertEqual(self.saved()[path.name]["outcome"], 4)
+
+    def test_per_transfer_timestamp_preferences_survive_dispatch(self):
+        self.put(self.remote / "down", b"example")
+        self.put(self.local / "up", b"example")
+        self.save(self.item("down", preserve_time=False),
+                  self.item("up", preserve_time=False, upload=True))
+        self.finish()
+        for path in (self.local / "down", self.remote / "up"):
+            self.assertEqual(self.saved()[path.name]["outcome"], 1)
+            self.assertFalse(self.saved()[path.name]["preserve_time"])
+            self.assertNotEqual(path.stat().st_mtime, 1_600_000_000)
+
+    def test_paused_recovered_child_does_not_trigger_readback(self):
+        for base in (self.local, self.remote):
+            (base / "tree").mkdir()
+            self.put(base / "tree/held", b"same")
+        self.put(self.remote / "tree/ready", b"item")
+        self.put(self.remote / "other", b"done")
+        files = [dict(name="held", size=4, paused=True, outcome=0),
+                 dict(name="ready", size=4, paused=False, outcome=0)]
+        self.save(self.item("tree", started=True, scanned=True, children=files), self.item("other"))
+        self.start()
+        wait_for(self.child, lambda: self.saved()["other"]["outcome"] and
+                 self.saved()["tree"]["children"][1]["outcome"], "unpaused transfers")
+        stop(self.child)
+        self.assertNotIn(self.remote / "tree/held", self.reads)
+        tree = self.saved()["tree"]
+        self.assertEqual(tree["outcome"], 0)
+        self.assertEqual(tree["children"][0]["outcome"], 0)
+        self.assertTrue(tree["children"][0]["paused"])
+        self.assertEqual((self.local / "tree/ready").read_bytes(), b"item")
+        self.assertEqual((self.local / "other").read_bytes(), b"done")
+
+    def test_folder_of_skips_keeps_its_result(self):
+        for base in (self.local, self.remote):
+            (base / "skips").mkdir()
+            self.put(base / "skips/file", b"same")
+        self.save(self.item("skips"))
+        self.finish()
+        row = self.saved()["skips"]
+        self.assertEqual(row["children"][0]["outcome"], 2)
+        self.assertEqual(row["outcome"], 2)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.ERROR)
+    unittest.main()

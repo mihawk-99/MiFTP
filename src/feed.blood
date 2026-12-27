@@ -150,12 +150,15 @@ priv fn enqueue_children(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
         if report.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let item = FileJob {
             local_path: move local, remote_path: move remote, size: file.size, child: file.name.clone(),
-            remote_ns: if upload { .None } else { file.modified }, row, child_index: first + n, suspended: saved && file.cancelled,
+            source_ns: file.modified, row, child_index: first + n,
+            suspended: saved && (file.cancelled || file.paused), deferred_check: saved && file.paused,
         }
         if job.recovering {
             if saved { recovery_folder(mut cli, queue, root, parent_remote_dir(item.local_path), upload, mut checked)? }
             // Cancelled work still goes through the normal worker for stage cleanup.
-            if !file.cancelled && !recovery_pending(mut cli, queue, meter, slots, notices, mut item, file,
+            // Let paused children pass through start_child before checking
+            // their contents. Siblings can continue without opening this file.
+            if !file.cancelled && !item.deferred_check && !recovery_pending(mut cli, queue, meter, slots, notices, mut item, file,
                                                     upload, saved, job.opts, mut report) { continue }
         }
         feed_file(queue, meter, move item)?
@@ -199,7 +202,9 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
     // Hold the parent open while work can still arrive for this directory.
     if !meter.rows.is_empty() { expect_file(slot, 0) }
     let complete = false
-    defer { if !meter.rows.is_empty() { finish_file(slot, complete, false) } }
+    // The scan sentinel keeps the parent open. It must not turn a folder
+    // of skipped files into a successful copy. Empty folders still count.
+    defer { if !meter.rows.is_empty() { finish_file(slot, complete, first > 0) } }
     let checked = std.Set.new<str>()
     if job.resume_tree is .Some(saved) {
         recovery_folder(mut cli, queue, root, root.local, upload, mut checked)?
@@ -401,7 +406,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         reserve_size(mut report, size, upload)?
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }
-        let item = FileJob { local_path: local, remote_path: remote, size, remote_ns, row: i }
+        let item = FileJob { local_path: local, remote_path: remote, size, source_ns: remote_ns, row: i }
         if job.guards.get_cloned_str(basename_of(path)) is .Some(pair) {
             item.must_create = if upload { pair.remote is .None } else { pair.local is .None }
             item.comparison.push(move pair)

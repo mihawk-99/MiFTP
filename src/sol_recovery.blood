@@ -123,6 +123,10 @@ priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
 
 priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
     let scheduled = outcome == 0 && row.start_utc > 0
+    // A worker can have opened a data stream before the desktop samples
+    // its first byte. Journal that possibility before dispatch. Overwrite
+    // can still be waiting for a prompt, which must survive a restart.
+    let staged = outcome == 0 && !row.stage_id.is_empty() && (row.policy is .Resume | .SkipSameSize)
     SavedTransfer {
         schedule: if scheduled { .Some(SavedSchedule { start_utc: row.start_utc, paused: row.paused }) } else { .None },
         filters: row.filters.clone(),
@@ -132,7 +136,7 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
         scanned: row.scanned && outcome == 0, remaining_dirs: if outcome == 0 { row.remaining_dirs.clone() } else { [] },
         policy: policy_text(row.policy), protocol: row.protocol.clone(), encoding: row.encoding.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
-        priority: row.priority, paused: row.paused || scheduled, outcome, started: row.started || row.recovering || row.scanned,
+        priority: row.priority, paused: row.paused || scheduled, outcome, started: staged || row.started || row.recovering || row.scanned,
     }
 }
 
@@ -204,6 +208,9 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
     }
     s.paused = saved.paused
     for r in move saved.rows {
+        // Old dispatch checkpoints used started=false until the next UI
+        // update. A stage id is the only durable sign of that dispatch.
+        let recovering = r.started || (r.outcome == 0 && !r.stage_id.is_empty() && (r.policy == "resume" || r.policy == "skip"))
         let row = TransferRow {
             filters: move r.filters,
             status: if r.outcome == FILE_FAILED { failure_hint(r.reason) } else { "" },
@@ -212,7 +219,7 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
             incomplete_scan: r.incomplete_scan, verify: r.verify, preserve_time: r.preserve_time, plan: move r.plan, stage_id: move r.stage_id,
             scanned: r.scanned, remaining_dirs: move r.remaining_dirs,
-            policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering: r.started, outcome: r.outcome,
+            policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering, outcome: r.outcome,
         }
         if r.schedule is .Some(t) {
             row.start_utc = t.start_utc
