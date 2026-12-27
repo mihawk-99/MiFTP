@@ -45,6 +45,7 @@ priv struct SavedTransfer {
     reason: str = ""
     incomplete_scan: bool = false
     protocol: str
+    encoding: str = "UTF-8"
     host: str
     port: u16
     user: str
@@ -125,7 +126,7 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
         incomplete_scan: row.incomplete_scan, verify: row.verify, plan: row.plan.clone(), stage_id: if outcome == 0 { row.stage_id.clone() } else { "" },
         scanned: row.scanned && outcome == 0, remaining_dirs: if outcome == 0 { row.remaining_dirs.clone() } else { [] },
-        policy: policy_text(row.policy), protocol: row.protocol.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
+        policy: policy_text(row.policy), protocol: row.protocol.clone(), encoding: row.encoding.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
         priority: row.priority, paused: row.paused, outcome, started: row.started || row.recovering || row.scanned,
     }
@@ -190,7 +191,7 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
         if !valid_plan(r) || !valid_stage_id(r.stage_id) || !valid_queue_path(r.local) || !valid_queue_path(r.remote) ||
             !valid_setting(r.user) || r.user.is_empty() || !valid_setting(r.host) || r.host.is_empty() ||
             r.host.contains("/") || r.host.contains("@") || r.port == 0 ||
-            !valid_protocol(r.protocol) || policy_text(saved_policy(r.policy)) != r.policy ||
+            !valid_protocol(r.protocol) || !valid_encoding(r.protocol, r.encoding) || policy_text(saved_policy(r.policy)) != r.policy ||
             r.priority < 1 || r.priority > 3 ||
             !valid_outcome(r.outcome) {
             return false
@@ -202,7 +203,7 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
             filters: move r.filters,
             status: if r.outcome == FILE_FAILED { failure_hint(r.reason) } else { "" },
             op: if r.upload { .Upload } else { .Download },
-            protocol: move r.protocol, host: move r.host, port: r.port, user: move r.user,
+            protocol: move r.protocol, encoding: move r.encoding, host: move r.host, port: r.port, user: move r.user,
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
             incomplete_scan: r.incomplete_scan, verify: r.verify, plan: move r.plan, stage_id: move r.stage_id,
             scanned: r.scanned, remaining_dirs: move r.remaining_dirs,
@@ -270,10 +271,10 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
 // Requeue against an exact account. Leave every other row offline and
 // avoid switching the visible tab or carrying credentials across sites.
 priv fn connected_job(s: SolState, row: TransferRow) -> Option<SolJob> {
-    if s.connected && same_server(row, s.cfg) { return .Some(row_job(s, row)) }
+    if s.connected && same_server(row, s.cfg) && row.encoding == s.cfg.encoding { return .Some(row_job(s, row)) }
     for i in 0..s.tabs.len() {
         let tab: view SiteTab = s.tabs[i]
-        if i == s.tab || !tab.connected || !same_server(row, tab.cfg) { continue }
+        if i == s.tab || !tab.connected || !same_server(row, tab.cfg) || row.encoding != tab.cfg.encoding { continue }
         let job = row_job(s, row)
         job.cfg = tab.cfg.clone()
         apply_connection_limits(mut job.cfg, s.prefs)

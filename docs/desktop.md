@@ -28,6 +28,10 @@ Open [Site Manager](manager.png) with **Ctrl+S** to create, duplicate, edit or r
 
 Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/known_hosts`. Nonstandard ports use an entry for `[host]:port`. Unknown or changed keys and invalid TLS certificates stop the connection. MiFTP never retries an encrypted connection over plain FTP.
 
+### Filename encoding
+
+Leave **Encoding** on **UTF-8** for modern servers. If an older FTP or FTPS server uses a different character set, select it in Site Manager with **Ctrl+E**, the arrow keys and **Enter**. Choose the value your server administrator recommends. MiFTP checks that names convert in both directions without losing characters. Changing the setting also changes which queued files can resume. Reconnect with the original encoding before retrying those files. SFTP uses UTF-8.
+
 ### Import and export sites
 
 In Site Manager, [Import](import-sites.png) reads MiFTP JSON, FileZilla’s `sitemanager.xml`, or an exported FileZilla XML file. Browse, paste a path or drop the file in the dialog. Review the preview before importing. MiFTP keeps your profiles, skips exact duplicates and numbers name conflicts. FileZilla folder groups are folded into names. Plain FTP, explicit FTPS and SFTP sites with Unix remote paths are supported. Optional TLS becomes required FTPS. Implicit FTPS and unsupported entries are counted as skipped. Check key paths, proxy and trust settings before connecting.

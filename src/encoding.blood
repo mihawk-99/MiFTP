@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Limit iconv to stateless, ASCII-compatible codecs. A custom suffix such
+// as //IGNORE would let two distinct paths silently refer to the same file.
+priv fn ftp_encodings() -> Vec<str> {
+    ["UTF-8", "ISO-8859-1", "WINDOWS-1252", "WINDOWS-1251", "CP437", "CP850",
+     "SHIFT_JIS", "EUC-JP", "GB18030", "BIG5", "EUC-KR", "CP949"]
+}
+
+priv fn ftp_encoding(label: str) -> Option<str> {
+    let key = to_upper_ascii(label.trim())
+    if key == "UTF8" { return .Some("UTF-8") }
+    if key == "ISO8859-1" || key == "LATIN1" { return .Some("ISO-8859-1") }
+    if key == "CP1252" { return .Some("WINDOWS-1252") }
+    if key == "CP1251" { return .Some("WINDOWS-1251") }
+    if key == "SJIS" || key == "SHIFT-JIS" { return .Some("SHIFT_JIS") }
+    for name in ftp_encodings() {
+        if key == name { return .Some(key) }
+    }
+    .None
+}
+
+priv fn valid_encoding(protocol: str, name: str) -> bool {
+    name == "UTF-8" || (protocol != "sftp" && ftp_encoding(name) is .Some(canonical) && name == canonical)
+}
+
+priv fn convert_ftp(raw: std.bytes.Bytes, from: str, to: str) -> std.bytes.Bytes
+    needs { SecureIO } fails { FtpError }
+{
+    let cap = 4 * raw.len() + 16
+    let bytes = std.bytes.Bytes.zeroed(cap)
+    let n = SecureIO.transcode(terminated(from), terminated(to), raw, raw.len(), mut bytes.slice_mut(0, cap), cap)
+    if n < 0 {
+        fail FtpError { msg: "Cannot convert a filename from $from to $to without changing it. Check the site's filename encoding." }
+    }
+    bytes.truncate(n.to_u64())
+    bytes
+}
+
+// Staging uses an ASCII sibling name. Check the final path before sending a
+// single byte, even when the entire directory is being uploaded.
+priv fn validate_ftp_path(cfg: ServerConfig, path: str) needs { SecureIO } fails { FtpError } {
+    if path.contains("\0") || path.contains("\r") || path.contains("\n") {
+        fail FtpError { msg: "Unsupported control character in path" }
+    }
+    if cfg.encoding == "UTF-8" { return }
+    let raw = std.bytes.Bytes.with_capacity(path.len())
+    raw.push_str(path)
+    let _ = convert_ftp(raw, "UTF-8", cfg.encoding)?
+}
+
+priv fn decode_ftp(raw: std.bytes.Bytes, name: str, context: str) -> str
+    needs { SecureIO } fails { FtpError }
+{
+    if name != "UTF-8" {
+        let decoded = convert_ftp(raw, name, "UTF-8")?
+        if (try decoded.to_str()) is .Ok(text) { return text }
+    } else if (try raw.to_str()) is .Ok(text) { return text }
+    fail FtpError { msg: "Invalid $name in $context. Check the site's filename encoding." }
+}

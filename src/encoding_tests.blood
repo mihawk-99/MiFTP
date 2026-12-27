@@ -1,0 +1,44 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Filename encoding selection persists and protects a recovered queue" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.page = .Manager
+        s.manager.draft.host = "test.invalid"
+        manager_key(mut s, 'e', true, false, false)
+        assert s.manager.charset == .Some(0)
+        manager_key(mut s, KEY_RIGHT, false, false, false)
+        manager_key(mut s, KEY_DOWN, false, false, false)
+        manager_key(mut s, 13, false, false, true)
+        assert s.manager.draft.encoding == "WINDOWS-1251" && s.manager.charset is .None
+        s.cfg = site_config(s.manager.draft, "", "", false)
+        assert current_site(s).encoding == "WINDOWS-1251"
+        let job = new_job(s, .Upload)
+        job.paths = ["/local/Привет"]
+        job.destination = "/"
+        let row = transfer_row(job, 0)
+        assert row.encoding == "WINDOWS-1251" && saved_row(row, 0).encoding == row.encoding
+        s.connected = true
+        assert connected_job(s, row) is .Some(_)
+        s.cfg.encoding = "UTF-8"
+        assert connected_job(s, row) is .None
+        choose_protocol(mut s, .Sftp)
+        assert s.manager.draft.encoding == "UTF-8"
+        assert !valid_encoding("sftp", "CP850") && !valid_encoding("ftp", "UTF-8//TRANSLIT")
+    }
+}
+
+test "Legacy filename encoding checks aliases and forbids lossy conversion" {
+    provide { SecureIO } {
+        let bad = std.bytes.Bytes.with_capacity(4)
+        bad.push_byte(0x81)
+        assert (try decode_ftp(bad, "WINDOWS-1252", "listing")).is_err()
+        assert (try validate_ftp_path(ServerConfig { encoding: "CP850" }, "/🦋")).is_err()
+        assert (try validate_ftp_path(ServerConfig { encoding: "CP850" }, "/für")).is_ok()
+        assert parse_options(["--encoding", "latin1", "ls"]).cfg.encoding == "ISO-8859-1"
+        assert !parse_options(["--encoding", "cp850", "--sftp", "ls"]).error.is_empty()
+    }
+}

@@ -37,7 +37,7 @@ priv fn site_element(reader: u64, parent: SiteNode) -> SiteElement needs { Sol }
             if key == "data_mode_override" { return SiteElement { kind: .Field, tag: "mode" } }
         }
         for tag in ["Host", "User", "Protocol", "Port", "Name", "Logontype", "Keyfile",
-                    "LocalDir", "RemoteDir", "MaximumMultipleConnections", "PasvMode", "Type"] {
+                    "LocalDir", "RemoteDir", "MaximumMultipleConnections", "PasvMode", "Type", "EncodingType", "CustomEncoding"] {
             if name == tag { return SiteElement { kind: .Field, tag: name.clone() } }
         }
     }
@@ -50,6 +50,12 @@ priv fn filezilla_site(values: std.Map<str, str>, ancestors: Vec<SiteElement>, t
     // instead of silently importing the profile as plaintext FTP.
     let transport = if protocol == "1" { "sftp" } else if protocol == "4" || protocol == "0" { "ftps" }
                     else if protocol == "6" { "ftp" } else { return .None }
+    let kind = to_upper_ascii((values.get_cloned_str("EncodingType") ?? "AUTO").trim())
+    let encoding = "UTF-8"
+    if kind == "CUSTOM" {
+        let .Some(codec) = ftp_encoding(values.get_cloned_str("CustomEncoding") ?? "") else { return .None }
+        encoding = codec
+    } else if kind != "AUTO" && kind != "UTF-8" && kind != "" { return .None }
     let style = (values.get_cloned_str("Type") ?? "0").trim()
     if style != "0" && style != "1" { return .None }
     let login = (values.get_cloned_str("Logontype") ?? "0").trim()
@@ -74,7 +80,7 @@ priv fn filezilla_site(values: std.Map<str, str>, ancestors: Vec<SiteElement>, t
     let leaf = (values.get_cloned_str("Name") ?? title).trim()
     name.push(if leaf.is_empty() { host.clone() } else { leaf })
     let site = Site {
-        name, protocol: transport.clone(), host, port, user, identity, maximum,
+        name, protocol: transport.clone(), encoding, host, port, user, identity, maximum,
         local: if local.starts_with("/") { local } else { folder.clone() }, remote,
         active: transport != "sftp" && (mode == "active" || mode == "MODE_ACTIVE"),
     }

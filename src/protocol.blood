@@ -95,6 +95,7 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
     if cfg.protocol != "ftp" && cfg.protocol != "ftps" && cfg.protocol != "sftp" {
         fail FtpError { msg: "Unknown protocol ${cfg.protocol}" }
     }
+    if !valid_encoding(cfg.protocol, cfg.encoding) { fail FtpError { msg: "Invalid filename encoding" } }
     if cfg.host.is_empty() || cfg.host.contains("\0") || cfg.ca_file.contains("\0") ||
        cfg.user.contains("\0") || cfg.pass.contains("\0") {
         fail FtpError { msg: "Invalid connection settings" }
@@ -178,7 +179,11 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
             }
         }
         if cli.feat.utf8 {
-            let _ = try cli.send_command("OPTS UTF8 ON")
+            let utf = cfg.encoding == "UTF-8"
+            let reply = cli.send_command(if utf { "OPTS UTF8 ON" } else { "OPTS UTF8 OFF" })?
+            if !utf && !reply.ok() {
+                fail FtpError { msg: "The server requires UTF-8. Select UTF-8 in Site Manager." }
+            }
         }
         0u8
     } catch {
@@ -217,7 +222,7 @@ priv fn FtpClient.read_line(mut cli: FtpClient) -> str
                         line.truncate(line.len() - 1)
                     }
                 }
-                return line.to_str() ?? ""
+                return decode_ftp(line, cli.cfg.encoding, "FTP reply")?
             }
             line.push_byte(c)
             if line.len() > 65536 {
@@ -284,6 +289,9 @@ pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
     }
     let wire = std.bytes.Bytes.with_capacity(cmd.len() + 2)
     wire.push_str(cmd)
+    if cli.cfg.encoding != "UTF-8" && !cmd.starts_with("USER ") && !cmd.starts_with("PASS ") {
+        wire = convert_ftp(wire, "UTF-8", cli.cfg.encoding)?
+    }
     wire.push_byte('\r')
     wire.push_byte('\n')
     wire_send(cli.ctrl_fd, cli.control_tls, wire, cli.cfg.timeout)?
@@ -707,9 +715,7 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
         fail FtpError { msg: "List completion error: ${fin.text}" }
     }
 
-    let .Ok(text) = try raw.to_str() else {
-        fail FtpError { msg: "Invalid UTF-8 in directory listing. Check the site’s filename encoding." }
-    }
+    let text = decode_ftp(raw, cli.cfg.encoding, "directory listing")?
     let entries = parse_directory_listing(text, use_mlsd, mut folder_mode)?
     // A missing fact or a rounded size (e.g. 1.5K) cannot determine
     // how many bytes to read. Never publish it as a zero-byte file.

@@ -8,7 +8,7 @@ priv enum Transport { Ftp, Ftps, Sftp }
 @derive(Copy, Eq)
 priv enum SiteField { Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity, FilePath, ProxyHost, ProxyPort, ProxyUser, ProxySecret }
 @derive(Copy, Eq)
-priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Direct, Http, Socks, Import, Export, Browse, AllSites, SingleSite, MiFTP, FileZilla, Apply, Previous, Next }
+priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Encoding, Charset(u64), Direct, Http, Socks, Import, Export, Browse, AllSites, SingleSite, MiFTP, FileZilla, Apply, Previous, Next }
 
 priv const SITE_ROWS: u64 = 8
 
@@ -24,6 +24,7 @@ priv struct Manager {
     note: str = ""
     removing: bool = false
     network: bool = false
+    charset: Option<u64> = .None
     proxy_secret: str = ""
 }
 
@@ -84,7 +85,7 @@ priv fn change_site_value(mut m: Manager, key: SiteField, value: str) {
 priv fn site_config(site: Site, secret: str, known_hosts: str, verbose: bool) -> ServerConfig {
     let port = (try std.num.parse_u64(site.port)).ok() ?? 0
     ServerConfig {
-        agent: site.agent, proxy: site.proxy.clone(), protocol: site.protocol.clone(), host: host_name(site.host), user: site.user.clone(),
+        agent: site.agent, proxy: site.proxy.clone(), protocol: site.protocol.clone(), encoding: site.encoding.clone(), host: host_name(site.host), user: site.user.clone(),
         port: port.to_u16(), pass: secret.clone(), verbose, active: site.active && site.protocol != "sftp",
         ca_file: if site.protocol == "ftps" { site.ca_file.clone() } else { "" },
         identity: if site.protocol == "sftp" { site.identity.clone() } else { "" },
@@ -95,7 +96,7 @@ priv fn site_config(site: Site, secret: str, known_hosts: str, verbose: bool) ->
 priv fn current_site(s: SolState) -> Site {
     let protocol = s.cfg.protocol
     Site {
-        name: s.site_label.clone(), protocol: protocol.clone(), host: s.cfg.host.clone(),
+        name: s.site_label.clone(), protocol: protocol.clone(), encoding: s.cfg.encoding.clone(), host: s.cfg.host.clone(),
         port: if s.port.is_empty() { "${protocol_port(protocol)}" } else { s.port.clone() },
         user: if s.cfg.user.is_empty() && protocol != "sftp" { "anonymous" } else { s.cfg.user.clone() },
         local: s.local.path.clone(), remote: initial_folder(s.remote.path),
@@ -120,7 +121,7 @@ priv fn use_site(mut s: SolState, site: Site, secret: str, proxy_secret: str, co
     s.quota = SiteQuota { maximum: site.maximum }
     s.last_connection = .Some(LastConnection {
         host: host_name(site.host), user: site.user.clone(), port: s.cfg.port, remote: site.remote.clone(),
-        agent: site.agent, proxy: site.proxy.clone(), protocol: site.protocol.clone(), active: s.cfg.active, keyring: site.keyring, identity: site.identity.clone(),
+        agent: site.agent, proxy: site.proxy.clone(), protocol: site.protocol.clone(), encoding: site.encoding.clone(), active: s.cfg.active, keyring: site.keyring, identity: site.identity.clone(),
     })
     s.prefs.quick = true
     if connect { connect_server(mut s) } else { edit(mut s, .Password) }
@@ -139,13 +140,13 @@ priv fn choose_protocol(mut s: SolState, kind: Transport) {
         if value != "sftp" && s.manager.draft.user.is_empty() { s.manager.draft.user = "anonymous" }
         s.manager.secret = ""
         s.manager.draft.agent = false
-        if value == "sftp" { s.manager.draft.active = false }
+        if value == "sftp" { s.manager.draft.active = false; s.manager.draft.encoding = "UTF-8" }
         s.manager.draft.protocol = value
         s.manager.note = ""
         s.manager.removing = false
     } else if !s.connected && s.cfg.protocol != value {
         if s.port.is_empty() || s.port == "${protocol_port(s.cfg.protocol)}" { s.port = "${protocol_port(value)}" }
-        if value == "sftp" { s.cfg.active = false }
+        if value == "sftp" { s.cfg.active = false; s.cfg.encoding = "UTF-8" }
         s.cfg.agent = false
         s.cfg.protocol = value
         s.cfg.pass = ""
@@ -280,7 +281,26 @@ priv fn manager_action(mut s: SolState, action: Action) {
             s.manager.draft.identity = ""
             s.manager.note = ""
         },
-        .Network => { s.manager.network = !s.manager.network; s.manager.note = "" },
+        .Encoding => {
+            if s.manager.draft.protocol == "sftp" { return }
+            s.manager.network = false
+            let names = ftp_encodings()
+            for i in 0..names.len() {
+                if names[i] == s.manager.draft.encoding { s.manager.charset = .Some(i); break }
+            }
+        },
+        .Charset(i) => {
+            let names = ftp_encodings()
+            if i < names.len() && s.manager.draft.protocol != "sftp" {
+                s.manager.draft.encoding = names[i].clone()
+            }
+            s.manager.charset = .None
+        },
+        .Network => {
+            if s.manager.charset is .Some(_) { s.manager.charset = .None }
+            else { s.manager.network = !s.manager.network }
+            s.manager.note = ""
+        },
         .Direct | .Socks | .Http => {
             let kind = if command is .Direct { "direct" } else if command is .Socks { "socks5" } else { "http" }
             if kind == s.manager.draft.proxy.kind { return }
@@ -313,6 +333,17 @@ priv fn manager_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: b
         else if s.field is .Site(.FilePath) { edit_key(mut s, key, ctrl) }
         return
     }
+    if s.manager.charset is .Some(i) {
+        let n = ftp_encodings().len()
+        if key == 27 { s.manager.charset = .None }
+        else if enter { manager_action(mut s, .Manage(.Charset(i))) }
+        else if key == KEY_LEFT || (key == 9 && shift) { s.manager.charset = .Some((i + n - 1) % n) }
+        else if key == KEY_RIGHT || key == 9 { s.manager.charset = .Some((i + 1) % n) }
+        else if key == KEY_UP { s.manager.charset = .Some((i + n - 2) % n) }
+        else if key == KEY_DOWN { s.manager.charset = .Some((i + 2) % n) }
+        return
+    }
+    if ctrl && key == 'e' { manager_action(mut s, .Manage(.Encoding)); return }
     if key == 27 { close_manager(mut s) }
     else if enter { save_profile(mut s, true) }
     else if ctrl && key == 's' { save_profile(mut s, false) }
@@ -385,7 +416,17 @@ priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
         button(c, s, mut hits, box(left + 176.0, list.y + list.h + 9.0, 31.0, 30.0), "↑", .Manage(.Previous), false)
         button(c, s, mut hits, box(left + 211.0, list.y + list.h + 9.0, 31.0, 30.0), "↓", .Manage(.Next), false)
     }
-    if s.manager.network { draw_site_route(c, s, mut hits, x, top) }
+    if s.manager.charset is .Some(index) {
+        label(c, "Filename encoding", box(x, top, 577.0, 28.0), 16.0, true, p.text, .Left)
+        ui_text(c, "Choose UTF-8 unless your server uses a different encoding.", box(x, top+31.0, 577.0, 30.0), p.muted, .Left)
+        let names = ftp_encodings()
+        for i in 0..names.len() {
+            let column = x + (i % 2).to_f64() * 294.0
+            let row = top + 76.0 + (i / 2).to_f64() * 46.0
+            button(c, s, mut hits, box(column, row, 283.0, 37.0), names[i], .Manage(.Charset(i)), index == i)
+        }
+        ui_text(c, "Use the arrow keys to select, Enter to apply or Esc to return.", box(x, top+358.0, 577.0, 30.0), p.muted, .Left)
+    } else if s.manager.network { draw_site_route(c, s, mut hits, x, top) }
     else { draw_site_login(c, s, mut hits, x, top) }
     y = r.y + r.h - 51.0
     segment(c.cr, left, y - 9.0, r.x + r.w - 18.0, y - 9.0, p.border, 1.0)
@@ -394,7 +435,7 @@ priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
         button(c, s, mut hits, box(left + 126.0, y, 116.0, 33.0), "Export…", .Manage(.Export), false)
     }
     let route = s.manager.draft.proxy.kind
-    let caption = if s.manager.network { "‹   Site details" } else if route == "direct" { "Proxy settings…" }
+    let caption = if s.manager.network || s.manager.charset is .Some(_) { "‹   Site details" } else if route == "direct" { "Proxy settings…" }
                   else { "Proxy   ·   ${to_upper_ascii(route)}" }
     button(c, s, mut hits, box(x, y, 175.0, 33.0), caption, .Manage(.Network), s.manager.network)
     button(c, s, mut hits, box(x + 257.0, y, 92.0, 33.0), "Cancel", .Cancel, false)
@@ -444,11 +485,14 @@ priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, t
         ui_text(c, "FTP sends credentials and files in clear text.", box(x + 12.0, y + 7.0, 548.0, 44.0), p.muted, .Left)
     }
     y += 64.0
-    manager_field(c, s, mut hits, x, y, 245.0, .Limit, "Max simultaneous transfers")
+    manager_field(c, s, mut hits, x, y, 245.0, .Limit, "Max transfers (0 = global)")
     button(c, s, mut hits, box(x + 257.0, y + 22.0, 320.0, 31.0),
            if s.manager.draft.keyring { "✓  Remember in desktop keyring" } else { "Remember in desktop keyring" },
            .Manage(.Remember), s.manager.draft.keyring)
-    ui_text(c, "0 uses the global transfer limit.", box(x, y + 57.0, 410.0, 25.0), p.muted, .Left)
+    if proto != "sftp" {
+        button(c, s, mut hits, box(x, y + 60.0, 245.0, 28.0),
+               "Encoding   ·   ${s.manager.draft.encoding}…", .Manage(.Encoding), false)
+    }
     if proto == "sftp" {
         button(c, s, mut hits, box(x + 257.0, y + 60.0, 320.0, 28.0),
                if s.manager.draft.agent { "✓  Use SSH agent" } else { "Use SSH agent" },
