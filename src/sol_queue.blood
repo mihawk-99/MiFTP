@@ -46,6 +46,33 @@ priv fn row_status(row: TransferRow) -> str {
     if row.speed.is_empty() { amount } else { "$amount    ${row.speed}" }
 }
 
+// Vector controls keep the hit areas and glyphs consistent across fonts and scales.
+priv fn queue_button(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect, a: Action, resume: bool)
+    needs { Sol }
+{
+    let p = palette(s)
+    let x = r.x + r.w*0.5
+    let y = r.y + r.h*0.5
+    let pause = a is .PauseItem { .. } | .ChildControl { cancel: false, .. }
+    let fg = if pause || a is .Retry(_) { p.accent } else { p.error }
+    if s.hover == a { fill(c.cr, inset(r, 1.0), 3.0, fg, 0.16) }
+    if a is .Retry(_) { icon(c.cr, .Refresh, x, y, 15.0, fg) }
+    else if !pause {
+        segment(c.cr, x-3.5, y-3.5, x+3.5, y+3.5, fg, 2.0)
+        segment(c.cr, x+3.5, y-3.5, x-3.5, y+3.5, fg, 2.0)
+    } else if resume {
+        tint(c.cr, fg, 1.0)
+        Sol.start(c.cr, x-3.5, y-5.5)
+        Sol.line(c.cr, x+5.5, y)
+        Sol.line(c.cr, x-3.5, y+5.5)
+        Sol.fill(c.cr)
+    } else {
+        fill(c.cr, box(x-4.5, y-5.0, 3.0, 10.0), 0.75, fg, 1.0)
+        fill(c.cr, box(x+1.5, y-5.0, 3.0, 10.0), 0.75, fg, 1.0)
+    }
+    target(mut hits, r, a)
+}
+
 priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRow, hit: QueueHit, y: f64,
                   cols: QueueColumns) needs { Sol } {
     let p = palette(s)
@@ -92,29 +119,34 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     x += cols.size
     cell(c, box(x, y, cols.priority, h), tr(s, priority_name(row.priority)), if row.priority == 3 { p.accent } else { p.text }, .Left)
     x += cols.priority
+    // A scheduled date takes precedence when the status column is compact.
+    let can_pause = waiting && !row.cancelled && row.outcome == 0 &&
+                    (row.start_utc == 0 || cols.status >= 302.0)
+    let space = cols.status - if can_pause { 66.0 } else if action is .None { 5.0 } else { 35.0 }
     let text = if row.start_utc > 0 {
         let hint = if row.paused || s.paused { tr(s, "Paused") } else if offline { tr(s, "Offline") } else { tr(s, "Scheduled") }
         "$hint · ${schedule_label(row.start_utc)}"
     } else if active {
         if !(s.confirm is .Idle) { tr(s, "Waiting for confirmation") }
-        else { detailed_status(c, s, row, index, .None, cols.status-35.0) }
-    } else if offline { if s.prefs.french { "En attente de ${endpoint(row.host, row.port)}" } else { "Waiting for ${endpoint(row.host, row.port)}" } } else if waiting {
+        else { detailed_status(c, s, row, index, .None, space) }
+    } else if offline && row.paused { tr(s, "Paused") }
+      else if offline { if s.prefs.french { "En attente de ${endpoint(row.host, row.port)}" } else { "Waiting for ${endpoint(row.host, row.port)}" } } else if waiting {
         if !row.status.is_empty() { row.status.clone() }
         else if s.paused || row.paused { tr(s, "Paused") } else { tr(s, "Queued") }
     } else if row.cancelled { tr(s, "Cancelled") }
       else if s.chosen_tab is .Successful { if row.outcome == FILE_SKIPPED { tr(s, "Skipped") } else { tr(s, "Successful") } }
       else { row.status.clone() }
     if active && row.started && row.outcome == 0 && row.size > 0 {
-        let progress = box(x + 3.0, y + h - 4.0, (cols.status - 41.0)*row.progress, 3.0)
+        let progress = box(x + 3.0, y + h - 4.0, (space - 6.0)*row.progress, 3.0)
         fill(c.cr, progress, 0.0, p.focus, 1.0)
     }
-    cell(c, box(x, y, cols.status - 35.0, h), text, fg, if row.start_utc > 0 { .MiddleEllipsis } else { .Left })
+    cell(c, box(x, y, space, h), text, fg, if row.start_utc > 0 { .MiddleEllipsis } else { .Left })
+    if can_pause {
+        let a = Action.PauseItem { index, resume: row.paused }
+        queue_button(c, s, mut hits, box(x + cols.status - 64.0, y, 31.0, h), a, row.paused)
+    }
     if !(action is .None) {
-        let r = box(x + cols.status - 33.0, y, 31.0, h)
-        if s.hover == action { fill(c.cr, r, 2.0, p.hovered, 1.0) }
-        if action is .Retry(_) { icon(c.cr, .Refresh, r.x + 15.0, r.y + h*0.5, 15.0, p.accent) }
-        else { label(c, "×", r, 18.0, true, p.error, .Center) }
-        target(mut hits, r, action)
+        queue_button(c, s, mut hits, box(x + cols.status - 33.0, y, 31.0, h), action, false)
     }
 }
 
@@ -315,10 +347,7 @@ priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: Transf
         for cancel in [false, true] {
             let a = Action.ChildControl { parent: position, index, cancel }
             let r = box(x + cols.status - if cancel { 33.0 } else { 64.0 }, y, 31.0, LINE_H)
-            if s.hover == a { fill(c.cr, r, 2.0, p.hovered, 1.0) }
-            let symbol = if cancel { "×" } else if file.paused { "▶" } else { "Ⅱ" }
-            label(c, symbol, r, if cancel { 18.0 } else { 14.0 }, true, if cancel { p.error } else { p.accent }, .Center)
-            target(mut hits, r, a)
+            queue_button(c, s, mut hits, r, a, file.paused)
         }
     }
 }

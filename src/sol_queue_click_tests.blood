@@ -3,6 +3,78 @@
 
 namespace miftp
 
+test "Inline pause follows one filtered transfer and retires the old hit before repaint" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = fixture()
+        s.connected = true
+        s.busy = .Upload
+        enqueue(mut s, .Upload, ["/tmp/a.jpg", "/tmp/hidden.txt", "/tmp/b.jpg"], "/data")
+        apply_query(mut s, "*.jpg", .All)
+        mark_queue(mut s, QueueRange { start: 0, end: 3 })
+        queue_view(c, d.layout, s, mut d.hits)
+        let a = Action.PauseItem { index: 0, resume: false }
+        let r = fit_target(d.hits, a)
+        assert r.x + r.w <= fit_target(d.hits, .Unqueue(0)).x
+        click_action(mut d, mut s, a)
+        assert s.queue_focus && s.queue.len() == 2
+        mouse_event(mut d, mut s, 0x401, 0x020101, r.x+5.0, r.y+5.0)
+        assert s.queue.get(0) is .Some(pair) && !pair.paused && pair.paths == ["/tmp/hidden.txt", "/tmp/b.jpg"]
+        assert s.queue.get(1) is .Some(one) && one.paused && one.paths == ["/tmp/a.jpg"]
+        d.hits.clear()
+        refresh_matches(mut s)
+        queue_view(c, d.layout, s, mut d.hits)
+        mouse_event(mut d, mut s, 0x401, 0x020101, r.x+5.0, r.y+5.0)
+        assert s.queue.len() == 2 && queue_marked(s) == 2
+        click_action(mut d, mut s, .PauseItem { index: 2, resume: true })
+        assert s.queue.get(0) is .Some(back) && !back.paused && back.paths == ["/tmp/a.jpg"]
+        assert queue_marked(s) == 2
+    }
+}
+
+test "Inline pause works during transfer and offline without affecting completed rows" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = fixture()
+        s.prefs.french = true
+        s.busy = .Download
+        let job = queue_test_job(s, .Download, "/data/a", "/tmp", 2)
+        s.running = transfer_rows(job)
+        s.offline = transfer_rows(job)
+        s.succeeded = transfer_rows(job)
+        sync_queue_rows(mut s)
+        for i in 0..2 {
+            for resume in [false, true] {
+                d.hits.clear()
+                refresh_matches(mut s)
+                queue_view(c, d.layout, s, mut d.hits)
+                let button = Action.PauseItem { index: i, resume }
+                assert action_hint(s, button) == if resume { "Reprendre le transfert" } else { "Suspendre le transfert" }
+                click_action(mut d, mut s, button)
+                assert s.running[0].paused == (i == 0 && !resume)
+                assert s.offline[0].paused == (i == 1 && !resume)
+                assert !s.running[0].cancelled && s.queue_focus
+            }
+        }
+        activate(mut s, .QueueTab(.Successful), false)
+        d.hits.clear()
+        queue_view(c, d.layout, s, mut d.hits)
+        for h in d.hits { assert !(h.action is .PauseItem { .. }) }
+    }
+}
+
 test "Clicking the queue background or dismissing its filter keeps shortcuts in the queue" {
     provide { Sol, std.sys.Host } {
         let art = load_art()

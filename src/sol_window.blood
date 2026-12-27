@@ -17,6 +17,7 @@ priv struct Desktop {
     // preceding click. Apply modifier changes in event order.
     modifiers: u16 = 0
     pressed_row: str = ""
+    pressed_control: Option<Rect> = .None
     drag_handle: u64 = 0
     outgoing: Option<Drag> = .None
     outgoing_key: str = ""
@@ -176,6 +177,10 @@ priv struct TextDrag {
     moved: bool = false
 }
 
+priv fn queue_control(a: Action) -> bool {
+    a is .PauseItem { .. } | .RemoveItem(_) | .Unqueue(_) | .Retry(_) | .RetryAll | .ChildControl { .. }
+}
+
 priv fn press_text(mut d: Desktop, mut s: SolState, field: Field, bounds: Rect, x: f64, double: bool) needs { Sol } {
     let focused = field == s.field
     if !focused { activate(mut s, .Edit(field), double) }
@@ -275,6 +280,12 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
     }
     if ev.kind == 0x401 && (button != 1 || !(a is .Row { .. }) || s.menu is .Some(_)) {
         d.pressed_row = ""
+    }
+    // A row can move or vanish on the first click, even between paints.
+    // Never send its second click to a different transfer or the background.
+    if ev.kind == 0x401 && button == 1 {
+        if ((ev.a >> 16) & 255) > 1 && d.pressed_control is .Some(r) && inside(r, x, y) { return }
+        d.pressed_control = if queue_control(a) { .Some(target.bounds) } else { .None }
     }
     if ev.kind == 0x401 && button == 2 && a is .SwitchTab(index) && interactive(s) {
         close_tab(mut s, index)
@@ -501,7 +512,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
     // even one hidden by the current filter. Retire just these targets.
     if queue_revision != s.queue_revision || tab != s.chosen_tab || top != s.queue_top {
         d.hits.retain { h =>
-            !(h.action is .QueueItem(_) | .RemoveItem(_) | .Unqueue(_) | .Retry(_) | .RetryAll | .ChildControl { .. })
+            !(h.action is .QueueItem(_)) && !queue_control(h.action)
         }
     }
     if s.prepare_out {
