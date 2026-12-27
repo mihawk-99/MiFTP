@@ -60,3 +60,47 @@ test "Queue progress preserves the final error before moving a file into history
     let restored = race_progress_notice(false)
     assert restored.failed[0].status == "Timed out"
 }
+
+test "Queue progress checkpoints an incomplete folder after its last child was already saved" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-scan") { path =>
+            let s = fixture()
+            s.connected = true
+            enqueue(mut s, .Download, ["/data/tree", "/data/other"], "/tmp")
+            s.queue_path = "$path/queue.json"
+            s.running[0].scanned = true
+            s.running[0].children = [ChildFile { name: "saved", size: 1, transferred: 1, outcome: FILE_OK }]
+            s.running[0].remaining_dirs = ["unread"]
+            let meter = TransferMeter {}
+            watch_ordered_rows(mut meter, s.running, 0)
+            meter.scanning.store(true, .Release)
+            meter.batch.total.store(1, .Release)
+            meter.discovered.store(1, .Release)
+            meter.completed.store(1, .Release)
+            expect_file(meter.rows[0], 0)
+            expect_file(meter.rows[0], 1)
+            start_file(meter.rows[0], 1)
+            test_bytes(meter.rows[0], 1)
+            finish_file(meter.rows[0], true, false)
+            let live: Vec<LiveBatch> = Vec.new_linear()
+            live.push_linear(LiveBatch { id: 0, first: 0, count: 2, meter: std.sync.Shared.new(move meter) })
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            defer { let _ = std.sync.Mutex.into_inner(move notices) }
+            let slots = transfer_slots(1)
+            report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty && s.running[0].outcome == 0
+            // Listing the next directory fails without another child notice.
+            live[0].meter.with { m => finish_discovery(m.rows[0], false, 1) }
+            report_batches(mut s, mut live, slots, TransferTotals {}, 0, 3000000000, notices)
+            for batch in move live { release_monitor(move batch) }
+            assert s.running[0].incomplete_scan && s.running[0].outcome == FILE_FAILED
+            checkpoint_queue(mut s, true)
+            let t = fixture()
+            load_queue(mut t, s.queue_path)
+            assert t.failed.len() == 1 && t.failed[0].incomplete_scan
+            assert t.offline.len() == 1 && t.offline[0].remote == "/data/other"
+        }).is_ok()
+    }
+}
