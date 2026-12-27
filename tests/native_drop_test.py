@@ -51,7 +51,18 @@ def mouse(*args):
 
 
 def window(name):
-    return wait_for(lambda: run("xdotool", "search", "--onlyvisible", "--name", name, check=False)).splitlines()[-1]
+    # SDL may recreate the first mapped X window while setting up rendering.
+    previous = None
+
+    def stable():
+        nonlocal previous
+        ids = run("xdotool", "search", "--onlyvisible", "--name", name, check=False).splitlines()
+        current = ids[-1] if ids else None
+        if current and current == previous:
+            return current
+        previous = current
+
+    return wait_for(stable)
 
 
 def screenshot(label):
@@ -250,7 +261,10 @@ def isolated():
         env.update(XDG_SESSION_TYPE="x11", XAUTHORITY=str(auth), DISPLAY=display,
                    QT_QPA_PLATFORM="xcb", SDL_VIDEO_DRIVER="x11")
         subprocess.run(["xauth", "-f", auth, "add", display, ".", secrets.token_hex(16)], env=env, check=True)
-        with subprocess.Popen(["Xvfb", display, "-auth", auth, "-nolisten", "tcp", "-screen", "0", "2304x960x24"],
+        # Both clients use a software display. Avoid loading the host GPU driver
+        # into Xvfb when its devices are absent from the test namespace.
+        with subprocess.Popen(["Xvfb", display, "-auth", auth, "-nolisten", "tcp",
+                               "-extension", "GLX", "-screen", "0", "2304x960x24"],
                               env=env) as xvfb:
             try:
                 time.sleep(.5)
