@@ -39,6 +39,7 @@ priv struct EditedFile {
     port: u16
     base: str
     stamp: i64
+    changed_ns: Option<i64> = .None
     size: u64
     changed: bool = false
     notified: bool = false
@@ -172,7 +173,7 @@ priv fn download_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -
     EditedFile {
         local: local.clone(), remote: path.clone(), protocol: job.cfg.protocol.clone(), encoding: job.cfg.encoding.clone(),
         host: job.cfg.host.clone(), port: job.cfg.port, user: job.cfg.user.clone(),
-        base: compute_local_sha256(local)?, size, stamp: st.modified.ns,
+        base: compute_local_sha256(local)?, size, stamp: st.modified.ns, changed_ns: .Some(st.changed.ns),
     }
 }
 
@@ -243,7 +244,7 @@ priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
         }
         let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
         let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, true, opts)?
-        return EditedFile { saved_copy: target, stamp: st.modified.ns, size: st.len,
+        return EditedFile { saved_copy: target, stamp: st.modified.ns, changed_ns: .Some(st.changed.ns), size: st.len,
                             automatic: false, changed: digest != saved.base, notified: true, since: 0, ..saved.clone() }
     }
     let .Some(entry) = remote_child(mut cli, saved.remote, false)? else {
@@ -262,7 +263,10 @@ priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
         let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
         let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, true, opts)?
     }
-    EditedFile { base: digest, saved_copy: "", stamp: st.modified.ns, size: st.len, changed: false, notified: false, since: 0, ..saved.clone() }
+    EditedFile {
+        base: digest, saved_copy: "", stamp: st.modified.ns, changed_ns: .Some(st.changed.ns),
+        size: st.len, changed: false, notified: false, since: 0, ..saved.clone()
+    }
 }
 
 priv fn edit_worker(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> SolReply
@@ -400,7 +404,11 @@ priv fn editor_action(mut s: SolState, action: Action) needs { Sol } {
 priv fn changed_edit(mut file: EditedFile, now: u64) -> bool needs { std.sys.Fs } {
     let .Ok(st) = try std.sys.Fs.lstat(file.local) else { return false }
     if !(st.kind is .File) { return false }
-    if st.modified.ns != file.stamp || st.len != file.size {
+    // Editors can preserve mtime across a save. Keep the filesystem
+    // change time too, seeding older records on their first observation.
+    let touched = file.changed_ns is .Some(old) && st.changed.ns != old
+    file.changed_ns = .Some(st.changed.ns)
+    if touched || st.modified.ns != file.stamp || st.len != file.size {
         file.stamp = st.modified.ns
         file.size = st.len
         file.since = now
@@ -418,7 +426,8 @@ priv fn poll_edits(mut s: SolState) -> bool needs { std.sys.Fs, Sol } {
     // calls save_edits directly so the final retry never waits.
     if s.editor.dirty && std.perf.now_ns() >= s.editor.retry_save { save_edits(mut s) }
     if s.editor.files.is_empty() || !s.connected || !interactive(s) || !(s.busy is .Idle) ||
-       !(s.field is .None) || s.drag is .Some(_) || s.menu is .Some(_) || s.pending is .Some(_) { return false }
+       !(s.field is .None) || s.drag is .Some(_) || s.menu is .Some(_) || s.pending is .Some(_) ||
+       s.after_cut is .Some(_) { return false }
     let now = std.perf.now_ns()
     if now - s.editor.checked < 450000000 { return false }
     s.editor.checked = now

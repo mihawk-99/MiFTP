@@ -181,3 +181,56 @@ test "Sync editor rejects a truncated readback of a changed server file" {
         assert blocked == 2
     }
 }
+
+test "Edited copies detect equal-length saves with a preserved modification time after restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-editor-watch") { root =>
+            let s = SolState {}
+            let index = "$root/edits.json"
+            load_edits(mut s, index, root)
+            let item = watched_edit(root)
+            assert (try std.sys.Fs.make_dir_all("$root/edit-1")).is_ok()
+            assert (try std.sys.Fs.write_atomic(item.local, "base")).is_ok()
+            let .Ok(st) = try std.sys.Fs.lstat(item.local) else { assert false; return }
+            item.stamp = st.modified.ns
+            let legacy = std.json.encode(item).replace("\"changed_ns\":null,", "")
+            assert !legacy.contains("changed_ns")
+            let .Ok(old) = try std.json.decode<EditedFile>(legacy) else { assert false; return }
+            assert !changed_edit(mut old, 1) && !old.changed
+            s.editor.files.push(move old)
+            s.editor.dirty = true
+            save_edits(mut s)
+            let _ = try std.tasks.sleep(std.time.millis(10))
+            assert (try std.sys.Fs.write_atomic(item.local, "edit")).is_ok()
+            assert (try std.sys.Fs.set_times_nofollow(item.local, .Omit, .At { value: st.modified })).is_ok()
+            let next = SolState {}
+            load_edits(mut next, index, root)
+            assert next.editor.files.len() == 1 && !next.editor.files[0].automatic
+            assert !changed_edit(mut next.editor.files[0], 2)
+            assert changed_edit(mut next.editor.files[0], 800000002)
+        }).is_ok()
+    }
+}
+
+test "Edited copies wait for an outstanding cut confirmation before automatic upload" {
+    provide { std.sys.Host, Sol } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-editor-prompt") { root =>
+            let item = watched_edit(root)
+            assert (try std.sys.Fs.make_dir_all("$root/edit-1")).is_ok()
+            assert (try std.sys.Fs.write_atomic(item.local, "work")).is_ok()
+            let .Ok(st) = try std.sys.Fs.lstat(item.local) else { assert false; return }
+            item.stamp = st.modified.ns
+            item.changed = true
+            let cfg = ServerConfig { host: "files.test", user: "Editor", port: 22, protocol: "sftp" }
+            let s = SolState { cfg, connected: true }
+            s.editor.files.push(move item)
+            s.after_cut = .Some(new_job(s, .Delete))
+            assert !poll_edits(mut s) && s.pending is .None && !s.editor.files[0].notified
+            show_cut_prompt(mut s)
+            assert s.page is .Delete
+            file_dialog_action(mut s, .Cancel)
+            s.editor.checked = 0
+            assert poll_edits(mut s) && s.pending is .Some(job) && job.op is .UploadEdit
+        }).is_ok()
+    }
+}
