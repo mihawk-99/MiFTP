@@ -1510,6 +1510,51 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(list(self.remote.iterdir()), [self.target])
                 self.assertEqual(result.returncode, 1, result)
 
+    def test_interrupted_upload_completion_retains_other_writers(self):
+        write(self.client, b"client", MIDDLE)
+        for close in (False, True):
+            for changed in (True, False):
+                with self.subTest(close=close, changed=changed):
+                    write(self.target, b"before", EARLY)
+                    stores = []
+
+                    class Handler(FTPHandler):
+                        waiting = False
+
+                        def ftp_STOR(self, path, mode="w"):
+                            stores.append(Path(path))
+                            self.waiting = len(stores) == 1
+                            return super().ftp_STOR(path, mode)
+
+                        def respond(self, resp, *args, **kwargs):
+                            if self.waiting and resp.startswith("226"):
+                                self.waiting = False
+                                if changed:
+                                    stage = stores[0]
+                                    replacement = stage.with_name("replacement")
+                                    write(replacement, b"edited", stage.stat().st_mtime)
+                                    replacement.replace(stage)
+                                if close:
+                                    return self.close()
+                                resp = "426 Transfer aborted."
+                            return super().respond(resp, *args, **kwargs)
+
+                    with server(self.remote, Handler) as run:
+                        result = run("--verify", "--retries", "1", "upload", self.client, "/")
+                    self.assertTrue(stores, result)
+                    if changed:
+                        self.assertTrue(stores[0].exists(), result)
+                        self.assertEqual(stores[0].read_bytes(), b"edited")
+                        self.assertEqual(self.target.read_bytes(), b"before")
+                        self.assertEqual(len(stores), 1)
+                        self.assertEqual(result.returncode, 1, result)
+                        stores[0].unlink()
+                    else:
+                        self.assertEqual(result.returncode, 0, result)
+                        self.assertEqual(self.target.read_bytes(), b"client")
+                        self.assertEqual(len(stores), 2)
+                        self.assertEqual(list(self.remote.iterdir()), [self.target])
+
     def test_legacy_upload_keeps_file_changed_during_timestamp_update(self):
         write(self.client, b"client", MIDDLE)
         target = self.target

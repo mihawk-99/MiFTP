@@ -108,9 +108,13 @@ priv fn prepare_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
 priv fn failed_upload_snapshot(mut cli: FtpClient, path: str) -> Option<UploadSnapshot>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if (try upload_snapshot(mut cli, path)) is .Ok(saved) { return saved }
-    if cli.sftp != 0 || !cli.feat.mlst { return .None }
-    let .Some(entry) = remote_child(mut cli, path, false)? else { return .None }
+    if cli.sftp != 0 || cli.feat.mlst {
+        if (try upload_snapshot(mut cli, path)) is .Ok(saved) { return saved }
+        if cli.sftp != 0 || !cli.feat.mlst { return .None }
+    }
+    // Restricted root accounts can still supply an exact SIZE when
+    // neither listing is available. The bytes must also match below.
+    let .Some(entry) = remote_child(mut cli, path, !cli.feat.mlst && cli.feat.size)? else { return .None }
     if entry.is_dir || entry.is_symlink || !entry.size_known { return .None }
     .Some(UploadSnapshot { entry, unique: "" })
 }
@@ -140,6 +144,19 @@ priv fn discard_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<s
     check_local_guard(stage.local_path, before)?
     cli.remove_file(stage.remote_path)?
     true
+}
+
+// Failed STOR may have queued a final reply or lost the control
+// connection. Never delete a temporary name blindly on reconnect.
+priv fn discard_interrupted_upload(cfg: ServerConfig, feat: ServerFeatures, stage: FileJob,
+                                   before: Option<std.sys.Stat>, slots: TransferSlots, slot: FileMeter) -> bool
+    needs { std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+{
+    if file_stopped(slot) { return false }
+    let .Ok(cleanup) = try FtpClient.connect(cfg, feat) else { return false }
+    defer FtpClient.close(move cleanup)
+    if (try discard_unpublished(mut cleanup, stage, before, slots, slot)).ok() == .Some(true) { return true }
+    (try require_remote_absent(mut cleanup, stage.remote_path)).is_ok()
 }
 
 priv fn upload_finish_error(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
@@ -596,10 +613,15 @@ priv fn checked_file(
     let downloaded: Option<std.sys.Stat> = .None
     let pending = UploadCheck.Ready
     let checked_upload = false
+    let sending = false
     let observed = ""
     errdefer {
         let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
                    (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
+        if writing && sending && !keep {
+            first.unconfirmed_partial = !discard_interrupted_upload(cli.cfg, cli.feat, stage, before, slots, slot)
+            writing = false
+        }
         if writing && checked_upload {
             first.unconfirmed_partial = !release_checked_upload(mut cli, stage, pending, keep, observed, slots, slot)
             writing = keep && !first.unconfirmed_partial
@@ -687,7 +709,9 @@ priv fn checked_file(
         // The previous process may have stopped between verification and publication.
         if !upload { downloaded = local_snapshot(stage.local_path)? }
     } else if upload {
+        sending = true
         cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot, slots, current, mut writing)?
+        sending = false
     } else {
         cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, before is .Some(_),
                                    slot, slots, current, mut writing, mut downloaded)?
