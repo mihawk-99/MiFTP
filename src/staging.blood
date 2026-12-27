@@ -276,12 +276,6 @@ priv fn transfer_checked_batch(
     opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, before: Option<std.sys.Stat>, mut first: AttemptGuard,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let guard = if upload { remote_guard(job) } else { download_guard(job, before is .Some(_), opts.conflict) }
-    // On a small-read retry, compare the live source again after
-    // readback, even for a new download or a server without timestamps.
-    if !upload && cli.small_sftp_reads {
-        guard.size = .Some(job.size)
-        guard.stamp = job.source_ns
-    }
     if (opts.conflict is .Newer || job.revalidate) &&
        !source_is_newer(mut cli, job, upload, queue, before, mut guard, slots, slot, mut first)? {
         if job.revalidate { fail FtpError { msg: "Destination changed during recovery. Original kept." } }
@@ -347,6 +341,16 @@ priv fn existing_upload_size(mut cli: FtpClient, job: FileJob, listed: Option<u6
     }
     if upload_info(mut cli, job.remote_path)? is .Some(entry) { return entry.size }
     fail FtpError { msg: "Cannot confirm the existing remote file: ${job.remote_path}" }
+}
+
+// Even two matching streams can describe an obsolete version if the
+// source changed as the server closed the last read. Retain the scan's
+// size and any available timestamp for a fresh verified download.
+priv fn check_verified_source(mut cli: FtpClient, job: FileJob, slots: TransferSlots, slot: FileMeter)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let source = RemoteGuard { size: .Some(job.size), stamp: job.source_ns }
+    check_remote_guard(mut cli, job.remote_path, source, .None, slots, slot)?
 }
 
 priv fn checked_file(
@@ -454,7 +458,7 @@ priv fn checked_file(
         if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
         else if guard.size is .Some(_) || guard.stamp is .Some(_) {
             check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)?
-        }
+        } else if verify { check_verified_source(mut cli, job, slots, slot)? }
         publish_download(stage, job, opts.preserve_mtime, before)?
     }
     false

@@ -466,6 +466,32 @@ class PublicationTest(unittest.TestCase):
                     else:
                         self.assertEqual(target.read_bytes(), self.client.read_bytes())
 
+    def test_new_verified_download_rechecks_source_after_readback(self):
+        target = self.target
+        for flags, replacement in (([], b"server grew"), (["--resume"], b"short"),
+                                   (["--resume"], b"edited"), ([], None)):
+            with self.subTest(flags=flags, replacement=replacement):
+                self.client.unlink(missing_ok=True)
+                write(target, b"server", MIDDLE)
+                reads = []
+
+                class Handler(FTPHandler):
+                    def on_file_sent(self, path):
+                        reads.append(path)
+                        if len(reads) == 2 and replacement:
+                            # Both complete reads agreed. The file changed
+                            # before publication of the fresh local copy.
+                            write(target, replacement, LATE)
+
+                with server(self.remote, Handler) as run:
+                    result = run(*flags, "--verify", "--retries", "1", "download", "/report", self.local)
+                self.assertGreaterEqual(len(reads), 2, result)
+                self.assertEqual(result.returncode, int(replacement is not None), result)
+                self.assertEqual(list(self.local.iterdir()), [] if replacement else [self.client], result)
+                if replacement is None:
+                    self.assertEqual(len(reads), 2, result)
+                    self.assertEqual(self.client.read_bytes(), b"server")
+
     def test_verified_new_download_retries_keep_the_first_complete_stream(self):
         target = self.target
         for interrupt, changed in ((True, True), (False, True), (True, False)):

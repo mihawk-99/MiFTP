@@ -391,6 +391,13 @@ async def changed_sftp_downloads(port, args, root):
             assert (target / name).read_bytes() == original
         else:
             assert not (target / name).exists()
+    for name in ("grew", "truncated"):
+        source = folder / name
+        source.write_bytes(data)
+        flags = ["--resume"] if name == "truncated" else []
+        await client(port, args, "--retries", "0", *flags, "--verify", "download",
+                     f"/retry-edits/{name}", target, failure="Remote file changed")
+        assert not (target / name).exists()
     assert not list(target.glob(".miftp-*.part"))
     print("PASS SFTP retries retain the first full download and recheck source metadata before publication")
 
@@ -537,7 +544,7 @@ async def ssh(root):
                         os.utime(path, (1612325106,) * 2)
                         if path.name != "resume-live":
                             raise asyncssh.SFTPFailure("Interrupted verification")
-                elif attempts[path] == 1:
+                elif attempts[path] == 1 and path.name not in ("grew", "truncated"):
                     raise asyncssh.SFTPFailure("Retry this read")
                 elif attempts[path] == 3 and offset == 0 and path.name == "timestamp":
                     os.utime(path, (1612328706,) * 2)
@@ -561,6 +568,14 @@ async def ssh(root):
                 # The second full stream ended. The file then grew before publication.
                 with path.open("ab") as out:
                     out.write(b"more")
+            if path.name in ("grew", "truncated") and attempts.get(path) == 2:
+                # A fresh verified download can finish both reads without
+                # needing to recover from an earlier SFTP failure.
+                with path.open("ab") as out:
+                    if path.name == "grew":
+                        out.write(b"more")
+                    else:
+                        out.truncate(23)
             if interrupt:
                 raise asyncssh.SFTPFailure("Read close interrupted")
 
