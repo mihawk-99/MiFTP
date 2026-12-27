@@ -144,6 +144,30 @@ test "Cancel one stalled socket without interrupting the rest of the queue" {
     }
 }
 
+test "Transfer conflicts keep a safe specific reason in either language after restart" {
+    let s = fixture()
+    s.prefs.french = true
+    for (message, expected) in [
+        ("Local file changed during transfer. Left unchanged: /private/name", "Local file changed"),
+        ("Upload source changed: /private/name", "Local file changed"),
+        ("Remote modification time changed during transfer: /private/name", "Remote file changed"),
+        ("Remote contents changed during transfer: /private/name", "Remote file changed"),
+        ("Remote file changed during transfer: /private/name", "Remote file changed"),
+        ("Destination changed since confirmation: /private/name", "Destination changed"),
+        ("Partial upload changed while paused. Left unchanged: /private/name", "Partial file changed"),
+        ("Cannot verify the original file. Left unchanged. Server response: private", "Cannot verify the original file"),
+        ("private/name changed since comparison. Compare again.", "Compare the folders again"),
+    ] {
+        let hint = failure_hint(message)
+        assert hint == expected
+        assert failure_hint(hint) == hint
+        assert tr(s, hint) != hint
+        let saved = save_child(ChildFile { name: "child", size: 1, error: message.clone(), outcome: FILE_FAILED })
+        assert saved.error == hint && !saved.error.contains("private")
+        assert save_child(saved).error == hint
+    }
+}
+
 test "Failed history keeps a reason but cannot retain credentials or server text" {
     let s = fixture()
     s.connected = true
