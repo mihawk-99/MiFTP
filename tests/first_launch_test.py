@@ -37,6 +37,20 @@ class FirstLaunchTest(DesktopTest):
         config = json.loads((self.home / "cfg/miftp/desktop.json").read_text())
         self.assertTrue(config["layout"]["french"])
 
+    def test_remote_welcome(self):
+        self.start(1024, 640, 1)
+        self.key("Escape", "ctrl+shift+l")
+        home = self.capture("welcome-compact")
+        self.tool("mousemove", "--window", self.window, "720", "398", "click", "1")
+        opened = self.capture("welcome-manager")
+        self.assertIsNotNone(ImageChops.difference(home, opened).crop((160, 80, 315, 180)).getbbox(),
+                             "The welcome button did not open Site Manager")
+        self.key("Escape")
+        self.tool("mousemove", "--window", self.window, "431", "338", "mousedown", "1",
+                  "mousemove", "--window", self.window, "735", "338", "mouseup", "1")
+        narrow = self.capture("welcome-narrow")
+        self.assertIsNotNone(ImageChops.difference(home, narrow).crop((510, 250, 650, 315)).getbbox())
+
     def test_masked_clipboard(self):
         self.start(1600, 1000, 1)
         self.tool("type", "public")

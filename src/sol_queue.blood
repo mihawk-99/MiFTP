@@ -106,11 +106,20 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     }
 }
 
-priv fn queue_tab(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64, width: f64,
-                  name: str, tab: TransferTab) needs { Sol } {
+priv fn queue_tab(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64,
+                  name: str, tab: TransferTab) -> f64 needs { Sol } {
     let p = palette(s)
     let n = tab_count(s, tab)
     let text = if n > 0 { "$name ($n)" } else { name.clone() }
+    // Reserve enough space for the active font even on inactive tabs so the
+    // tab strip stays put when switching. Keep room for filtering and retry.
+    let needed = font_width(c, text, c.art.bold, 14.8) + 20.0
+    if n > 0 && needed > 212.0 {
+        let short = match tab { .Waiting => tr(s, "Waiting"), .Failed => tr(s, "Failed"), .Successful => tr(s, "Successful") }
+        text = "$short ($n)"
+        needed = font_width(c, text, c.art.bold, 14.8) + 20.0
+    }
+    let width = std.f64.clamp(needed, 99.0, 212.0)
     let a = Action.QueueTab(tab)
     let active = s.chosen_tab == tab
     let r = box(x, y, width + 1.0, TAB_H)
@@ -122,6 +131,7 @@ priv fn queue_tab(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64,
         segment(c.cr, x + 1.0, y + 0.5, x + width - 1.0, y + 0.5, if s.prefs.light { p.body } else { p.focus }, 1.0)
     } else { ui_text(c, text, inset(r, 2.0), p.text, .Center) }
     target(mut hits, r, a)
+    width
 }
 
 priv fn queue_view(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
@@ -158,12 +168,9 @@ priv fn queue_view(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) nee
     } else { unfiltered_lines(c, s, mut hits, start, end, y, cols) }
     let tabs = q.y + q.h - TAB_H
     segment(c.cr, 0.0, tabs, v.w, tabs, p.border, 1.0)
-    let a = if waiting_count(s) > 0 { 147.0 } else { 105.0 }
-    let b = if s.failed.is_empty() { 132.0 } else { 174.0 }
-    let d = if s.succeeded.is_empty() { 165.0 } else { 213.0 }
-    queue_tab(c, s, mut hits, 0.0, tabs, a, tr(s, "Queued files"), .Waiting)
-    queue_tab(c, s, mut hits, a, tabs, b, tr(s, "Failed transfers"), .Failed)
-    queue_tab(c, s, mut hits, a + b, tabs, d, tr(s, "Successful transfers"), .Successful)
+    let a = queue_tab(c, s, mut hits, 0.0, tabs, tr(s, "Queued files"), .Waiting)
+    let b = queue_tab(c, s, mut hits, a, tabs, tr(s, "Failed transfers"), .Failed)
+    let d = queue_tab(c, s, mut hits, a+b, tabs, tr(s, "Successful transfers"), .Successful)
     let left = a+b+d+10.0
     if s.chosen_tab is .Failed && !s.failed.is_empty() {
         left += 105.0

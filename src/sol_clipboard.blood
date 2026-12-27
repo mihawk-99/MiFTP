@@ -25,15 +25,15 @@ priv fn capture_clipboard(mut s: SolState, cut: bool) needs { Sol } {
     if paths.is_empty() { return }
     let local = s.active is .Local
     if (local && selected_link(s.local)) || (!local && selected_link(s.remote)) {
-        problem(mut s, "Remove symbolic links from the selection.")
+        problem(mut s, tr(s, "Remove symbolic links from the selection."))
         return
     }
     let text = std.text.join(paths, "\n")
-    if !Sol.set_clipboard(terminated(text)) { problem(mut s, "Cannot access the clipboard."); return }
+    if !Sol.set_clipboard(terminated(text)) { problem(mut s, tr(s, "Cannot access the clipboard.")); return }
     let info = new_job(s, .Move)
     if local { capture_targets(mut info, s.local) } else { capture_targets(mut info, s.remote) }
-    let verb = if cut { "Cut" } else { "Copied" }
-    s.status = "$verb ${paths.len()} items. Choose a folder and paste."
+    let notice = if cut { "Cut %1 items. Choose a folder and paste." } else { "Copied %1 items. Choose a folder and paste." }
+    s.status = tr_value(s, notice, "${paths.len()}")
     s.clipboard = .Some(FileClipboard {
         side: s.active, source: if local { s.local.path.clone() } else { s.remote.path.clone() },
         paths, cut, text, user: s.cfg.user.clone(), host: s.cfg.host.clone(),
@@ -89,15 +89,15 @@ priv fn paste_items(mut s: SolState) needs { Sol } {
     let text = native_string(p)
     let data = if s.clipboard is .Some(clip) && clip.text == text { s.clipboard.clone() }
                else { external_clipboard(text) }
-    let .Some(clip) = move data else { problem(mut s, "Copy or cut files before pasting."); return }
+    let .Some(clip) = move data else { problem(mut s, tr(s, "Copy or cut files before pasting.")); return }
     if clip.side is .Remote && (!s.connected || s.cfg.host != clip.host || s.cfg.port != clip.port ||
                                 s.cfg.user != clip.user || s.cfg.protocol != clip.protocol || s.cfg.encoding != clip.encoding) {
-        problem(mut s, "Reconnect to the original remote site to paste those files.")
+        problem(mut s, tr(s, "Reconnect to the original remote site to paste those files."))
         return
     }
     let dest = if s.active is .Local { s.local.path.clone() } else { s.remote.path.clone() }
     let cross = clip.side != s.active
-    if cross && !s.connected { problem(mut s, "Connect before transferring files."); return }
+    if cross && !s.connected { problem(mut s, tr(s, "Connect before transferring files.")); return }
     let op = if cross { if clip.side is .Local { Operation.Upload } else { Operation.Download } }
              else if clip.cut { Operation.Move } else { Operation.CopyItems }
     let job = new_job(s, op)
@@ -107,7 +107,7 @@ priv fn paste_items(mut s: SolState) needs { Sol } {
     job.paths = move clip.paths
     job.change.folders = move clip.folders
     job.cut = cross && clip.cut
-    if !cross && paths_in_use(s, job) { problem(mut s, "An active transfer is using this selection."); return }
+    if !cross && paths_in_use(s, job) { problem(mut s, tr(s, "An active transfer is using this selection.")); return }
     if cross {
         queue_changed(mut s)
         if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }

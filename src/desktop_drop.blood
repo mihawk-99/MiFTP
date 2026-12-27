@@ -94,20 +94,20 @@ priv fn complete_copy(copy: DesktopCopy) -> bool needs { std.sys.Fs } {
 
 priv fn prepare_desktop(mut s: SolState) -> bool needs { std.sys.Fs } {
     if !s.connected || s.remote.marked.is_empty() { return false }
-    if selected_link(s.remote) { problem(mut s, "Remove symbolic links from the selection."); return false }
+    if selected_link(s.remote) { problem(mut s, tr(s, "Remove symbolic links from the selection.")); return false }
     let key = desktop_key(s)
     if key == s.delivery.key && !s.delivery.failed && !s.delivery.released {
         if s.delivery.left > 0 { return true }
         if std.perf.now_ns()-s.delivery.prepared < 600000000000 && complete_copy(s.delivery) { return true }
     }
     if s.delivery.left > 0 {
-        problem(mut s, "A desktop copy is already in progress. Let it finish or cancel it in the queue.")
+        problem(mut s, tr(s, "A desktop copy is already in progress. Let it finish or cancel it in the queue."))
         return false
     }
-    if s.paused { problem(mut s, "Resume the transfer queue before preparing desktop copies."); return false }
+    if s.paused { problem(mut s, tr(s, "Resume the transfer queue before preparing desktop copies.")); return false }
     let paths = selected_paths(s.remote)
     for path in paths {
-        if !valid_queue_path(path) { problem(mut s, "This selection contains an unsupported path."); return false }
+        if !valid_queue_path(path) { problem(mut s, tr(s, "This selection contains an unsupported path.")); return false }
     }
     let directory = try { private_drop_dir(drop_root(s))? } catch {
         FtpError { msg } => { problem(mut s, msg); return false }
@@ -116,7 +116,7 @@ priv fn prepare_desktop(mut s: SolState) -> bool needs { std.sys.Fs } {
     for path in paths { copy.paths.push(std.path.join(directory, basename_of(path))) }
     s.delivery = move copy
     enqueue(mut s, .Download, move paths, directory)
-    log_line(mut s, false, "Preparing desktop copy. Drag again when ready if the file manager times out.")
+    log_line(mut s, false, tr(s, "Preparing desktop copy. Drag again when ready if the file manager times out."))
     true
 }
 
@@ -169,11 +169,11 @@ priv fn update_desktop_copy(mut s: SolState) needs { std.sys.Fs } {
     s.delivery.failed = !s.delivery.ready
     let marker = std.path.join(parent_remote_dir(s.delivery.directory), ".released")
     if (try std.sys.Fs.write_atomic(marker, "MiFTP desktop copy")).is_err() {
-        log_line(mut s, true, "Unable to schedule desktop cache cleanup in ${s.delivery.directory}.")
+        log_line(mut s, true, tr_value(s, "Unable to schedule desktop cache cleanup in %1.", s.delivery.directory))
     }
     if !s.delivery.ready { return }
     s.delivery.prepared = std.perf.now_ns()
-    s.status = "Desktop copy ready  ·  ${s.delivery.paths.len()} items"
+    s.status = tr_value(s, "Desktop copy ready  ·  %1 items", "${s.delivery.paths.len()}")
     log_line(mut s, false, s.status.clone())
 }
 
@@ -199,7 +199,7 @@ priv fn drag_outside(mut d: Desktop, mut s: SolState) needs { Sol } {
     let prepared = !s.delivery.released && !s.delivery.failed && d.outgoing_key == s.delivery.key &&
         (s.delivery.left > 0 || (s.delivery.ready && std.perf.now_ns()-s.delivery.prepared < 600000000000))
     if !Sol.drag_begin(d.drag_handle, uris, local, !local && !prepared) {
-        problem(mut s, "Cannot start the desktop drag. Drag again from the file list.")
+        problem(mut s, tr(s, "Cannot start the desktop drag. Drag again from the file list."))
         return
     }
     d.outgoing = .Some(drag)
@@ -209,7 +209,7 @@ priv fn drag_outside(mut d: Desktop, mut s: SolState) needs { Sol } {
 priv fn offer_desktop_copy(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs } {
     if !interactive(s) || d.outgoing_key != desktop_key(s) {
         abort_outgoing(mut d, mut s)
-        problem(mut s, "Selection changed. Drag again from the file list.")
+        problem(mut s, tr(s, "Selection changed. Drag again from the file list."))
         return
     }
     let previous = s.delivery.directory.clone()
@@ -218,7 +218,7 @@ priv fn offer_desktop_copy(mut d: Desktop, mut s: SolState) needs { Sol, std.sys
     let uris = drag_paths(s.delivery.paths)
     if !Sol.drag_provide(d.drag_handle, uris) {
         abort_outgoing(mut d, mut s)
-        problem(mut s, "The desktop could not accept this selection.")
+        problem(mut s, tr(s, "The desktop could not accept this selection."))
         return
     }
     d.offered = true
@@ -246,9 +246,9 @@ priv fn direct_desktop_drop(mut d: Desktop, mut s: SolState) needs { Sol, std.sy
     let path = (try std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))).ok() ?? ""
     let folder = desktop_destination(path)
     if !interactive(s) || d.outgoing_key != desktop_key(s) || !s.connected {
-        problem(mut s, "Selection changed. Drag again from the file list.")
+        problem(mut s, tr(s, "Selection changed. Drag again from the file list."))
     } else if folder.is_empty() {
-        problem(mut s, "Choose a local desktop folder or use Prepare desktop copy.")
+        problem(mut s, tr(s, "Choose a local desktop folder or use Prepare desktop copy."))
     } else {
         send_selection(mut s, .Download, folder)
     }
@@ -260,7 +260,7 @@ priv fn poll_outgoing(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs }
     let remote = d.outgoing is .Some(item) && item.source is .Remote
     if remote && d.offered && s.delivery.failed {
         abort_outgoing(mut d, mut s)
-        problem(mut s, "Desktop copy incomplete. Check the transfer queue.")
+        problem(mut s, tr(s, "Desktop copy incomplete. Check the transfer queue."))
         return
     }
     let status = Sol.drag_step(d.drag_handle, !remote || (d.offered && s.delivery.ready))
@@ -273,14 +273,14 @@ priv fn poll_outgoing(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs }
         s.drag = .Some(drag)
     } else if status == 1 {
         if remote { s.delivery.released = true }
-        s.status = "Files handed to the desktop"
+        s.status = tr(s, "Files handed to the desktop")
         log_line(mut s, false, s.status.clone())
     } else if status == 3 || (d.staging && !s.delivery.ready) {
-        let advice = if d.staging { "Drag again when the download finishes." } else { "Use Prepare desktop copy and drag again." }
-        problem(mut s, "The desktop did not complete the drop. $advice")
+        let advice = if d.staging { tr(s, "Drag again when the download finishes.") } else { tr(s, "Use Prepare desktop copy and drag again.") }
+        problem(mut s, tr_value(s, "The desktop did not complete the drop. %1", advice))
     } else {
         if d.staging { cancel_desktop_copy(mut s) }
-        s.status = "Desktop drag cancelled"
+        s.status = tr(s, "Desktop drag cancelled")
     }
     d.dirty = true
 }
