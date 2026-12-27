@@ -1,0 +1,286 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// KIO can return the drop folder directly. For other receivers offer only
+// complete file:// URIs. Credentials and transfers stay inside MiFTP.
+priv struct DesktopCopy {
+    key: str = ""
+    directory: str = ""
+    paths: Vec<str> = []
+    left: u64 = 0
+    failed: bool = false
+    ready: bool = false
+    prepared: u64 = 0
+    released: bool = false
+    finished: bool = false
+}
+
+priv fn drag_paths(paths: Vec<str>) -> str {
+    let data = ""
+    for path in paths {
+        if !valid_queue_path(path) { return "" }
+        data.push("file://")
+        std.enc.push_percent(mut data, path, .Path)
+        data.push("\r\n")
+    }
+    data
+}
+
+priv fn drop_root(s: SolState) -> str {
+    if !s.editor.root.starts_with("/") { return "" }
+    std.path.join(parent_remote_dir(s.editor.root), "drops")
+}
+
+// A release marker lives outside the payload and is never supplied by the
+// remote server. Never expire a batch that is still downloading or paused.
+priv fn expire_drops(root: str, now: i64) needs { std.sys.Fs } {
+    if root.is_empty() || now < 86400000000000 { return }
+    let .Ok(st) = try std.sys.Fs.lstat(root) else { return }
+    if !(st.kind is .Dir) { return }
+    let .Ok(entries) = try std.sys.Fs.list(root) else { return }
+    for item in entries {
+        if !item.name.starts_with("drop-") || item.name.len() <= 5 || !valid_stage_id(item.name[5..item.name.len()]) { continue }
+        let dir = std.path.join(root, item.name)
+        let .Ok(info) = try std.sys.Fs.lstat(dir) else { continue }
+        if !(info.kind is .Dir) { continue }
+        let marker = std.path.join(dir, ".released")
+        let .Ok(done) = try std.sys.Fs.lstat(marker) else { continue }
+        if !(done.kind is .File) || done.modified.ns > now - 86400000000000 { continue }
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(marker, 32) else { continue }
+        if (try bytes.to_str()).ok() != .Some("MiFTP desktop copy") { continue }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+priv fn private_drop_dir(root: str) -> str needs { std.sys.Fs } fails { FtpError } {
+    if root.is_empty() { fail FtpError { msg: "No local cache for the desktop copy." } }
+    let (pid, nonce) = std.sys.Fs.temp_seed(root)
+    let parent = std.path.join(root, "drop-$pid-$nonce")
+    let directory = std.path.join(parent, "files")
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { fail FtpError { msg: "Invalid desktop cache folder." } }
+        std.sys.Fs.create_dir_mode(parent, 0o700)?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+    } catch {
+        FtpError { msg } => fail FtpError { msg },
+        _ => fail FtpError { msg: "Cannot create a private desktop copy in $root." }
+    }
+    directory
+}
+
+priv fn desktop_key(s: SolState) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(endpoint_key(s.cfg))
+    hash.update("\0${s.tab_id}\0${s.remote.path}\0${std.json.encode(s.filters)}")
+    for item in s.remote.items {
+        if s.remote.marked.contains_str(item.name) {
+            hash.update("\0${item.name}\0${item.modify}\0${item.size}\0${item.is_dir}")
+        }
+    }
+    hex_of_digest(hash.finish())
+}
+
+priv fn complete_copy(copy: DesktopCopy) -> bool needs { std.sys.Fs } {
+    if copy.paths.is_empty() || copy.left > 0 || copy.failed { return false }
+    for path in copy.paths {
+        let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
+        if !(info.kind is .File | .Dir) { return false }
+    }
+    true
+}
+
+priv fn prepare_desktop(mut s: SolState) -> bool needs { std.sys.Fs } {
+    if !s.connected || s.remote.marked.is_empty() { return false }
+    if selected_link(s.remote) { problem(mut s, "Remove symbolic links from the selection."); return false }
+    let key = desktop_key(s)
+    if key == s.delivery.key && !s.delivery.failed && !s.delivery.released {
+        if s.delivery.left > 0 { return true }
+        if std.perf.now_ns()-s.delivery.prepared < 600000000000 && complete_copy(s.delivery) { return true }
+    }
+    if s.delivery.left > 0 {
+        problem(mut s, "A desktop copy is already in progress. Let it finish or cancel it in the queue.")
+        return false
+    }
+    if s.paused { problem(mut s, "Resume the transfer queue before preparing desktop copies."); return false }
+    let paths = selected_paths(s.remote)
+    for path in paths {
+        if !valid_queue_path(path) { problem(mut s, "This selection contains an unsupported path."); return false }
+    }
+    let directory = try { private_drop_dir(drop_root(s))? } catch {
+        FtpError { msg } => { problem(mut s, msg); return false }
+    }
+    let copy = DesktopCopy { key, directory: directory.clone(), left: paths.len() }
+    for path in paths { copy.paths.push(std.path.join(directory, basename_of(path))) }
+    s.delivery = move copy
+    enqueue(mut s, .Download, move paths, directory)
+    log_line(mut s, false, "Preparing desktop copy. Drag again when ready if the file manager times out.")
+    true
+}
+
+priv fn record_desktop_copy(mut copy: DesktopCopy, row: TransferRow, failed: bool) {
+    if copy.left == 0 || !(row.op is .Download) || parent_remote_dir(row.local) != copy.directory { return }
+    if failed || row.cancelled || row.outcome == FILE_FAILED || row.outcome == FILE_SKIPPED {
+        copy.failed = true
+    }
+    for child in row.children {
+        if child.cancelled || child.outcome == FILE_FAILED { copy.failed = true; break }
+    }
+    copy.left -= 1
+}
+
+// Removing queued rows does not generate a worker completion notice.
+priv fn drop_cancelled(mut copy: DesktopCopy, job: SolJob, count: u64) {
+    if copy.left == 0 || !(job.op is .Download) || job.destination != copy.directory { return }
+    copy.failed = true
+    copy.left -= std.num.min(count, copy.left)
+}
+
+priv fn cancel_desktop_copy(mut s: SolState) {
+    if s.delivery.left == 0 { return }
+    s.delivery.failed = true
+    for i in s.pending_rows {
+        if s.running[i].op is .Download && parent_remote_dir(s.running[i].local) == s.delivery.directory {
+            update_live_row(mut s.running[i], .Cancel)
+            s.queue_edits = true
+        }
+    }
+    let n = s.queue.len()
+    for _ in 0..n {
+        let .Some(job) = s.queue.pop_front() else { break }
+        if job.op is .Download && job.destination == s.delivery.directory {
+            drop_cancelled(mut s.delivery, job, job.paths.len())
+        } else { s.queue.push_back(move job) }
+    }
+    queue_changed(mut s)
+}
+
+priv fn update_desktop_copy(mut s: SolState) needs { std.sys.Fs } {
+    if s.delivery.directory.is_empty() || s.delivery.finished { return }
+    if s.delivery.left > 0 {
+        if !(s.busy is .Idle) || s.pending is .Some(_) || !s.queue.is_empty() { return }
+        s.delivery.failed = true
+        s.delivery.left = 0
+    }
+    s.delivery.finished = true
+    s.delivery.ready = complete_copy(s.delivery)
+    s.delivery.failed = !s.delivery.ready
+    let marker = std.path.join(parent_remote_dir(s.delivery.directory), ".released")
+    if (try std.sys.Fs.write_atomic(marker, "MiFTP desktop copy")).is_err() {
+        log_line(mut s, true, "Unable to schedule desktop cache cleanup in ${s.delivery.directory}.")
+    }
+    if !s.delivery.ready { return }
+    s.delivery.prepared = std.perf.now_ns()
+    s.status = "Desktop copy ready  ·  ${s.delivery.paths.len()} items"
+    log_line(mut s, false, s.status.clone())
+}
+
+priv fn abort_outgoing(mut d: Desktop, mut s: SolState) needs { Sol } {
+    Sol.drag_abort(d.drag_handle)
+    if d.staging { cancel_desktop_copy(mut s) }
+    d.outgoing = .None
+    d.dirty = true
+}
+
+priv fn drag_outside(mut d: Desktop, mut s: SolState) needs { Sol } {
+    if d.drag_handle == 0 || d.outgoing is .Some(_) { return }
+    let .Some(drag) = s.drag else { return }
+    if !drag.moving || drag.external || inside(box(0.0, 0.0, d.layout.w, d.layout.h), drag.x, drag.y) { return }
+    let local = drag.source is .Local
+    s.drag = .None
+    // Hold off on downloading until a receiver actually requests the URIs.
+    // Crossing a window border or a splitter is not a transfer request.
+    d.outgoing_key = if local { "" } else { desktop_key(s) }
+    d.offered = local
+    d.staging = false
+    let uris = if local { drag_paths(selected_paths(s.local)) } else { "" }
+    let prepared = !s.delivery.released && !s.delivery.failed && d.outgoing_key == s.delivery.key &&
+        (s.delivery.left > 0 || (s.delivery.ready && std.perf.now_ns()-s.delivery.prepared < 600000000000))
+    if !Sol.drag_begin(d.drag_handle, uris, local, !local && !prepared) {
+        problem(mut s, "Cannot start the desktop drag. Drag again from the file list.")
+        return
+    }
+    d.outgoing = .Some(drag)
+    d.dirty = true
+}
+
+priv fn offer_desktop_copy(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs } {
+    if !interactive(s) || d.outgoing_key != desktop_key(s) {
+        abort_outgoing(mut d, mut s)
+        problem(mut s, "Selection changed. Drag again from the file list.")
+        return
+    }
+    let previous = s.delivery.directory.clone()
+    if !prepare_desktop(mut s) { abort_outgoing(mut d, mut s); return }
+    d.staging = previous != s.delivery.directory
+    let uris = drag_paths(s.delivery.paths)
+    if !Sol.drag_provide(d.drag_handle, uris) {
+        abort_outgoing(mut d, mut s)
+        problem(mut s, "The desktop could not accept this selection.")
+        return
+    }
+    d.offered = true
+    d.dirty = true
+}
+
+// KIO supplies the chosen folder after the drop. Only accept a local
+// directory. Enqueue through the normal conflict and disk-space checks.
+priv fn desktop_destination(path: str) -> str needs { std.sys.Fs } {
+    let folder = ""
+    if path.starts_with("file:///") {
+        if path.contains("?") || path.contains("#") { return "" }
+        if (try std.enc.push_percent_decode(mut folder, path[7..path.len()])).is_err() { return "" }
+    } else { folder = path.clone() }
+    if !folder.starts_with("/") || folder.starts_with("//") || !valid_setting(folder) { return "" }
+    let normal = std.path.normalize(folder)
+    if folder != normal && folder != "$normal/" { return "" }
+    if (try std.sys.Fs.lstat(normal)).ok() is .Some(info) && info.kind is .Dir { return normal }
+    ""
+}
+
+priv fn direct_desktop_drop(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs } {
+    let buf = std.bytes.Bytes.zeroed(4097)
+    let n = Sol.drag_destination(d.drag_handle, mut buf.slice_mut(0, 4097))
+    let path = (try std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))).ok() ?? ""
+    let folder = desktop_destination(path)
+    if !interactive(s) || d.outgoing_key != desktop_key(s) || !s.connected {
+        problem(mut s, "Selection changed. Drag again from the file list.")
+    } else if folder.is_empty() {
+        problem(mut s, "Choose a local desktop folder or use Prepare desktop copy.")
+    } else {
+        send_selection(mut s, .Download, folder)
+    }
+}
+
+priv fn poll_outgoing(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs } {
+    update_desktop_copy(mut s)
+    if d.drag_handle == 0 { return }
+    let remote = d.outgoing is .Some(item) && item.source is .Remote
+    if remote && d.offered && s.delivery.failed {
+        abort_outgoing(mut d, mut s)
+        problem(mut s, "Desktop copy incomplete. Check the transfer queue.")
+        return
+    }
+    let status = Sol.drag_step(d.drag_handle, !remote || (d.offered && s.delivery.ready))
+    if status == 0 { return }
+    if status == 5 && remote { offer_desktop_copy(mut d, mut s); return }
+    let .Some(drag) = std.mem.replace(mut d.outgoing, .None) else { return }
+    if status == 6 && remote { direct_desktop_drop(mut d, mut s) }
+    else if status == 4 {
+        if d.staging { cancel_desktop_copy(mut s) }
+        s.drag = .Some(drag)
+    } else if status == 1 {
+        if remote { s.delivery.released = true }
+        s.status = "Files handed to the desktop"
+        log_line(mut s, false, s.status.clone())
+    } else if status == 3 || (d.staging && !s.delivery.ready) {
+        let advice = if d.staging { "Drag again when the download finishes." } else { "Use Prepare desktop copy and drag again." }
+        problem(mut s, "The desktop did not complete the drop. $advice")
+    } else {
+        if d.staging { cancel_desktop_copy(mut s) }
+        s.status = "Desktop drag cancelled"
+    }
+    d.dirty = true
+}

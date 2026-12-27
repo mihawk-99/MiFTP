@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Desktop drags share encoded local file URIs, never credentials or relative paths" {
+    let data = drag_paths(["/tmp/name #1.txt", "/tmp/水%.bin"])
+    assert data == "file:///tmp/name%20%231.txt\r\nfile:///tmp/%E6%B0%B4%25.bin\r\n"
+    for path in ["../private", "/tmp/../file", "ftp://host/file", "/tmp/unsafe\nfile"] {
+        assert drag_paths(["/tmp/other", path.clone()]).is_empty()
+    }
+}
+
+priv fn desktop_drop_check(root: str) needs { std.sys.Fs } {
+    let folder_name = "$root/# space"
+    assert (try std.sys.Fs.make_dir_all(folder_name)).is_ok()
+    assert desktop_destination("$folder_name/") == folder_name
+    assert desktop_destination("file://$root/%23%20space") == folder_name
+    assert desktop_destination("file://host/share").is_empty()
+    assert desktop_destination("file://$root/%00").is_empty()
+    assert desktop_destination("file://$root?name=x").is_empty()
+    assert desktop_destination("$folder_name/..").is_empty()
+    assert desktop_destination("ftp://server/").is_empty()
+    let s = fixture()
+    s.connected = true
+    s.editor.root = "$root/edits"
+    s.cfg.pass = "private"
+    s.remote = Browser { path: "/collection", items: [
+        RemoteEntry { name: "one #1.bin", size: 3 },
+        RemoteEntry { name: "二", is_dir: true },
+    ] }
+    select_all(mut s.remote)
+    assert prepare_desktop(mut s)
+    let folder = s.delivery.directory.clone()
+    assert s.running.len() == 2 && s.delivery.left == 2 && !s.delivery.ready
+    assert (try std.sys.Fs.lstat(folder)).ok() is .Some(st) && (st.mode & 0o777) == 0o700
+    assert !drag_paths(s.delivery.paths).contains("private")
+    assert !complete_copy(s.delivery)
+    assert (try std.sys.Fs.write_atomic(s.delivery.paths[0], "one")).is_ok()
+    assert (try std.sys.Fs.make_dir_all(s.delivery.paths[1])).is_ok()
+    let _ = std.mem.replace(mut s.pending, .None)
+    s.running[0].outcome = FILE_OK
+    sync_queue_rows(mut s)
+    update_desktop_copy(mut s)
+    assert s.delivery.left == 1 && !s.delivery.ready
+    s.running[1].outcome = FILE_OK
+    archive_transfer(mut s, false, "")
+    s.busy = .Idle
+    update_desktop_copy(mut s)
+    assert s.delivery.ready && prepare_desktop(mut s)
+    assert s.delivery.directory == folder && s.pending is .None
+    let marker = "${parent_remote_dir(folder)}/.released"
+    let .Ok(done) = try std.sys.Fs.lstat(marker) else { assert false; return }
+    s.delivery.released = true
+    assert prepare_desktop(mut s)
+    assert s.delivery.directory != folder
+    let second = s.delivery.directory.clone()
+    let other = "${drop_root(s)}/drop-not-mine"
+    assert (try std.sys.Fs.make_dir_all(other)).is_ok()
+    assert (try std.sys.Fs.write_atomic("$other/.released", "MiFTP desktop copy")).is_ok()
+    expire_drops(drop_root(s), done.modified.ns + 86300000000000)
+    assert (try std.sys.Fs.exists(folder)).ok() == .Some(true)
+    expire_drops(drop_root(s), done.modified.ns + 90000000000000)
+    assert (try std.sys.Fs.exists(folder)).ok() == .Some(false)
+    assert (try std.sys.Fs.exists(other)).ok() == .Some(true)
+    assert (try std.sys.Fs.exists(second)).ok() == .Some(true)
+    let other_job = new_job(s, .Upload)
+    other_job.paths = ["/tmp/keep"]
+    other_job.destination = "/other"
+    s.queue.push_back(move other_job)
+    cancel_desktop_copy(mut s)
+    assert s.queue.len() == 1 && s.running[0].cancelled && s.running[1].cancelled && s.queue_edits
+    archive_transfer(mut s, true, "")
+    update_desktop_copy(mut s)
+    assert s.delivery.finished && s.delivery.failed && !s.delivery.ready
+}
+
+test "Failed, live and completed desktop drags use separate private caches with bounded retention" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-drops") { root => desktop_drop_check(root) }).is_ok()
+    }
+}

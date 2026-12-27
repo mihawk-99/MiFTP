@@ -60,6 +60,8 @@ With a file list focused, pressing **D** selects the first name starting with D 
 
 - Drag onto **`..`** in the same pane to move items up one level. Drop onto another folder in that pane or in its directory tree to move them there. Across local filesystems MiFTP stages a copy, verifies file data with SHA-256 and checks both trees before removing originals. It preserves ordinary permission bits, modification times, hidden files, symbolic links and hard links within the tree. An existing destination, unsupported file type or nested mount stops the move. Remote moves require server support for renaming.
 - Drag to the opposite pane to upload or download. You can also drop local files from the desktop onto the remote pane. Right-click for transfer, rename, permission and delete actions.
+- On KDE, drag a remote selection into a local Dolphin folder on Wayland or X11. KDE sends the destination back to MiFTP, which downloads directly into that folder. The normal queue, conflict prompts, filters, verification and disk-space checks apply. Remote originals stay in place.
+- For other applications or a desktop that accepts local file drops, right-click the selection and choose **Prepare desktop copy**. Wait for **Desktop copy ready**, then drag the same selection within ten minutes. Choose **Copy Here** if asked. Outside KDE, MiFTP uses this approach automatically. If the receiver times out, drag again once the download finishes. Only the completed local paths are shared. Allow space for the temporary copy plus the final copy. MiFTP removes finished batches in `$XDG_CACHE_HOME/miftp/drops` or `~/.cache/miftp/drops` on launch after 24 hours.
 - Pasting a copy in the same folder gives it a numbered name. Cutting across panes first transfers and verifies the files. MiFTP requests separate confirmation before removing the originals. Failed, skipped or interrupted copies leave the sources in place. Skipped links count as skips. After confirmation MiFTP checks the folder contents and hashes both copies again. A changed file or a new source entry stops removal.
 - Local **Delete** uses the desktop Trash. **Shift+Delete** requests permanent deletion. Remote deletion is always permanent. Check the path before confirming. Deleting a folder includes its contents.
 
@@ -162,7 +164,7 @@ FTP uses `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On
 
 ## Build and install
 
-Tested on 64-bit Linux with [Blood](https://github.com/anomalyco/blood) v0.0.23, SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, libxml2, OpenSSL and libssh2 1.11.1. The libssh2 build must export `libssh2_sftp_posix_rename_ex`. On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig libxml2 openssl libssh2`. Install development packages where linker files are packaged separately.
+Tested on 64-bit Linux with [Blood](https://github.com/anomalyco/blood) v0.0.23, SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, libxml2, XCB, wayland-client, libsystemd, OpenSSL and libssh2 1.11.1. A C compiler builds the native file picker and drag adapters. The libssh2 build must export `libssh2_sftp_posix_rename_ex`. On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig libxml2 libxcb wayland systemd-libs openssl libssh2`. Install development packages where linker files are packaged separately.
 
 ```bash
 blood check
@@ -196,6 +198,8 @@ python3 tests/scale_test.py --files 5000 --workers 16
 mkdir -p build/previews
 BLOOD_NO_VERDICT_CACHE=1 MIFTP_TEST_DIR="$PWD/build/previews" blood test
 ```
+
+The optional Dolphin tests run inside a private session bus and temporary home. Use `python3 tests/native_drop_test.py` for X11 with Xvfb, xauth and xdotool. Add `--wayland` for a virtual KWin with qdbus6, pkg-config, a C++20 compiler, Qt 6 and KWaylandClient. Add `--folders` to include empty and nested directories, or `--slow` to delay the file data past mouse release. Use `--portable` to exercise the local file path fallback.
 
 The scale test uploads and downloads a tree, checks each file byte for byte and verifies the queue history. Add `--flat` for a separate queue row per file. Large runs such as `--files 100000` create hundreds of thousands of temporary files and TCP connections. Allow the system to release those connections before another large run. Loopback rates measure the local test setup only.
 

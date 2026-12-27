@@ -15,6 +15,11 @@ priv struct Desktop {
     // preceding click. Apply modifier changes in event order.
     modifiers: u16 = 0
     pressed_row: str = ""
+    drag_handle: u64 = 0
+    outgoing: Option<Drag> = .None
+    outgoing_key: str = ""
+    offered: bool = false
+    staging: bool = false
     window: u64
     renderer: u64
     art: SolArt
@@ -278,6 +283,14 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         0x301 => d.modifiers = (ev.c & 65535).to_u16(),
         0x300 => {
             d.modifiers = (ev.c & 65535).to_u16()
+            if d.outgoing is .Some(_) {
+                if ev.b == 27 {
+                    abort_outgoing(mut d, mut s)
+                    s.status = "Desktop drag cancelled"
+                    d.dirty = true
+                }
+                return
+            }
             handle_key(mut s, ev.b, ev.c & 65535, (ev.d & 0xff00) != 0)
             d.dirty = true
         },
@@ -288,8 +301,15 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
                 d.dirty = true
             }
         },
-        0x400 | 0x401 | 0x402 => pointer(mut d, mut s, ev),
-        0x1000 | 0x1002 | 0x1003 | 0x1004 => file_drop(mut d, mut s, ev),
+        0x400 | 0x401 | 0x402 => {
+            if d.outgoing is .None {
+                pointer(mut d, mut s, ev)
+                if ev.kind == 0x400 && s.drag is .Some(_) { drag_outside(mut d, mut s) }
+            }
+        },
+        0x1000 | 0x1002 | 0x1003 | 0x1004 => {
+            if d.outgoing is .None { file_drop(mut d, mut s, ev) }
+        },
         0x403 => {
             if s.page is .Search | .Synchronize | .Manager {
                 let delta = std.f32.from_bits(ev.b).to_f64()
@@ -332,6 +352,10 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         },
         _ => {},
     }
+    if s.prepare_out {
+        s.prepare_out = false
+        let _ = prepare_desktop(mut s)
+    }
     if (s.prefs != d.layout.prefs || (s.tabs.len() > 1) != (d.layout.tabs.h > 0.0)) && d.width > 0 && d.height > 0 {
         d.layout = layout_tabs(d.width, d.height, s.prefs, s.tabs.len() > 1)
         sync_rows(mut s, d.layout)
@@ -345,6 +369,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
 }
 
 priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio } {
+    poll_outgoing(mut d, mut s)
     if poll_profile_picker(mut s) { d.dirty = true }
     refresh_matches(mut s)
     checkpoint_queue(mut s, false)
@@ -377,7 +402,7 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
         }
     }
     let ev: SdlEvent = std.Default.default()
-    let wait_ms = if animate || s.drag is .Some(_) || s.measuring { 33i32 } else if s.busy is .Idle { 300i32 } else { 50i32 }
+    let wait_ms = if d.outgoing is .Some(_) { 10i32 } else if animate || s.drag is .Some(_) || s.measuring { 33i32 } else if s.busy is .Idle { 300i32 } else { 50i32 }
     if Sol.wait(mut ev, wait_ms) {
         loop {
             event(mut d, mut s, ev)
@@ -475,7 +500,7 @@ priv fn install_window_icon(window: u64, art: SolArt) -> bool needs { Sol } {
 }
 
 priv fn run_sol(launch: Launch, remote: str) -> u8
-    needs { Sol, std.sys.Env, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+    needs { Sol, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
 {
     let cfg = launch.cfg
     let opts = launch.opts
@@ -505,7 +530,9 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     let beam = Sol.cursor(1)
     defer { if hand != 0 { Sol.destroy_cursor(hand) } }
     defer { if beam != 0 { Sol.destroy_cursor(beam) } }
-    let d = Desktop { window, renderer, art, hand, beam, ew, ns, start: std.perf.now_ns() }
+    let source = Sol.drag_source(window)
+    defer Sol.drag_close(source)
+    let d = Desktop { window, renderer, art, hand, beam, ew, ns, drag_handle: source, start: std.perf.now_ns() }
     let home = std.sys.Env.var("HOME") ?? "/"
     let s = SolState {
         default_hosts: std.path.join(home, ".ssh/known_hosts"),
@@ -518,6 +545,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     d.connection_file = config_file("quickconnect.json")
     load_settings(mut s, config)
     load_edits(mut s, config_file("edited-files.json"), edits_folder(home))
+    expire_drops(drop_root(s), std.time.wall_ns())
     load_queue(mut s, config_file("queue.json"))
     if launch.timeout_given { s.prefs.timeout = cfg.timeout }
     if launch.wait_given { s.prefs.port_wait = cfg.port_wait }

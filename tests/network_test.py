@@ -36,7 +36,7 @@ def run(host, port, *args, failure=None, env=None):
 
 
 @contextmanager
-def ftp(root, address, *, delay=0):
+def ftp(root, address, *, delay=0, delay_download=0):
     events = []
 
     class Handler(FTPHandler):
@@ -48,6 +48,8 @@ def ftp(root, address, *, delay=0):
 
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
+            if cmd == "RETR" and delay_download:
+                time.sleep(delay_download)
             super().pre_process_command(line, cmd, arg)
 
         def ftp_FEAT(self, line):
