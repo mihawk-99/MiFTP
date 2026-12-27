@@ -178,3 +178,68 @@ test "AT-SPI distinguishes bandwidth, global and account limits in transfer sett
         }
     }
 }
+
+test "AT-SPI reads the highlighted sync decision without disclosing parent folders" {
+    provide { Sol } {
+        let s = preview_rows()
+        s.scan.report.differences[7].path = "private/monthly/Résumé"
+        s.scan.report.differences[7].reason = "private detail"
+        s.hover = .Result(4)
+        handle_key(mut s, KEY_UP, 0, false)
+        let skipped = panel_summary(s)
+        assert skipped.contains("Résumé") && skipped.contains("Skip") && !skipped.contains("private")
+        handle_key(mut s, ' ', 0, false)
+        assert panel_summary(s).contains("Upload")
+        s.dialog_focus = .Result(3)
+        s.prefs.french = true
+        assert panel_summary(s).contains("Envoyer") && panel_summary(s).contains("Résumé")
+        let file = TreeItem { path: "private/Résumé", size: 6, modified: "", dir: false }
+        open_scan(mut s, true)
+        finish_scan(mut s, SolReply { report: TreeReport { differences: [
+            Difference { path: file.path.clone(), local: .Some(file.clone()), remote: .Some(file), suggested: .Download },
+            Difference { path: "private/link", blocked: true },
+        ] } })
+        assert panel_summary(s).contains("Télécharger") && panel_summary(s).contains("remplacement")
+        handle_key(mut s, ' ', 0, false)
+        assert panel_summary(s).contains("Ignorer") && !panel_summary(s).contains("remplacement")
+        handle_key(mut s, KEY_DOWN, 0, false)
+        assert panel_summary(s).contains("Bloqué")
+        set_sync_scope(mut s.scan, .New)
+        assert !panel_summary(s).contains("Résumé")
+    }
+}
+
+test "AT-SPI reports the replacement setting when editing a recurring sync" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        open_repeat(mut s)
+        let action = Action.Repeat(.NewOnly)
+        assert button_label(s, action, "New only") == "New only, On"
+        repeat_action(mut s, action)
+        assert button_label(s, action, "New only") == "New only, Off"
+        s.prefs.french = true
+        assert button_label(s, action, tr(s, "New only")) == "Nouveaux, Non"
+        repeat_action(mut s, action)
+        assert button_label(s, action, tr(s, "New only")) == "Nouveaux, Oui"
+    }
+}
+
+test "AT-SPI reports schedule validation without announcing the entered value" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.remote.path = "/data"
+        open_schedule(mut s, .Files)
+        insert_text(mut s, "bad")
+        handle_key(mut s, 13, 0, false)
+        assert panel_summary(s).contains("Enter 1 to 43200 minutes.") && !panel_summary(s).contains("bad")
+        s.prefs.french = true
+        schedule_action(mut s, .Schedule(.Clock))
+        insert_text(mut s, "26:99")
+        handle_key(mut s, 13, 0, false)
+        assert panel_summary(s).contains("Saisissez une heure locale") && !panel_summary(s).contains("26:99")
+        s.schedule.note = "private note"
+        assert !panel_summary(s).contains("private")
+    }
+}

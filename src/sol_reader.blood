@@ -60,6 +60,15 @@ priv fn button_label(s: SolState, action: Action, caption: str) -> str {
         return "$caption, ${tr(s, if job.change.apply_to == to { "On" } else { "Off" })}"
     }
     if action is .Manage(.Encoding) { return tr(s, "Filename encoding") }
+    if action is .Repeat(kind) && s.repeats.form.rule is .Some(rule) {
+        let on = match kind {
+            .NewOnly => rule.new_only, .Hidden => rule.hidden, .Verify => rule.checksum,
+            .Both => rule.direction == "both", .Local => rule.direction == "download", .Remote => rule.direction == "upload",
+            .Minutes(value) => rule.minutes == value,
+            _ => return caption.clone(),
+        }
+        return "$caption, ${tr(s, if on { "On" } else { "Off" })}"
+    }
     let label = match action {
         .Tune(.WorkersDec) | .Tune(.WorkersInc) => "Maximum simultaneous transfers",
         .Tune(.StreamsDec) | .Tune(.StreamsInc) => "Maximum streams per Turbo file",
@@ -151,6 +160,20 @@ priv fn reader_site_warning(s: SolState) -> str {
     ""
 }
 
+// Match the row highlighted by Space, including under a view filter.
+// Report only its basename and our decision, never the path or server text.
+priv fn reader_sync_row(s: SolState) -> str {
+    let i = sync_focus(s)
+    if i < s.scan.top || i >= s.scan.top + SCAN_ROWS || i >= scan_count(s) { return "" }
+    let pair: view Difference = s.scan.report.differences[sync_index(s.scan, i)]
+    let name = terminal.sanitize_visible(basename_of(pair.path))
+    let what = if pair.blocked { "Blocked" } else if pair.direction is .Upload { "Upload" }
+               else if pair.direction is .Download { "Download" } else { "Skip" }
+    let replacing = !pair.blocked && !(pair.direction is .Idle) && pair.local is .Some(_) && pair.remote is .Some(_)
+    let warning = if replacing { ", ${tr(s, "replacement")}" } else { "" }
+    "${tr(s, "item")} ${i+1}, ${tr(s, what)}$warning, $name"
+}
+
 priv fn panel_focus(s: SolState) -> str {
     if modal_open(s) {
         let title = reader_title(s)
@@ -161,6 +184,14 @@ priv fn panel_focus(s: SolState) -> str {
         if s.page is .Manager {
             let warning = reader_site_warning(s)
             if !warning.is_empty() { return "$title. $warning" }
+        }
+        if s.page is .Synchronize && s.dialog_focus is .None | .Result(_) {
+            let decision = reader_sync_row(s)
+            if !decision.is_empty() { return "$title. $decision" }
+        }
+        if s.page is .Schedule && s.field is .ScheduleTime && wants_text(s) {
+            let hint = tr(s, if s.schedule.clock { "Use local time from 00:00 to 23:59." } else { "Enter 1 to 43200 minutes." })
+            if s.schedule.note == hint { return "$title. ${field_label(s)}. $hint" }
         }
         if s.page is .SshHost && wants_text(s) && ssh_match(s) {
             return "$title. ${tr(s, "Match. MiFTP will remember this key for this server and port.")}"
