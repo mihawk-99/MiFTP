@@ -118,3 +118,49 @@ test "Queue cursor cannot jump to a later drop of the same path" {
     queue_key(mut s, KEY_END, false, true, false)
     assert queue_marked(s) == 1 && queue_selected(s, 1)
 }
+
+test "Queue Ctrl Space does not reselect a transfer when the key repeats" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b"], "/data")
+        select_queue(mut s, 0, false, false)
+        handle_key(mut s, 32, 0xc0, false)
+        handle_key(mut s, 32, 0xc0, true)
+        handle_key(mut s, 127, 0, false)
+        assert !s.running[0].cancelled && !s.running[1].cancelled
+    }
+}
+
+test "Queue Shift range keeps its toggled anchor when a completion moves the rows" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c", "/tmp/d"], "/data")
+    apply_query(mut s, "", .Uploads)
+    select_queue(mut s, 1, false, false)
+    queue_key(mut s, 32, true, false, false)
+    queue_key(mut s, KEY_DOWN, false, true, false)
+    assert s.running[1].selected && s.running[2].selected
+    s.running[0].outcome = FILE_OK
+    sync_queue_rows(mut s)
+    queue_key(mut s, KEY_DOWN, false, true, true)
+    assert s.queue_anchor == .Some(0) && s.queue_caret == .Some(2) && queue_marked(s) == 3
+}
+
+test "Queue Select all restores the caret after a Ctrl Space toggle and a completion" {
+    provide { Sol } {
+        for menu in [false, true] {
+            let s = fixture()
+            s.connected = true
+            enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c", "/tmp/d"], "/data")
+            select_queue(mut s, 2, false, false)
+            queue_key(mut s, 32, true, false, false)
+            if menu { activate(mut s, .SelectQueue, false) }
+            else { queue_key(mut s, 'a', true, false, false) }
+            s.running[0].outcome = FILE_OK
+            sync_queue_rows(mut s)
+            queue_key(mut s, KEY_DOWN, false, false, false)
+            assert s.running[3].selected && queue_marked(s) == 1
+        }
+    }
+}

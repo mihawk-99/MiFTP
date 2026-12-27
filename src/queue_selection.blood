@@ -63,9 +63,24 @@ priv fn mark_queue(mut s: SolState, range: QueueRange) {
     let _ = mark_queue_rows(mut s, range, 0)
 }
 
+// Shift and Select all can include a Ctrl+Space endpoint again. Its
+// identity stays the same, but its selection flag must follow the row
+// before the next worker completion moves it to another index.
+priv fn include_endpoint(mut choice: Option<RowChoice>, index: Option<u64>, range: QueueRange) {
+    if index is .Some(i) && i >= range.start && i < range.end &&
+       std.mem.replace(mut choice, .None) is .Some(row) {
+        row.selected = true
+        choice = .Some(move row)
+    }
+}
+
 priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 {
     if s.chosen_tab is .Failed { return mark_rows(mut s.failed, s.queue_search, range, 0, before) }
     if s.chosen_tab is .Successful { return mark_rows(mut s.succeeded, s.queue_search, range, 0, before) }
+    if !range.toggle && range.start < range.end {
+        include_endpoint(mut s.anchor_row, s.queue_anchor, range)
+        include_endpoint(mut s.caret_row, s.queue_caret, range)
+    }
     let extra = 0u64
     for i in 0..s.pending_rows.len() {
         let row = s.pending_rows[i]
@@ -247,7 +262,7 @@ priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: 
         if s.chosen_tab is .Failed { retry_failed(mut s, true) } else { expand_transfer(mut s, i) }
         return
     }
-    if ctrl && key == 32 { select_queue(mut s, i, true, false); return }
+    if ctrl && key == 32 && !repeated { select_queue(mut s, i, true, false); return }
     let step = if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN { s.queue_visible } else { 1u64 }
     let to = if key == KEY_HOME { 0u64 } else if key == KEY_END { count-1 }
              else if key == KEY_UP || key == KEY_PAGE_UP { i-std.num.min(i, step) }

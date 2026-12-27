@@ -93,3 +93,48 @@ test "Filtered history includes each new result exactly once as a flat queue dra
         timed_history_filter(count)
     }
 }
+
+test "Filtered child matches preserve the parent expansion state on every transfer tab" {
+    provide { Sol } {
+        for tab in [TransferTab.Waiting, .Failed, .Successful] {
+            for expanded in [false, true] {
+                let s = fixture()
+                let job = queue_test_job(s, .Download, "/data/tree", "/tmp", 2)
+                let row = transfer_row(job, 0)
+                row.expanded = expanded
+                row.children = [ChildFile { name: "nested/match.txt", size: 1 }, ChildFile { name: "other", size: 2 }]
+                s.queue_expanded = expanded
+                if tab is .Waiting { s.running.push(move row); sync_queue_rows(mut s) }
+                else if tab is .Failed { s.failed.push(move row) }
+                else { s.succeeded.push(move row) }
+                activate(mut s, .QueueTab(tab), false)
+                apply_query(mut s, "*.txt", .All)
+                assert queue_lines(s) == 2
+                activate(mut s, .QueueItem(0), false)
+                assert queue_marked(s) == 1
+                apply_query(mut s, "", .All)
+                assert queue_parent(s, 0).expanded == expanded
+                assert queue_lines(s) == (if expanded { 3u64 } else { 1u64 })
+            }
+        }
+    }
+}
+
+test "Filtered result folders do not toggle hidden children on a click" {
+    provide { Sol } {
+        for failed in [false, true] {
+            let s = fixture()
+            let job = queue_test_job(s, .Download, "/data/tree", "/tmp", 2)
+            let row = transfer_row(job, 0)
+            row.outcome = if failed { FILE_FAILED } else { FILE_SKIPPED }
+            row.children = [ChildFile { name: "failed.txt", size: 1, outcome: row.outcome }]
+            archive_row(mut s, move row, failed, "")
+            activate(mut s, .QueueTab(if failed { .Failed } else { .Successful }), false)
+            apply_query(mut s, "", if failed { .Errors } else { .Skipped })
+            assert queue_lines(s) == 2
+            activate(mut s, .QueueItem(0), false)
+            activate(mut s, .ClearSearch, false)
+            assert queue_lines(s) == 1 && !queue_parent(s, 0).expanded
+        }
+    }
+}
