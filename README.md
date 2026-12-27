@@ -7,6 +7,8 @@
 
 ![MiFTP with local and remote directory trees, sortable file lists and the blue butterflies in the message log](docs/sol.png)
 
+The [FileZilla 3.72.1 source review](docs/filezilla-review.md) explains the queue, recovery, transfer and Site Manager changes, including how to reproduce the tests.
+
 ## Connect
 
 Run `./miftp`, enter a host and click **Quickconnect**. For a PS5 running `ftpsrv`, start with anonymous FTP on port `2121` and the folder `/data`. Use `/` for the server root.
