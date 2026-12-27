@@ -357,6 +357,38 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"server", result)
         self.assertEqual(result.returncode, 1, result)
 
+    def test_newer_interrupted_original_read_cannot_approve_a_later_edit(self):
+        target = self.target
+        write(self.client, b"client", MIDDLE)
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                write(target, b"server", EARLY)
+                reads, stores = [], []
+
+                class Handler(FTPHandler):
+                    def ftp_MDTM(self, path):
+                        self.respond("502 Unsupported command.")
+
+                    def ftp_RETR(self, path):
+                        if Path(path) == target and not reads:
+                            reads.append(path)
+                            write(target, b"edited", EARLY)
+                            return self.respond("451 Original read interrupted.")
+                        return super().ftp_RETR(path)
+
+                    def ftp_STOR(self, path, mode="w"):
+                        stores.append(path)
+                        return super().ftp_STOR(path, mode)
+
+                with server(self.remote, Handler) as run:
+                    flags = ["--verify-existing"] if strict else []
+                    result = run("--newer", *flags, "--retries", "1", "upload", self.client, "/")
+                self.assertTrue(reads, result)
+                self.assertEqual(target.read_bytes(), b"edited", result)
+                self.assertFalse(stores, result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(list(self.remote.iterdir()), [target])
+
     def test_verification_read_budget(self):
         target = self.target
         reads = []
@@ -426,6 +458,31 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(list(self.local.iterdir()), [] if changed else [self.client], result)
                 if not changed:
                     self.assertEqual(self.client.read_bytes(), b"server")
+
+    def test_bad_resume_prefix_retries_keep_the_first_complete_read(self):
+        target = self.target
+        for verify, changed in ((False, True), (True, True), (False, False)):
+            with self.subTest(verify=verify, changed=changed):
+                write(self.client, b"bad", EARLY)
+                write(target, b"server", MIDDLE)
+                reads = []
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        reads.append(self._restart_position)
+                        # The first complete verification read exposed a
+                        # damaged local prefix. Change the source on retry.
+                        if changed and len(reads) == 3:
+                            write(target, b"edited", MIDDLE)
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    flags = ["--verify"] if verify else []
+                    result = run("--resume", *flags, "--retries", "1", "download", "/report", self.local)
+                self.assertEqual(reads[:3], [3, 0, 0], result)
+                self.assertEqual(self.client.read_bytes(), b"bad" if changed else b"server", result)
+                self.assertEqual(result.returncode, int(changed), result)
+                self.assertEqual(list(self.local.iterdir()), [self.client])
 
     def test_verified_replacements_keep_the_first_remote_version(self):
         target = self.target
