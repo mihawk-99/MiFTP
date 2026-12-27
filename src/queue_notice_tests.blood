@@ -104,3 +104,40 @@ test "Queue progress checkpoints an incomplete folder after its last child was a
         }).is_ok()
     }
 }
+
+test "Folder progress keeps a stable text filter and refreshes changed child errors" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/data/tree"], "/tmp")
+    s.running[0].children = [ChildFile { name: "file", size: 1 }]
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch {
+        id: 0, first: 0, count: 1, children: [ChildSlot {}], meter: std.sync.Shared.new(TransferMeter {}),
+    })
+    apply_query(mut s, "timeout", .All)
+    assert queue_lines(s) == 0 && !s.queue_search.dirty
+    s.queue_dirty = false
+    post_notice(notices, ChildNotice { batch: 0, row: 0, worker: 0, name: "file" })
+    post_notice(notices, ChildNotice { batch: 0, row: 0, worker: 0, outcome: FILE_OK })
+    collect_notices(mut s, mut live, notices)
+    assert s.queue_dirty && !s.queue_search.dirty && queue_lines(s) == 0
+    post_notice(notices, ChildNotice { batch: 0, row: 0, worker: 0, revalidated: true, outcome: FILE_FAILED, error: "Timeout" })
+    collect_notices(mut s, mut live, notices)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2
+    post_notice(notices, ChildNotice { batch: 0, row: 0, worker: 0, name: "file" })
+    collect_notices(mut s, mut live, notices)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 0
+    post_notice(notices, ChildNotice { batch: 0, row: 0, worker: 0, outcome: FILE_FAILED, error: "Timeout" })
+    collect_notices(mut s, mut live, notices)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2
+    post_notice(notices, ChildNotice { batch: 0, row: 0, worker: 0, revalidated: true, outcome: FILE_OK })
+    collect_notices(mut s, mut live, notices)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 0
+    for batch in move live { release_monitor(move batch) }
+}

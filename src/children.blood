@@ -54,15 +54,16 @@ priv struct ChildSlot {
 // intermediate progress for large files while its child is active.
 priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.sync.Mutex<ChildBoard>) {
     let updates = notices.with { mut board => std.mem.replace(mut board.events, []) }
+    // Static scopes match names and error text. A worker changing
+    // activity alone cannot change their visible rows.
+    let state = s.queue_search.mode is .Active | .Queued | .Paused
     for event in move updates {
         let i = 0u64
         while i < live.len() && live[i].id != event.batch { i += 1 }
         if i >= live.len() || event.row >= live[i].count || event.worker >= live[i].children.len() { continue }
         let row = live[i].first + event.row
         if row >= s.running.len() || s.running[row].archived { continue }
-        // Starts, suspensions and new errors can change a filter even if
-        // the parent was already active and its byte count is unchanged.
-        s.queue_search.dirty = true
+        if state { s.queue_search.dirty = true }
         if move event.page is .Some(page) {
             let _ = try s.running[row].remaining_dirs.pop()
             s.running[row].scanned = true
@@ -79,6 +80,7 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
             let ok = event.outcome == FILE_OK || event.outcome == FILE_SKIPPED
             let size = s.running[row].children[index].size
             s.running[row].children[index].transferred = if ok { size } else { 0 }
+            let changed = s.running[row].children[index].error != event.error
             s.running[row].children[index].error = move event.error
             s.running[row].children[index].outcome = event.outcome
             if event.outcome != 0 { s.running[row].children[index].paused = false }
@@ -86,8 +88,9 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
             // verified. Match the terminal state used by worker notices.
             if ok { s.running[row].children[index].cancelled = false }
             dirty_children(mut s.running[row], index)
-            queue_changed(mut s)
+            queue_changed(mut s, changed)
         } else if event.standalone {
+            s.queue_search.dirty = true
             s.running[row].status = move event.error
         } else if event.outcome == 0 && event.name.is_empty() {
             let pos = live[i].children[event.worker]
@@ -99,6 +102,7 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
             live[i].children[event.worker] = ChildSlot { row: event.row, index, active: true }
             s.running[row].children[index].active = true
             s.running[row].children[index].outcome = 0
+            if !s.running[row].children[index].error.is_empty() { s.queue_search.dirty = true }
             s.running[row].children[index].error = ""
         } else {
             let pos = live[i].children[event.worker]
@@ -112,7 +116,7 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
             s.running[row].children[pos.index].paused = false
             if event.outcome != FILE_FAILED { s.running[row].children[pos.index].cancelled = false }
             s.running[row].children[pos.index].active = false
-            queue_changed(mut s)
+            queue_changed(mut s, event.outcome == FILE_FAILED)
         }
     }
 }
