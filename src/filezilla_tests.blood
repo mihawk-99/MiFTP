@@ -136,3 +136,33 @@ test "Site Manager typed export paths select the matching format and support upp
         assert s.manager.files.path == (if xml { "/sites.json" } else { "/sites.xml" })
     }
 }
+
+test "Site Manager French profile errors identify missing imports and preserve existing exports" {
+    provide { Sol, LocalFiles, std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-profiles-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let config = std.path.join(root, "desktop.json")
+        let art = load_art()
+        defer drop_art(art)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = SolState {}
+        s.local.path = root.clone()
+        s.prefs.french = true
+        s.sites.push(Site { name: "Catalog", host: "lab.invalid" })
+        open_manager(mut s, false)
+        manager_action(mut s, .Manage(.Import))
+        manager_action(mut s, .Manage(.Apply))
+        site_files_work(mut d, mut s, config)
+        assert s.manager.files.note.contains("fichier") && s.manager.files.review is .None
+        manager_action(mut s, .Cancel)
+        let path = std.path.join(root, "miftp-sites.json")
+        assert (try write_profiles(path, "original")).is_ok()
+        manager_action(mut s, .Manage(.Export))
+        manager_action(mut s, .Manage(.Apply))
+        site_files_work(mut d, mut s, config)
+        assert s.manager.files.note.contains("Aucun fichier") && s.manager.files.mode is .Export
+        let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, 32) else { assert false; return }
+        assert (try raw.to_str()).ok() == .Some("original")
+    }
+}
