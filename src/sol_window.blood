@@ -507,7 +507,11 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
     if std.os.target() is .Linux { poll_outgoing(mut d, mut s) }
     if poll_profile_picker(mut s) { d.dirty = true }
     if s.next_start != 0 && release_due(mut s, schedule_now()) { d.dirty = true }
+    let searching = s.queue_search.scanning
+    let previous = s.queue_search.lines.len()
     refresh_matches(mut s)
+    if searching && (!s.queue_search.scanning ||
+       (previous < s.queue_top+s.queue_visible && previous != s.queue_search.lines.len())) { d.dirty = true }
     checkpoint_queue(mut s, false)
     if s.drag is .Some(drag) && drag.moving && !drag.external {
         let now = std.perf.now_ns()
@@ -546,7 +550,10 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs,
         }
     }
     let ev: SdlEvent = std.Default.default()
-    let wait_ms = if !s.queue_notice.is_empty() || d.outgoing is .Some(_) { 10i32 } else if animate || s.drag is .Some(_) || s.measuring { 33i32 } else if s.busy is .Idle { 300i32 } else { 50i32 }
+    let wait_ms = if s.queue_search.scanning { 0i32 }
+                  else if !s.queue_notice.is_empty() || d.outgoing is .Some(_) { 10i32 }
+                  else if animate || s.drag is .Some(_) || s.measuring { 33i32 }
+                  else if s.busy is .Idle { 300i32 } else { 50i32 }
     // SDL's native wait holds the only scheduler slot on a single CPU.
     // Lend it to pending work, then poll without blocking the scheduler.
     let received = if (!s.queue_notice.is_empty() || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {

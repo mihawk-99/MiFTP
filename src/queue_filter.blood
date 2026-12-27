@@ -67,6 +67,11 @@ priv struct QueueSearch {
     dirty: bool = false
     history: Option<TransferTab> = .None
     examined: u64 = 0
+    // While typing, yield between batches of complete history rows.
+    // A narrower literal reuses the previous order without copying rows.
+    scanning: bool = false
+    candidates: Vec<u64> = []
+    cursor: u64 = 0
     lines: Vec<QueueHit> = []
     order: Vec<u64> = []
     included: Vec<u64> = []
@@ -297,17 +302,41 @@ priv fn match_waiting(mut out: QueueSearch, term: QueuePattern, mut job: SolJob,
 // History is append-only between explicit edits. Keep the existing lines
 // and selection while later files finish, including on ticks with no hits.
 priv fn append_history(mut search: QueueSearch, mut rows: Vec<TransferRow>) {
-    search.dirty = false
-    if search.examined == rows.len() { return }
-    let term = queue_pattern(std.text.lower(search.phrase.trim()))
-    if !term.all && rows.len()-search.examined > 1 {
-        term.common = .Some(queue_labels(term, rows[search.examined]))
+    let remaining = search.candidates.len()-search.cursor
+    let total = remaining + (rows.len()-search.examined)
+    if total > 0 {
+        let start = if search.scanning { std.perf.now_ns() } else { 0u64 }
+        let term = queue_pattern(std.text.lower(search.phrase.trim()))
+        if !term.all && total > 1 {
+            let first = if remaining > 0 { search.candidates[search.cursor] } else { search.examined }
+            term.common = .Some(queue_labels(term, rows[first]))
+        }
+        // Publish only complete parents in their final order. Appends go
+        // after any candidates retained when narrowing a literal.
+        for k in 0..total {
+            if search.scanning && k != 0 && k%256 == 0 &&
+               (k >= 32768 || std.perf.now_ns()-start >= 4000000) { return }
+            let i = if k < remaining { search.candidates[search.cursor] } else { search.examined }
+            match_transfer(mut search, term, mut rows[i], i, false)
+            if k < remaining { search.cursor += 1 } else { search.examined += 1 }
+        }
     }
-    for i in search.examined..rows.len() { match_transfer(mut search, term, mut rows[i], i, false) }
-    search.examined = rows.len()
+    search.dirty = false
+    search.scanning = false
+    search.candidates = []
+    search.cursor = 0
+}
+
+// Commands that need the end of a result set must see every match,
+// even when key events arrived together before the next paint.
+priv fn finish_history_search(mut s: SolState) {
+    if !s.queue_search.scanning { return }
+    s.queue_search.scanning = false
+    refresh_matches(mut s)
 }
 
 priv fn invalidate_history(mut search: QueueSearch) {
+    search.scanning = false
     search.dirty = true
     search.history = .None
 }
@@ -358,7 +387,13 @@ priv fn refresh_matches(mut s: SolState) {
     if !s.queue_search.dirty { return }
     defer refresh_queue_cursor(mut s)
     if !queue_scope_available(s.chosen_tab, s.queue_search.mode) { s.queue_search.mode = .All }
-    if !filtering(s.queue_search) && s.queue_search.lines.is_empty() { s.queue_search.dirty = false; return }
+    if !filtering(s.queue_search) {
+        if s.queue_search.history is .Some(_) || !s.queue_search.lines.is_empty() {
+            s.queue_search = QueueSearch { revision: s.queue_search.revision }
+        }
+        s.queue_search.dirty = false
+        return
+    }
     if s.queue_search.history == .Some(s.chosen_tab) && s.queue_search.examined <= tab_count(s, s.chosen_tab) {
         if s.chosen_tab is .Failed { append_history(mut s.queue_search, mut s.failed) }
         else { append_history(mut s.queue_search, mut s.succeeded) }
@@ -375,16 +410,15 @@ priv fn refresh_matches(mut s: SolState) {
 // A longer literal can only narrow an unchanged history. Recheck each
 // previous parent, including collapsed folders whose matching children
 // can become visible. A different glob or scope needs a fresh projection.
-priv fn refine_history(mut next: QueueSearch, previous: QueueSearch, tab: TransferTab, mut rows: Vec<TransferRow>) {
+priv fn refine_history(mut next: QueueSearch, mut previous: QueueSearch, tab: TransferTab, count: u64) {
     if previous.dirty || previous.history != .Some(tab) || previous.mode != next.mode ||
-       previous.examined != rows.len() || previous.order.len() == rows.len() { return }
+       previous.examined != count || previous.order.len() == count { return }
     let old = queue_pattern(std.text.lower(previous.phrase.trim()))
     let term = queue_pattern(std.text.lower(next.phrase.trim()))
     if old.glob || term.glob || old.text.is_empty() || !term.text.contains(old.text) { return }
-    for i in previous.order { match_transfer(mut next, term, mut rows[i], i, false) }
+    next.candidates = std.mem.replace(mut previous.order, [])
     next.history = .Some(tab)
-    next.examined = rows.len()
-    next.dirty = false
+    next.examined = count
 }
 
 priv fn apply_query(mut s: SolState, text: str, mode: QueueScope) {
@@ -394,10 +428,16 @@ priv fn apply_query(mut s: SolState, text: str, mode: QueueScope) {
     let revision = s.queue_search.revision + if s.queue_search.phrase == text { 0 } else { 1 }
     s.queue_revision += 1
     let next = QueueSearch { revision, phrase: text.clone(), mode, dirty: true }
-    if s.chosen_tab is .Successful { refine_history(mut next, s.queue_search, s.chosen_tab, mut s.succeeded) }
-    else if s.chosen_tab is .Failed { refine_history(mut next, s.queue_search, s.chosen_tab, mut s.failed) }
+    if !(s.chosen_tab is .Waiting) && filtering(next) {
+        let count = tab_count(s, s.chosen_tab)
+        refine_history(mut next, mut s.queue_search, s.chosen_tab, count)
+        if s.field is .QueueSearch && count >= 65536 {
+            next.scanning = true
+            next.history = .Some(s.chosen_tab)
+        }
+    }
     s.queue_search = move next
-    refresh_matches(mut s)
+    if !s.queue_search.scanning { refresh_matches(mut s) }
 }
 
 priv fn queue_search_bar(c: Canvas, s: SolState, mut hits: Vec<Target>, y: f64, left: f64, width: f64) needs { Sol } {
@@ -417,7 +457,11 @@ priv fn queue_search_bar(c: Canvas, s: SolState, mut hits: Vec<Target>, y: f64, 
     if filtered {
         button(c, s, mut hits, box(x+w-26.0, r.y, 26.0, r.h), "×", .ClearSearch, false)
         if x - left > 115.0 {
-            ui_text(c, if s.queue_search.order.len() == 1 { tr(s, "1 match") } else if s.prefs.french { "${s.queue_search.order.len()} résultats" } else { "${s.queue_search.order.len()} matches" }, box(left, y, x-left-9.0, TAB_H), p.muted, .Right)
+            let count = s.queue_search.order.len()
+            let label = if s.queue_search.scanning { tr(s, "Searching…") }
+                        else if count == 1 { tr(s, "1 match") }
+                        else if s.prefs.french { "$count résultats" } else { "$count matches" }
+            ui_text(c, label, box(left, y, x-left-9.0, TAB_H), p.muted, .Right)
         }
     }
 }

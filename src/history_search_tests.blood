@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn large_history(tab: TransferTab) -> SolState {
+    let s = fixture()
+    s.chosen_tab = tab
+    let rows: Vec<TransferRow> = []
+    rows.reserve(65536)
+    for i in 0..65536 {
+        let leaf = if i%4 == 0 { "other" } else if i%4 == 1 { "report.csv" } else { "report.txt" }
+        rows.push(TransferRow {
+            op: .Upload, host: "test", port: 21, local: "/src/Été/$leaf", remote: "/dest/受信/$leaf",
+            outcome: if tab is .Successful { FILE_OK } else { FILE_FAILED },
+        })
+    }
+    if tab is .Successful { s.succeeded = move rows }
+    else { s.failed = move rows }
+    move s
+}
+
+test "History search cancels discarded queries and incompatible scopes between frames" {
+    provide { Sol } {
+        let s = large_history(.Failed)
+        apply_query(mut s, "", .Errors)
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "report")
+        assert s.queue_search.scanning
+        refresh_matches(mut s)
+        assert !s.queue_search.order.is_empty() && s.queue_search.scanning
+        handle_key(mut s, 'a', 0xc0, false)
+        handle_key(mut s, 8, 0, false)
+        assert s.queue_search.phrase.is_empty() && s.queue_search.mode is .Errors
+        activate(mut s, .QueueTab(.Successful), false)
+        assert !s.queue_search.scanning && !s.queue_search.dirty && !filtering(s.queue_search)
+        assert queue_lines(s) == 0
+    }
+}
+
+test "History search publishes ordered matches and honors navigation and select all before completion" {
+    provide { Sol } {
+        let s = large_history(.Successful)
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "report")
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && s.queue_search.order[0] == 1
+        handle_key(mut s, KEY_DOWN, 0, false)
+        assert s.queue_caret == .Some(1) && queue_marked(s) == 1
+        handle_key(mut s, KEY_END, 0, false)
+        assert !s.queue_search.scanning && s.queue_caret == .Some(65535)
+        assert queue_lines(s) == 49152 && queue_marked(s) == 1
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "other")
+        handle_key(mut s, 13, 0, false)
+        assert s.queue_search.scanning
+        handle_key(mut s, 'a', 0xc0, false)
+        assert !s.queue_search.scanning && queue_marked(s) == 16384
+        assert queue_selected(s, 0) && queue_selected(s, 65532) && !queue_selected(s, 65535)
+        handle_key(mut s, 127, 0, false)
+        refresh_matches(mut s)
+        assert s.succeeded.len() == 49152 && queue_lines(s) == 0
+    }
+}
+
+test "History search narrows only complete results and includes later appends" {
+    provide { Sol } {
+        let s = large_history(.Successful)
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "rep")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning
+        insert_text(mut s, "ort")
+        assert s.queue_search.scanning && s.queue_search.candidates.is_empty()
+        while s.queue_search.scanning { refresh_matches(mut s) }
+        assert queue_lines(s) == 49152
+        insert_text(mut s, ".txt")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && s.queue_search.candidates.len() == 49152
+        archive_row(mut s, TransferRow { op: .Upload, host: "test", port: 21, local: "/report.txt", remote: "/report.txt" }, false, "")
+        while s.queue_search.scanning { refresh_matches(mut s) }
+        assert queue_lines(s) == 32769 && s.queue_search.order[32768] == 65536
+        let full = queue_projection(mut s)
+        assert s.queue_search.order == full.order
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*受信*")
+        assert s.queue_search.scanning
+        handle_key(mut s, 27, 0, false)
+        assert !s.queue_search.scanning && queue_lines(s) == 65537
+    }
+}

@@ -90,6 +90,7 @@ priv fn mark_history(mut rows: Vec<TransferRow>, search: QueueSearch, range: Que
 }
 
 priv fn mark_queue(mut s: SolState, range: QueueRange) {
+    if range.start < range.end { finish_history_search(mut s) }
     let _ = mark_queue_rows(mut s, range, 0)
 }
 
@@ -289,25 +290,37 @@ priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: 
         }
         return
     }
+    let up = key == KEY_UP || key == KEY_PAGE_UP
+    let down = key == KEY_DOWN || key == KEY_PAGE_DOWN
+    let enter = (key == 13 || key == 0x40000058) && !repeated
+    let toggle = ctrl && key == 32 && !repeated
+    if !up && !down && !enter && !toggle && key != KEY_HOME && key != KEY_END { return }
+    let step = if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN { s.queue_visible } else { 1u64 }
+    if key == KEY_END { finish_history_search(mut s) }
+    if s.queue_search.scanning {
+        // A new query has no caret. Once its first result is known,
+        // navigation only needs to scan as far as the requested row.
+        let needed = 0u64
+        if down && s.queue_caret is .Some(index) { needed = filtered_position(s.queue_search, index, false)+step }
+        while s.queue_search.scanning && s.queue_search.order.len() <= needed { refresh_matches(mut s) }
+    }
     if filtering(s.queue_search) && s.queue_search.order.is_empty() { return }
     let i = std.num.min(s.queue_caret ?? 0, count-1)
     if filtering(s.queue_search) && !includes_parent(s.queue_search, i) { i = s.queue_search.order[0] }
-    if (key == 13 || key == 0x40000058) && !repeated {
+    if enter {
         if s.chosen_tab is .Failed { retry_failed(mut s, true) } else { expand_transfer(mut s, i) }
         return
     }
-    if ctrl && key == 32 && !repeated { select_queue(mut s, i, true, false); return }
-    let step = if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN { s.queue_visible } else { 1u64 }
+    if toggle { select_queue(mut s, i, true, false); return }
     let to = if key == KEY_HOME { 0u64 } else if key == KEY_END { count-1 }
-             else if key == KEY_UP || key == KEY_PAGE_UP { i-std.num.min(i, step) }
-             else if key == KEY_DOWN || key == KEY_PAGE_DOWN { if s.queue_caret is .None { 0 } else { std.num.min(count-1, i+step) } }
-             else { return }
+             else if up { i-std.num.min(i, step) }
+             else if s.queue_caret is .None { 0 } else { std.num.min(count-1, i+step) }
     if filtering(s.queue_search) {
         let rank = filtered_position(s.queue_search, i, false)
         let last = s.queue_search.order.len()-1
         if key == KEY_END { rank = last }
         else if key == KEY_HOME || s.queue_caret is .None { rank = 0 }
-        else if key == KEY_UP || key == KEY_PAGE_UP { rank -= std.num.min(rank, step) }
+        else if up { rank -= std.num.min(rank, step) }
         else { rank = std.num.min(last, rank+step) }
         to = s.queue_search.order[rank]
     }
