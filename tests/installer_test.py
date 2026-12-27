@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,7 +21,7 @@ class InstallerTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.data = self.home / "desktop data"
-        self.app = self.home / 'Portable MiFTP 100% "Sol" $HOME'
+        self.app = self.home / 'Portable MiFTP "Sol" $HOME'
         self.app.mkdir()
         self.env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(self.data),
                         XDG_CONFIG_HOME=str(self.home / "config"),
@@ -48,11 +49,44 @@ class InstallerTest(unittest.TestCase):
             self.assertIn(f"Icon={png}\n", entry.read_text())
             expected = str(self.binary).replace("%", "%%").replace('"', '\\\\"').replace("$", "\\\\$")
             self.assertIn(f'Exec="{expected}" gui\n', entry.read_text())
+            self.assertIn("GenericName[fr]=Client FTP\n", entry.read_text())
             self.assertEqual(png.read_bytes(), (ROOT / "assets/sol/miftp.png").read_bytes())
             self.assertEqual(svg.read_bytes(), (ROOT / "assets/sol/miftp.svg").read_bytes())
             if shutil.which("desktop-file-validate"):
                 subprocess.run(["desktop-file-validate", entry], check=True)
             png.write_bytes(b"stale")
+
+    @unittest.skipUnless(shutil.which("gio"), "requires GIO desktop entry support")
+    def test_launch_from_special_path(self):
+        # GIO also resolves the executable before expanding percent field codes.
+        # desktop-file-validate checks the syntax but never tries opening the entry.
+        self.app = self.app.rename(self.app.with_name(self.app.name + " 100% = %f"))
+        binary = self.app / "miftp"
+        binary.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@" > "$HOME/launched"\n')
+        binary.chmod(0o755)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result)
+        entry = self.data / "applications" / f"{APP_ID}.desktop"
+        subprocess.run(["gio", "launch", entry], cwd=self.home, env=self.env, check=True, timeout=5)
+        launched = self.home / "launched"
+        for _ in range(50):
+            if launched.exists() and launched.stat().st_size:
+                break
+            time.sleep(.05)
+        self.assertEqual(launched.read_text().splitlines(), [str(binary), "gui"])
+
+    def test_refuse_incomplete_artwork_before_registration(self):
+        self.binary.touch(mode=0o755)
+        for name in ("butterfly.png", "tide.png", "miftp.png", "miftp.svg"):
+            with self.subTest(name=name):
+                asset = self.app / "assets/sol" / name
+                asset.unlink()
+                result = self.install()
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertIn(name, result.stderr)
+                self.assertFalse(self.data.exists())
+                self.assertFalse((self.app / "MiFTP.desktop").exists())
+                shutil.copy2(ROOT / "assets/sol" / name, asset)
 
     def test_refuse_missing_binary_or_relative_data_path(self):
         self.assertNotEqual(self.install().returncode, 0)

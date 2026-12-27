@@ -11,7 +11,7 @@ icon="$data/icons/hicolor/256x256/apps/$id.png"
 scalable="$data/icons/hicolor/scalable/apps/$id.svg"
 entry="$data/applications/$id.desktop"
 
-if [[ ! -x "$root/miftp" ]]; then
+if [[ ! -f "$root/miftp" || ! -x "$root/miftp" ]]; then
     printf '%s\n' 'Build MiFTP first with blood build --opt 3 -o miftp' >&2
     exit 1
 fi
@@ -19,9 +19,22 @@ if [[ $data != /* || $data == *$'\n'* || $root == *$'\n'* ]]; then
     printf '%s\n' 'An absolute data directory and a single-line project path are required.' >&2
     exit 1
 fi
+for asset in butterfly.png tide.png miftp.png miftp.svg; do
+    if [[ ! -f "$root/assets/sol/$asset" || ! -r "$root/assets/sol/$asset" || ! -s "$root/assets/sol/$asset" ]]; then
+        printf 'Missing or unreadable artwork: assets/sol/%s\n' "$asset" >&2
+        exit 1
+    fi
+done
 
 # A desktop entry parses backslashes twice and uses percent for field codes.
 path=$(printf '%s' "$root/miftp" | sed -e 's/\\/\\\\\\\\/g' -e 's/["$`]/\\\\&/g' -e 's/%/%%/g')
+command="\"$path\" gui"
+if [[ $root == *%* ]]; then
+    # GIO checks the executable before expanding %% to %. Keep the path as
+    # a separate argument to a fixed command, never part of the shell code.
+    prefix='/bin/sh -c "exec \\"\\$0\\" gui" '
+    command="$prefix\"$path\""
+fi
 # Absolute PNG paths work even in a running Plasma process that cached
 # a missing themed icon before this build was installed.
 icon_path=$(printf '%s' "$icon" | sed -e 's/\\/\\\\/g')
@@ -34,8 +47,10 @@ cat > "$launcher/$id.desktop" <<EOF
 Type=Application
 Name=MiFTP
 GenericName=FTP client
-Comment=Browse local and remote files and transfer them over FTP
-Exec="$path" gui
+GenericName[fr]=Client FTP
+Comment=Browse and transfer files over FTP, FTPS and SFTP
+Comment[fr]=Parcourir et transférer des fichiers via FTP, FTPS et SFTP
+Exec=$command
 Icon=$icon_path
 StartupWMClass=$id
 Terminal=false
