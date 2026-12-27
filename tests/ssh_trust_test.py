@@ -188,11 +188,12 @@ def main():
                    XDG_RUNTIME_DIR=str(root / "runtime"), XDG_DATA_HOME=str(root / "data"),
                    DISPLAY=display, XAUTHORITY=str(auth), DBUS_SESSION_BUS_ADDRESS="disabled:",
                    LANG="C.UTF-8", SDL_VIDEO_DRIVER="x11", LIBGL_ALWAYS_SOFTWARE="1", SDL_RENDER_DRIVER="software",
+                   __EGL_VENDOR_LIBRARY_DIRS=str(root / "runtime"),
                    MIFTP_REDUCED_MOTION="1", NO_AT_BRIDGE="1", PATH=os.environ["PATH"],
                    LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", ""))
         subprocess.run(["xauth", "-f", auth, "add", display, ".", secrets.token_hex(16)], env=env, check=True)
         with subprocess.Popen(["Xvfb", display, "-auth", auth, "-nolisten", "tcp",
-                               "-screen", "0", "1400x900x24"], env=env, cwd=root) as xvfb:
+                               "-extension", "GLX", "-screen", "0", "1400x900x24"], env=env, cwd=root) as xvfb:
             try:
                 xvfb.wait(timeout=.5)
                 raise AssertionError("Private X display did not start")
