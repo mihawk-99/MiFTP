@@ -216,6 +216,47 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"private", result)
         self.assertEqual(result.returncode, 1, result)
 
+    def test_download_rejects_changed_source_before_replacing_local_files(self):
+        target = self.target
+        for policy in ([], ["--resume"], ["--skip"]):
+            with self.subTest(policy=policy):
+                write(self.client, b"home", MIDDLE)
+                write(target, b"server", LATE)
+                reads = []
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        reads.append(path)
+                        if len(reads) == 1:
+                            write(target, b"oldest", EARLY)
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--retries", "1", *policy, "download", "/report", self.local)
+                self.assertTrue(reads, result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(self.client.read_bytes(), b"home", result)
+                self.assertEqual(list(self.local.iterdir()), [self.client])
+
+    def test_newer_download_mdtm_changed_despite_stale_mlst(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"server", LATE)
+        target = self.target
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                write(target, b"oldest", EARLY)
+                return super().ftp_RETR(path)
+
+            def ftp_MLST(self, path):
+                self.push("250-Listing\r\n type=file;size=6;modify=20260101000000; /report\r\n")
+                return self.respond("250 End.")
+
+        with server(self.remote, Handler) as run:
+            result = run("--newer", "download", "/report", self.local)
+        self.assertEqual(self.client.read_bytes(), b"client", result)
+        self.assertEqual(result.returncode, 1, result)
+
     def test_newer_download_source_replaced(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"server", LATE)

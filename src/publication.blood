@@ -52,6 +52,16 @@ priv fn remote_guard(job: FileJob) -> RemoteGuard {
     RemoteGuard { missing: job.must_create, size: job.target_size, stamp: job.target_ns, mode: job.target_mode }
 }
 
+// must_create concerns the local destination on a download. Never
+// apply that absence check to its remote source. Use the original scan
+// date when replacing a local file or resuming recovered work.
+priv fn download_guard(job: FileJob, replacing: bool, policy: ConflictPolicy) -> RemoteGuard {
+    if job.source_ns is .Some(_) && (replacing || job.revalidate || policy is .Newer) {
+        return RemoteGuard { size: .Some(job.size), stamp: job.source_ns, confirm_mdtm: policy is .Newer }
+    }
+    RemoteGuard {}
+}
+
 priv fn remote_modified(mut cli: FtpClient, path: str) -> Option<i64>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
@@ -140,7 +150,7 @@ priv fn check_remote_guard(mut cli: FtpClient, path: str, guard: RemoteGuard, sl
         // Prefer a single live stat to another full directory listing.
         // A second-precision timestamp alone can miss a concurrent edit.
         let permissions = (cli.sftp != 0 || cli.feat.unix_mode) && guard.mode is .Some(_)
-        if permissions || cli.feat.mlst || !cli.feat.size || (!cli.feat.mdtm && guard.stamp is .Some(_)) {
+        if cli.sftp != 0 || permissions || cli.feat.mlst || !cli.feat.size || (!cli.feat.mdtm && guard.stamp is .Some(_)) {
             let .Some(entry) = upload_info(mut cli, path)? else {
                 fail FtpError { msg: "Remote file disappeared during transfer: $path" }
             }
@@ -151,7 +161,7 @@ priv fn check_remote_guard(mut cli: FtpClient, path: str, guard: RemoteGuard, sl
                 if now != stamp { fail FtpError { msg: "Remote modification time changed during transfer: $path" } }
                 // An overwrite-if-newer decision made with MDTM requires
                 // another MDTM even when MLST reports a matching date.
-                if !guard.confirm_mdtm { return }
+                if !guard.confirm_mdtm || !cli.feat.mdtm { return }
             }
         } else if cli.file_size(path)? != expected {
             fail FtpError { msg: "Remote file changed during transfer: $path" }

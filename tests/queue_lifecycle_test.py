@@ -35,6 +35,7 @@ class DesktopQueue(unittest.TestCase):
             auth.add_anonymous(str(self.remote), perm="elradfmwMT")
         self.interrupt = False
         self.reads = []
+        self.replace_source = None
         fixture = self
 
         class Handler(FTPHandler):
@@ -42,6 +43,9 @@ class DesktopQueue(unittest.TestCase):
 
             def ftp_RETR(self, path):
                 fixture.reads.append(Path(path))
+                if Path(path) == fixture.replace_source:
+                    fixture.put(Path(path), b"changed", 1_700_000_000)
+                    fixture.replace_source = None
                 result = super().ftp_RETR(path)
                 if fixture.interrupt:
                     fixture.interrupt = False
@@ -86,6 +90,15 @@ class DesktopQueue(unittest.TestCase):
     def put(self, path, data, modified=1_600_000_000):
         path.write_bytes(data)
         os.utime(path, (modified, modified))
+
+    def test_changed_download_source_during_recovery(self):
+        self.replace_source = self.remote / "restore"
+        self.put(self.replace_source, b"initial")
+        self.save(self.item("restore", size=7, started=True, stage_id="123-456"))
+        self.finish()
+        self.assertIsNone(self.replace_source)
+        self.assertFalse((self.local / "restore").exists())
+        self.assertEqual(self.saved()["restore"]["outcome"], 4)
 
     def test_recovered_directory_progress(self):
         for base in (self.local, self.remote):
