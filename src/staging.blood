@@ -67,6 +67,12 @@ priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: O
                 fail FtpError { msg: "Cannot publish ${job.local_path} (${err.message()})" }
             }
         } else {
+            if before is .Some(old) && (st.mode & 0o777) != (old.mode & 0o777) {
+                let mode = old.mode.to_u32() & 0o777
+                if (try SecureIO.set_mode(std.os.AT_FDCWD, terminated(stage.local_path), mode, std.os.AT_SYMLINK_NOFOLLOW)) is .Err(e) {
+                    fail FtpError { msg: "Cannot retain permissions on ${job.local_path} (${e.message()})" }
+                }
+            }
             check_local_guard(job.local_path, before)?
             std.sys.Fs.rename(stage.local_path, job.local_path)?
         }
@@ -76,15 +82,23 @@ priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: O
     }
 }
 
-priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob)
-    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
+                       guard: RemoteGuard, preserve: bool, slots: TransferSlots, slot: FileMeter)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio, std.sys.Fs } fails { FtpError }
 {
     if cli.feat.size && cli.file_size(stage.remote_path)? != job.size {
         fail FtpError { msg: "Incomplete upload of ${job.remote_path}" }
     }
+    // Apply the captured source time to the private file. This includes
+    // the Unix epoch, and reuses the publishing session for Turbo uploads.
+    if preserve && cli.feat.mfmt && before is .Some(source) {
+        cli.set_mtime(stage.remote_path, whole_seconds(source.modified.ns))?
+    }
     if !job.previous_hash.is_empty() {
         check_edit_target(mut cli, job.remote_path, job.previous_hash, stage.remote_path)?
     }
+    check_remote_guard(mut cli, job.remote_path, guard, slots, slot)?
+    check_local_guard(job.local_path, before)?
     if cli.sftp != 0 { sftp_move(cli.sftp, cli.cfg.timeout, stage.remote_path, job.remote_path, !job.must_create)? }
     else { move_remote(mut cli, stage.remote_path, job.remote_path)? }
 }
@@ -263,7 +277,7 @@ priv fn checked_file(
     } else if upload {
         cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot, slots, current, mut writing)?
     } else {
-        cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, slot, slots, current, mut writing)?
+        cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, before is .Some(_), slot, slots, current, mut writing)?
     }
     errdefer { undo_bytes(slot, current, job.size - offset) }
     if opts.verify_sha256 || offset > 0 {
@@ -273,12 +287,7 @@ priv fn checked_file(
     }
     if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
     if upload {
-        if opts.preserve_mtime && cli.feat.mfmt && job.mtime_sec > 0 {
-            cli.set_mtime(stage.remote_path, job.mtime_sec)
-        }
-        check_remote_guard(mut cli, job.remote_path, guard, slots, slot)?
-        check_local_guard(job.local_path, before)?
-        publish_upload(mut cli, stage, job)?
+        publish_upload(mut cli, stage, job, before, guard, opts.preserve_mtime, slots, slot)?
     } else { publish_download(stage, job, opts.preserve_mtime, before)? }
     false
 }
@@ -300,11 +309,10 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
-        check_local_guard(job.local_path, before)?
-        publish_upload(mut cli, stage, job)?
+        publish_upload(mut cli, stage, job, before, RemoteGuard {}, opts.preserve_mtime, slots, slot)?
     } else {
         errdefer { if created { remove_local_partial(stage.local_path) } }
-        download_single_turbo(cfg, feat, opts, stage, slot, slots, current, mut created)?
+        download_single_turbo(cfg, before is .Some(_), feat, opts, stage, slot, slots, current, mut created)?
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         publish_download(stage, job, opts.preserve_mtime, before)?
     }

@@ -137,7 +137,6 @@ priv fn enqueue_children(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
         if report.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let item = FileJob {
             local_path: move local, remote_path: move remote, size: file.size, child: file.name.clone(),
-            mtime_sec: if upload { (file.modified ?? 0)/1000000000 } else { 0 },
             remote_ns: if upload { .None } else { file.modified }, row, child_index: first + n, suspended: saved && file.cancelled,
         }
         if job.recovering {
@@ -307,7 +306,6 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
     let name = transfer_name(job, path)
     let dir = false
     let size = 0u64
-    let mtime = 0i64
     let listed: Option<str> = .None
     if job.resume_tree is .Some(_) { dir = true }
     else if upload {
@@ -316,7 +314,6 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         dir = st.kind is .Dir
         if !dir && !(st.kind is .File) { fail FtpError { msg: "Unsupported source: $path" } }
         size = st.len
-        mtime = st.modified.ns/1000000000
     } else if (parent_remote_dir(path) == job.remote || parent_remote_dir(path) == job.source_parent) && entries.get_cloned_str(basename_of(path)) is .Some(e) {
         if e.is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $path" } }
         dir = e.is_dir
@@ -358,7 +355,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         reserve_size(mut report, size, upload)?
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }
-        let item = FileJob { local_path: local, remote_path: remote, size, remote_ns, mtime_sec: mtime, row: i }
+        let item = FileJob { local_path: local, remote_path: remote, size, remote_ns, row: i }
         if job.recovering && job.guards.is_empty() {
             // Earlier queue versions used zero for an unknown top-level size.
             let expected = if i < job.sizes.len() && job.sizes[i] > 0 { job.sizes[i] } else { size }

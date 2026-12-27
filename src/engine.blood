@@ -33,7 +33,6 @@ pub struct FileJob {
     pub local_path: str
     pub remote_path: str
     pub size: u64
-    pub mtime_sec: i64 = 0
     remote_ns: Option<i64> = .None
     stage_id: str = ""
     suspended: bool = false
@@ -207,7 +206,6 @@ pub fn scan_local_upload(
             local_path: local_path.clone(),
             remote_path: rpath,
             size: st.len,
-            mtime_sec: st.modified.ns / 1_000_000_000,
         })
         return
     }
@@ -247,7 +245,6 @@ pub fn scan_local_upload(
                     local_path: lchild,
                     remote_path: rchild,
                     size: cst.len,
-                    mtime_sec: cst.modified.ns / 1_000_000_000,
                 })
             }
         }
@@ -351,8 +348,6 @@ priv fn verify_sha256_parallel(
     feat: ServerFeatures,
     local_path: str,
     remote_path: str,
-    preserve_mtime: bool,
-    mtime_sec: i64,
     slots: TransferSlots, slot: FileMeter,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
@@ -362,11 +357,7 @@ priv fn verify_sha256_parallel(
         {
             let vcli = FtpClient.connect(cfg, feat)?
             defer FtpClient.close(move vcli)
-            let rsha = hash_remote(mut vcli, remote_path, slots, slot)?
-            if preserve_mtime && feat.mfmt && mtime_sec > 0 {
-                vcli.set_mtime(remote_path, mtime_sec)
-            }
-            rsha
+            hash_remote(mut vcli, remote_path, slots, slot)?
         },
     }
     if local_sha != remote_sha {
@@ -461,21 +452,14 @@ priv fn upload_single_turbo(
     }
     let _ = std.sync.Mutex.into_inner(move first_err)
 
-    // Post-transfer parallel local + remote SHA-256 verification + mtime preservation
     if opts.verify_sha256 {
-        verify_sha256_parallel(
-            cfg, feat, job.local_path, job.remote_path, opts.preserve_mtime, job.mtime_sec, slots, slot
-        )?
-    } else if opts.preserve_mtime && feat.mfmt && job.mtime_sec > 0 {
-        let mcli = FtpClient.connect(cfg, feat)?
-        defer FtpClient.close(move mcli)
-        mcli.set_mtime(job.remote_path, job.mtime_sec)
+        verify_sha256_parallel(cfg, feat, job.local_path, job.remote_path, slots, slot)?
     }
 }
 
 /// Parallel multi-stream download of a single large file using N concurrent PRETR streams.
 priv fn download_single_turbo(
-    cfg: ServerConfig,
+    cfg: ServerConfig, private_copy: bool,
     feat: ServerFeatures,
     opts: EngineOptions,
     job: FileJob,
@@ -487,7 +471,7 @@ priv fn download_single_turbo(
     let slices = plan_slices(job.size, streams, opts.chunk_threshold)
 
     let local_fd = try {
-        let f = std.sys.Fs.open(job.local_path, .ReadWriteCreateNew)?
+        let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(job.local_path), .ReadWriteCreateNew, if private_copy { 0o600 } else { 0o644 })?
         created = true
         let tr = try std.sys.Fs.truncate(f, job.size)
         if tr is .Err(te) {
@@ -558,6 +542,6 @@ priv fn download_single_turbo(
     let _ = std.sync.Mutex.into_inner(move first_err)
 
     if opts.verify_sha256 {
-        verify_sha256_parallel(cfg, feat, job.local_path, job.remote_path, false, 0, slots, slot)?
+        verify_sha256_parallel(cfg, feat, job.local_path, job.remote_path, slots, slot)?
     }
 }

@@ -582,18 +582,24 @@ priv fn hash_remote(mut cli: FtpClient, path: str, slots: TransferSlots, slot: F
 }
 
 pub fn FtpClient.set_mtime(mut cli: FtpClient, path: str, epoch_sec: i64)
-    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if !cli.feat.mfmt { return }
     if cli.sftp != 0 {
-        if epoch_sec >= 0 && epoch_sec <= 4294967295 {
-            let attrs = SftpAttrs { flags: 8, atime: epoch_sec.to_u64(), mtime: epoch_sec.to_u64() }
-            let _ = try sftp_stat(cli.sftp, cli.cfg.timeout, path, 2, mut attrs)
+        if epoch_sec < 0 || epoch_sec > 4294967295 {
+            fail FtpError { msg: "SFTP cannot represent this modification time. Disable timestamp preservation to transfer the file." }
+        }
+        let attrs = SftpAttrs { flags: 8, atime: epoch_sec.to_u64(), mtime: epoch_sec.to_u64() }
+        if (try sftp_stat(cli.sftp, cli.cfg.timeout, path, 2, mut attrs)).is_err() {
+            fail FtpError { msg: "The server refused to set the modification time. Check permissions or disable timestamp preservation." }
         }
         return
     }
     let ts = epoch_to_mfmt_utc(epoch_sec)
-    let _ = try cli.send_command("MFMT $ts $path")
+    let reply = cli.send_command("MFMT $ts $path")?
+    if !reply.ok() {
+        fail FtpError { msg: "Cannot preserve modification time (${reply.code}). Check permissions or disable timestamp preservation." }
+    }
 }
 
 // Request a bounded range with PRETR, the tail of a large file with REST,
@@ -835,11 +841,11 @@ pub fn FtpClient.upload_file_standard(
 }
 
 pub fn FtpClient.download_file_standard(
-    mut cli: FtpClient, remote_path: str, local_path: str, start_off: u64, expected: u64,
+    mut cli: FtpClient, remote_path: str, local_path: str, start_off: u64, expected: u64, private_copy: bool,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
-    let fd = try { std.sys.Fs.open(local_path, how)? }
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(local_path), how, if private_copy { 0o600 } else { 0o644 })? }
              catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
     defer { let _ = try std.sys.Fs.close(move fd) }
     created = true
