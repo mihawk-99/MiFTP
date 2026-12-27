@@ -13,18 +13,46 @@ priv struct QueueOrigin {
     modified: Option<i64> = .None
 }
 
+priv fn record_origin(mut job: SolJob, entry: RemoteEntry) {
+    job.sizes.push(entry.size)
+    job.origins.push(.Some(QueueOrigin {
+        dir: entry.is_dir, size_known: entry.size_known,
+        modified: if entry.is_dir { .None } else { remote_time_ns(entry.modify) },
+    }))
+}
+
+// Selections normally follow pane order. Walk it once without copying every
+// name into a second index. Only shuffled or repeated drops need that index.
+priv fn origin_index(pane: Browser, name: str, mut cursor: u64, mut indices: std.Map<str, u64>) -> Option<u64> {
+    if indices.is_empty() {
+        let start = cursor
+        while cursor < pane.items.len() {
+            let i = cursor
+            cursor += 1
+            if pane.items[i].name == name { return .Some(i) }
+        }
+        if start == 0 { return .None }
+        for i in 0..pane.items.len() { indices.insert_str_view(pane.items[i].name, i) }
+    }
+    indices.get_cloned_str(name)
+}
+
 priv fn capture_origins(mut job: SolJob, pane: Browser) {
     let indices = std.Map.new<str, u64>()
-    for i in 0..pane.items.len() { indices.insert_str_view(pane.items[i].name, i) }
+    let cursor = 0u64
+    job.sizes.reserve(job.paths.len())
+    job.origins.reserve(job.paths.len())
     for path in job.paths {
-        if parent_remote_dir(path) == pane.path && indices.get_cloned_str(basename_of(path)) is .Some(i) {
-            let entry: view RemoteEntry = pane.items[i]
-            job.sizes.push(entry.size)
-            job.origins.push(.Some(QueueOrigin {
-                dir: entry.is_dir, size_known: entry.size_known,
-                modified: if entry.is_dir { .None } else { remote_time_ns(entry.modify) },
-            }))
-        } else {
+        let index: Option<u64> = .None
+        if direct_child_name(pane.path, path) is .Some(name) {
+            if job.paths.len() == 1 && pane.selected < pane.items.len() && pane.items[pane.selected].name == name {
+                index = .Some(pane.selected)
+            } else { index = origin_index(pane, name, mut cursor, mut indices) }
+        } else if parent_remote_dir(path) == pane.path {
+            index = origin_index(pane, basename_of(path), mut cursor, mut indices)
+        }
+        if index is .Some(i) { record_origin(mut job, pane.items[i]) }
+        else {
             job.sizes.push(0)
             job.origins.push(.None)
         }

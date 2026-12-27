@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Include both pane-ordered selections and arbitrary order from a desktop drop.
+priv fn check_capture_order(pane: Browser, count: u64, step: u64, back: bool) needs { std.sys.Stdio } {
+    let job = new_job(SolState {}, .Upload)
+    job.paths.reserve(count)
+    for j in 0..count {
+        let i = if back { pane.items.len() - 1 - step*j } else { step*j }
+        job.paths.push("/photos/${pane.items[i].name}")
+    }
+    let start = std.perf.now_ns()
+    capture_origins(mut job, pane)
+    let elapsed = std.perf.now_ns() - start
+    let n = pane.items.len()
+    if n >= 100000 {
+        std.sys.Stdio.eprintln("Capture $count of $n, step $step, reverse=$back in ${elapsed/1000} us")
+    }
+    assert job.origins.len() == count && job.sizes.len() == count
+    for j in 0..count {
+        let i = if back { n - 1 - step*j } else { step*j }
+        assert job.sizes[j] == i
+        assert job.origins[j] == .Some(QueueOrigin { dir: i % 17 == 0, size_known: i % 5 != 0 })
+    }
+}
+
+test "Capture selection metadata in pane order and external drop order" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1500u64 }
+        let pane = Browser { path: "/photos" }
+        pane.items.reserve(n)
+        for i in 0..n {
+            pane.items.push(RemoteEntry { name: "photo-$i.jpg", is_dir: i % 17 == 0, size: i, size_known: i % 5 != 0 })
+        }
+        check_capture_order(pane, 1, 1, false)
+        check_capture_order(pane, 1, 1, true)
+        check_capture_order(pane, n/50, 50, false)
+        check_capture_order(pane, n, 1, false)
+        check_capture_order(pane, n, 1, true)
+    }
+}
+
+test "Capture ignores foreign paths and keeps repeated names, nested and root selections aligned" {
+    let pane = Browser { path: "/docs", items: [
+        RemoteEntry { name: "a", size: 10, modify: "20260102123456" },
+        RemoteEntry { name: "b", size: 20, is_dir: true, modify: "20260102123456" },
+        RemoteEntry { name: "c", size: 30 },
+    ] }
+    let job = new_job(SolState {}, .Download)
+    job.paths = ["/docs/a", "/docs2/b", "/docs/b/", "/docs/c", "/docs/a", "/docs/missing", "/docs/a/b", "/docs/b"]
+    capture_origins(mut job, pane)
+    assert job.sizes == [10, 0, 20, 30, 10, 0, 0, 20]
+    assert job.origins[0] == job.origins[4] && job.origins[0] is .Some(first) && first.modified is .Some(_)
+    assert job.origins[2] == .Some(QueueOrigin { dir: true })
+    assert job.origins[1] is .None && job.origins[5] is .None && job.origins[6] is .None
+    pane.path = "/"
+    let root = new_job(SolState {}, .Upload)
+    root.paths = ["/b", "/home/b", "/a", "/c/", "a", "/"]
+    capture_origins(mut root, pane)
+    assert root.sizes == [20, 0, 10, 30, 10, 0]
+}
