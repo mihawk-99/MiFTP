@@ -12,7 +12,7 @@
 
 ## Connect
 
-Open **MiFTP** from your applications menu or run `./miftp`. For FTP, enter the server address in **Host**, fill in **Username**, **Password** and **Port**, then click **Quickconnect**. Use the port your server expects, often `21`. A blank FTP port uses `2121`. If the server has no `/data` folder, set the remote folder to `/` or your own starting folder in **Site Manager**.
+Open **MiFTP** from your applications menu or run `./miftp`. For FTP, enter the server address in **Host**, fill in **Username**, **Password** and **Port**, then click **Quickconnect**. A blank port uses `21` for FTP. Enter the port your server uses if it differs. Leave the remote folder blank to open your account’s login folder. For a specific starting folder, save its path in **Site Manager**. Existing profiles keep their ports and paths.
 
 MiFTP remembers the last successful connection. The next launch fills in the protocol, host, port, username and starting folder and waits for **Quickconnect**. To connect on launch, use `./miftp -H ftp.example.org -P 21 gui /`.
 
@@ -22,7 +22,7 @@ Open [Site Manager](manager.png) with **Ctrl+S** to create, duplicate, edit or r
 
 | Protocol | MiFTP default port | What to configure |
 |---|---:|---|
-| FTP | 2121 | Plain FTP for compatible servers on a trusted network. Use port 21 for a server listening there. |
+| FTP | 21 | Plain FTP for compatible servers on a trusted network. |
 | FTPS | 21 | Explicit TLS for the control and data connections. Use the system trust store or supply a CA bundle. The certificate must match the hostname or IP address. |
 | SFTP | 22 | Supply a username and choose a password, a private key or [Use SSH agent](agent.png). Agent mode uses keys loaded via `SSH_AUTH_SOCK` after host verification. For an encrypted key, enter its passphrase in the password field. The host key must match a verified OpenSSH `known_hosts` entry. |
 

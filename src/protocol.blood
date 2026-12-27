@@ -353,31 +353,23 @@ pub fn FtpClient.pwd(mut cli: FtpClient) -> str
     fails { FtpError }
 {
     if cli.sftp != 0 {
-        let _ = sftp_info(cli.sftp, cli.cfg.timeout, "/")?
-        return "/"
-    }
-    let r = cli.send_command("PWD")?
-    if r.code != 257 {
-        fail FtpError { msg: "PWD failed: ${r.text}" }
-    }
-    let bs: [u8] = r.text
-    let q1: u64 = 0
-    let q2: u64 = 0
-    let found1: bool = false
-    for i in 0..bs.len() {
-        if bs[i] == '"' {
-            if !found1 {
-                q1 = i
-                found1 = true
-            } else {
-                q2 = i
+        let raw = std.bytes.Bytes.zeroed(8192)
+        let start = std.perf.now_ns()
+        loop {
+            let rc = SecureIO.realpath(cli.sftp, ".", 1, mut raw.slice_mut(0, 8192), 8192, 2)
+            if rc == SSH_AGAIN { await_socket(start, cli.cfg.timeout)?; continue }
+            if rc > 0 && rc < 8192 {
+                if (try std.text.from_utf8_slice(raw.view_range(0, rc.to_u64()))) is .Ok(path) {
+                    return absolute_directory(path)?
+                }
             }
+            fail FtpError { msg: "Cannot determine SFTP login folder. Specify an absolute folder in Site Manager." }
         }
     }
-    if found1 && q2 > q1 + 1 {
-        return r.text[(q1 + 1)..q2].clone()
-    }
-    "/"
+    let r = cli.send_command("PWD")?
+    if r.code == 500 || r.code == 502 || r.code == 504 { return "/" }
+    if r.code != 257 { fail FtpError { msg: "PWD failed: ${r.text}" } }
+    parse_working_directory(r.text)?
 }
 
 pub fn FtpClient.cwd(mut cli: FtpClient, path: str)

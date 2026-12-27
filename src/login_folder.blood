@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn absolute_directory(path: str) -> str fails { FtpError } {
+    if path.starts_with("/") && valid_setting(path) && !path.contains("/../") && !path.ends_with("/..") {
+        return std.path.normalize(path)
+    }
+    fail FtpError { msg: "Invalid login folder. Specify an absolute folder in Site Manager." }
+}
+
+// A 257 path is quoted. Double quotes in the pathname are doubled.
+// Stop at the closing quote even if the server appends more quoted text.
+priv fn parse_working_directory(reply: str) -> str fails { FtpError } {
+    if reply.starts_with("257 \"") {
+        let end = 5u64
+        while end < reply.len() {
+            if reply.byte(end) != '"' { end += 1; continue }
+            if end + 1 < reply.len() && reply.byte(end+1) == '"' { end += 2; continue }
+            return absolute_directory(reply[5..end].clone().replace("\"\"", "\""))?
+        }
+    }
+    if reply == "257 /" { return "/" }
+    fail FtpError { msg: "Invalid PWD response. Specify the login folder in Site Manager." }
+}
+
+test "Server login folders preserve quotes and reject ambiguous paths" {
+    assert (try parse_working_directory("257 \"/My \"\"shared\"\" files\" is \"home\"")).ok() == .Some("/My \"shared\" files")
+    assert (try parse_working_directory("257 \"/home/été/\"")).ok() == .Some("/home/été")
+    assert (try parse_working_directory("257 \"/\"")).ok() == .Some("/")
+    for text in ["257 \"../etc\"", "257 \"/incomplete", "257 \"/a/../b\"", "257 \"\""] {
+        assert (try parse_working_directory(text)).is_err()
+    }
+}
