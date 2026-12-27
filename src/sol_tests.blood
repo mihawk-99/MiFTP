@@ -23,8 +23,27 @@ priv fn fixture() -> SolState {
     s
 }
 
+// Keep the same SPDX comment as the shipped artwork when regenerating
+// documentation. Add one PNG text chunk just before Cairo's IEND.
+priv fn preview_license(path: str) needs { std.sys.Fs } {
+    let data = (try std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)).ok()
+    let .Some(bytes) = move data else { assert false; return }
+    let png = bytes.view_of()
+    assert png.len > 20
+    let end = png.len - 12
+    assert std.bytes.starts_with(png[end+4..], "IEND")
+    let comment = "tEXtComment\0// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>\n// SPDX-License-Identifier: GPL-3.0-only"
+    let result = std.bytes.Bytes.with_capacity(png.len + comment.len() + 8)
+    result.push_bytes(png[0..end])
+    result.push_u32_be((comment.len() - 4).to_u32())
+    result.push_str(comment)
+    result.push_u32_be(std.hash.crc32(comment))
+    result.push_bytes(png[end..])
+    assert (try std.sys.Fs.write_atomic(path, result.view_of())).is_ok()
+}
+
 priv fn sample_frame(art: SolArt, w: i32, h: i32, state: SolState, name: str) -> Vec<Target>
-    needs { Sol, std.sys.Env }
+    needs { Sol, std.sys.Env, std.sys.Fs }
 {
     let surface = Sol.surface(0, w, h)
     defer Sol.drop_surface(surface)
@@ -36,7 +55,9 @@ priv fn sample_frame(art: SolArt, w: i32, h: i32, state: SolState, name: str) ->
     draw_motion(c, v, state, 0.8)
     assert Sol.status(surface) == 0
     if std.sys.Env.var("MIFTP_TEST_DIR") is .Some(dir) {
-        assert Sol.save_png(surface, terminated("$dir/$name.png")) == 0
+        let path = "$dir/$name.png"
+        assert Sol.save_png(surface, terminated(path)) == 0
+        preview_license(path)
     }
     hits
 }
