@@ -318,3 +318,57 @@ test "Cut review finalizes ordinary files across equivalent listing timestamps a
         assert completed == 2
     }
 }
+
+test "Cut review checks the remote deletion and permission prompt against the captured selection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let blocked = 0u64
+        for name in ["link-delete", "link-mode", "edit-delete", "edit-mode", "clean"] {
+            let s = fixture()
+            s.cfg = cut_review_config(root)
+            s.connected = true
+            s.active = .Remote
+            s.remote.path = "/consent"
+            s.remote.items = [RemoteEntry {
+                name: name.clone(), is_symlink: name.starts_with("link-"), size: 4,
+                modify: if name.starts_with("edit-") { "20200913122500" } else { "20200913122640" },
+            }]
+            select_row(mut s.remote, 0, s.remote_rows)
+            prompt_files(mut s, if name.ends_with("-mode") { .Permissions } else { .Delete }, false)
+            let .Some(job) = move s.held else { assert false; return }
+            job.approved = true
+            job.change.mode = "700"
+            let reply = SolReply {}
+            let failed = (try change_files(job, mut reply)).is_err()
+            if name == "clean" { assert !failed && reply.changed == 1 }
+            else if failed && reply.changed == 0 { blocked += 1 }
+        }
+        assert blocked == 4
+    }
+}
+
+test "Cut review honors an unchanged local Trash selection without following its link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let s = fixture()
+        s.cfg = cut_review_config(root)
+        s.active = .Local
+        s.local.path = "$root/trash"
+        let .Ok(items) = move (try read_local_items(s.local.path, false)) else { assert false; return }
+        s.local.items = move items
+        select_all(mut s.local)
+        prompt_files(mut s, .Delete, false)
+        file_dialog_action(mut s, .Confirm)
+        let .Some(job) = move s.pending else { assert false; return }
+        let reply = SolReply {}
+        assert (try change_files(job, mut reply)).is_ok() && reply.trashed && reply.changed == 2
+    }
+}

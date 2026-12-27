@@ -70,3 +70,43 @@ test "Local change preflight includes hidden files and leaves link targets alone
         }).is_ok()
     }
 }
+
+priv fn replaced_confirmation(op: Operation, link: bool)
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, LocalFiles, std.test.Asserts }
+{
+    assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-confirm") { root =>
+        let s = fixture()
+        s.local.path = root.clone()
+        if link {
+            assert (try std.sys.Fs.write_atomic("$root/.target", "data")).is_ok()
+            assert (try std.sys.Fs.symlink(".target", "$root/file")).is_ok()
+        } else { assert (try std.sys.Fs.write_atomic("$root/file", "data")).is_ok() }
+        let .Ok(items) = move (try read_local_items(root, false)) else { assert false; return }
+        s.local.items = move items
+        select_row(mut s.local, 0, s.local_rows)
+        prompt_files(mut s, op, false)
+        let .Some(job) = move s.held else { assert false; return }
+        job.approved = true
+        job.change.mode = "700"
+        job.change.permanent = true
+        if link { assert (try std.sys.Fs.remove("$root/file")).is_ok() }
+        let data = if link { "keep" } else { "changed" }
+        assert (try std.sys.Fs.write_atomic("$root/file", data)).is_ok()
+        let .Ok(before) = try std.sys.Fs.lstat("$root/file") else { assert false; return }
+        let reply = SolReply {}
+        assert (try change_local(job, mut reply)).is_err() && reply.changed == 0
+        assert (try std.sys.Fs.lstat("$root/file")).ok() == .Some(before)
+    }).is_ok()
+}
+
+test "Local change preflight keeps a real file substituted for a selected link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles } { replaced_confirmation(.Delete, true) }
+}
+
+test "Local change preflight skips permission changes on a replaced link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles } { replaced_confirmation(.Permissions, true) }
+}
+
+test "Local change preflight keeps a file edited while confirmation was open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles } { replaced_confirmation(.Delete, false) }
+}

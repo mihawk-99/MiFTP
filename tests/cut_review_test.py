@@ -69,6 +69,20 @@ def run(root):
             file.write_text(leaf)
             file.chmod(0o640)
             os.utime(file, (1600000000, 1600000000))
+    trash = local / "trash"
+    trash.mkdir()
+    (trash / ".target").write_bytes(b"stay")
+    (trash / "link").symlink_to(".target")
+    (trash / "file").write_bytes(b"discard")
+    os.utime(trash / "file", ns=(1600000000123456789, 1600000000123456789))
+    consent = remote / "consent"
+    consent.mkdir()
+    stale = ("link-delete", "link-mode", "edit-delete", "edit-mode")
+    for leaf in (*stale, "clean"):
+        file = consent / leaf
+        file.write_bytes(b"keep")
+        file.chmod(0o640)
+        os.utime(file, (1600000000, 1600000000))
     auth = DummyAuthorizer()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -214,6 +228,15 @@ def run(root):
             for leaf in files:
                 assert (local / name / leaf).read_text() == leaf
                 assert not (remote / name / leaf).exists(), (name, leaf)
+        for leaf in stale:
+            file = consent / leaf
+            if not file.exists() or file.read_bytes() != b"keep" or file.stat().st_mode & 0o777 != 0o640:
+                damaged.append(file.relative_to(remote))
+        assert not (consent / "clean").exists()
+        assert (trash / ".target").read_bytes() == b"stay"
+        assert not (trash / "link").is_symlink() and not (trash / "file").exists()
+        assert (root / "xdg/Trash/files/link").is_symlink()
+        assert (root / "xdg/Trash/files/file").read_bytes() == b"discard"
         assert not damaged, damaged
         for name in ("clean-delete", "clean-cli"):
             assert not (remote / name / "tree").exists()

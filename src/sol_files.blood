@@ -131,6 +131,7 @@ priv fn change_local(job: SolJob, mut reply: SolReply)
         for path in job.paths {
             let st = std.sys.Fs.lstat(path)?
             check_entry(job, path, st.kind is .Dir)?
+            check_move_origin(job, pending.len(), st.kind is .Dir, st.kind is .Symlink, st.len, .Some(st.modified.ns))?
             pending.push(LocalChangeNode { path: path.clone(), dir: st.kind is .Dir, before: st })
         }
         scope {
@@ -234,13 +235,14 @@ priv fn change_remote(job: SolJob, mut reply: SolReply)
     } else {
         let parent = if job.change.current { parent_remote_dir(job.remote) } else { job.remote.clone() }
         require_remote_folder(mut cli, parent)?
-        let wanted = std.Set.new<str>()
-        for path in job.paths { let _ = wanted.insert(path.clone()) }
+        let wanted = std.Map.new<str, u64>()
+        for i in 0..job.paths.len() { wanted.insert_str_view(job.paths[i], i) }
         for e in cli.list_dir(parent)? {
             let path = join_remote_path(parent, e.name)
-            if !wanted.remove(path) { continue }
+            let .Some(i) = wanted.remove(path.clone()) else { continue }
             let dir = e.is_dir && !e.is_symlink
             check_entry(job, path, dir)?
+            check_move_origin(job, i, dir, e.is_symlink, e.size, remote_time_ns(e.modify))?
             pending.push(FileNode { path: move path, dir, link: e.is_symlink })
         }
         if !wanted.is_empty() { fail FtpError { msg: "The server could not confirm the selection. Refresh and try again." } }
