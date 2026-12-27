@@ -341,6 +341,7 @@ priv fn claim_prefix(mut cli: FtpClient, stage: FileJob, upload: bool, size: u64
         }
         first.local_partial = .None
     }
+    first.claimed_stage = true
 }
 
 // Reuse a sequential prefix from a previous desktop process or a paused
@@ -349,17 +350,34 @@ priv fn claim_prefix(mut cli: FtpClient, stage: FileJob, upload: bool, size: u64
 priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, mut first: AttemptGuard) -> u64
     needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if job.stage_id.is_empty() || !job.reuse_stage { return 0 }
+    if job.stage_id.is_empty() { return 0 }
+    // The same queue entry derives the same private name on retries.
+    // Once we claimed it or saw it absent, a new occupant cannot be
+    // treated as another checkpoint from the previous process.
+    if first.claimed_stage {
+        if upload {
+            if (try require_remote_absent(mut cli, stage.remote_path)).is_err() {
+                fail FtpError { msg: "Partial upload changed before retry. Left unchanged: ${stage.remote_path}" }
+            }
+        } else if (try local_snapshot(stage.local_path)).ok() != .Some(.None) {
+            fail FtpError { msg: "Partial download changed before retry. Left unchanged: ${stage.local_path}" }
+        }
+        return 0
+    }
+    if !job.reuse_stage { first.claimed_stage = true; return 0 }
     let size = 0u64
     if upload {
-        let .Some(length) = upload_prefix_size(mut cli, stage.remote_path, mut first.partial)? else { return 0 }
+        let .Some(length) = upload_prefix_size(mut cli, stage.remote_path, mut first.partial)? else {
+            first.claimed_stage = true
+            return 0
+        }
         size = length
     } else {
-        let current = (try std.sys.Fs.lstat(stage.local_path)).ok()
+        let current = local_snapshot(stage.local_path)?
         if first.local_partial is .Some(_) && first.local_partial != current {
             fail FtpError { msg: "Partial download changed before resume. Left unchanged: ${stage.local_path}" }
         }
-        let .Some(st) = current else { return 0 }
+        let .Some(st) = current else { first.claimed_stage = true; return 0 }
         first.local_partial = .Some(st)
         if !(st.kind is .File) || st.nlink != 1 {
             fail FtpError { msg: "Unsafe partial download. Left unchanged: ${stage.local_path}" }
@@ -370,9 +388,11 @@ priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload:
     if upload { require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))? }
     claim_prefix(mut cli, stage, upload, size, mut first)?
     if upload {
-        cli.remove_file(stage.remote_path)?
+        if (try cli.remove_file(stage.remote_path)).is_err() {
+            fail FtpError { msg: "Partial upload changed or could not be removed. Check before retrying: ${stage.remote_path}" }
+        }
     } else if (try std.sys.Fs.remove(stage.local_path)).is_err() {
-        fail FtpError { msg: "Could not discard obsolete partial download" }
+        fail FtpError { msg: "Partial download changed or could not be removed. Check before retrying: ${stage.local_path}" }
     }
     0
 }
@@ -467,6 +487,7 @@ priv struct AttemptGuard {
     remote: str = ""
     unconfirmed_target: bool = false
     unconfirmed_partial: bool = false
+    claimed_stage: bool = false
     partial_error: str = ""
     written: bool = false
     partial: Option<UploadSnapshot> = .None

@@ -432,6 +432,39 @@ class DesktopQueue(unittest.TestCase):
     def test_changed_stage_during_restored_upload_readback(self):
         self.check_interrupted_stage(True)
 
+    def check_refused_stage(self, trigger):
+        row = self.item("report", upload=True, size=6, started=True, stage_id="123-456")
+        self.put(self.local / "report", b"source")
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        if trigger == "DELE":
+            self.put(stage, b"obsolete material")
+        attempts = []
+
+        def track(cmd, path):
+            if cmd in ("STOR", "DELE") and path == stage:
+                attempts.append(cmd)
+                if attempts == [trigger]:
+                    replacement = self.remote / "replacement"
+                    self.put(replacement, b"unrelated material", 1_700_000_000)
+                    replacement.replace(stage)
+                    return True
+            return False
+
+        self.on_file_command = track
+        self.save(row)
+        self.finish()
+        self.assertEqual(attempts, [trigger], self.saved())
+        self.assertEqual(stage.read_bytes(), b"unrelated material")
+        self.assertFalse((self.remote / "report").exists())
+        self.assertEqual(self.saved()["report"]["outcome"], 4)
+
+    def test_failed_store_does_not_authorize_deleting_a_new_partial_on_retry(self):
+        self.check_refused_stage("STOR")
+
+    def test_failed_cleanup_does_not_authorize_deleting_a_new_partial_on_retry(self):
+        self.check_refused_stage("DELE")
+
     def check_changed_upload_prefix(self, interrupt):
         row = self.item("report", upload=True, size=6, started=True, stage_id="123-456")
         self.put(self.local / "report", b"source", 1_700_000_000)
