@@ -271,19 +271,29 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual(len(self.reads), 5, self.reads)
 
     def test_paused_child_download_keeps_the_original_approval(self):
-        for name in ("unchanged", "changed", "appeared", "upload-unchanged", "upload-target", "upload-source",
+        for name in ("unchanged", "changed", "appeared", "download-cancel", "download-replaced", "download-edited",
+                     "download-cancel-replaced", "download-cancel-edited", "upload-unchanged", "upload-target", "upload-source",
                      "upload-compare", "upload-replaced", "upload-replaced-edit"):
             (self.local / name).mkdir()
             (self.remote / name).mkdir()
             source, target = (self.local, self.remote) if name.startswith("upload-") else (self.remote, self.local)
-            self.put(source / name / "child", b"x" * (2 * 1024 * 1024))
+            size = 4 if name.endswith("-edited") or name == "unchanged" else 2
+            self.put(source / name / "child", b"x" * (size * 1024 * 1024))
             if name != "appeared":
                 self.put(target / name / "child", b"before" * (262144 if name == "upload-compare" else 1))
         env = dict(os.environ, MIFTP_PAUSED_PORT=str(self.port),
                    MIFTP_PAUSED_ROOT=str(self.local.parent), BLOOD_NO_VERDICT_CACHE="1")
         subprocess.run(["blood", "test", "-k", "Paused child download"], env=env,
                        cwd=Path(__file__).resolve().parents[1], timeout=120, check=True)
-        self.assertEqual(list(self.local.rglob(".miftp-*.part")), [])
+        paused = {p.parent.name: p.read_bytes() for p in self.local.rglob(".miftp-*.part")}
+        self.assertEqual(sorted(paused), ["download-cancel-edited", "download-cancel-replaced",
+                                          "download-edited", "download-replaced"])
+        for name, data in paused.items():
+            if name.endswith("-edited"):
+                self.assertEqual(len(data), 2 * 1024 * 1024)
+                self.assertEqual(data, b"x" * (len(data) - 6) + b"edited")
+            else:
+                self.assertEqual(data, b"unrelated")
         self.assertEqual(sorted((p.parent.name, p.read_bytes()) for p in self.remote.rglob(".miftp-*.part")),
                          [("upload-replaced", b"unrelated"), ("upload-replaced-edit", b"unrelated")])
 

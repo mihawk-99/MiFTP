@@ -198,11 +198,11 @@ priv fn file_worker(
         let limit = flow_limit(slots, meter.quota, pool.upload)
         // Recovered replacements must go through the same before/after
         // checks as overwrite-if-newer in the standard worker.
-        let saved: Option<AttemptGuard> = if pool.upload && job.suspended {
-            queue.with { mut ready => ready.paused_uploads.remove("${job.row}/${job.child_index}") }
+        let saved: Option<AttemptGuard> = if job.suspended {
+            queue.with { mut ready => ready.paused_attempts.remove("${job.row}/${job.child_index}") }
         } else { .None }
-        let resuming_upload = saved is .Some(_)
-        let wanted = if job.revalidate || job.deferred_check || resuming_upload { 1 }
+        let resuming = saved is .Some(_)
+        let wanted = if job.revalidate || job.deferred_check || resuming { 1 }
                      else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
         let first = saved ?? AttemptGuard {}
@@ -214,10 +214,9 @@ priv fn file_worker(
             // A pause during the first comparison left no completed
             // digest and no stage to clean up. A later read of the same
             // name cannot establish which version was originally seen.
-            if job.suspended && !first.unconfirmed_target && !job.stage_id.is_empty() {
+            if job.suspended && !resuming && !first.unconfirmed_target && !job.stage_id.is_empty() {
                 let stage = stage_job(job, pool.upload)
-                if resuming_upload { discard_paused_upload(cfg, feat, stage.remote_path, first.partial) }
-                else if pool.upload { remove_staged_upload(cfg, feat, stage.remote_path) }
+                if pool.upload { remove_staged_upload(cfg, feat, stage.remote_path) }
                 else { remove_local_partial(stage.local_path) }
             }
             error = if file_cancelled(slot) { "Cancelled" } else { "Cannot verify the original file. Left unchanged." }
@@ -237,7 +236,7 @@ priv fn file_worker(
             let since = 0u64
             let attempts = 0u64
             let small_reads = false
-            let check_partial = resuming_upload && !job.stage_id.is_empty()
+            let check_partial = resuming && !job.stage_id.is_empty()
             while attempts <= opts.max_retries && !token.is_cancelled() {
                 if !wait_ready(slots, slot) { error = "Cancelled"; break }
                 if attempts > 0 && !passive_retry(error) {
@@ -272,9 +271,12 @@ priv fn file_worker(
                 cli.small_sftp_reads = small_reads
                 let result = try {
                     if check_partial {
-                        let stage = stage_job(job, true)
-                        if upload_info(mut cli, stage.remote_path)? != first.partial {
+                        let stage = stage_job(job, pool.upload)
+                        if pool.upload && upload_info(mut cli, stage.remote_path)? != first.partial {
                             fail FtpError { msg: "Partial upload changed while paused. Left unchanged: ${stage.remote_path}" }
+                        }
+                        if !pool.upload && local_snapshot(stage.local_path)? != first.local_partial {
+                            fail FtpError { msg: "Partial download changed while paused. Left unchanged: ${stage.local_path}" }
                         }
                         check_partial = false
                     }
@@ -344,17 +346,19 @@ priv fn file_worker(
             job.suspended = true
             job.reuse_stage = true
             queue.with { mut ready =>
-                if pool.upload { ready.paused_uploads.insert("${job.row}/${job.child_index}", move first) }
+                ready.paused_attempts.insert("${job.row}/${job.child_index}", move first)
                 ready.files.push_back(move job)
             }
             let _ = pool.next.fetch_sub(1, .Release)
             continue
         }
-        // A failed source or destination check can stop a resumed upload
-        // before checked_file takes responsibility for the saved partial.
-        if !ok && resuming_upload && !first.unconfirmed_target && !file_cancelled(slot) &&
+        // Cancellation or a failed check can stop a resumed file before
+        // checked_file takes responsibility for its saved partial.
+        if !ok && resuming && !first.unconfirmed_target &&
            !job.stage_id.is_empty() && !slots.preserve.load(.Acquire) {
-            discard_paused_upload(cfg, feat, stage_job(job, true).remote_path, first.partial)
+            let stage = stage_job(job, pool.upload)
+            if pool.upload { discard_paused_upload(cfg, feat, stage.remote_path, first.partial) }
+            else { discard_paused_download(cfg, stage.local_path, first.local_partial) }
         }
         if child {
             post_notice(notices, ChildNotice {

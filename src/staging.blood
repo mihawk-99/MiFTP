@@ -226,6 +226,7 @@ priv struct AttemptGuard {
     unconfirmed_target: bool = false
     written: bool = false
     partial: Option<RemoteEntry> = .None
+    local_partial: Option<std.sys.Stat> = .None
 }
 
 // An interrupted data connection can still have a completion reply
@@ -252,17 +253,19 @@ priv fn discard_paused_upload(cfg: ServerConfig, feat: ServerFeatures, path: str
     }
 }
 
-priv fn attempt_local_guard(job: FileJob, upload: bool, slots: TransferSlots, mut first: AttemptGuard)
-    -> Option<std.sys.Stat> needs { std.sys.Fs } fails { FtpError }
-{
-    errdefer {
-        // A changed destination aborts before checked_file can discard
-        // the private partial from this session's paused download.
-        if !upload && job.suspended && !job.deferred_check &&
-           !job.stage_id.is_empty() && !slots.preserve.load(.Acquire) {
-            remove_local_partial(stage_job(job, false).local_path)
+// A different file can now occupy the old partial's name. Compare the
+// inode and change time too, even when the size and mtime still match.
+priv fn discard_paused_download(cfg: ServerConfig, path: str, saved: Option<std.sys.Stat>) needs { std.sys.Fs, std.sys.Stdio } {
+    if saved is .Some(st) && st.kind is .File && st.nlink == 1 && (try std.sys.Fs.lstat(path)).ok() == saved {
+        if (try std.sys.Fs.remove(path)).is_err() && cfg.verbose {
+            std.sys.Stdio.eprintln("Could not discard paused download: $path")
         }
     }
+}
+
+priv fn attempt_local_guard(job: FileJob, upload: bool, mut first: AttemptGuard)
+    -> Option<std.sys.Stat> needs { std.sys.Fs } fails { FtpError }
+{
     // Keep the initial observation, including a missing file, across
     // reconnects and the full restart after a bad resume prefix.
     let before = local_guard(job, upload)?
@@ -281,7 +284,7 @@ priv fn batch_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool,
     opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, mut first: AttemptGuard,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    let before = attempt_local_guard(job, upload, slots, mut first)?
+    let before = attempt_local_guard(job, upload, mut first)?
     if job.deferred_check {
         // The user may have edited either file while its row was paused.
         // A batch listing collected before Resume is no longer sufficient.
@@ -394,7 +397,10 @@ priv fn checked_file(
     errdefer {
         let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
                    (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
-        if writing && upload && keep { first.written = true }
+        if writing && keep {
+            if upload { first.written = true }
+            else { first.local_partial = (try local_snapshot(stage.local_path)).ok() ?? .None }
+        }
         if writing && !keep { discard_partial(mut cli, job, stage, upload) }
     }
     // A new destination has no approved bytes to reuse. A late file
@@ -497,7 +503,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
 {
     validate_ftp_path(cfg, job.remote_path)?
     let stage = stage_job(job, upload)
-    let before = attempt_local_guard(job, upload, slots, mut first)?
+    let before = attempt_local_guard(job, upload, mut first)?
     let guard = if upload { remote_guard(job) } else { download_guard(job, before is .Some(_), opts.conflict) }
     if !job.comparison.is_empty() || verify_replacement(feat, job, before is .Some(_), upload, opts) {
         let cli = FtpClient.connect(cfg, feat)?
