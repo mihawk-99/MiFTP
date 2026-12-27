@@ -104,3 +104,69 @@ test "Keyboard transfer menus preserve the selected paths after queue changes" {
         assert s.queue_search.mode is .Uploads && s.queue_focus
     }
 }
+
+test "Enter opens the single marked folder after a Ctrl arrow or toggle moves the caret" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.remote.path = "/server"
+        handle_key(mut s, KEY_END, 0x40, false)
+        assert s.local.selected == 7 && s.local.marked.contains_str("Desktop")
+        handle_key(mut s, 13, 0, false)
+        assert s.pending is .Some(job) && job.op is .Local && job.local == "/home/mihawk/Desktop"
+        assert waiting_count(s) == 0
+        let other = fixture()
+        other.connected = true
+        other.active = .Remote
+        other.remote.path = "/server"
+        other.remote.items = [RemoteEntry { name: "Folder", is_dir: true }, RemoteEntry { name: "README" }]
+        select_row(mut other.remote, 0, 5)
+        choose(mut other.remote, 1, 5, true, false)
+        choose(mut other.remote, 1, 5, true, false)
+        handle_key(mut other, 13, 0, false)
+        assert other.pending is .Some(job) && job.op is .Remote && job.remote == "/server/Folder"
+        assert waiting_count(other) == 0
+    }
+}
+
+test "A keyboard context menu cannot move selection to an unrelated focused row" {
+    provide { Sol } {
+        let s = fixture()
+        let hits: Vec<Target> = []
+        target(mut hits, box(0.0, 200.0, 450.0, 300.0), .Pane(.Local))
+        target(mut hits, box(0.0, 360.0, 450.0, 25.0), .Row { pane: .Local, index: 7 })
+        handle_key(mut s, KEY_END, 0x40, false)
+        assert keyboard_menu(mut s, hits, KEY_F10, 1, false)
+        assert active_paths(s) == ["/home/mihawk/Desktop"]
+        let open = false
+        for item in menu_entries(s, .Context) { if item.action is .Open { open = true } }
+        assert open
+        assert keyboard_menu(mut s, hits, 27, 0, false)
+        handle_key(mut s, 27, 0, false)
+        assert keyboard_menu(mut s, hits, KEY_F10, 1, false)
+        assert active_paths(s).is_empty()
+    }
+}
+
+test "Site import suggests only a deliberately selected local profile" {
+    let s = fixture()
+    s.local.items = [RemoteEntry { name: "a.xml" }, RemoteEntry { name: "b.json" }]
+    select_row(mut s.local, 0, 2)
+    reveal(mut s.local, 1, 2)
+    open_site_files(mut s, true)
+    assert s.manager.files.path == "/home/mihawk/a.xml"
+    exchange_action(mut s, .Cancel)
+    clear_marks(mut s.local)
+    open_site_files(mut s, true)
+    assert s.manager.files.path == "/home/mihawk/miftp-sites.json"
+}
+
+test "Returning to a disconnected tab restores local focus and its selection" {
+    let s = fixture()
+    s.cfg.host = ""
+    new_tab(mut s)
+    assert s.field is .Host
+    switch_tab(mut s, 0)
+    assert s.field is .None && s.active is .Local
+    assert active_paths(s) == ["/home/mihawk/Desktop"]
+}

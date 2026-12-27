@@ -108,5 +108,31 @@ class FirstLaunchTest(DesktopTest):
         self.assertTrue((self.home / "project-beta").is_dir())
 
 
+class BrowserSelectionTest(DesktopTest):
+    def launch(self):
+        for name in ("Documents", "Downloads", "Projects"):
+            (self.home / name).mkdir()
+        return super().launch()
+
+    def test_folder_after_switching_tabs(self):
+        self.start(1600, 1000, 1)
+        self.tool("key", "Escape", "Left", "d", "d", "ctrl+End")
+        self.capture("folder-caret")
+        self.tool("key", "ctrl+t", "Escape", "Left", "p", "ctrl+shift+Tab")
+        self.capture("folder-tabs")
+        self.tool("key", "Return")
+        self.capture("folder-opened")
+        self.tool("key", "ctrl+shift+n")
+        self.tool("type", "selection-check")
+        self.tool("key", "Return")
+        for _ in range(50):
+            if (self.home / "Downloads/selection-check").is_dir():
+                break
+            time.sleep(.05)
+        self.assertTrue((self.home / "Downloads/selection-check").is_dir())
+        self.assertFalse((self.home / "Projects/selection-check").exists())
+        self.assertFalse((self.home / "selection-check").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
