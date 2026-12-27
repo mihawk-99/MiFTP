@@ -294,17 +294,21 @@ priv fn transfer_checked_batch(
     }
     // A Newer skip should cost no hash. Keep the first observed bytes
     // across every retry, including a full restart after a damaged prefix.
-    // An equal-length resume already reads the remote source to test
-    // equality. Reuse that digest if the local file must be replaced.
-    let resume_source = !upload && opts.conflict is .Resume && job.comparison.is_empty() &&
-                        before is .Some(st) && st.len == job.size
-    // Size and mode cannot identify edits on SFTP servers without
-    // timestamps. A verified replacement needs the original bytes.
-    let untimed = cli.sftp != 0 && upload && (opts.verify_sha256 || opts.conflict is .Resume) &&
-                  job.comparison.is_empty() && !guard.missing && guard.size is .Some(_) && guard.stamp is .None
-    if resume_source || untimed || !guard.digest.is_empty() || !first.remote.is_empty() ||
+    // Resume and verified Skip already read equal-size files to compare
+    // their bytes. Keep the same evidence for publication and retries.
+    let compare = opts.conflict is .Resume || (opts.conflict is .SkipSameSize && opts.verify_sha256)
+    let equal_size = if upload { guard.size == .Some(job.size) }
+                     else { before is .Some(st) && st.len == job.size }
+    // A verified upload without an original timestamp needs a digest even
+    // when sizes differ. This applies equally to FTP, FTPS and SFTP.
+    let untimed = upload && (opts.verify_sha256 || opts.conflict is .Resume) &&
+                  !guard.missing && guard.size is .Some(_) && guard.stamp is .None
+    let comparing = job.comparison.is_empty() && ((compare && equal_size) || untimed)
+    if comparing || !guard.digest.is_empty() || !first.remote.is_empty() ||
        verify_replacement(cli.feat, job, before is .Some(_), upload, opts) {
-        first.unconfirmed_target = untimed && first.remote.is_empty()
+        // A failed first read cannot authorize replacing a different file
+        // with the same size and timestamp on a subsequent connection.
+        first.unconfirmed_target = upload && first.remote.is_empty()
         let digest = if !guard.digest.is_empty() { guard.digest.clone() }
                      else { replacement_digest(mut cli, job, upload, slots, slot)? }
         first.unconfirmed_target = false

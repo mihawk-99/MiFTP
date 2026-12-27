@@ -736,6 +736,55 @@ class PublicationTest(unittest.TestCase):
                     if reply in (502, "hidden"):
                         self.assertEqual(commands.count("LIST"), 2, commands)
 
+    def test_compared_uploads_keep_an_original_edited_during_retries(self):
+        target = self.target
+        cases = [(["--verify"], "stage", False), (["--verify-existing"], "original", False),
+                 (["--resume"], "original", False), (["--resume"], "stage", False),
+                 (["--resume"], "stage", True), (["--resume", "--verify"], "stage", True),
+                 (["--skip", "--verify"], "stage", True), (["--verify-existing"], "original", True)]
+        for flags, step, timed in cases:
+            with self.subTest(flags=flags, step=step, timed=timed):
+                write(self.client, b"client", MIDDLE)
+                write(target, b"server", EARLY)
+                changes = []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        if timed:
+                            return super().ftp_FEAT(line)
+                        self.respond("211-Features\r\n MLST type*;size*;\r\n SIZE\r\n211 End")
+
+                    def ftp_MLSD(self, path):
+                        if not timed:
+                            self._current_facts = ["type", "size"]
+                        return super().ftp_MLSD(path)
+
+                    def ftp_MLST(self, path):
+                        if not timed:
+                            self._current_facts = ["type", "size"]
+                        return super().ftp_MLST(path)
+
+                    def ftp_RETR(self, path):
+                        if step == "original" and Path(path) == target and not changes:
+                            changes.append(path)
+                            write(target, b"edited", EARLY)
+                            return self.respond("451 Interrupted verification.")
+                        return super().ftp_RETR(path)
+
+                    def ftp_STOR(self, path, mode="w"):
+                        if step == "stage" and not changes:
+                            changes.append(path)
+                            write(target, b"edited", EARLY)
+                            return self.respond("451 Interrupted stage.")
+                        return super().ftp_STOR(path, mode)
+
+                with server(self.remote, Handler) as run:
+                    result = run(*flags, "--retries", "1", "upload", self.client, "/")
+                self.assertTrue(changes, result)
+                self.assertEqual(target.read_bytes(), b"edited", result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(list(self.remote.iterdir()), [target])
+
     def test_legacy_upload_checks_temporary_and_final_name_together(self):
         for i in range(3):
             write(self.local / str(i), b"client", MIDDLE)

@@ -438,6 +438,34 @@ async def sftp_upload_times(port, args, root):
     print("PASS SFTP checks reported upload times and accepts whole and two-second resolution")
 
 
+async def same_time_sftp_uploads(port, args, root, reads):
+    local = root / "same-time"
+    remote = root / "server" / local.name
+    local.mkdir()
+    remote.mkdir()
+    source = local / "report"
+    target = remote / source.name
+    source.write_bytes(b"client")
+    for flags in (["--resume"], ["--resume", "--verify"], ["--skip", "--verify"]):
+        # Matching folder contents need only the existing equality read.
+        target.write_bytes(source.read_bytes())
+        os.utime(target, (1612325106,) * 2)
+        before = target.stat()
+        reads.clear()
+        result = await client(port, args, "--retries", "0", *flags, "upload", local, "/")
+        assert "skipped=1" in result and reads == ["report"], (flags, result, reads)
+        assert target.stat().st_ino == before.st_ino and target.stat().st_mtime_ns == before.st_mtime_ns
+
+        # A different equal-length file needs a replacement. The server
+        # edits the destination during staging, retaining size and time.
+        target.write_bytes(b"server")
+        os.utime(target, (1612325106,) * 2)
+        await client(port, args, "--retries", "0", *flags, "upload", source, "/same-time",
+                     failure="Remote contents changed")
+        assert target.read_bytes() == b"edited" and not list(remote.glob(".miftp-*.part"))
+    print("PASS SFTP preserves same-second edits and reads an unchanged resume or skip target once")
+
+
 async def ssh(root):
     server_root = root / "server"
     server_root.mkdir(parents=True)
@@ -451,6 +479,7 @@ async def ssh(root):
     auth_attempts = []
     lookups = []
     attempts = {}
+    same_time_reads = []
 
     class Files(asyncssh.SFTPServer):
         async def scandir(self, path):
@@ -484,8 +513,19 @@ async def ssh(root):
                     attrs.mtime = (attrs.mtime + 1) & ~1
             return super().setstat(path, attrs)
 
+        def write(self, file_obj, offset, data):
+            path = Path(os.fsdecode(file_obj.name))
+            if path.parent.name == "same-time" and path.suffix == ".part" and offset == 0:
+                target = path.parent / "report"
+                if target.read_bytes() == b"server":
+                    target.write_bytes(b"edited")
+                    os.utime(target, (1612325106,) * 2)
+            return super().write(file_obj, offset, data)
+
         def read(self, file_obj, offset, size):
             path = Path(os.fsdecode(file_obj.name))
+            if path.parent.name == "same-time" and offset == 0:
+                same_time_reads.append(path.name)
             if path.parent.name == "retry-edits":
                 if offset == 0:
                     attempts[path] = attempts.get(path, 0) + 1
@@ -593,6 +633,7 @@ async def ssh(root):
         await changed_sftp_downloads(port, args, root)
         await untimed_sftp_uploads(port, args, root)
         await sftp_upload_times(port, args, root)
+        await same_time_sftp_uploads(port, args, root, same_time_reads)
 
 
 async def main():
