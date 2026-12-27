@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """An advertised metadata feature must work or fail before publication."""
 import logging
-import os
 from pathlib import Path
 import tempfile
 
@@ -29,13 +28,19 @@ def check(tmp, case):
                 return super().ftp_MFMT(path, timeval)
 
         def ftp_STOR(self, path, mode="w"):
-            if case == "appeared" and not mutations:
+            if case.startswith("appeared") and not mutations:
                 write(target, b"edited", LATE)
             mutations.append(path)
             return super().ftp_STOR(path, mode)
 
+        def ftp_MLST(self, path):
+            if case == "appeared-denied" and path == str(target):
+                self.respond("550 Permission denied.")
+                return
+            return super().ftp_MLST(path)
+
         def ftp_SIZE(self, path):
-            if case == "appeared" and path == str(target):
+            if case.startswith("appeared") and path == str(target):
                 self.respond("550 Access denied.")
                 return
             return super().ftp_SIZE(path)
@@ -45,7 +50,7 @@ def check(tmp, case):
             result = run("download", "/account", local)
             assert result.returncode == 0 and src.read_bytes() == b"remote", result
             assert src.stat().st_mode & 0o777 == 0o600, (oct(src.stat().st_mode), result)
-        elif case == "appeared":
+        elif case.startswith("appeared"):
             target.unlink()
             result = run("--newer", "upload", src, "/")
             assert mutations and target.read_bytes() == b"edited" and result.returncode, result
@@ -66,7 +71,7 @@ if __name__ == "__main__":
     config_logging(level=logging.ERROR)
     errors = []
     with tempfile.TemporaryDirectory(prefix="miftp-metadata-") as tmp:
-        for case in ("epoch", "pre-epoch", "private", "denied", "no-preserve", "appeared"):
+        for case in ("epoch", "pre-epoch", "private", "denied", "no-preserve", "appeared", "appeared-denied"):
             try:
                 check(Path(tmp), case)
                 print("PASS", case)
