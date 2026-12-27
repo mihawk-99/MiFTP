@@ -72,25 +72,44 @@ class DesktopTest(unittest.TestCase):
         self.assertTrue(self.window, "No MiFTP window on the isolated display")
         self.window = self.window[-1]
         self.tool("windowfocus", "--sync", self.window)
-        time.sleep(.3)
+        w, h = self.geometry()
+        # The mapped window can still be loading its initial directory. Its
+        # tree selection only appears once keyboard commands are accepted.
+        def ready(image):
+            column = image.crop((1, h // 5, 2, h * 2 // 3))
+            return any(n >= 8 and rgb in ((25, 60, 121), (214, 229, 243))
+                       for n, rgb in column.getcolors(h))
+        self.capture(None, until=ready)
+        return w, h
+
+    def geometry(self):
         geometry = self.tool("getwindowgeometry", "--shell", self.window)
         g = dict(line.split("=", 1) for line in geometry.splitlines())
         x, y, w, h = [int(g[key]) for key in ("X", "Y", "WIDTH", "HEIGHT")]
         self.bounds = (x, y, x + w, y + h)
         return w, h
 
-    def capture(self, name):
-        time.sleep(.2)
+    def capture(self, name, *, until=None):
+        if until is None:
+            time.sleep(.2)
         previous = os.environ.get("XAUTHORITY")
         try:
             os.environ["XAUTHORITY"] = self.env["XAUTHORITY"]
-            image = ImageGrab.grab(bbox=self.bounds, xdisplay=self.env["DISPLAY"]).convert("RGB")
+            deadline = time.monotonic() + 5
+            while True:
+                self.assertIsNone(self.app.poll(), "MiFTP exited before drawing the requested frame")
+                image = ImageGrab.grab(bbox=self.bounds, xdisplay=self.env["DISPLAY"]).convert("RGB")
+                if until is None or until(image):
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail(f"Timed out waiting for {name or 'the initial folder listing'}")
+                time.sleep(.05)
         finally:
             if previous is None:
                 del os.environ["XAUTHORITY"]
             else:
                 os.environ["XAUTHORITY"] = previous
-        if OUTPUT:
+        if OUTPUT and name:
             Path(OUTPUT).mkdir(parents=True, exist_ok=True)
             image.save(Path(OUTPUT) / f"{name}.png")
         return image
@@ -99,34 +118,30 @@ class DesktopTest(unittest.TestCase):
 class AccessibilityTest(DesktopTest):
     def test_small_display(self):
         w, h = self.start(1024, 640, 1)
-        self.tool("key", "ctrl+s")
-        image = self.capture("small-manager")
         self.assertLessEqual(w, 1024)
         self.assertLessEqual(h, 640)
-        self.check_manager(image, min(w/960, h/636))
+        self.check_manager("small-manager", w, h, min(w/960, h/636))
 
     def test_large_display(self):
         w, h = self.start(2560, 1440, 1.5)
-        self.tool("key", "ctrl+s")
-        image = self.capture("large-manager")
         self.assertGreaterEqual(w, 1980)
         self.assertGreaterEqual(h, 1180)
-        self.check_manager(image, 1.5)
+        self.check_manager("large-manager", w, h, 1.5)
 
-    def check_manager(self, image, scale):
+    def check_manager(self, name, width, height, scale):
         # Both visible edges of the Site Manager must follow the same scale
         # as its hit targets. Click Cancel at the physical pixel coordinate.
-        left = (image.width - 876 * scale) / 2
-        top = (image.height - 565 * scale) / 2
+        left = (width - 876 * scale) / 2
+        top = (height - 565 * scale) / 2
         self.assertGreater(min(left, top), 2)
         color = (12, 33, 81)
         point = (round(left + 10 * scale), round(top + 10 * scale))
-        self.assertEqual(image.getpixel(point), color)
-        self.assertEqual(image.getpixel((image.width - point[0], image.height - point[1])), color)
+        opposite = (width - point[0], height - point[1])
+        self.tool("key", "ctrl+s")
+        self.capture(name, until=lambda im: im.getpixel(point) == im.getpixel(opposite) == color)
         x, y = round(left + 584 * scale), round(top + 530 * scale)
         self.tool("mousemove", "--window", self.window, str(x), str(y), "click", "1")
-        closed = self.capture(f"closed-{image.width}")
-        self.assertNotEqual(closed.getpixel(point), color, "Cancel missed the visible button")
+        self.capture(f"closed-{width}", until=lambda im: im.getpixel(point) != color)
 
     def test_name_dialog_buttons(self):
         self.start(1600, 1000, 1)

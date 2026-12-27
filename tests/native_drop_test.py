@@ -207,6 +207,7 @@ def isolated():
         runtime.mkdir(mode=0o700)
         env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "LANG", "USER") if k in os.environ}
         env.update(HOME=str(home), XDG_RUNTIME_DIR=str(runtime), MIFTP_ISOLATED_DISPLAY=str(root),
+                   MIFTP_BIN=str(BINARY),
                    SDL_RENDER_DRIVER="software", MIFTP_REDUCED_MOTION="1", LC_ALL="C.UTF-8", NO_AT_BRIDGE="1")
         command = ["dbus-run-session", "--", sys.executable, __file__, "--inside", *sys.argv[1:]]
         if "--wayland" in sys.argv:
