@@ -265,6 +265,10 @@ priv fn checkpoint_queue(mut s: SolState, force: bool) needs { std.sys.Fs } {
     } else { log_line(mut s, true, tr(s, "Could not save the transfer queue.")) }
 }
 
+priv fn restored_guard(plan: SavedPlan, op: Operation) -> Difference {
+    Difference { path: plan.path.clone(), local: plan.local.clone(), remote: plan.remote.clone(), direction: op }
+}
+
 priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     let job = new_job(s, row.op)
     let upload = row.op is .Upload
@@ -284,9 +288,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
         job.remote = p.remote_root.clone()
         job.approved = true
         job.folders_only = p.folders_only
-        job.guards.insert_str_view(basename_of(source), Difference {
-            path: p.path.clone(), local: p.local.clone(), remote: p.remote.clone(), direction: row.op,
-        })
+        job.guards.insert_str_view(basename_of(source), restored_guard(p, row.op))
     }
     job.start_utc = row.start_utc
     job.paused = row.paused
@@ -331,6 +333,39 @@ priv fn connected_job(s: SolState, row: TransferRow) -> Option<SolJob> {
     .None
 }
 
+// Only the first member of each restored batch needs a new job with a
+// cloned session and credentials. While this pass runs, the same account
+// and filename encoding always resolve to the same connected tab.
+priv fn append_restored_path(mut job: SolJob, row: TransferRow, verify: bool, mut names: std.Set<str>) -> bool {
+    if job.op != row.op || !same_server(row, job.cfg) || job.cfg.encoding != row.encoding ||
+       job.resume_tree is .Some(_) || (row.scanned && row.recovering) ||
+       job.opts.conflict != row.policy || job.priority != row.priority ||
+       job.paused != row.paused || job.start_utc != row.start_utc || job.stage_id != row.stage_id ||
+       job.recovering != row.recovering || job.opts.verify_sha256 != (verify || row.verify) ||
+       job.opts.preserve_mtime != row.preserve_time || !job.target_name.is_empty() ||
+       job.guards.is_empty() != row.plan.is_empty() { return false }
+    if row.filters is .Some(filters) {
+        if job.filters != filters { return false }
+    } else if job.filters != (TransferFilters {}) { return false }
+    if !row.plan.is_empty() {
+        let p: view SavedPlan = row.plan[0]
+        if job.local != p.local_root || job.remote != p.remote_root || job.folders_only != p.folders_only { return false }
+    }
+    let source = if row.op is .Upload { row.local } else { row.remote }
+    let dest = if row.op is .Upload { row.remote } else { row.local }
+    if job.source_parent != parent_remote_dir(source) || job.destination != parent_remote_dir(dest) { return false }
+    let name = basename_of(source)
+    if name != basename_of(dest) || !names.insert(name.clone()) { return false }
+    if !row.plan.is_empty() {
+        job.guards.insert_str_view(name, restored_guard(row.plan[0], row.op))
+    }
+    if row.selected { let _ = job.picks.insert(source.clone()) }
+    job.paths.push(source.clone())
+    job.sizes.push(row.size)
+    job.origins.push(row.origin)
+    true
+}
+
 // Coalesce a restored multi-selection so 100,000 files in one directory
 // still share a single listing and the same pool of authenticated workers.
 priv fn restore_connected_queue(mut s: SolState) {
@@ -341,31 +376,17 @@ priv fn restore_connected_queue(mut s: SolState) {
     // restart or Retry all, since each batch needs one meter per target.
     let names = std.Set.new<str>()
     for row in move rows {
-        let .Some(next) = connected_job(s, row) else { s.offline.push(move row); continue }
-        let name = basename_of(next.paths[0])
         if std.mem.replace(mut current, .None) is .Some(job) {
-            if job.tab_id == next.tab_id && job.resume_tree is .None && next.resume_tree is .None &&
-                job.op == next.op && job.filters == next.filters && job.opts.conflict == next.opts.conflict &&
-                job.destination == next.destination && job.paused == next.paused && job.start_utc == next.start_utc &&
-                job.stage_id == next.stage_id && job.opts.verify_sha256 == next.opts.verify_sha256 &&
-                job.opts.preserve_mtime == next.opts.preserve_mtime &&
-                job.guards.is_empty() == next.guards.is_empty() && job.folders_only == next.folders_only &&
-                job.local == next.local && job.remote == next.remote &&
-                job.priority == next.priority && job.recovering == next.recovering &&
-                job.target_name.is_empty() && next.target_name.is_empty() &&
-                job.source_parent == next.source_parent && names.insert(name.clone()) {
-                if next.guards.get_cloned_str(name) is .Some(pair) { job.guards.insert_str_view(name, move pair) }
-                if row.selected { let _ = job.picks.insert(next.paths[0].clone()) }
-                job.paths.push(next.paths[0].clone())
-                job.sizes.push(row.size)
-                job.origins.push(row.origin)
-                current = .Some(move job)
-                continue
-            }
+            let added = append_restored_path(mut job, row, s.opts.verify_sha256, mut names)
+            current = .Some(move job)
+            if added { continue }
+        }
+        let .Some(next) = connected_job(s, row) else { s.offline.push(move row); continue }
+        if std.mem.replace(mut current, .None) is .Some(job) {
             s.queue.push_back(move job)
             names.clear()
         }
-        let _ = names.insert(move name)
+        let _ = names.insert(basename_of(next.paths[0]))
         current = .Some(move next)
     }
     if move current is .Some(job) { s.queue.push_back(move job) }
