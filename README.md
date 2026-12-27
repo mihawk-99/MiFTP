@@ -23,6 +23,10 @@ Open [Site Manager](docs/manager.png) with **Ctrl+S** to create, duplicate, edit
 
 Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/known_hosts`. Nonstandard ports use an entry for `[host]:port`. Unknown or changed keys and invalid TLS certificates stop the connection. MiFTP never retries an encrypted connection over plain FTP.
 
+In Site Manager, [Import](docs/import-sites.png) reads MiFTP JSON, FileZilla’s `sitemanager.xml`, or an exported FileZilla XML file. Browse, paste a path or drop the file in the dialog. Review the preview before importing. MiFTP keeps your profiles, skips exact duplicates and numbers name conflicts. FileZilla folder groups are folded into names. Plain FTP, explicit FTPS and SFTP sites with Unix remote paths are supported. Optional TLS becomes required FTPS. Implicit FTPS and unsupported entries are counted as skipped. Check key paths, proxy and trust settings before connecting.
+
+[Export](docs/export-sites.png) writes one selected saved site or all saved sites to a new file. Choose MiFTP JSON to retain route, agent and certificate settings, or FileZilla XML to exchange common fields. Neither format includes passwords or grants keyring access. Existing files are never replaced.
+
 Under [Proxy settings](docs/proxy.png) in Site Manager, choose Direct, SOCKS5 or HTTP CONNECT. The proxy resolves server names and carries FTP control and data, explicit FTPS or SFTP. Proxied FTP uses passive mode. If a proxy fails, the connection stops. Use a trusted network to reach the proxy since the proxy login itself is unencrypted. The CLI accepts `--proxy socks5://host:1080` or `--proxy http://host:8080`, plus `--proxy-user USER` and the `MIFTP_PROXY_PASSWORD` environment variable for authentication.
 
 **Remember in desktop keyring** covers the server and proxy logins separately. It uses the Secret Service through `/usr/bin/secret-tool`. If the keyring is unavailable, enter the password again. Anonymous FTP and SSH keys without a passphrase work without a keyring. MiFTP keeps passwords and key passphrases out of the settings and queue files.
@@ -158,7 +162,7 @@ FTP uses `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On
 
 ## Build and install
 
-Tested on 64-bit Linux with [Blood](https://github.com/anomalyco/blood) v0.0.23, SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, OpenSSL and libssh2 1.11.1. The libssh2 build must export `libssh2_sftp_posix_rename_ex`. On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig openssl libssh2`. Install development packages where linker files are packaged separately.
+Tested on 64-bit Linux with [Blood](https://github.com/anomalyco/blood) v0.0.23, SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, libxml2, OpenSSL and libssh2 1.11.1. The libssh2 build must export `libssh2_sftp_posix_rename_ex`. On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig libxml2 openssl libssh2`. Install development packages where linker files are packaged separately.
 
 ```bash
 blood check

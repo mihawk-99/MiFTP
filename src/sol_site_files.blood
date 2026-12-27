@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv const PREVIEW_ROWS: u64 = 6
+
+priv fn open_site_files(mut s: SolState, loading: bool) {
+    let path = std.path.join(s.local.path, "miftp-sites.json")
+    if loading && s.local.selected < s.local.items.len() {
+        let file = s.local.items[s.local.selected]
+        if !file.is_dir && !file.is_symlink && (file.name.ends_with(".xml") || file.name.ends_with(".json")) {
+            path = std.path.join(s.local.path, file.name)
+        }
+    }
+    s.manager.files = SiteFiles { mode: if loading { .Import } else { .Export }, path }
+    edit(mut s, .Site(.FilePath))
+}
+
+priv fn scroll_profiles(mut files: SiteFiles, amount: f64) {
+    if files.review is .Some(result) {
+        let limit = result.sites.len() - std.num.min(result.sites.len(), PREVIEW_ROWS)
+        files.top = std.f64.clamp(files.top.to_f64() + amount, 0.0, limit.to_f64()).to_u64()
+    }
+}
+
+priv fn exchange_action(mut s: SolState, action: Action) {
+    if s.manager.files.waiting { return }
+    blur(mut s)
+    if action is .Cancel { s.manager.files = SiteFiles {}; return }
+    if action is .Edit(.Site(.FilePath)) { edit(mut s, .Site(.FilePath)); return }
+    let .Manage(command) = action else { return }
+    s.manager.files.note = ""
+    match command {
+        .Browse => s.manager.files.work = .Browse,
+        .MiFTP | .FileZilla => {
+            let xml = command is .FileZilla
+            let path = s.manager.files.path
+            let suffix = if xml { ".xml" } else { ".json" }
+            let end = if path.ends_with(".xml") { path.len()-4 } else if path.ends_with(".json") { path.len()-5 } else { path.len() }
+            s.manager.files.xml = xml
+            s.manager.files.path = "${path[0..end]}$suffix"
+        },
+        .SingleSite => s.manager.files.single = s.manager.index is .Some(_),
+        .AllSites => s.manager.files.single = false,
+        .Previous => scroll_profiles(mut s.manager.files, -PREVIEW_ROWS.to_f64()),
+        .Next => scroll_profiles(mut s.manager.files, PREVIEW_ROWS.to_f64()),
+        .Apply => {
+            let path = s.manager.files.path
+            if !path.starts_with("/") || !valid_setting(path) || path.ends_with("/") {
+                s.manager.files.note = "Choose an absolute file path."
+                return
+            }
+            if s.manager.files.mode is .Export { s.manager.files.work = .Write }
+            else if s.manager.files.review is .Some(preview) && !preview.sites.is_empty() { s.manager.files.work = .Merge }
+            else { s.manager.files.work = .Read }
+        },
+        _ => {},
+    }
+}
+
+priv fn browse_profiles(d: Desktop, mut s: SolState) needs { Sol } {
+    let input = s.manager.files.path
+    let path = if input.starts_with("/") { input.clone() } else { s.local.path.clone() }
+    s.manager.files.waiting = true
+    Sol.choose_profiles(d.window, terminated(path), s.manager.files.mode is .Import)
+}
+
+priv fn poll_profile_picker(mut s: SolState) -> bool needs { Sol } {
+    if !s.manager.files.waiting { return false }
+    let buf = std.bytes.Bytes.zeroed(4097)
+    let status = Sol.chosen_profile(mut buf.slice_mut(0, 4097))
+    if status == 0 { return false }
+    s.manager.files.waiting = false
+    if status == 1 { return true }
+    let n = 0u64
+    while n < 4097 && buf.view_of()[n] != 0 { n += 1 }
+    let file = (try std.text.from_utf8_slice(buf.view_range(0, n))).ok() ?? ""
+    if status < 0 || !file.starts_with("/") || !valid_setting(file) {
+        s.manager.files.note = "Cannot open the file picker. Paste a path or drop a profile file here."
+        return true
+    }
+    blur(mut s)
+    change_site_value(mut s.manager, .FilePath, file)
+    if s.manager.files.mode is .Export && (file.ends_with(".xml") || file.ends_with(".json")) {
+        s.manager.files.xml = file.ends_with(".xml")
+    }
+    true
+}
+
+priv fn apply_profiles(mut s: SolState, config: str) needs { std.sys.Fs } {
+    let .Some(review) = std.mem.replace(mut s.manager.files.review, .None) else { return }
+    let first = s.sites.len()
+    let count = review.sites.len()
+    if count == 0 { return }
+    for site in review.sites { s.sites.push(site.clone()) }
+    if settings_text(s).len() > 16777216 || !store_settings(s, config) {
+        s.sites.truncate(first)
+        s.manager.files.note = "Cannot save these settings. No profiles were imported."
+        return
+    }
+    s.sites_changed = false
+    choose_site(mut s, first)
+    s.manager.note = "Imported $count sites. Existing profiles were kept."
+}
+
+priv fn site_files_work(mut d: Desktop, mut s: SolState, config: str)
+    needs { Sol, std.sys.Fs, LocalFiles }
+{
+    if !(s.page is .Manager) || s.manager.files.work is .Idle { return }
+    let work = std.mem.replace(mut s.manager.files.work, .Idle)
+    let path = s.manager.files.path.clone()
+    d.dirty = true
+    match work {
+        .Browse => browse_profiles(d, mut s),
+        .Read => {
+            s.manager.files.top = 0
+            match (try profiles_at(path, s.local.path, s.sites)) {
+                .Ok(result) => s.manager.files.review = .Some(move result),
+                .Err(FtpError { msg }) => s.manager.files.note = msg,
+            }
+        },
+        .Merge => apply_profiles(mut s, config),
+        .Write => {
+            let selected: Vec<Site> = []
+            if s.manager.files.single && s.manager.index is .Some(i) && i < s.sites.len() {
+                selected.push(s.sites[i].clone())
+            } else { selected = s.sites.clone() }
+            let data = site_bundle(selected, s.manager.files.xml)
+            if (try write_profiles(path, data)) is .Err(FtpError { msg }) { s.manager.files.note = msg }
+            else {
+                s.manager.files = SiteFiles {}
+                s.manager.note = "Exported ${selected.len()} saved sites to ${basename_of(path)}."
+            }
+        },
+        .Idle => {},
+    }
+    d.dirty = true
+}

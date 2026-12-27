@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "FileZilla profile export and import round trip Unix paths, limits and login types without passwords" {
+    provide { Sol } {
+        let profiles: Vec<Site> = [
+            Site { name: "A & B", host: "example.net", active: true, maximum: 17, remote: "/hello world/水/🦋" },
+            Site { name: "SSH <backup>", host: "::1", protocol: "sftp", port: "22", user: "studio", identity: "/home/keys/A & B" },
+            Site { name: "Encrypted", host: "example.org", protocol: "ftps", port: "21", user: "test" },
+        ]
+        let xml = filezilla_export(profiles)
+        assert xml.contains("1 0 11 hello world 1 水 1 🦋") && xml.contains("A &amp; B") && !xml.contains("<Pass")
+        let .Ok(result) = try read_filezilla(xml, "/") else { assert false; return }
+        assert result.sites.len() == 3 && result.skipped == 0
+        for i in 0..profiles.len() {
+            assert std.json.encode(profiles[i]) == std.json.encode(result.sites[i])
+        }
+        assert remote_from_filezilla("1 0 2 🦋 2 日月") == .Some("/🦋/日月")
+        assert remote_from_filezilla("0 0") == .Some("/")
+        for path in ["1 0 0 ", "1 0 2 ..", "1 0 4 xyz", "1 0 1 /", "2 0", "1 0 2 水"] {
+            assert remote_from_filezilla(path) is .None
+        }
+    }
+}
+
+test "Only direct fields of supported FileZilla servers are accepted, with no commands or secrets" {
+    provide { Sol } {
+        let xml = """
+        <FileZilla3 version="3.72.1"><Servers><Folder expanded="1">Lab
+          <Folder>Toronto
+            <Server><Host>loopback.test</Host><Port>21</Port><Protocol>0</Protocol>
+              <User>user</User><Pass encoding="base64">cGFzc3dvcmQ=</Pass><Logontype>1</Logontype>
+              <Name>Test</Name><RemoteDir>1 0 4 data</RemoteDir><PasvMode>MODE_ACTIVE</PasvMode>
+              <Bookmark><RemoteDir>1 0 5 other</RemoteDir><Name>Other</Name></Bookmark>
+              <PostLoginCommands><Command>NOOP</Command></PostLoginCommands>
+            </Server>
+            <Server><Host>b.test</Host><Port>990</Port><Protocol>3</Protocol></Server>
+            <Server><Host>c.test</Host><Port>22</Port><Protocol>1</Protocol><User>u</User>
+             <Logontype>5</Logontype><Keyfile>/home/u/key</Keyfile>Older name</Server>
+          </Folder>
+        </Folder></Servers></FileZilla3>
+        """
+        let .Ok(result) = try read_filezilla(xml, "/home/me") else { assert false; return }
+        assert result.sites.len() == 2 && result.skipped == 1 && result.tls_preferred == 1
+        let site = result.sites[0]
+        assert site.name == "Lab / Toronto / Test" && site.protocol == "ftps" && site.active
+        assert site.remote == "/data" && site.local == "/home/me" && !site.keyring
+        assert result.sites[1].name == "Lab / Toronto / Older name" && result.sites[1].identity == "/home/u/key"
+        let output = filezilla_export(result.sites)
+        assert !output.contains("NOOP") && !output.contains("cGFzc3dvcmQ=")
+        assert (try read_filezilla("<FileZilla3><Servers>", "/")).is_err()
+        assert (try read_filezilla("<!DOCTYPE foo><FileZilla3><Servers/></FileZilla3>", "/")).is_err()
+    }
+}
+
+test "Site Manager previews and merges, keeps existing profiles and refuses overwrite on export" {
+    provide { Sol, LocalFiles, std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-sites-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let config = std.path.join(root, "desktop.json")
+        let art = load_art()
+        defer drop_art(art)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = fixture()
+        s.local.path = root.clone()
+        s.sites = [
+            Site { name: "Lab", host: "lab.test", active: true, keyring: true },
+            Site { name: "Studio", host: "studio.test", protocol: "sftp", user: "user", port: "22",
+                   agent: true, known_hosts: "/home/demo/.ssh/known_hosts",
+                   proxy: ProxySettings { kind: "socks5", host: "::1", port: "1080" } },
+        ]
+        open_manager(mut s, false)
+        manager_action(mut s, .Manage(.Export))
+        let exporting = s.clone()
+        exporting.local.path = "/home/mihawk/Downloads"
+        exporting.manager.files.path = "/home/mihawk/Downloads/miftp-sites.json"
+        exporting.input = exporting.manager.files.path.clone()
+        exporting.cursor = exporting.input.len()
+        let _ = sample_frame(art, 920, 560, exporting, "export-sites")
+        manager_action(mut s, .Manage(.Apply))
+        site_files_work(mut d, mut s, config)
+        assert s.manager.files.mode is .Closed
+        let path = std.path.join(root, "miftp-sites.json")
+        assert (try write_profiles(path, "replacement")).is_err()
+        let t = fixture()
+        t.local.path = root.clone()
+        t.sites.push(Site { name: "Lab", host: "original.test" })
+        open_manager(mut t, false)
+        manager_action(mut t, .Manage(.Import))
+        manager_action(mut t, .Manage(.Apply))
+        site_files_work(mut d, mut t, config)
+        assert t.sites.len() == 1 && t.manager.files.review is .Some(r) && r.sites.len() == 2 && r.renamed == 1
+        let importing = t.clone()
+        importing.local.path = "/home/mihawk/Downloads"
+        importing.manager.files.path = "/home/mihawk/Downloads/miftp-sites.json"
+        let _ = sample_frame(art, 920, 560, importing, "import-sites")
+        manager_action(mut t, .Manage(.Apply))
+        site_files_work(mut d, mut t, config)
+        assert t.sites.len() == 3 && t.sites[0].host == "original.test" && t.sites[1].name == "Lab (2)"
+        assert !t.sites[1].keyring && t.sites[1].active
+        assert t.sites[2].agent && t.sites[2].proxy == s.sites[1].proxy
+        let u = fixture()
+        load_settings(mut u, config)
+        assert u.sites.len() == 3
+        let .Ok(review) = try profiles_at(path, root, u.sites) else { assert false; return }
+        assert review.sites.is_empty() && review.duplicates == 2
+        manager_action(mut s, .Manage(.Export))
+        manager_action(mut s, .Manage(.SingleSite))
+        manager_action(mut s, .Manage(.FileZilla))
+        manager_action(mut s, .Manage(.Apply))
+        site_files_work(mut d, mut s, config)
+        let .Ok(one) = try profiles_at(std.path.join(root, "miftp-sites.xml"), root, []) else { assert false; return }
+        assert one.sites.len() == 1 && one.sites[0].name == "Lab" && one.sites[0].active
+    }
+}

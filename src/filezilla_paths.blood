@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// FileZilla's Unix safe-path format stores a server type, an empty
+// prefix, then length-prefixed names. A segment may itself contain spaces.
+// Unix counts Unicode scalars while Windows counts UTF-16 code units.
+priv fn filezilla_path(path: str) -> str {
+    let out = "1 0"
+    for part in std.text.split(path, "/") {
+        if part.is_empty() { continue }
+        let size = 0u64
+        for _ in std.text.chars(part) { size += 1 }
+        out.push(" $size $part")
+    }
+    out
+}
+
+priv fn unix_path(encoded: str, utf16: bool) -> Option<str> {
+    if !(encoded.starts_with("1 0") || encoded.starts_with("0 0")) || encoded.len() > 16384 { return .None }
+    let out = ""
+    let at = 3u64
+    let b: [u8] = encoded
+    while at < b.len() {
+        if b[at] != ' ' { return .None }
+        at += 1
+        let begin = at
+        while at < b.len() && b[at] >= '0' && b[at] <= '9' { at += 1 }
+        if at == begin || at >= b.len() || b[at] != ' ' { return .None }
+        let .Some(count) = (try std.num.parse_u64(encoded[begin..at])).ok() else { return .None }
+        if count == 0 || count > 4096 { return .None }
+        at += 1
+        let start = at
+        let left = count
+        while left > 0 && at < b.len() {
+            let n = std.text.scalar_len(b[at])
+            if n == 0 || n > b.len() - at { return .None }
+            let units = if n == 4 && utf16 { 2u64 } else { 1u64 }
+            if units > left { return .None }
+            left -= units
+            at += n
+        }
+        if left != 0 { return .None }
+        let part = encoded[start..at]
+        if part.contains("/") || part == ".." || part == "." { return .None }
+        out.push("/")
+        out.push(part)
+        if out.len() > 4096 { return .None }
+    }
+    .Some(if out.is_empty() { "/" } else { out })
+}
+
+priv fn remote_from_filezilla(encoded: str) -> Option<str> {
+    if encoded.is_empty() { return .Some("/") }
+    if unix_path(encoded, false) is .Some(path) { return .Some(path) }
+    unix_path(encoded, true)
+}
+
+priv fn xml_escape(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(text) {
+        match c {
+            '&' => out.push("&amp;"),
+            '<' => out.push("&lt;"),
+            '>' => out.push("&gt;"),
+            _ => std.text.push_scalar(mut out, c),
+        }
+    }
+    out
+}
+
+priv fn filezilla_export(sites: Vec<Site>) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<FileZilla3>\n  <Servers>\n"
+    for site in sites {
+        let proto = if site.protocol == "sftp" { 1u64 } else if site.protocol == "ftps" { 4u64 } else { 6u64 }
+        let anonymous = site.user == "anonymous" && proto != 1
+        let key = proto == 1 && !site.identity.is_empty()
+        let login = if anonymous { 0u64 } else if key { 5u64 } else { 2u64 }
+        out.push("    <Server>\n      <Host>${xml_escape(site.host)}</Host>\n      <Port>${site.port}</Port>\n")
+        out.push("      <Protocol>$proto</Protocol>\n      <Type>1</Type>\n")
+        if !anonymous { out.push("      <User>${xml_escape(site.user)}</User>\n") }
+        if key { out.push("      <Keyfile>${xml_escape(site.identity)}</Keyfile>\n") }
+        out.push("      <Logontype>$login</Logontype>\n")
+        if site.maximum > 0 { out.push("      <MaximumMultipleConnections>${site.maximum}</MaximumMultipleConnections>\n") }
+        if proto != 1 {
+            let mode = if site.active { "active" } else { "passive" }
+            out.push("      <Parameter Name=\"data_mode_override\">$mode</Parameter>\n")
+        }
+        let name = if site.name.is_empty() { site.host.clone() } else { site.name.clone() }
+        out.push("      <Name>${xml_escape(name)}</Name>\n")
+        out.push("      <LocalDir>${xml_escape(site.local)}</LocalDir>\n")
+        out.push("      <RemoteDir>${xml_escape(filezilla_path(site.remote))}</RemoteDir>\n")
+        out.push("    </Server>\n")
+    }
+    out.push("  </Servers>\n</FileZilla3>\n")
+    out
+}

@@ -1,0 +1,115 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(std.Json)
+priv struct SiteBundle {
+    format: str
+    version: u64
+    sites: Vec<Site>
+}
+
+@derive(Copy, Eq)
+priv enum SiteFileMode { Closed, Import, Export }
+@derive(Copy, Eq)
+priv enum SiteFileWork { Idle, Browse, Read, Merge, Write }
+
+priv struct SiteFiles {
+    mode: SiteFileMode = .Closed
+    work: SiteFileWork = .Idle
+    path: str = ""
+    xml: bool = false
+    single: bool = false
+    waiting: bool = false
+    review: Option<SitePreview> = .None
+    top: u64 = 0
+    note: str = ""
+}
+
+priv fn public_site(site: Site) -> Site {
+    // Never grant an imported profile access to stored logins automatically.
+    let copy = site.clone()
+    copy.keyring = false
+    copy.host = host_name(site.host)
+    if copy.name.is_empty() { copy.name = copy.host.clone() }
+    copy
+}
+
+priv fn site_bundle(sites: Vec<Site>, xml: bool) -> str {
+    if xml { return filezilla_export(sites) }
+    let items: Vec<Site> = []
+    for site in sites { items.push(public_site(site)) }
+    std.json.encode(SiteBundle { format: "MiFTP", version: 1, sites: move items })
+}
+
+priv fn prepare_profiles(text: str, folder: str, existing: Vec<Site>) -> SitePreview
+    needs { Sol } fails { FtpError }
+{
+    let result = SitePreview {}
+    if text.trim().starts_with("{") {
+        let .Ok(bundle) = try std.json.decode<SiteBundle>(text) else { fail FtpError { msg: "Invalid MiFTP profile file." } }
+        if bundle.format != "MiFTP" || bundle.version != 1 { fail FtpError { msg: "Unsupported profile format." } }
+        result.sites = move bundle.sites
+    } else { result = read_filezilla(text, folder)? }
+    let names = std.Set.new<str>()
+    let seen = std.Set.new<str>()
+    let suffix = std.Map.new<str, u64>()
+    for entry in existing {
+        let site = public_site(entry)
+        let _ = names.insert(std.text.lower(site.name))
+        let _ = seen.insert(std.json.encode(site))
+    }
+    let accepted: Vec<Site> = []
+    for item in result.sites {
+        let site = public_site(item)
+        if !valid_site(site) || !valid_network_name(site.host) || site.user.is_empty() { result.skipped += 1; continue }
+        if !seen.insert(std.json.encode(site)) { result.duplicates += 1; continue }
+        let key = std.text.lower(site.name)
+        if names.contains_str(key) {
+            let n = suffix.get_cloned_str(key) ?? 2
+            let base = site.name.clone()
+            let repeated = false
+            loop {
+                site.name = "$base ($n)"
+                n += 1
+                if !names.contains_str(std.text.lower(site.name)) { break }
+                if seen.contains_str(std.json.encode(site)) { repeated = true; break }
+            }
+            if repeated { result.duplicates += 1; continue }
+            if !valid_setting(site.name) { result.skipped += 1; continue }
+            suffix.insert(key, n)
+            if !seen.insert(std.json.encode(site)) { result.duplicates += 1; continue }
+            result.renamed += 1
+        }
+        let _ = names.insert(std.text.lower(site.name))
+        accepted.push(move site)
+    }
+    result.sites = move accepted
+    result
+}
+
+// Publish only a completed private file. A destination that appears at
+// any point before the rename, including a symlink, blocks the export.
+priv fn write_profiles(path: str, text: str) needs { std.sys.Fs, LocalFiles } fails { FtpError } {
+    let .Ok(output) = move (try std.sys.AtomicFile.create(path, 384)) else {
+        fail FtpError { msg: "Cannot create a file in this folder." }
+    }
+    defer std.sys.AtomicFile.abort(move output)
+    if (try output.write_all(text)).is_err() { fail FtpError { msg: "Could not write all profile data." } }
+    let tmp = output.temp_path().to_str_lossy()
+    let dir = std.os.AT_FDCWD
+    if (try LocalFiles.rename(dir, terminated(tmp), dir, terminated(path), std.os.RENAME_NOREPLACE)).is_err() {
+        fail FtpError { msg: "Choose an unused filename in a writable folder. No file was replaced." }
+    }
+}
+
+priv fn profiles_at(path: str, local: str, existing: Vec<Site>) -> SitePreview
+    needs { Sol, std.sys.Fs } fails { FtpError }
+{
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) else {
+        fail FtpError { msg: "Choose a regular profile file up to 16 MiB. Links are not followed." }
+    }
+    let .Ok(text) = try raw.to_str() else { fail FtpError { msg: "Choose a UTF-8 profile file." } }
+    prepare_profiles(text, local, existing)?
+}

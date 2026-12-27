@@ -6,15 +6,16 @@ namespace miftp
 @derive(Copy, Eq)
 priv enum Transport { Ftp, Ftps, Sftp }
 @derive(Copy, Eq)
-priv enum SiteField { Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity, ProxyHost, ProxyPort, ProxyUser, ProxySecret }
+priv enum SiteField { Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity, FilePath, ProxyHost, ProxyPort, ProxyUser, ProxySecret }
 @derive(Copy, Eq)
-priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Direct, Http, Socks, Previous, Next }
+priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Direct, Http, Socks, Import, Export, Browse, AllSites, SingleSite, MiFTP, FileZilla, Apply, Previous, Next }
 
 priv const SITE_ROWS: u64 = 8
 
 // Only the profile is serializable. Passwords live in the draft until
 // Connect or Save, and may go to the desktop keyring by explicit choice.
 priv struct Manager {
+    files: SiteFiles = SiteFiles {}
     draft: Site = Site {}
     index: Option<u64> = .None
     top: u64 = 0
@@ -40,6 +41,7 @@ priv fn protocol_folder(protocol: str, path: str) -> str {
 
 priv fn site_value(m: Manager, key: SiteField) -> str {
     match key {
+        .FilePath => m.files.path.clone(),
         .ProxyHost => m.draft.proxy.host.clone(), .ProxyPort => m.draft.proxy.port.clone(),
         .ProxyUser => m.draft.proxy.user.clone(), .ProxySecret => m.proxy_secret.clone(),
         .Name => m.draft.name.clone(), .Host => m.draft.host.clone(), .Port => m.draft.port.clone(),
@@ -51,6 +53,14 @@ priv fn site_value(m: Manager, key: SiteField) -> str {
 
 priv fn change_site_value(mut m: Manager, key: SiteField, value: str) {
     match key {
+        .FilePath => {
+            if value != m.files.path {
+                m.files.path = value.clone()
+                m.files.review = .None
+                m.files.note = ""
+                m.files.top = 0
+            }
+        },
         .ProxyHost => {
             let host = host_name(value)
             if host != m.draft.proxy.host { m.proxy_secret = "" }
@@ -157,6 +167,7 @@ priv fn choose_protocol(mut s: SolState, kind: Transport) {
 }
 
 priv fn scroll_sites(mut s: SolState, amount: f64) {
+    if !(s.manager.files.mode is .Closed) { scroll_profiles(mut s.manager.files, amount); return }
     let end = s.sites.len() - std.num.min(SITE_ROWS, s.sites.len())
     s.manager.top = std.f64.clamp(s.manager.top.to_f64() + amount, 0.0, end.to_f64()).to_u64()
 }
@@ -229,6 +240,7 @@ priv fn save_profile(mut s: SolState, connect: bool) {
 }
 
 priv fn manager_action(mut s: SolState, action: Action) {
+    if !(s.manager.files.mode is .Closed) { exchange_action(mut s, action); return }
     if action is .Cancel { close_manager(mut s); return }
     if action is .Edit(field) { edit(mut s, field); return }
     if action is .Protocol(kind) { choose_protocol(mut s, kind); return }
@@ -236,6 +248,8 @@ priv fn manager_action(mut s: SolState, action: Action) {
     let .Manage(command) = action else { return }
     blur(mut s)
     match command {
+        .Import | .Export => open_site_files(mut s, command is .Import),
+        .Browse | .MiFTP | .FileZilla | .Apply | .AllSites | .SingleSite => {},
         .New => {
             s.manager = Manager { draft: Site { local: s.local.path.clone() } }
             edit(mut s, .Site(.Name))
@@ -297,6 +311,15 @@ priv fn manager_action(mut s: SolState, action: Action) {
 }
 
 priv fn manager_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: bool) needs { Sol } {
+    if s.manager.files.waiting { return }
+    if !(s.manager.files.mode is .Closed) {
+        if key == 27 { exchange_action(mut s, .Cancel) }
+        else if enter { exchange_action(mut s, .Manage(.Apply)) }
+        else if key == 9 { edit(mut s, .Site(.FilePath)) }
+        else if key == KEY_UP || key == KEY_DOWN { scroll_profiles(mut s.manager.files, if key == KEY_UP { -1.0 } else { 1.0 }) }
+        else if s.field is .Site(.FilePath) { edit_key(mut s, key, ctrl) }
+        return
+    }
     if key == 27 { close_manager(mut s) }
     else if enter { save_profile(mut s, true) }
     else if ctrl && key == 's' { save_profile(mut s, false) }
@@ -333,6 +356,7 @@ priv fn manager_field(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: 
 }
 
 priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    if !(s.manager.files.mode is .Closed) { draw_profiles(c, v, s, mut hits); return }
     let r = tool_surface(c, v, s, "Site Manager", 876.0, 565.0)
     let p = palette(s)
     let left = r.x + 18.0
@@ -372,6 +396,10 @@ priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
     else { draw_site_login(c, s, mut hits, x, top) }
     y = r.y + r.h - 51.0
     segment(c.cr, left, y - 9.0, r.x + r.w - 18.0, y - 9.0, p.border, 1.0)
+    button(c, s, mut hits, box(left, y, 116.0, 33.0), "Import…", .Manage(.Import), false)
+    if !s.sites.is_empty() {
+        button(c, s, mut hits, box(left + 126.0, y, 116.0, 33.0), "Export…", .Manage(.Export), false)
+    }
     let route = s.manager.draft.proxy.kind
     let caption = if s.manager.network { "‹   Site details" } else if route == "direct" { "Proxy settings…" }
                   else { "Proxy   ·   ${to_upper_ascii(route)}" }
