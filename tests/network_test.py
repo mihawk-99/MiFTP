@@ -40,7 +40,7 @@ def run(host, port, *args, failure=None, env=None):
 
 @contextmanager
 def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=None,
-        incomplete=None, sessions=None, refresh_error=None):
+        incomplete=None, sessions=None, refresh_error=None, login_limit=None):
     events = []
 
     class Handler(FTPHandler):
@@ -54,6 +54,10 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
 
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
+            if cmd == "USER" and login_limit and events.count("USER") > login_limit[0]:
+                self.respond(login_limit[1])
+                self.close_when_done()
+                return
             if incomplete and (line == incomplete or line.startswith(incomplete + " ")):
                 return self.respond("350 Waiting for more information.")
             if sessions is not None:
@@ -212,9 +216,9 @@ def upload_start(tmp, workers, fault=None, policy=None):
                         disconnected.set()
                         return
                     return self.respond("530 Login refused.")
-                if fault == "login":
+                if fault in ("login", "busy"):
                     published.wait(2)
-                    return self.respond("530 Login refused.")
+                    return self.respond("530 Too many users." if fault == "busy" else "530 Login refused.")
             if cmd == "MLSD" and workers > 1 and not logged_in.wait(2):
                 return self.respond("451 No concurrent login.")
             if cmd == "LIST" and fault == "listing":
@@ -229,7 +233,8 @@ def upload_start(tmp, workers, fault=None, policy=None):
     thread.start()
     try:
         failure = {"login": "530 Login refused", "listing": "550 Listing denied"}.get(fault)
-        run("127.0.0.1", server.socket.getsockname()[1], "-j", str(workers), "--fixed-workers",
+        mode = ["--retries", "1"] if fault == "busy" else ["--fixed-workers"]
+        run("127.0.0.1", server.socket.getsockname()[1], "-j", str(workers), *mode,
             *([policy] if policy else []), "upload", local, "/", failure=failure)
         if fault == "listing":
             assert disconnected.wait(2), "Waited for an unused login after discovery failed"
@@ -336,6 +341,31 @@ def slow_login(tmp, root):
     print("PASS 16-second greeting with a 20-second desktop inactivity timeout")
 
 
+def busy_logins(tmp):
+    # A late refusal must still let the remaining worker take the last file.
+    upload_start(tmp / "late", 2, "busy")
+    # Only the first two sessions can log in. Keeping these sessions
+    # healthy is the only way to finish the whole folder.
+    for upload in (True, False):
+        base = tmp / ("upload" if upload else "download")
+        root = base / "server"
+        root.mkdir(parents=True)
+        source = (base if upload else root) / "batch"
+        source.mkdir()
+        for i in range(48):
+            (source / str(i)).write_bytes(bytes([i]) * (1024 if i % 7 else 131072))
+        dest = (root if upload else base) / "batch"
+        args = ("upload", source, "/") if upload else ("download", "/batch", base)
+        limit = (2, "530 Too many connections") if upload else (2, "421 No session available")
+        with ftp(root, "127.0.0.1", login_limit=limit) as (port, events):
+            run("127.0.0.1", port, "--retries", "2", "-j", "8", *args)
+        assert limit[0] < events.count("USER") <= 9, events
+        assert events.count("STOR" if upload else "RETR") == 48, events
+        assert sorted(p.name for p in source.iterdir()) == sorted(p.name for p in dest.iterdir())
+        assert all(p.read_bytes() == (dest / p.name).read_bytes() for p in source.iterdir())
+    print("PASS adaptive transfers keep healthy sessions after login limits")
+
+
 def main():
     config_logging(level=logging.ERROR)
     with tempfile.TemporaryDirectory() as folder:
@@ -356,6 +386,7 @@ def main():
             server = tmp / f"server-{code}"
             server.mkdir()
             desktop_login(tmp / f"desktop-{code}", server, refresh_error=code)
+        busy_logins(tmp / "busy")
         if "--slow-greeting" in sys.argv:
             slow_login(tmp, root)
         with ftp(root, "127.0.0.1") as (port, events):

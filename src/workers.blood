@@ -107,6 +107,7 @@ priv fn release_slot(slots: TransferSlots) {
 
 priv struct FilePool {
     upload: bool
+    opening: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     completed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     skipped: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
@@ -245,12 +246,15 @@ priv fn file_worker(
     while working && !token.is_cancelled() {
         let scanning = meter.scanning.load(.Acquire)
         let count = meter.discovered.load(.Acquire)
-        if pool.next.load(.Relaxed) >= count {
-            if !scanning { break }
+        if pool.next.load(.Acquire) >= count {
+            // A late login refusal can return the last file. Keep a healthy
+            // session until its peers have logged in, without holding a slot.
+            if !scanning && (session is .None || pool.opening.load(.Acquire) == 0) &&
+               pool.next.load(.Acquire) >= count { break }
             if (try std.tasks.sleep(std.time.millis(4))).is_err() { break }
             continue
         }
-        if pending.is_empty() && !take_transfer(slots, meter.quota, pool.upload) {
+        if pending.is_empty() && !take_transfer(slots, meter.quota, pool.upload, session is .Some(_)) {
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             if (try std.tasks.sleep(std.time.millis(12))).is_err() { break }
@@ -265,11 +269,15 @@ priv fn file_worker(
             if (try std.tasks.sleep(std.time.millis(15))).is_err() { break }
             continue
         }
+        let opening = false
+        let handoff = false
         defer {
             // An unused login still owns its slot. Return it to the
             // scope that can cancel and drain the connection attempt.
             if pending.is_empty() { release_transfer(slots, meter.quota, pool.upload) }
             else { working = false }
+            if handoff { let _ = pool.next.fetch_sub(1, .Release) }
+            if opening { release_counter(pool.opening) }
         }
         job.stage_id = meter.stage_id.clone()
         job.reuse_stage = job.reuse_stage || meter.reuse_stage
@@ -284,7 +292,6 @@ priv fn file_worker(
             }
             continue
         }
-        let _ = pool.next.fetch_add(1, .Relaxed)
         let slot = worker_meter(meter, job.row, worker, child)
         if !meter.rows.is_empty() { start_file(row_meter(meter, job.row), std.perf.now_ns()) }
         let limit = flow_limit(slots, meter.quota, pool.upload)
@@ -294,9 +301,13 @@ priv fn file_worker(
             queue.with { mut ready => ready.paused_attempts.remove("${job.row}/${job.child_index}") }
         } else { .None }
         let resuming = saved is .Some(_)
-        let wanted = if job.revalidate || job.deferred_check || resuming { 1 }
+        let wanted = if job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
                      else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
+        opening = extra == 0 && session is .None && !job.suspended &&
+                  job.login_retries < opts.max_retries && slots.adaptive.load(.Acquire)
+        if opening { let _ = pool.opening.fetch_add(1, .Release) }
+        let _ = pool.next.fetch_add(1, .Release)
         let first = saved ?? AttemptGuard {}
         let dir = (try std.path.parent(job.local_path)).ok() ?? "."
         if !resuming && dir == last_dir { first.local_parent = last_parent }
@@ -333,13 +344,13 @@ priv fn file_worker(
             let attempts = 0u64
             let small_reads = false
             let check_partial = resuming && !job.stage_id.is_empty()
-            while attempts <= opts.max_retries && !token.is_cancelled() {
+            while attempts + job.login_retries <= opts.max_retries && !token.is_cancelled() {
                 if !wait_ready(slots, slot) { error = "Cancelled"; break }
                 if attempts > 0 && !passive_retry(error) {
                     // Give a restarting server time to accept a fresh login.
                     // Backoff is cancellable, and a bad resume retries immediately.
                     if !error.starts_with("SHA-256 mismatch") {
-                        if !retry_delay(attempts) { break }
+                        if !retry_delay(attempts + job.login_retries) { break }
                     }
                 }
                 let cli = match move session {
@@ -349,6 +360,16 @@ priv fn file_worker(
                         .Err(FtpError { msg }) => {
                             session = .None
                             error = msg
+                            if slots.adaptive.load(.Acquire) && busy_login(msg) {
+                                refused_login(lane(slots, meter.quota, pool.upload), std.perf.now_ns(),
+                                              attempts + job.login_retries + 1)
+                                if opening && attempts == 0 {
+                                    handoff = true
+                                    break
+                                }
+                                attempts += 1
+                                continue
+                            }
                             observe_failure(slots, meter.quota, pool.upload, msg)
                             if port_pressure(error) {
                                 if !wait_for_port(slots, mut since, cfg.port_wait) { break }
@@ -358,6 +379,7 @@ priv fn file_worker(
                         }
                     },
                 }
+                if opening { release_counter(pool.opening); opening = false }
                 // A bad prefix needs a fresh transfer. An interrupted
                 // comparison still needs a verified skip for equal files.
                 let attempt = if attempts > 0 && opts.conflict is .Resume {
@@ -448,6 +470,14 @@ priv fn file_worker(
             last_parent = first.local_parent
         }
         if child { settle_child(meter.rows[job.row], meter.controls[worker]) }
+        if handoff {
+            // This file never started. Let a logged-in peer take it, with
+            // the same retry budget, without reserving a slot while asleep.
+            if child { post_notice(notices, ChildNotice { batch: meter.id, row: job.row, worker, suspended: true }) }
+            job.login_retries += 1
+            queue.with { mut ready => ready.files.push_front(move job) }
+            continue
+        }
         if !ok && !first.unconfirmed_partial && deferred_file(slot) && !token.is_cancelled() {
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
