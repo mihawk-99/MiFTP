@@ -21,6 +21,9 @@ run_scale() {
 run_scale --files 100000
 run_scale --files 100000 --flat
 run_scale --files 1000000 --timeout 1200
+run_scale --files 100000 --crash
+run_scale --files 100000 --flat --crash
+run_scale --files 1000000 --crash --timeout 1200
 ```
 
 The default workload restores one folder job with 500 short, unique text files per subfolder. The flat workload restores one queue row per file in a single directory. The latter stresses top-level progress tracking and uses more memory per file. A fresh network namespace per invocation keeps accumulated TCP connections from affecting later runs.
@@ -32,7 +35,35 @@ Each direction starts a new desktop client with an empty destination, its own co
 After timing, the harness checks every file's path and contents, all outcomes, the complete set of history entries and the SHA-256 of each referenced page. It also checks that the page directory contains exactly the set referenced by the final manifest. A second desktop process downloads the uploaded files.
 
 * Client peak resident memory comes from Linux `VmHWM`. CPU time sums user and system time across client threads in `/proc`. One busy logical CPU is 100%. Peak CPU is the highest sampled rolling average over at least half a second. Server and harness resource use are excluded.
-* The optional test library in `tests/scale_ui.c` injects a window exposure event every 200 ms after rendering begins. It times delivery to the event loop and completion of the next software frame under SDL's dummy driver. Both intervals start at event creation. Only completed samples count. The probe exercises redraws under load and adds work of its own. It cannot measure physical display latency, time to the first frame or the behavior of a desktop compositor.
+* The optional test library in `tests/scale_ui.c` injects a window exposure event every 200 ms after rendering begins. It times delivery to the event loop and completion of the next software frame under SDL's dummy driver. Both intervals start at event creation. Only completed samples count. The probe exercises redraws under load and adds work of its own. The current probe also records the first successful presentation using the same monotonic clock as the launcher. Physical display latency and compositor behavior are outside this test.
+
+## Crash recovery on December 27, 2026
+
+The `--crash` run kills only its disposable MiFTP process with SIGKILL after observing a checkpoint with both finished and unfinished work. The timer starts again on relaunch. Time spent before the interruption, generating data, verifying results and deleting temporary files is excluded. Each resumed item must finish or pass revalidation. The harness compares the entire tree byte for byte, checks the history for missing and duplicate items and verifies the page hashes and membership.
+
+| Nested files | Direction | Pages at stop | Restart to saved result | Peak MiB | First frame | Dispatch p95 | Frame p95 / max | Samples |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | Upload | 67 | 4.33 s | 95.5 | 99.5 ms | 5.5 ms | 20.0 / 47.6 ms | 21 |
+| 100,000 | Download | 77 | 3.12 s | 98.5 | 100.1 ms | 1.0 ms | 24.9 / 24.9 ms | 15 |
+| 1,000,000 | Upload | 55 | 71.32 s | 231.3 | 103.0 ms | 10.1 ms | 51.0 / 223.7 ms | 355 |
+| 1,000,000 | Download | 10 | 60.85 s | 220.7 | 83.6 ms | 12.5 ms | 54.5 / 150.3 ms | 302 |
+
+Each direction used `cf26c04` at `--opt 3` (binary SHA-256 prefix `809059f790d5`) with 16 workers. Both million-file histories contained 1,954 pages totaling 149.9 MiB each. Both 100,000-file histories contained 196 pages totaling 15.0 MiB each. The counts at interruption differ because the kill depends on observing a partial snapshot. A busy machine and different amounts of already completed work affect these timings. In particular, the longest redraw exceeded 200 ms.
+
+With `--flat --crash`, the harness selects **Resume**. An unattended **Overwrite** trial timed out. A file published before the next progress sample can require a fresh confirmation. A separate development build with incremental restore completed 100,000 flat files after restart in 11.48 s uploading and 6.72 s downloading with Resume. That trial predated the checks for missing queue pages. Regular flat runs and nested crash tests use Overwrite.
+
+## Reopening large histories
+
+Run `python3 tests/queue_startup_test.py --files 1000000 --scratch "$PWD/build/.blood" ./before ./after ./after ./before` with the two built clients. This creates a synthetic history of completed transfers, without sending files over the network. The probe measures process launch through the first software frame, including reading all 1,954 pages. The four runs reverse the order to reduce warm-cache bias.
+
+| Version at `--opt 3` | Peak resident memory at first frame | Time to first frame |
+| --- | ---: | ---: |
+| `4c77a6f` before incremental restore | 1,412.1 / 1,414.7 MiB | 2,638 / 2,602 ms |
+| `5d46393` incremental restore | 695.4 / 696.4 MiB | 2,295 / 2,261 ms |
+
+MiFTP converts pages into rows as it loads them. If the last page is missing or damaged, none of the earlier rows are released to the scheduler. A separate change lets ordinary rows omit the detailed synchronization plan in memory while keeping the same on-disk format.
+
+Two earlier pairs of 100,000-file flat runs at `--opt 2` measured the plan change alone. Peak upload memory fell from 297.9–298.2 to 232.4–232.7 MiB. Peak download memory fell from 348.7–355.3 to 281.5–282.1 MiB. Uploads took 12.77 and 9.98 s before the change and 15.00 and 11.23 s afterward. Downloads took 10.26 and 7.20 s before and 7.64 s in both later runs. The memory benefit was consistent. Uploads were slower in both pairs under concurrent development load.
 
 ## Verification after the recovery and FTP changes
 
