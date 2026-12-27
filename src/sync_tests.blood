@@ -345,7 +345,7 @@ priv fn sync_substitution(name: str) needs { std.sys.Env, std.sys.Net, SecureIO,
     assert port > 0 && root.starts_with("/tmp/miftp-sync-")
     let local = "$root/local/$name"
     let remote = "$root/remote/$name"
-    let download = name.starts_with("local-")
+    let download = name.starts_with("local-") || name == "download-source-empty"
     let folder = if download { local.clone() } else { remote.clone() }
     let target = "$folder/notes"
     let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
@@ -362,8 +362,12 @@ priv fn sync_substitution(name: str) needs { std.sys.Env, std.sys.Net, SecureIO,
     restore_connected_queue(mut s)
     let .Some(copy) = s.queue.get(0) else { assert false; return }
     assert (try check_sync_plan(copy)).is_ok()
-    if name == "remote-file" {
-        assert (try std.sys.Fs.rename("$root/replacement", target)).is_ok()
+    if name.ends_with("-file") {
+        assert (try std.sys.Fs.rename("$root/$name-replacement", target)).is_ok()
+    } else if name.ends_with("-source-empty") {
+        let source = if download { "$remote/notes" } else { "$local/notes" }
+        assert (try std.sys.Fs.rename(source, "$source-retained")).is_ok()
+        assert (try std.sys.Fs.make_dir_all(source)).is_ok()
     } else {
         assert (try std.sys.Fs.rename(folder, "$folder-retained")).is_ok()
         assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
@@ -372,7 +376,7 @@ priv fn sync_substitution(name: str) needs { std.sys.Env, std.sys.Net, SecureIO,
     let notices = std.sync.Mutex.new(ChildBoard {})
     let result = stream_selection(copy, transfer_slots(1), TransferMeter {}, notices)
     let _ = std.sync.Mutex.into_inner(move notices)
-    if name == "remote-file" { assert (try std.sys.Fs.read_text(target)).ok() == .Some("edit") }
+    if name.ends_with("-file") { assert (try std.sys.Fs.read_text(target)).ok() == .Some("edit") }
     else { assert (try std.sys.Fs.exists(target)).ok() == .Some(false) }
     assert stopped && result.completed_files == 0 && !result.errors.is_empty()
 }
@@ -394,4 +398,72 @@ test "Sync checks destination folders again when creating selected empty folders
         sync_substitution("local-empty")
         sync_substitution("remote-empty")
     }
+}
+
+test "Sync preflight detects a replaced local file even when its timestamp and permissions match" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { sync_substitution("local-file") }
+}
+
+test "Sync checks a selected local directory after replacement by a different directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { sync_substitution("upload-source-empty") }
+}
+
+test "Sync checks a selected remote directory after replacement by a different directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { sync_substitution("download-source-empty") }
+}
+
+test "Sync restores mixed identity support and refuses a previously identified file after identity loss" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let .Some(root) = std.sys.Env.var("MIFTP_SYNC_ROOT") else {
+            assert std.sys.Env.var("MIFTP_SYNC_PORT") is .None
+            std.test.skip("Requires tests/sync_test.py")
+            return
+        }
+        let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
+        assert port > 0 && root.starts_with("/tmp/miftp-sync-")
+        let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
+        let s = SolState { cfg, connected: true }
+        s.local.path = "$root/local/mixed"
+        s.remote.path = "/mixed"
+        let job = new_job(s, .CompareTree)
+        let .Ok(report) = move (try tree_report(job)) else { assert false; return }
+        assert enqueue_sync(mut s, job.local, job.remote, move report, false) == 2
+        let text = queue_text(s)
+        s.queue = std.VecDeque.new<SolJob>()
+        assert restore_queue(mut s, text)
+        restore_connected_queue(mut s)
+        let .Some(copy) = s.queue.get(0) else { assert false; return }
+        assert copy.guards.len() == 2
+        assert copy.guards.get_view_str("plain") is .Some(a) && a.remote is .Some(file) && file.identity.is_empty()
+        assert copy.guards.get_view_str("identified") is .Some(b) && b.remote is .Some(file) && !file.identity.is_empty()
+        assert (try check_sync_plan(copy)).is_ok()
+        assert (try std.sys.Fs.write_atomic("$root/omit-identities", "now")).is_ok()
+        assert (try check_sync_plan(copy)).is_err()
+    }
+}
+
+// A paused queue written before folder and FTP identities were saved.
+test "Sync restores a legacy queued comparison without parent evidence" {
+    let text = """
+        {"pages":[],"version":1,"paused":true,"rows":[{"origin":null,"schedule":null,"filters":null,"parts":[],
+        "reason":"","incomplete_scan":false,"protocol":"ftp","encoding":"UTF-8","host":"ftp.example.org",
+        "port":21,"user":"sync","upload":true,"local":"/local/notes","remote":"/remote/notes","size":4,
+        "outcome":0,"priority":2,"paused":false,"started":false,"verify":false,"verify_existing":false,
+        "preserve_time":true,"stage_id":"","plan":{"local":{"path":"notes","dir":false,"size":4,
+        "modified":"20250101000000","mode":384,"link":false,"digest":"","identity":"1/0/123/1735689600000000000",
+        "changed_ns":1735689600000000000},"remote":{"path":"notes","dir":false,"size":3,"modified":"20240101000000",
+        "mode":384,"link":false,"digest":"","identity":"","changed_ns":null},"path":"notes",
+        "local_root":"/local","remote_root":"/remote","folders_only":false},"policy":"overwrite","children":[],
+        "scanned":false,"remaining_dirs":[]}]}
+        """
+    let s = SolState { connected: true, cfg: ServerConfig { host: "ftp.example.org", port: 21, user: "sync" } }
+    assert restore_queue(mut s, text) && s.paused
+    restore_connected_queue(mut s)
+    let .Some(job) = s.queue.get(0) else { assert false; return }
+    let .Some(pair) = job.guards.get_view_str("notes") else { assert false; return }
+    assert pair.parents == (SyncParents {})
+    assert pair.local is .Some(a) && a.identity == "1/0/123/1735689600000000000" && a.changed_ns == .Some(1735689600000000000)
+    assert pair.remote is .Some(b) && b.mode == .Some(0o600) && b.identity.is_empty()
+    let upgraded = SolState {}
+    assert restore_queue(mut upgraded, queue_text(s)) && upgraded.paused && upgraded.offline.len() == 1
 }

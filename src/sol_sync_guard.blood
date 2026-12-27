@@ -9,11 +9,29 @@ priv fn sync_identity(st: std.sys.Stat) -> str {
 
 // Directory mtime and ctime change as other selected children arrive.
 // Keep the stable object identity and reject a link at any depth.
+priv fn sync_folder_id(st: std.sys.Stat) -> str { "${st.dev}/${st.inode_hi}/${st.inode}" }
+
 priv fn sync_local_folder(path: str) -> str needs { std.sys.Fs } fails { FtpError } {
-    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .Dir {
-        return "${st.dev}/${st.inode_hi}/${st.inode}"
-    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .Dir { return sync_folder_id(st) }
     fail FtpError { msg: "Missing or unsafe folder in transfer: $path" }
+}
+
+// Read the selected local name directly. A missing file is distinct
+// from a stat error, and a successful stat alone cannot prove identity.
+priv fn same_sync_local(item: Option<TreeItem>, path: str, allow_folder: bool) -> bool needs { std.sys.Fs } {
+    let seen = try std.sys.Fs.lstat(path)
+    if seen is .Err(e) { return item is .None && e.kind is .NotFound }
+    let .Ok(st) = seen else { return false }
+    let .Some(expected) = item else { return allow_folder && st.kind is .Dir }
+    if expected.link { return false }
+    if expected.dir {
+        return st.kind is .Dir && (expected.identity.is_empty() || expected.identity == sync_folder_id(st))
+    }
+    return st.kind is .File && expected.size == st.len &&
+        (expected.changed_ns is .None || expected.changed_ns == .Some(st.changed.ns)) &&
+        (expected.identity.is_empty() || expected.identity == sync_identity(st)) &&
+        (expected.mode is .None || expected.mode == access_bits(mode_text(st.mode.to_u32()))) &&
+        expected.modified == epoch_to_mfmt_utc(whole_seconds(st.modified.ns))
 }
 
 priv fn sync_remote_folder(mut cli: FtpClient, path: str) -> str
@@ -113,20 +131,9 @@ priv fn check_sync_file(mut cli: FtpClient, job: FileJob, upload: bool, publishi
     // A queued job can outlive its chosen root. Check every ancestor
     // again, including the root and any folder leading to it.
     check_tree_path("/", parent_remote_dir(job.local_path))?
-    let current = local_snapshot(job.local_path)?
-    if pair.local is .Some(expected) && current is .Some(st) {
-        // In-place saves can keep the inode, length and mtime. Older
-        // saved comparisons have only the original identity to check.
-        if expected.link || expected.dir || expected.size != st.len ||
-           (expected.changed_ns is .Some(saved) && saved != st.changed.ns) ||
-           (!expected.identity.is_empty() && expected.identity != sync_identity(st)) ||
-           expected.modified != epoch_to_mfmt_utc(whole_seconds(st.modified.ns)) {
-            fail FtpError { msg: error }
-        }
-        if !expected.digest.is_empty() && hash_local(job.local_path, slot)? != expected.digest {
-            fail FtpError { msg: error }
-        }
-    } else if !(pair.local is .None && current is .None) { fail FtpError { msg: error } }
+    if !same_sync_local(pair.local, job.local_path, false) { fail FtpError { msg: error } }
+    if pair.local is .Some(expected) && !expected.digest.is_empty() &&
+       hash_local(job.local_path, slot)? != expected.digest { fail FtpError { msg: error } }
     let parent = parent_remote_dir(job.remote_path)
     check_sync_parents(mut cli, pair.parents, parent_remote_dir(job.local_path), parent)?
     if pair.parents.remote.identity.is_empty() || pair.parents.remote.above > 0 {

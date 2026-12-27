@@ -15,6 +15,7 @@ from threading import Thread
 
 from pyftpdlib.authorizers import DummyAuthorizer
 from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.filesystems import AbstractedFS
 from pyftpdlib.ioloop import IOLoop
 from pyftpdlib.log import config_logging
 from pyftpdlib.servers import FTPServer
@@ -47,29 +48,53 @@ def races(root):
                 continue
             (folder / "notes").write_text("home" if side == "local" else "away")
 
-    for name in ("remote-file", "remote-folder", "local-folder", "remote-empty", "local-empty"):
+    for name in ("remote-file", "remote-folder", "local-folder", "remote-empty", "local-empty",
+                 "upload-source-empty", "download-source-empty", "mixed", "local-file"):
         for side in ("local", "remote"):
             folder = root / side / name
             folder.mkdir(parents=True)
-            if name.startswith(f"{side}-") and name != "remote-file":
+            if name.startswith(f"{side}-") and not name.endswith("-file"):
                 continue
             if name.endswith("-empty"):
-                (folder / "notes").mkdir()
+                if (name, side) not in (("upload-source-empty", "remote"), ("download-source-empty", "local")):
+                    (folder / "notes").mkdir()
+                continue
+            if name == "mixed":
+                for leaf in ("plain", "identified"):
+                    file = folder / leaf
+                    file.write_text("home" if side == "local" else "away")
+                    stamp = 1767225600 if side == "local" else 1577836800
+                    os.utime(file, (stamp, stamp))
                 continue
             file = folder / "notes"
             file.write_text("home" if side == "local" else "away")
             file.chmod(0o600)
-            stamp = 1767225600 if side == "local" else 1577836800
+            newer = (side == "local") != (name == "local-file")
+            stamp = 1767225600 if newer else 1577836800
             os.utime(file, (stamp, stamp))
 
-    replacement = root / "replacement"
-    replacement.write_text("edit")
-    replacement.chmod(0o600)
-    os.utime(replacement, (1577836800, 1577836800))
+    for side in ("remote", "local"):
+        replacement = root / f"{side}-file-replacement"
+        replacement.write_text("edit")
+        replacement.chmod(0o600)
+        os.utime(replacement, (1577836800, 1577836800))
 
     reads = []
 
+    class PartialIdentityFS(AbstractedFS):
+        def format_mlsx(self, basedir, listing, perms, facts, ignore_err=True):
+            if Path(basedir).name != "mixed":
+                yield from super().format_mlsx(basedir, listing, perms, facts, ignore_err)
+                return
+            for name in listing:
+                supplied = facts
+                if name == "plain" or (root / "omit-identities").exists():
+                    supplied = [fact for fact in facts if fact != "unique"]
+                yield from super().format_mlsx(basedir, [name], perms, supplied, ignore_err)
+
     class Handler(FTPHandler):
+        abstracted_fs = PartialIdentityFS
+
         def ftp_FEAT(self, line):
             # Report permissions via LIST alone on the preview server.
             if (root / "remote/preview").exists():
