@@ -184,10 +184,20 @@ priv fn start_sftp(mut cli: FtpClient, mut prompt: Option<SshHostPin>)
         let user = terminated(cfg.user)
         let secret = terminated(cfg.pass)
         let key = terminated(cfg.identity)
+        // libssh2's narrow Windows file API cannot represent all UTF-8 paths.
+        let size = 0u64
+        let data = 0u64
+        if std.os.target() is .Windows && !cfg.identity.is_empty() {
+            data = SecureIO.load_win_key(key, mut size)
+            if data == 0 { fail FtpError { msg: "Cannot read SSH private key" } }
+        }
+        defer { if std.os.target() is .Windows && data != 0 { SecureIO.free_win_key(data, size) } }
         start = std.perf.now_ns()
         loop {
             let rc = if cfg.identity.is_empty() {
                 SecureIO.ssh_password(ssh, user, cfg.user.len().to_u32(), secret, cfg.pass.len().to_u32(), 0)
+            } else if std.os.target() is .Windows {
+                SecureIO.win_ssh_key(ssh, user, cfg.user.len(), 0, 0, data, size, secret)
             } else {
                 SecureIO.ssh_key(ssh, user, cfg.user.len().to_u32(), 0, key, secret)
             }

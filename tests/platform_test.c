@@ -69,6 +69,11 @@ static void check_files(void)
 static void check_windows_hosts(void)
 {
     FILE *input;
+    uint64_t size = 0;
+    assert(!miftp_load_windows_key("missing", &size));
+    assert(!miftp_load_windows_key(".", &size));
+    assert(!miftp_load_windows_key("NUL", &size));
+    assert(!miftp_load_windows_key("bad-\xff", &size));
     assert(miftp_open_windows_hosts("missing_hosts", &input) == -2);
     assert(miftp_open_windows_hosts(".", &input) == -1);
     assert(miftp_open_windows_hosts("NUL", &input) == -1);
@@ -81,6 +86,7 @@ static void check_windows_hosts(void)
     HANDLE locked = CreateFileW(L"hosts", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
     assert(locked != INVALID_HANDLE_VALUE);
     assert(miftp_open_windows_hosts("hosts", &input) == -1);
+    assert(!miftp_load_windows_key("hosts", &size));
     assert(CloseHandle(locked));
     const char *path = "known_hosts-\xe6\xb0\xb4";
     assert(miftp_rename_new("hosts", path) == 0);
@@ -88,11 +94,17 @@ static void check_windows_hosts(void)
     char bytes[sizeof data];
     assert(fread(bytes, 1, sizeof bytes, input) == sizeof data - 1);
     assert(!memcmp(data, bytes, sizeof data - 1) && fclose(input) == 0);
+    char *key = miftp_load_windows_key(path, &size);
+    assert(key && size == sizeof data - 1 && !memcmp(data, key, sizeof data));
+    miftp_free_windows_key(key, size);
+    out = fopen("empty", "wb");
+    assert(out && fclose(out) == 0 && !miftp_load_windows_key("empty", &size));
     out = fopen("large_hosts", "wb");
     assert(out && fseek(out, 16777216, SEEK_SET) == 0 && fputc('x', out) == 'x');
     assert(fclose(out) == 0);
     assert(miftp_open_windows_hosts("large_hosts", &input) == -1);
-    puts("PASS Windows known_hosts UTF-8, binary mode, size and open failures");
+    assert(!miftp_load_windows_key("large_hosts", &size));
+    puts("PASS Windows known_hosts and identity UTF-8, binary mode, size and open failures");
 }
 #endif
 

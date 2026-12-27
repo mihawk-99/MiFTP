@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
-"""Smoke-test a staged Windows client under isolated Wine, Xvfb and loopback FTP."""
+"""Smoke-test a staged Windows client under isolated Wine, Xvfb and loopback servers."""
 
 import argparse
+import asyncio
 import importlib.util
 import logging
 import os
@@ -14,13 +15,13 @@ import threading
 import time
 
 
-def wine(*args):
+def wine(*args, failure=None):
     # Wine background services can inherit a pipe beyond the command's life.
     with tempfile.TemporaryFile() as log:
         result = subprocess.run(["wine", "/app/miftp.exe", *args], stdout=log, stderr=log, timeout=45)
         log.seek(0)
         output = log.read().decode("utf-8", errors="replace")
-    if result.returncode:
+    if result.returncode != (1 if failure else 0) or (failure and failure not in output):
         raise RuntimeError(f"MiFTP exited with {result.returncode}\n{output[-2048:]}")
     return output
 
@@ -60,6 +61,136 @@ def round_trip():
             thread.join(timeout=2)
 
 
+def drive(path):
+    root = Path(os.environ["WINEPREFIX"]) / "drive_c"
+    return "C:/" + path.relative_to(root).as_posix()
+
+
+def secure_options(protocol, port, host="127.0.0.1"):
+    return [protocol, "-H", host, "-P", str(port), "-u", "fixture", "-j", "4",
+            "--verify", "--no-turbo", "--timeout", "10", "--retries", "0", "-q"]
+
+
+def folder_round_trip(local, remote, options):
+    folder = "Málaga 水"
+    relative = Path(folder) / "sub" / "José β.bin"
+    source = local / relative
+    source.parent.mkdir(parents=True)
+    source.with_name("empty").touch()
+    back = local / "back"
+    # The second pass replaces a file of exactly the same length on both ends.
+    for marker in (b"A", b"B"):
+        payload = marker + bytes(range(256)) * 10023
+        source.write_bytes(payload)
+        wine(*options, "upload", drive(local / folder), "/")
+        wine(*options, "download", "/" + folder, drive(back))
+        for root in (remote, back):
+            if (root / relative).read_bytes() != payload or (root / relative).with_name("empty").read_bytes():
+                raise RuntimeError(f"{options[0]} folder round trip mismatch at {root}")
+
+
+async def sftp(local, remote):
+    import asyncssh
+
+    host = asyncssh.generate_private_key("ssh-ed25519")
+    plain = asyncssh.generate_private_key("ssh-ed25519")
+    identity = local / "clé 水"
+    identity.write_bytes(plain.export_private_key("openssh"))
+    locked = local / "id_ed25519"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "test-key-only", "-f", locked], check=True)
+    encrypted = local / "clé privée 水"
+    encrypted.write_bytes(locked.read_bytes())
+    public_keys = (plain.convert_to_public(), asyncssh.read_public_key(str(locked) + ".pub"))
+    attempts = []
+
+    class Server(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            attempts.append(username)
+            return True
+
+        def password_auth_supported(self):
+            return True
+
+        def validate_password(self, username, password):
+            return username == password == "fixture"
+
+        def public_key_auth_supported(self):
+            return True
+
+        def validate_public_key(self, username, key):
+            return username == "fixture" and key in public_keys
+
+    def check(port):
+        hosts = local / "hôtes 水"
+        args = [*secure_options("--sftp", port), "--known-hosts", drive(hosts)]
+        address = f"[127.0.0.1]:{port} ".encode()
+        wine(*args, "-p", "fixture", "ls", "/", failure="known_hosts")
+        hosts.write_bytes(address + plain.export_public_key())
+        wine(*args, "-p", "fixture", "ls", "/", failure="host key mismatch")
+        if attempts:
+            raise RuntimeError("SFTP attempted login before verifying the host key")
+        hosts.write_bytes(address + host.export_public_key())
+        wine(*args, "-p", "fixture", "ls", "/")
+        for key in (locked, encrypted):
+            wine(*args, "--identity", drive(key), "-p", "test-key-only", "ls", "/")
+        wine(*args, "--identity", drive(local / "missing"), "ls", "/", failure="Cannot read SSH private key")
+        wine(*args, "--identity", drive(encrypted), "ls", "/", failure="passphrase")
+        folder_round_trip(local, remote, [*args, "--identity", drive(identity)])
+
+    async with await asyncssh.create_server(
+        Server, "127.0.0.1", 0, server_host_keys=[host],
+        sftp_factory=lambda ch: asyncssh.SFTPServer(ch, chroot=os.fsencode(remote)),
+    ) as server:
+        await asyncio.to_thread(check, server.get_port())
+    print("PASS Wine SFTP host key rejection, Unicode identities and verified folder replacement")
+
+
+def ftps(local, remote):
+    from pyftpdlib.authorizers import DummyAuthorizer
+    from pyftpdlib.handlers import TLS_FTPHandler
+    from pyftpdlib.servers import FTPServer
+
+    cert, key = local / "certificat 水.pem", local / "cert.key"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", "/dev/null",
+        "-keyout", key, "-out", cert, "-subj", "/CN=loopback",
+        "-days", "1", "-addext", "subjectAltName=IP:127.0.0.1",
+    ], capture_output=True, check=True)
+    auth = DummyAuthorizer()
+    auth.add_user("fixture", "fixture", str(remote), perm="elradfmwMT")
+    attempts = []
+
+    class Handler(TLS_FTPHandler):
+        certfile = str(cert)
+        keyfile = str(key)
+        authorizer = auth
+        tls_control_required = True
+        tls_data_required = True
+
+        def ftp_USER(self, line):
+            attempts.append(line)
+            super().ftp_USER(line)
+
+    server = FTPServer(("127.0.0.1", 0), Handler)
+    port = server.socket.getsockname()[1]
+    thread = threading.Thread(target=server.serve_forever,
+                              kwargs={"timeout": .05, "handle_exit": False}, daemon=True)
+    thread.start()
+    try:
+        args = [*secure_options("--ftps", port), "-p", "fixture"]
+        trust = ["--ca-file", drive(cert)]
+        wine(*args, "ls", "/", failure="certificate verification failed")
+        wine(*secure_options("--ftps", port, "localhost"), "-p", "fixture",
+             *trust, "ls", "/", failure="certificate verification failed")
+        if attempts:
+            raise RuntimeError("FTPS sent USER before verifying the certificate")
+        folder_round_trip(local, remote, [*args, *trust])
+    finally:
+        server.close_all()
+        thread.join(timeout=2)
+    print("PASS Wine FTPS unknown certificate and hostname rejection, verified folder replacement")
+
+
 def desktop():
     with tempfile.TemporaryFile() as log:
         app = subprocess.Popen(["wine", "/app/miftp.exe"], stdout=log, stderr=log)
@@ -89,7 +220,7 @@ def desktop():
                 app.wait()
 
 
-def inside():
+def inside(secure):
     xvfb = subprocess.Popen(["Xvfb", ":89", "-screen", "0", "1440x960x24", "-nolisten", "tcp",
                              "-noreset", "-ac", "-extension", "GLX"])
     try:
@@ -103,6 +234,12 @@ def inside():
         if "MiFTP v" not in wine("--version") or "Usage:" not in wine("--help"):
             raise RuntimeError("Unexpected version or help output")
         round_trip()
+        if secure:
+            profile = Path(os.environ["WINEPREFIX"]) / "drive_c/users/fixture"
+            with tempfile.TemporaryDirectory(dir=profile) as local, tempfile.TemporaryDirectory() as remote:
+                asyncio.run(sftp(Path(local), Path(remote)))
+            with tempfile.TemporaryDirectory(dir=profile) as local, tempfile.TemporaryDirectory() as remote:
+                ftps(Path(local), Path(remote))
         desktop()
     finally:
         subprocess.run(["wineserver", "-k"], timeout=10)
@@ -111,7 +248,7 @@ def inside():
     print("PASS isolated Wine CLI, verified Unicode FTP round trips and desktop open/close")
 
 
-def run(root, app, tools):
+def run(root, app, tools, secure):
     if not (app / "miftp.exe").is_file():
         raise SystemExit("Pass a staged Windows client directory")
     etc, home, runtime = root / "etc", root / "home", root / "runtime"
@@ -139,13 +276,18 @@ def run(root, app, tools):
         "--bind", home, "/home/fixture", "--bind", runtime, "/run/fixture", "--chdir", "/test",
     ]
     # Python 3.12+ installs the asyncore/asynchat modules separately.
-    for name in ("pyftpdlib", "asyncore", "asynchat"):
+    modules = ["pyftpdlib", "asyncore", "asynchat"]
+    if secure:
+        modules.extend(["OpenSSL", "asyncssh", "cryptography", "typing_extensions", "_cffi_backend"])
+    for name in modules:
         module = importlib.util.find_spec(name)
         if not module or not module.origin:
-            raise SystemExit(f"Missing pyftpdlib or its dependencies ({name})")
+            raise SystemExit(f"Missing test module {name}")
         source = Path(module.origin)
         path = source.parent if module.submodule_search_locations else source
         command.extend(["--ro-bind", path, "/test/" + path.name])
+        if name == "cryptography" and (path.parent / "cryptography.libs").is_dir():
+            command.extend(["--ro-bind", path.parent / "cryptography.libs", "/test/cryptography.libs"])
     env = {
         "HOME": "/home/fixture", "USER": "fixture", "PATH": "/usr/bin:/bin",
         "LANG": "C.UTF-8", "XDG_RUNTIME_DIR": "/run/fixture", "WINEPREFIX": "/home/fixture/prefix",
@@ -159,7 +301,7 @@ def run(root, app, tools):
         env.update(PATH="/tools/bin:/usr/bin:/bin", LD_LIBRARY_PATH="/tools/lib")
     for key, value in env.items():
         command.extend(["--setenv", key, value])
-    result = subprocess.run([*command, "python3", "-B", "-c", "import client; client.inside()"], timeout=180)
+    result = subprocess.run([*command, "python3", "-B", "-c", f"import client; client.inside({secure})"], timeout=180)
     if result.returncode:
         raise SystemExit(f"Isolated Wine test exited with {result.returncode}")
 
@@ -168,6 +310,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path, help="Staged Windows client directory")
     parser.add_argument("--tools", type=Path, help="Optional prefix containing Xvfb, xdotool and their libraries")
+    parser.add_argument("--secure", action="store_true", help="Also exercise SFTP and explicit FTPS on loopback")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="miftp-wine-") as temporary:
-        run(Path(temporary), args.app.resolve(), args.tools.resolve() if args.tools else None)
+        run(Path(temporary), args.app.resolve(), args.tools.resolve() if args.tools else None, args.secure)

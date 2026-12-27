@@ -150,7 +150,7 @@ For a separate Windows Blood runtime check, run `python3 tests/platform_test.py 
 
 | Target | Verified on the Linux build host | Remaining work |
 |---|---|---|
-| Windows x86-64 | Cross-linked PE, CLI, Unicode FTP round trips and desktop startup under Wine | Native Windows tests, ACLs, shell integration, signing and installer |
+| Windows x86-64 | Cross-linked PE, CLI, Unicode FTP, explicit FTPS and SFTP round trips and desktop startup under Wine | Native Windows tests, ACLs, shell integration, signing and installer |
 | macOS Apple silicon | arm64 Mach-O objects | Apple SDK, native adapter compilation and testing, desktop link, Finder integration, app bundle, signing and notarization |
 
 The Windows adapter reports unsupported POSIX permission changes. Both ports still need native validation of the desktop libraries and file dialogs, plus secure storage, notifications and drag integration. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
@@ -171,4 +171,8 @@ To inspect the icon bytes and both version fields without executing the client, 
 
 The optional runtime test requires Wine, Bubblewrap with user namespaces, Xvfb, xdotool, Fontconfig, fonts and Python with pyftpdlib. Use `--tools /path/to/prefix` for a separate Xvfb and xdotool installation with `bin/` and `lib/`. The test uses a disposable prefix, a private display with software rendering and an isolated loopback FTP server. It checks help and version output, verifies binary round trips using Unicode filenames and both Windows separators, then opens and closes the desktop from outside the application directory to check artwork discovery.
 
-This is an unsigned local test build. Before distributing it, verify the runtime dependency licenses and source obligations, test on native Windows and check the encrypted protocols and trust stores there. The Wine test covers plain FTP only.
+Add `--secure` to the Wine test to include explicit FTPS and SFTP. This requires OpenSSL, `ssh-keygen`, AsyncSSH and pyOpenSSL. The fixture generates disposable keys and a self-signed loopback certificate. It checks that missing and changed SSH host keys, an untrusted certificate and a hostname mismatch stop login. It exercises password and private key authentication, then verifies nested Unicode folders and same-size file replacement in both directions.
+
+On Windows, MiFTP opens SSH private keys and `known_hosts` using Unicode paths. Both files must be regular files of at most 16 MiB, with no final reparse point. After checking the host key, MiFTP passes the selected private key to libssh2 in memory and clears its temporary buffer when authentication ends.
+
+This is an unsigned local test build. Before distributing it, verify the runtime dependency licenses and source obligations, test on native Windows and check the encrypted protocols and trust stores there.

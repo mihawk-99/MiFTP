@@ -33,9 +33,9 @@ static wchar_t *wide_path(const char *name)
     return path;
 }
 
-// Read known_hosts from the handle we inspected. Do not follow a final
-// reparse point, inherit a descriptor or let Ctrl-Z hide a revocation.
-int miftp_open_windows_hosts(const char *name, FILE **input)
+// Read SSH files from the handle we inspected, without following a
+// final reparse point or relying on a legacy Windows code page.
+static int open_windows_ssh_file(const char *name, HANDLE *file, DWORD *size)
 {
     wchar_t *path = wide_path(name);
     if (!path) return -1;
@@ -57,6 +57,44 @@ int miftp_open_windows_hosts(const char *name, FILE **input)
         CloseHandle(handle);
         return -1;
     }
+    *file = handle;
+    *size = info.nFileSizeLow;
+    return 0;
+}
+
+// Keep the same bytes for every nonblocking libssh2 retry. Wipe the
+// buffer when authentication completes, including errors and timeouts.
+void miftp_free_windows_key(char *key, uint64_t size)
+{
+    SecureZeroMemory(key, size);
+    free(key);
+}
+
+char *miftp_load_windows_key(const char *name, uint64_t *length)
+{
+    HANDLE handle;
+    DWORD size, used;
+    if (open_windows_ssh_file(name, &handle, &size)) return NULL;
+    char *key = size ? malloc((size_t)size + 1) : NULL;
+    if (key && (!ReadFile(handle, key, size, &used, NULL) || used != size)) {
+        miftp_free_windows_key(key, size);
+        key = NULL;
+    }
+    CloseHandle(handle);
+    if (key) {
+        key[size] = 0;
+        *length = size;
+    }
+    return key;
+}
+
+// Neither inherit a descriptor nor let Ctrl-Z hide a revocation.
+int miftp_open_windows_hosts(const char *name, FILE **input)
+{
+    HANDLE handle;
+    DWORD size;
+    int result = open_windows_ssh_file(name, &handle, &size);
+    if (result) return result;
     int fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
     if (fd < 0) {
         CloseHandle(handle);
