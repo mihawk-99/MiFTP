@@ -261,6 +261,16 @@ priv fn current_change_item(mut cli: FtpClient, path: str, original: RemoteEntry
         if item.is_symlink || item.is_dir { return .None }
         if item.size_known && !item.modify.is_empty() {
             item.name = name.clone()
+            // MLST can omit the identifier even when MLSD supplied it.
+            // Recover it from the full views, retaining any known MLST
+            // size, time or permissions as independent checks.
+            if original.stamp is .Remote(_) && item.stamp is .Missing {
+                let rows = publication_entries(mut cli, path, "")?
+                if rows.len() != 1 || rows[0].name != name { return .None }
+                if item.mode.is_empty() { item.mode = rows[0].mode.clone() }
+                if !same_change_item(rows[0], item, false) { return .None }
+                return (try rows.pop()).ok()
+            }
             if cli.list_unsupported { return .Some(move item) }
             let folder = parent_remote_dir(path)
             let mode = ""
@@ -291,6 +301,9 @@ priv fn remote_item_unchanged(mut cli: FtpClient, path: str, original: RemoteEnt
 }
 
 priv fn same_change_item(now: RemoteEntry, original: RemoteEntry, removed_children: bool) -> bool {
+    // A rename can preserve length, timestamp and permissions. Keep any
+    // opaque identifier reported by the original listing through removal.
+    if original.stamp is .Remote(_) && now.stamp != original.stamp { return false }
     if now.is_dir != original.is_dir || now.is_symlink != original.is_symlink ||
        change_mode(now.mode) != change_mode(original.mode) { return false }
     if !now.is_dir && !now.is_symlink && (!now.size_known || !original.size_known || now.size != original.size) {

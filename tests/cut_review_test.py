@@ -26,7 +26,8 @@ def run(root):
             (base / name).mkdir(parents=True)
             (base / name / "first").write_bytes(b"data")
             (base / name / "second").write_bytes(b"more")
-        for name in ("last-check", "short-read", "remote-final", "late-link", "late-destination", "late-local"):
+        for name in ("last-check", "short-read", "remote-final", "late-link", "late-destination", "late-local",
+                     "late-destination-same", "late-remote-same"):
             (base / name).mkdir()
             (base / name / "file").write_bytes(b"data")
         (base / "cancel").mkdir()
@@ -35,7 +36,7 @@ def run(root):
         (base / "chain/second").write_bytes(b"second")
     copy_changes = set()
     group_reads = {name: 0 for name in (
-        "group-late", "group-missing", "group-local", "group-link", "group-clean", "group-extra")}
+        "group-late", "group-missing", "group-local", "group-same", "group-link", "group-clean", "group-extra")}
     for name in group_reads:
         for base in (local, remote):
             folder = base / name / "tree/sub"
@@ -43,6 +44,8 @@ def run(root):
             (folder / "one").write_bytes(b"one")
             (folder / "two").write_bytes(b"two")
             os.utime(folder / "two", (1600000000, 1600000000))
+            if name == "group-same":
+                os.utime(folder, (1600000000, 1600000000))
         if name == "group-extra":
             (remote / name / "tree/previous").write_bytes(b"existing")
 
@@ -58,6 +61,13 @@ def run(root):
             if name == "group-late":
                 sibling.write_bytes(b"new")
                 os.utime(sibling, (1700000000, 1700000000))
+            elif name == "group-same":
+                replacement = sibling.with_suffix(".new")
+                replacement.write_bytes(b"new")
+                os.utime(replacement, (1600000000, 1600000000))
+                replacement.replace(sibling)
+                # Preserve the old parent time too.
+                os.utime(sibling.parent, (1600000000, 1600000000))
             elif name == "group-missing":
                 sibling.unlink()
             elif name == "group-local":
@@ -71,7 +81,7 @@ def run(root):
                 sibling.symlink_to("two.saved")
             return
 
-    ack_files = ("ack-short", "ack-verify-file", "ack-verify-clean-file", "ack-verify-late")
+    ack_files = ("ack-short", "ack-verify-file", "ack-verify-clean-file", "ack-verify-late", "ack-verify-same")
     acknowledged = (*ack_files, "ack-child", "ack-empty", "ack-clean", "ack-verify-tree", "ack-verify-clean-tree",
                     "ack-redirect", "ack-verify-empty-link")
     for name in acknowledged:
@@ -85,10 +95,10 @@ def run(root):
             (item / "nested/empty").mkdir(parents=True)
             (item / "nested/.hidden").write_bytes(b"keep")
             (item / "nested/水").touch()
-    relay_changes = ("relay-leaf", "relay-folder", "relay-save", "relay-target",
+    relay_changes = ("relay-leaf", "relay-folder", "relay-save", "relay-target", "relay-same",
                      "relay-late", "relay-upload", "relay-empty")
     relayed = set()
-    for name in (*relay_changes, "relay-clean", "relay-zero"):
+    for name in (*relay_changes, "relay-clean", "relay-zero", "relay-mixed"):
         case = remote / name
         (case / "src/item/nested").mkdir(parents=True)
         (case / "dst").mkdir()
@@ -203,6 +213,13 @@ def run(root):
 
         def ftp_MLST(self, path):
             file = Path(path)
+            if file == remote / "relay-mixed/src/item/nested/.data":
+                # A targeted lookup can omit Unique even if MLSD has it.
+                line = self.fs.fs2ftp(path)
+                self.push(f'250-Listing "{line}":\r\n')
+                self.push(f" type=file;size=4;modify=20200913122640; {line}\r\n")
+                self.respond("250 End MLST.")
+                return path
             if self.link_reads == 2 and "late-link" not in edited:
                 leaf = remote / "late-link/file"
                 leaf.rename(leaf.with_name("original"))
@@ -372,11 +389,15 @@ def run(root):
                     folder.rename(case / "saved")
                     folder.symlink_to(case / "other", target_is_directory=True)
                     relayed.add(name)
-                if name in ("relay-leaf", "relay-save") and Path(path) == case / "dst/item/nested":
+                if name in ("relay-leaf", "relay-save", "relay-same") and Path(path) == case / "dst/item/nested":
                     leaf = folder / ".data"
                     if name == "relay-save":
                         leaf.write_bytes(b"edit")
                         os.utime(leaf, (1600000120,) * 2)
+                    elif name == "relay-same":
+                        leaf.rename(case / "saved")
+                        leaf.write_bytes(b"edit")
+                        os.utime(leaf, (1600000000,) * 2)
                     else:
                         leaf.rename(case / "saved")
                         leaf.symlink_to(case / "other/.data")
@@ -396,22 +417,23 @@ def run(root):
         def ftp_RETR(self, path):
             change_sibling(Path(path))
             source = Path(path)
-            cut = source in (remote / "late-destination/file", remote / "late-local/file")
+            cut = source.parent.name in ("late-destination", "late-local", "late-destination-same", "late-remote-same")
             if cut:
                 self.cut_reads += 1
-            if source == remote / "ack-verify-late/dst/item" or (cut and self.cut_reads == 2):
+            case = source.parent.name if cut else source.parent.parent.name
+            if (case in ("ack-verify-late", "ack-verify-same") and source.parent.name == "dst") or (cut and self.cut_reads == 2):
                 # A save by rename leaves the transfer's open handle
                 # streaming the previous bytes to the client.
                 result = super().ftp_RETR(path)
                 file = local / "late-local/file" if source.parent.name == "late-local" else source
                 saved = file.with_name("edited")
                 saved.write_bytes(b"edit")
-                if file == source:
+                if file == source and not case.endswith("-same"):
                     os.utime(saved, (1600000000,) * 2)
                 else:
                     os.utime(saved, ns=(file.stat().st_mtime_ns,) * 2)
                 saved.replace(file)
-                copy_changes.add(file.parent.name if cut else "ack-verify-late")
+                copy_changes.add(case)
                 return result
             case = remote / "relay-target"
             if Path(path) == case / "src/item/nested/.data" and case.name not in relayed:
@@ -498,6 +520,7 @@ def run(root):
                 assert original.is_file() and original.read_bytes() == b"two", name
         assert (remote / "group-extra/tree/previous").read_bytes() == b"existing"
         assert (remote / "group-late/tree/sub/two").read_bytes() == b"new"
+        assert (remote / "group-same/tree/sub/two").read_bytes() == b"new"
         assert (remote / "group-link/tree/sub/two").is_symlink()
         assert (remote / "late-link/file").is_symlink()
         assert (remote / "late-link/original").read_bytes() == b"data"
@@ -534,8 +557,8 @@ def run(root):
         assert (remote / "ack-clean/dst/item/nested/水").read_bytes() == b""
         assert (remote / "ack-verify-file/dst/item").read_bytes() == b"bad!"
         assert (remote / "ack-verify-tree/dst/item/nested/.hidden").read_bytes() == b"bad!"
-        assert copy_changes == {"ack-redirect", "ack-verify-empty-link", "ack-verify-late",
-                                "late-destination", "late-local"}, copy_changes
+        assert copy_changes == {"ack-redirect", "ack-verify-empty-link", "ack-verify-late", "ack-verify-same",
+                                "late-destination", "late-local", "late-destination-same", "late-remote-same"}, copy_changes
         assert (remote / "ack-redirect/saved/item/nested/.hidden").read_bytes() == b"keep"
         assert (remote / "ack-verify-empty-link/saved").is_dir()
         assert (remote / "ack-verify-late/dst/item").read_bytes() == b"edit"
@@ -543,6 +566,11 @@ def run(root):
         assert (local / "late-destination/file").read_bytes() == b"data"
         assert (local / "late-local/file").read_bytes() == b"edit"
         assert (remote / "late-local/file").read_bytes() == b"data"
+        assert (remote / "ack-verify-same/dst/item").read_bytes() == b"edit"
+        assert (remote / "relay-same/saved").read_bytes() == b"keep"
+        for name in ("late-destination-same", "late-remote-same"):
+            assert (local / name / "file").read_bytes() == b"data"
+            assert (remote / name / "file").read_bytes() == b"edit"
         assert relayed == set(relay_changes), relayed
         for name in relay_changes:
             file = remote / name / "dst/item/nested/.data"
@@ -555,6 +583,7 @@ def run(root):
         for name in ("relay-target", "relay-upload"):
             assert (remote / name / "src/item/nested/.data").read_bytes() == b"keep"
         assert (remote / "relay-clean/dst/item/nested/.data").read_bytes() == b"keep"
+        assert (remote / "relay-mixed/dst/item/nested/.data").read_bytes() == b"keep"
         assert (remote / "relay-clean/dst/item/nested/.data").stat().st_mtime == 1600000000
         assert (remote / "relay-clean/dst/item/nested/empty").is_dir()
         assert (remote / "relay-zero/dst/item/nested/.data").read_bytes() == b""
