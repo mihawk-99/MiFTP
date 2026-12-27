@@ -38,6 +38,7 @@ priv struct Desktop {
     dirty: bool = true
     typing: bool = false
     dragging: Option<ActivePane> = .None
+    selecting: Option<TextDrag> = .None
     grab: f64 = 0.0
     drops: Vec<str> = []
     discard_drop: bool = false
@@ -74,6 +75,7 @@ priv fn resize(mut d: Desktop, mut s: SolState) -> bool needs { Sol } {
     if w == d.pixels_w && h == d.pixels_h && old_w == d.width && old_h == d.height && display == d.display { return true }
     d.display = display
     d.dragging = .None
+    d.selecting = .None
     d.divider = .None
     d.column = .None
     s.drag = .None
@@ -153,15 +155,62 @@ priv fn scroll_to(mut d: Desktop, mut s: SolState, side: ActivePane, y: f64, sta
     }
 }
 
+@derive(Copy)
+priv struct TextDrag {
+    field: Field
+    bounds: Rect
+    anchor: u64
+    start: f64
+    moved: bool = false
+}
+
+priv fn press_text(mut d: Desktop, mut s: SolState, field: Field, bounds: Rect, x: f64, double: bool) needs { Sol } {
+    let focused = field == s.field
+    if !focused { activate(mut s, .Edit(field), double) }
+    if !wants_text(s) || s.field != field || s.input.is_empty() { return }
+    let shift = focused && (d.modifiers & 3) != 0
+    if double && !shift { edit_key(mut s, 'a', true); return }
+    let c = canvas(d.base, d.art, d.pixels_w.to_f64()/d.layout.w)
+    defer drop_canvas(c)
+    let previous = if s.all_selected { 0u64 } else { s.edit_anchor ?? s.cursor }
+    let whole = !focused && s.all_selected
+    place_cursor(c, mut s, bounds, x)
+    let anchor = if shift { previous } else { s.cursor }
+    if shift && anchor != s.cursor { s.edit_anchor = .Some(anchor) }
+    // A first click keeps the familiar select-all behavior until dragged.
+    if whole { edit_key(mut s, 'a', true) }
+    d.selecting = .Some(TextDrag { field, bounds, anchor, start: x })
+}
+
+priv fn drag_text(mut d: Desktop, mut s: SolState, x: f64) needs { Sol } {
+    let .Some(drag) = d.selecting else { return }
+    if !wants_text(s) || s.field != drag.field { d.selecting = .None; return }
+    let dx = (x - drag.start)*d.layout.scale
+    if !drag.moved && dx*dx < 9.0 { return }
+    drag.moved = true
+    d.selecting = .Some(drag)
+    let c = canvas(d.base, d.art, d.pixels_w.to_f64()/d.layout.w)
+    defer drop_canvas(c)
+    place_cursor(c, mut s, drag.bounds, x)
+    if s.cursor != drag.anchor { s.edit_anchor = .Some(drag.anchor) }
+    d.dirty = true
+}
+
 priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
-    if ev.kind == 0x401 { s.typeahead = TypeAhead {}; s.dialog_focus = .None }
+    if ev.kind == 0x401 { d.selecting = .None; s.typeahead = TypeAhead {}; s.dialog_focus = .None }
     let v = d.layout
     let x = std.f32.from_bits(ev.b).to_f64()/v.scale
     let y = std.f32.from_bits(ev.c).to_f64()/v.scale
     let button = ev.a & 255
+    if ev.kind == 0x400 && d.selecting is .Some(_) {
+        drag_text(mut d, mut s, x)
+        return
+    }
     if ev.kind == 0x402 {
         if button == 1 {
+            drag_text(mut d, mut s, x)
             d.dragging = .None
+            d.selecting = .None
             d.divider = .None
             d.column = .None
             if s.drag is .Some(drag) && !drag.external {
@@ -237,7 +286,8 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
         d.dirty = true
         let double = ((ev.a >> 16) & 255) == 2
         if a is .MenuBar(menu) && interactive(s) {
-            blur(mut s)
+            let history = (menu is .LocalPath && s.field is .LocalPath) || (menu is .RemotePath && s.field is .RemotePath)
+            if !history { blur(mut s) }
             if s.menu is .Some(old) && old.menu == menu { s.menu = .None }
             else {
                 let r = target.bounds
@@ -245,7 +295,8 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
                 s.menu = .Some(Popup { menu, x: left, y: if menu is .QueueFilter { r.y - 175.0 } else { r.y + r.h } })
             }
         } else if s.menu is .Some(_) {
-            activate(mut s, a, false)
+            if a is .None { s.menu = .None; s.hover = .None }
+            else { activate(mut s, a, false) }
         } else if a is .ResizeColumn(grip) && interactive(s) {
             if double { resize_column(mut s.prefs, v, grip, x, true) }
             else { d.column = .Some(grip) }
@@ -271,11 +322,8 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
             }
         } else if a is .Scroll(side) && interactive(s) {
             scroll_to(mut d, mut s, side, y, true)
-        } else if a is .Edit(field) && field == s.field {
-            if double { s.all_selected = true; return }
-            let c = canvas(d.base, d.art, d.pixels_w.to_f64()/v.w)
-            defer drop_canvas(c)
-            place_cursor(c, mut s, field_bounds(target.bounds), x)
+        } else if a is .Edit(field) {
+            press_text(mut d, mut s, field, field_bounds(target.bounds), x, double)
         } else { activate(mut s, a, double) }
     }
 }
@@ -313,6 +361,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
             s.typeahead = TypeAhead {}
             s.hover = .None
             d.dragging = .None
+            d.selecting = .None
             d.divider = .None
             d.column = .None
             s.drag = .None
@@ -321,6 +370,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         },
         0x301 => d.modifiers = (ev.c & 65535).to_u16(),
         0x300 => {
+            d.selecting = .None
             d.modifiers = (ev.c & 65535).to_u16()
             if d.outgoing is .Some(_) {
                 if ev.b == 27 {
@@ -338,6 +388,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
             d.dirty = true
         },
         0x303 => {
+            d.selecting = .None
             if wants_text(s) {
                 // SDL owns this UTF-8 string until the next event is polled.
                 insert_text(mut s, native_string(ev.a.to_u64() | (ev.b.to_u64() << 32)))
@@ -570,6 +621,7 @@ priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep
     s.drag = .None
     s.hover = .None
     d.dragging = .None
+    d.selecting = .None
     d.column = .None
     d.divider = .None
     d.pressed_row = ""

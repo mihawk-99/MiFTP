@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Mouse path history preserves a draft and caret when dismissed" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let r = box(420.0, 180.0, 30.0, 32.0)
+        for side in [ActivePane.Local, .Remote] {
+            let s = SolState { connected: true }
+            let field = path_field(side, true)
+            let menu = if side is .Local { Menu.LocalPath } else { Menu.RemotePath }
+            d.hits.clear()
+            target(mut d.hits, r, .MenuBar(menu))
+            edit(mut s, field)
+            insert_text(mut s, "/projects/été")
+            move_caret(mut s, KEY_LEFT, false, true)
+            let caret = s.cursor
+            click_action(mut d, mut s, .MenuBar(menu))
+            assert s.menu is .Some(p) && p.menu == menu && !wants_text(s)
+            assert keyboard_menu(mut s, d.hits, 27, 0, false)
+            assert wants_text(s) && s.field == field && s.input == "/projects/été"
+            assert s.cursor == caret && s.edit_anchor == .Some(s.input.len())
+            click_action(mut d, mut s, .MenuBar(menu))
+            // The open popup removes covered controls from hit testing.
+            d.hits.clear()
+            mouse_event(mut d, mut s, 0x401, 0x010101, 435.0, 190.0)
+            assert s.menu is .None && s.input == "/projects/été" && s.cursor == caret
+        }
+    }
+}
+
+test "Mouse selection drags in either direction and keeps its anchor on Shift click" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0, base: surface, pixels_w: 1280 }
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let r = box(12.0, 20.0, 500.0, 32.0)
+        for field in [Field.LocalPath, Field.Password, Field.Site(.Secret)] {
+            for reverse in [false, true] {
+                let s = SolState {}
+                d.hits.clear()
+                target(mut d.hits, r, .Edit(field))
+                edit(mut s, field)
+                insert_text(mut s, "/été/Résumé/test")
+                s.cursor = "/été/".len()
+                let (_, _, first) = editor_layout(c, s, field_bounds(r))
+                s.cursor = "/été/Résumé".len()
+                let (_, _, end) = editor_layout(c, s, field_bounds(r))
+                let start_x = if reverse { end } else { first }
+                let end_x = if reverse { first } else { end }
+                if field is .LocalPath && reverse {
+                    s.local.path = s.input.clone()
+                    blur(mut s)
+                }
+                d.modifiers = 0
+                mouse_event(mut d, mut s, 0x401, 0x010101, start_x, 35.0)
+                mouse_event(mut d, mut s, 0x400, 1, end_x, 35.0)
+                mouse_event(mut d, mut s, 0x402, 1, end_x, 35.0)
+                let (left, right) = edit_range(s)
+                assert left == "/été/".len() && right == "/été/Résumé".len()
+                d.modifiers = 1
+                let x = if reverse { r.x } else { r.x + r.w - 1.0 }
+                mouse_event(mut d, mut s, 0x401, 0x010101, x, 35.0)
+                mouse_event(mut d, mut s, 0x402, 1, x, 35.0)
+                insert_text(mut s, "X")
+                assert s.input == (if reverse { "X/test" } else { "/été/X" })
+            }
+        }
+    }
+}
+
+test "Mouse caret placement keeps a long path under the pointer" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 400, 80)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let r = box(10.0, 10.0, 200.0, 35.0)
+        let s = SolState {}
+        edit(mut s, .LocalPath)
+        insert_text(mut s, "/projects/previews/attachments/holiday/photos/été/notes.txt")
+        let (origin, _, _) = editor_layout(c, s, r)
+        place_cursor(c, mut s, r, 88.0)
+        let (after, _, caret) = editor_layout(c, s, r)
+        assert origin == after && caret > 81.0 && caret < 95.0
+    }
+}
