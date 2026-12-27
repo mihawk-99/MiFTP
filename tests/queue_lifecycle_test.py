@@ -49,6 +49,7 @@ class DesktopQueue(unittest.TestCase):
         self.no_mlst = False
         self.folder_list_only = False
         self.before_list = None
+        self.before_mlsd = None
         self.late_mode = False
         self.workers = 2
         fixture = self
@@ -90,6 +91,11 @@ class DesktopQueue(unittest.TestCase):
             def on_file_received(self, path):
                 if fixture.legacy_modes:
                     Path(path).chmod(0o644)
+
+            def ftp_MLSD(self, path):
+                if fixture.before_mlsd:
+                    fixture.before_mlsd(Path(path))
+                return super().ftp_MLSD(path)
 
             def ftp_LIST(self, path):
                 if fixture.before_list:
@@ -349,6 +355,44 @@ class DesktopQueue(unittest.TestCase):
         rows = read_queue(self.queue)
         self.assertEqual(len(rows), 513)
         self.assertTrue(all(row["paused"] for row in rows if row["remote"].startswith("/waiting-")))
+
+    def check_observed_upload(self, change):
+        name = "report"
+        target = self.remote / name
+        self.put(self.local / name, b"new version", 1_750_000_000)
+        if change != "appeared":
+            self.put(target, b"original")
+        replacement = b"exchange" if change == "identity" else b"older replacement"
+        scans = []
+        stores = []
+
+        def before_mlsd(path):
+            if path == self.remote:
+                scans.append(path)
+                if len(scans) == 3:
+                    if change == "identity":
+                        # Keep the old inode alive and preserve size and mtime.
+                        target.rename(self.local / "previous")
+                    self.put(target, replacement)
+
+        self.before_mlsd = before_mlsd
+        self.on_file_command = lambda cmd, path: stores.append(path) if cmd == "STOR" else None
+        self.save(self.item(name, upload=True, policy="newer", verify_existing=True))
+        self.finish()
+        self.assertGreaterEqual(len(scans), 3)
+        self.assertEqual(target.read_bytes(), replacement)
+        self.assertEqual(self.saved()[name]["outcome"], 4)
+        self.assertEqual(stores, [])
+        self.assertNotIn(target, self.reads)
+
+    def test_upload_cache_checks_an_appearing_target_before_discovery(self):
+        self.check_observed_upload("appeared")
+
+    def test_upload_cache_checks_a_target_replaced_before_discovery(self):
+        self.check_observed_upload("replaced")
+
+    def test_upload_cache_checks_unique_before_discovery(self):
+        self.check_observed_upload("identity")
 
     def rejected_inventory(self, joined):
         # Discarding a failed snapshot and retrying it on the second

@@ -292,8 +292,9 @@ priv fn copying(op: Operation) -> bool { op is .Upload | .Download }
 
 // Replacement approval applies only to the names that were in the
 // dialog. A restored queue must pass a new preflight or recovery check.
-@derive(Copy)
+@derive(Eq)
 priv struct Replacement {
+    identity: str = ""
     folder: bool
     size: u64
     modified: Option<i64> = .None
@@ -433,7 +434,7 @@ priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: 
         if job.op is .Upload && existing.get_cloned_str(name) is .Some(index) {
             let entry: view RemoteEntry = listing[index]
             if entry.is_symlink { fail FtpError { msg: "Destination is a link: $name" } }
-            found = .Some(Replacement { folder: entry.is_dir, size: entry.size,
+            found = .Some(Replacement { folder: entry.is_dir, size: entry.size, identity: listing_unique(entry),
                 modified: remote_time_ns(entry.modify), mode: access_bits(entry.mode) })
         } else if job.op is .Download {
             let dest = std.path.join(job.destination, name)
@@ -443,9 +444,11 @@ priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: 
                     modified: .Some(info.modified.ns), changed: .Some(info.changed.ns) })
             }
         }
-        if found is .Some(target) && !job.approved && !job.recovering && job.opts.conflict is .Overwrite {
-            reply.replacements.insert_str_view(name, target)
-            reply.conflicts.push(name)
+        if move found is .Some(target) && !job.recovering {
+            let prompt = !job.approved && job.opts.conflict is .Overwrite
+            // An automatic upload still has to recheck this observation.
+            if prompt || job.op is .Upload { reply.replacements.insert_str_view(name, move target) }
+            if prompt { reply.conflicts.push(name) }
         }
     }
     for name in reply.conflicts {
@@ -549,7 +552,12 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
             }
             let refresh = UploadRefresh { requested: job.op is .Upload && job.cfg.protocol == "ftp" &&
                 job.remote.starts_with("/") && job.feat.probed }
-            reply.summary = .Some(stream_batch(job, slots, meter, notices, move initial, refresh))
+            // Keep the completed preflight separate from any earlier
+            // confirmation. An empty map proves absence at that time.
+            let observed: Option<std.Map<str, Replacement>> = if job.op is .Upload && !job.recovering && job.guards.is_empty() {
+                .Some(std.mem.replace(mut reply.replacements, std.Map.new<str, Replacement>()))
+            } else { .None }
+            reply.summary = .Some(stream_batch(job, slots, meter, notices, move initial, refresh, move observed))
             if move take_refresh(move refresh) is .Some(cli) {
                 defer FtpClient.close(move cli)
                 // The listing must be fresh. A closed worker session
