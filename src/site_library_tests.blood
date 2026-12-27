@@ -167,3 +167,49 @@ test "Site manager browsing disarms a previous removal and its stale notice" {
         assert s.manager.note.is_empty() && s.sites.len() == 2
     }
 }
+
+test "Site Manager Esc in search restores the folder preview and highlighted row" {
+    provide { Sol } {
+        let s = SolState {}
+        for n in 0..10 { s.sites.push(Site { name: "Lab $n", host: "lab$n.invalid", folder: "Work/Labs", favorite: true }) }
+        open_manager(mut s, false)
+        for _ in 0..2 { handle_key(mut s, 13, 0, false) }
+        for favorites in [false, true] {
+            if favorites { manager_action(mut s, .Manage(.Favorites)) }
+            for _ in 0..8 { handle_key(mut s, KEY_DOWN, 0, false) }
+            let top = s.manager.list.top
+            handle_key(mut s, 'f', 0x40, false)
+            insert_text(mut s, "missing")
+            assert s.manager.list.rows.is_empty()
+            handle_key(mut s, 27, 0, false)
+            assert s.manager.list.browsing && s.manager.list.folder == "Work/Labs"
+            assert s.manager.list.favorites == favorites && s.manager.list.query.is_empty()
+            assert s.manager.list.top == top && s.manager.list.cursor == 8
+            assert s.manager.index is .None && s.field is .None
+        }
+        handle_key(mut s, 13, 0, false)
+        assert s.manager.index == .Some(8) && s.pending is .None
+    }
+}
+
+test "Site Manager cancelling a new search preserves the previous results and unsaved draft" {
+    provide { Sol } {
+        let s = SolState {}
+        s.sites = [Site { host: "lab.invalid", folder: "Work" }, Site { host: "web.invalid" }]
+        open_manager(mut s, false)
+        handle_key(mut s, 'f', 0x40, false)
+        insert_text(mut s, "lab")
+        handle_key(mut s, 13, 0, false)
+        manager_action(mut s, .Edit(.Site(.Folder)))
+        insert_text(mut s, "Home")
+        handle_key(mut s, 'f', 0x40, false)
+        insert_text(mut s, "web")
+        handle_key(mut s, 'f', 0x40, false)
+        insert_text(mut s, "another")
+        handle_key(mut s, 27, 0, false)
+        assert !s.manager.list.browsing && s.manager.list.query == "lab"
+        assert s.manager.list.rows.len() == 1 && s.manager.list.rows[0].site == .Some(0)
+        assert s.manager.index == .Some(0) && s.manager.draft.folder == "Home"
+        assert s.sites[0].folder == "Work" && s.pending is .None
+    }
+}
