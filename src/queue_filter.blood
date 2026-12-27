@@ -117,7 +117,8 @@ priv struct QueuePattern {
     ascii: bool
     glob: bool
     has_star: bool
-    suffix: str
+    suffix: bool
+    required: str
     slash: bool
     common: Option<QueueLabels> = .None
 }
@@ -133,21 +134,41 @@ priv struct QueueLabels {
 priv fn queue_pattern(text: str) -> QueuePattern {
     let has_star = text.contains("*")
     let question = text.contains("?")
-    let suffix = if text.starts_with("*") && !text[1..].contains("*") && !question { text[1..].clone() } else { "" }
-    QueuePattern { text: text.clone(), all: text.is_empty() || text == "*", ascii: std.text.is_ascii(text),
-                   glob: has_star || question, has_star, suffix: move suffix, slash: text.contains("/") }
+    let suffix = text.len() > 1 && text.starts_with("*") && !text[1..].contains("*") && !question
+    let ascii = std.text.is_ascii(text)
+    let required = ""
+    if ascii && (has_star || question) {
+        let best = 0u64
+        let length = 0u64
+        let start = 0u64
+        for i in 0..text.len()+1 {
+            if i == text.len() || text.byte(i) == '*' || text.byte(i) == '?' {
+                if i-start > length { best = start; length = i-start }
+                start = i+1
+            }
+        }
+        required = text[best..best+length].clone()
+    }
+    QueuePattern { text: text.clone(), all: text.is_empty() || text == "*", ascii,
+                   glob: has_star || question, has_star, suffix, required: move required, slash: text.contains("/") }
 }
 
 priv fn queue_match(term: QueuePattern, name: str) -> bool {
     if term.all { return true }
-    if !term.ascii || !std.text.is_ascii(name) { return matches_pattern(term.text, name) }
+    if !term.ascii || !std.text.is_ascii(name) {
+        // Every literal run of an ASCII glob must occur in the folded
+        // name. Presence alone cannot prove a grapheme boundary.
+        if term.required.is_empty() { return matches_pattern(term.text, name) }
+        let folded = std.text.lower(name)
+        return folded.contains(term.required) && wildcard(term.text, folded)
+    }
     if !term.glob { return ascii_contains(name, term.text) }
     if std.bytes.find_byte(name, 0, name.len(), '\r') < name.len() { return matches_pattern(term.text, name) }
     // Without a star, each ASCII character or '?' consumes exactly one byte.
     if !term.has_star && name.len() != term.text.len() { return false }
-    if !term.suffix.is_empty() {
-        return term.suffix.len() <= name.len() &&
-               std.bytes.eq_ignore_ascii_case(name, name.len()-term.suffix.len(), name.len(), term.suffix)
+    if term.suffix {
+        return term.required.len() <= name.len() &&
+               std.bytes.eq_ignore_ascii_case(name, name.len()-term.required.len(), name.len(), term.required)
     }
     glob_match(term.text, name, true)
 }
@@ -284,7 +305,7 @@ priv fn match_waiting(mut out: QueueSearch, term: QueuePattern, mut job: SolJob,
         if !parent {
             // Match the same two paths as offline and live rows. A suffix
             // like "*.log" must not select an entire directory named logs.log.
-            let target = term.slash || (term.glob && term.suffix.is_empty()) || !job.target_name.is_empty() || !job.aliases.is_empty()
+            let target = term.slash || (term.glob && !term.suffix) || !job.target_name.is_empty() || !job.aliases.is_empty()
             for path in job.paths {
                 let hit = queue_path_match(term, path) ||
                           (target && queue_path_match(term, std.path.join(job.destination, transfer_name(job, path))))
