@@ -212,7 +212,8 @@ priv fn queue_lines(s: SolState) -> u64 {
     count
 }
 
-priv fn child_line(c: Canvas, s: SolState, parent: TransferRow, file: ChildFile, y: f64, cols: QueueColumns)
+priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: TransferRow, file: ChildFile,
+                   position: u64, index: u64, y: f64, cols: QueueColumns)
     needs { Sol }
 {
     let row = child_row(parent, file)
@@ -226,7 +227,22 @@ priv fn child_line(c: Canvas, s: SolState, parent: TransferRow, file: ChildFile,
     cell(c, box(x, y, cols.size, LINE_H), fmt_bytes(file.size), fg, .Right)
     x += cols.size + cols.priority
     let text = if row.status.is_empty() { row_status(row) } else { row.status.clone() }
-    cell(c, box(x, y, cols.status - 5.0, LINE_H), text, fg, .Left)
+    let actionable = s.chosen_tab is .Waiting && file.outcome == 0 && !file.cancelled && !parent.cancelled
+    let w = cols.status - if actionable { 65.0 } else { 5.0 }
+    if actionable && file.active && file.size != 0 {
+        fill(c.cr, box(x+3.0, y+LINE_H-3.0, (w-4.0)*row.progress, 2.0), 0.0, p.focus, 1.0)
+    }
+    cell(c, box(x, y, w, LINE_H), text, fg, .Left)
+    if actionable {
+        for cancel in [false, true] {
+            let a = Action.ChildControl { parent: position, index, cancel }
+            let r = box(x + cols.status - if cancel { 33.0 } else { 64.0 }, y, 31.0, LINE_H)
+            if s.hover == a { fill(c.cr, r, 2.0, p.hovered, 1.0) }
+            let symbol = if cancel { "×" } else if file.paused { "▶" } else { "Ⅱ" }
+            label(c, symbol, r, if cancel { 18.0 } else { 14.0 }, true, if cancel { p.error } else { p.accent }, .Center)
+            target(mut hits, r, a)
+        }
+    }
 }
 
 
@@ -245,7 +261,7 @@ priv fn unfiltered_lines(c: Canvas, s: SolState, mut hits: Vec<Target>, start: u
         }
         if stop > start && offset + 1 < end {
             for line in std.num.max(offset + 1, start)..std.num.min(stop, end) {
-                child_line(c, s, parent, parent.children[line - offset - 1], y, cols)
+                child_line(c, s, mut hits, parent, parent.children[line - offset - 1], i, line - offset - 1, y, cols)
                 y += LINE_H
             }
         }
@@ -287,7 +303,7 @@ priv fn filtered_line(c: Canvas, s: SolState, mut hits: Vec<Target>, hit: QueueH
         if s.chosen_tab is .Waiting && hit.index >= s.pending_rows.len() { return }
         let row = queue_parent(s, hit.index)
         if hit.child is .Some(i) {
-            if i < row.children.len() { child_line(c, s, row, row.children[i], y, cols) }
+            if i < row.children.len() { child_line(c, s, mut hits, row, row.children[i], hit.index, i, y, cols) }
         } else { queue_row(c, s, mut hits, row, hit.index, y, cols, .None, false) }
     }
 }

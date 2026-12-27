@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Commands for waiting files are sparse. Active files borrow a control
+// slot per worker, independent of the total number of paths in a folder.
+priv struct ChildBoard {
+    events: Vec<ChildNotice> = []
+    commands: std.Map<str, u8> = std.Map.new<str, u8>()
+}
+
+priv struct WorkerFile {
+    row: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(std.u64.MAX)
+    index: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    file: FileMeter = FileMeter {}
+}
+
+priv struct ChildEdit {
+    row: u64
+    index: u64
+    paused: bool
+    cancelled: bool
+}
+
+priv fn worker_files() -> Vec<WorkerFile> {
+    let controls: Vec<WorkerFile> = []
+    for _ in 0..128 { controls.push(WorkerFile {}) }
+    controls
+}
+
+priv fn set_child_command(mut board: ChildBoard, batch: u64, row: u64, index: u64, pause: bool, cancel: bool) {
+    let key = "$batch/$row/$index"
+    // An explicit resume wins even if a recovered scan has not begun.
+    board.commands.insert(key, if cancel { 2u8 } else if pause { 1u8 } else { 0u8 })
+}
+
+priv fn child_command(board: ChildBoard, batch: u64, row: u64, index: u64) -> u8 {
+    if board.commands.is_empty() { return 0 }
+    board.commands.get_cloned_str("$batch/$row/$index") ?? 0
+}
+
+priv fn sync_child_controls(board: ChildBoard, meter: TransferMeter) {
+    for i in 0..meter.controls.len() {
+        update_child_control(board, meter, meter.controls[i])
+    }
+    let _ = meter.reorder.fetch_add(1, .Release)
+}
+
+priv fn update_child_control(board: ChildBoard, meter: TransferMeter, control: WorkerFile) {
+    let row = control.row.load(.Acquire)
+    if row >= meter.rows.len() { return }
+    let code = child_command(board, meter.id, row, control.index.load(.Acquire))
+    let cancelled = code == 2 || file_cancelled(meter.rows[row])
+    control.file.cancelled.store(cancelled, .Release)
+    control.file.paused.store(!cancelled && (code == 1 || deferred_file(meter.rows[row])), .Release)
+}
+
+priv fn activate_worker(control: WorkerFile, job: FileJob, cancelled: bool) {
+    control.file.paused.store(false, .Release)
+    control.file.cancelled.store(cancelled, .Release)
+    control.file.done.store(0, .Release)
+    control.file.existing.store(0, .Release)
+    control.index.store(job.child_index, .Release)
+    control.row.store(job.row, .Release)
+}
+
+// Check a waiting request and assign the worker under the same lock as
+// the UI. A late command can never affect the next user of this worker.
+priv fn start_child(notices: std.sync.Mutex<ChildBoard>, meter: TransferMeter, job: FileJob, worker: u64) -> bool {
+    notices.with { mut board =>
+        let code = child_command(board, meter.id, job.row, job.child_index)
+        let cancelled = code == 2 || file_cancelled(meter.rows[job.row])
+        if !cancelled && (code == 1 || deferred_file(meter.rows[job.row])) { false }
+        else {
+            activate_worker(meter.controls[worker], job, cancelled)
+            board.events.push(ChildNotice {
+                batch: meter.id, row: job.row, worker, index: job.child_index, name: job.child.clone(),
+                size: job.size, suspended: job.suspended,
+            })
+            true
+        }
+    }
+}
+
+priv fn worker_meter(meter: TransferMeter, row: u64, worker: u64, child: bool) -> view FileMeter {
+    if child { return meter.controls[worker].file }
+    row_meter(meter, row)
+}
+
+priv fn settle_child(parent: FileMeter, worker: WorkerFile) {
+    worker.row.store(std.u64.MAX, .Release)
+    let _ = parent.done.fetch_add(worker.file.done.swap(0, .AcqRel), .Release)
+    let _ = parent.existing.fetch_add(worker.file.existing.swap(0, .AcqRel), .Release)
+}
+
+priv fn include_child(mut part: FileReading, worker: WorkerFile, index: u64) {
+    if worker.row.load(.Acquire) != index { return }
+    let bytes = worker.file.done.load(.Relaxed)
+    let existing = worker.file.existing.load(.Relaxed)
+    if worker.row.load(.Acquire) != index { return }
+    part.done += bytes
+    part.existing += existing
+}
+
+priv fn row_reading(meter: TransferMeter, index: u64) -> FileReading {
+    let part = read_meter(meter.rows[index])
+    if part.outcome == 0 && part.started != 0 {
+        for n in 0..meter.controls.len() { include_child(mut part, meter.controls[n], index) }
+    }
+    part
+}
+
+priv fn change_child(mut s: SolState, parent: u64, index: u64, cancel: bool) {
+    if !(s.chosen_tab is .Waiting) || parent >= s.pending_rows.len() { return }
+    let row = s.pending_rows[parent]
+    if index >= s.running[row].children.len() || s.running[row].children[index].outcome != 0 ||
+       s.running[row].children[index].cancelled || s.running[row].cancelled { return }
+    let paused = !cancel && !s.running[row].children[index].paused
+    s.running[row].children[index].paused = paused
+    s.running[row].children[index].cancelled = cancel
+    dirty_children(mut s.running[row], index)
+    s.child_edits.push(ChildEdit { row, index, paused, cancelled: cancel })
+    s.queue_edits = true
+    queue_changed(mut s)
+}

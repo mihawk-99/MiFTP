@@ -28,7 +28,7 @@ priv struct BatchResult {
     reply: SolReply
 }
 
-priv fn run_batch(inbox: std.sync.Channel<BatchWork>, replies: std.sync.Channel<BatchResult>, slots: TransferSlots, notices: std.sync.Mutex<Vec<ChildNotice>>)
+priv fn run_batch(inbox: std.sync.Channel<BatchWork>, replies: std.sync.Channel<BatchResult>, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
 {
     let .Ok(work) = move (try inbox.recv()) else { return }
@@ -320,7 +320,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     let completed_before = s.succeeded.len()
     let slots = transfer_slots(s.opts.max_workers)
     update_limits(slots, s.opts)
-    let notices = std.sync.Mutex.new<Vec<ChildNotice>>([])
+    let notices = std.sync.Mutex.new(ChildBoard {})
     defer { let _ = std.sync.Mutex.into_inner(move notices) }
     let inbox = std.sync.Channel.unbounded<BatchWork>()
     let replies = std.sync.Channel.unbounded<BatchResult>()
@@ -336,7 +336,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
         let first = fork { run_batch(inbox, replies, slots, notices) }
         tasks.push_linear(move first)
         while !live.is_empty() && !s.quit && !s.cancel {
-            apply_controls(mut s, live)
+            apply_controls(mut s, live, notices)
             update_limits(slots, s.opts)
             slots.limit.store(if s.paused { 0 } else { s.opts.max_workers }, .Release)
             while replies.try_recv() is .Ok(result) {

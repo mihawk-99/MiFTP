@@ -153,7 +153,7 @@ priv fn wait_for_port(slots: TransferSlots, mut since: u64, seconds: u64) -> boo
 priv fn file_worker(
     token: std.tasks.CancelToken, slots: TransferSlots, pool: FilePool, meter: TransferMeter, cfg: ServerConfig,
     feat: ServerFeatures, opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, errors: std.sync.Mutex<Vec<str>>,
-    notices: std.sync.Mutex<Vec<ChildNotice>>, worker: u64,
+    notices: std.sync.Mutex<ChildBoard>, worker: u64,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let session: Option<FtpClient> = .None
     while !token.is_cancelled() {
@@ -181,17 +181,20 @@ priv fn file_worker(
         defer release_transfer(slots, meter.quota, pool.upload)
         job.stage_id = meter.stage_id.clone()
         job.reuse_stage = job.reuse_stage || meter.reuse_stage
-        let _ = pool.next.fetch_add(1, .Relaxed)
-        let slot = row_meter(meter, job.row)
         if worker < meter.workers.len() { reset_counter(worker_counter(meter, worker)) }
         let current = worker_counter(meter, worker)
         let child = !job.child.is_empty() && !meter.rows.is_empty()
-        if child {
-            post_notice(notices, ChildNotice {
-                batch: meter.id, row: job.row, worker, index: job.child_index, name: job.child.clone(), size: job.size, suspended: job.suspended,
-            })
+        let revision = meter.reorder.load(.Acquire)
+        if child && !start_child(notices, meter, job, worker) {
+            queue.with { mut ready =>
+                if meter.reorder.load(.Acquire) == revision { ready.paused.push(move job) }
+                else { ready.files.push_back(move job) }
+            }
+            continue
         }
-        if !meter.rows.is_empty() { start_file(slot, std.perf.now_ns()) }
+        let _ = pool.next.fetch_add(1, .Relaxed)
+        let slot = worker_meter(meter, job.row, worker, child)
+        if !meter.rows.is_empty() { start_file(row_meter(meter, job.row), std.perf.now_ns()) }
         let limit = flow_limit(slots, meter.quota, pool.upload)
         let wanted = file_streams(opts, feat, pool.upload, job.size, count, limit)
         let extra = reserve_streams(slots, wanted - 1, limit)
@@ -276,6 +279,7 @@ priv fn file_worker(
                 }
             }
         }
+        if child { settle_child(meter.rows[job.row], meter.controls[worker]) }
         if !ok && deferred_file(slot) && !token.is_cancelled() {
             if child { post_notice(notices, ChildNotice { batch: meter.id, row: job.row, worker, suspended: true }) }
             if move session is .Some(cli) { FtpClient.close(move cli) }
@@ -299,7 +303,7 @@ priv fn file_worker(
                 batch: meter.id, row: job.row, worker, standalone: true, error: error.clone(), outcome: FILE_FAILED,
             })
         }
-        if !meter.rows.is_empty() { finish_file(slot, ok, skipped) }
+        if !meter.rows.is_empty() { finish_file(row_meter(meter, job.row), ok, skipped) }
         let _ = meter.completed.fetch_add(1, .Release)
         if ok {
             if !skipped && slots.adaptive.load(.Acquire) {
@@ -318,7 +322,7 @@ priv fn file_worker(
 
 priv fn consume_files(
     slots: TransferSlots, meter: TransferMeter, cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions,
-    queue: std.sync.Mutex<ReadyFiles>, upload: bool, started: u64, notices: std.sync.Mutex<Vec<ChildNotice>>,
+    queue: std.sync.Mutex<ReadyFiles>, upload: bool, started: u64, notices: std.sync.Mutex<ChildBoard>,
 ) -> TransferSummary needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let pool = FilePool { upload }
     let errors = std.sync.Mutex.new<Vec<str>>([])
@@ -368,11 +372,21 @@ priv fn consume_files(
     }
 }
 
-priv fn stream_selection(job: SolJob, slots: TransferSlots, meter: TransferMeter, notices: std.sync.Mutex<Vec<ChildNotice>>)
+priv fn stream_selection(job: SolJob, slots: TransferSlots, meter: TransferMeter, notices: std.sync.Mutex<ChildBoard>)
     -> TransferSummary needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     let started = std.perf.now_ns()
     let queue = std.sync.Mutex.new(ReadyFiles {})
+    if job.resume_tree is .Some(saved) && !meter.rows.is_empty() {
+        notices.with { mut board =>
+            for i in 0..saved.files.len() {
+                let file: view ChildFile = saved.files[i]
+                if file.outcome == 0 && (file.paused || file.cancelled) && !board.commands.contains_str("${meter.id}/0/$i") {
+                    set_child_command(mut board, meter.id, 0, i, file.paused, file.cancelled)
+                }
+            }
+        }
+    }
     meter.scanning.store(true, .Release)
     let opts = if job.recovering && job.opts.conflict is .Overwrite { EngineOptions { conflict: .Resume, ..job.opts } } else { job.opts }
     if job.cut { opts.verify_sha256 = true }
@@ -388,7 +402,7 @@ priv fn stream_selection(job: SolJob, slots: TransferSlots, meter: TransferMeter
         let report = std.tasks.Task.join_ok(move scan)
         summary.skipped_files += report.ignored + report.restored_skips
         summary.completed_files += report.restored
-        summary.total_files += report.restored
+        summary.total_files += report.restored + report.cancelled
         summary.total_files += report.ignored
         summary.completed_files += report.ignored
         summary.receipt = move report.receipt
@@ -410,7 +424,7 @@ priv fn run_file_pool(
     let ready = ReadyFiles {}
     for job in move jobs { ready.files.push_back(move job) }
     let queue = std.sync.Mutex.new(move ready)
-    let notices = std.sync.Mutex.new<Vec<ChildNotice>>([])
+    let notices = std.sync.Mutex.new(ChildBoard {})
     let summary = consume_files(slots, meter, cfg, feat, opts, queue, upload, started, notices)
     let _ = std.sync.Mutex.into_inner(move queue)
     let _ = std.sync.Mutex.into_inner(move notices)

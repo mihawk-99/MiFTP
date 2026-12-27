@@ -105,6 +105,7 @@ priv struct ScanReport {
     ignored: u64 = 0
     restored: u64 = 0
     restored_skips: u64 = 0
+    cancelled: u64 = 0
     cut: bool = false
     receipt: Vec<CutItem> = []
 }
@@ -122,7 +123,14 @@ priv fn enqueue_children(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter
     let parents = std.Set.new<str>()
     for n in 0..files.len() {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
-        let file = files[n]
+        let file: view ChildFile = files[n]
+        if restoring && file.cancelled && file.outcome == FILE_FAILED {
+            report.cancelled += 1
+            report.issues.push("${file.name}: Cancelled")
+            expect_file(slot, 0)
+            finish_file(slot, false, false)
+            continue
+        }
         if restoring && (file.outcome == FILE_OK || file.outcome == FILE_SKIPPED) {
             report.restored += 1
             if file.outcome == FILE_SKIPPED { report.restored_skips += 1 }
@@ -150,7 +158,7 @@ priv fn enqueue_children(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter
         feed_file(queue, meter, FileJob {
             local_path: move local, remote_path: move remote, size: file.size, child: file.name.clone(),
             mtime_sec: if upload { (file.modified ?? 0)/1000000000 } else { 0 },
-            remote_ns: if upload { .None } else { file.modified }, row, child_index: first + n,
+            remote_ns: if upload { .None } else { file.modified }, row, child_index: first + n, suspended: restoring && file.cancelled,
         })?
     }
 }
@@ -168,7 +176,7 @@ priv fn check_saved_parent(root: str, path: str) needs { std.sys.Fs } fails { Ft
 
 priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
                   upload: bool, row: u64, root: ScanDir, job: SolJob, slots: TransferSlots,
-                  notices: std.sync.Mutex<Vec<ChildNotice>>, mut report: ScanReport)
+                  notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let retries = job.opts.max_retries
@@ -242,7 +250,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
 
 priv fn mark_incomplete(slot: FileMeter) { slot.incomplete_scan.store(true, .Release) }
 
-priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, notices: std.sync.Mutex<Vec<ChildNotice>>, mut report: ScanReport)
+priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let upload = job.op is .Upload
@@ -287,7 +295,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
 }
 
 priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<str, RemoteEntry>,
-                    queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, notices: std.sync.Mutex<Vec<ChildNotice>>, mut report: ScanReport)
+                    queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let upload = job.op is .Upload

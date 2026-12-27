@@ -147,7 +147,7 @@ priv fn set_control(slot: FileMeter, row: TransferRow) {
     slot.paused.store(row.paused, .Release)
 }
 
-priv fn apply_controls(mut s: SolState, live: Vec<LiveBatch>) {
+priv fn apply_controls(mut s: SolState, live: Vec<LiveBatch>, notices: std.sync.Mutex<ChildBoard>) {
     if !s.queue_edits { return }
     for i in 0..live.len() {
         let first = live[i].first
@@ -155,9 +155,16 @@ priv fn apply_controls(mut s: SolState, live: Vec<LiveBatch>) {
             for j in 0..meter.rows.len() {
                 if !s.running[first + j].archived { set_control(meter.rows[j], s.running[first + j]) }
             }
-            let _ = meter.reorder.fetch_add(1, .Release)
+            notices.with { mut board =>
+                for change in s.child_edits {
+                    if change.row < first || change.row >= first + meter.rows.len() { continue }
+                    set_child_command(mut board, meter.id, change.row-first, change.index, change.paused, change.cancelled)
+                }
+                sync_child_controls(board, meter)
+            }
         }
     }
+    s.child_edits.clear()
     s.queue_edits = false
 }
 

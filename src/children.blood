@@ -26,6 +26,8 @@ priv struct ChildNotice {
 
 @derive(std.Json)
 priv struct ChildFile {
+    paused: bool = false
+    cancelled: bool = false
     name: str
     size: u64
     modified: Option<i64> = .None
@@ -35,8 +37,8 @@ priv struct ChildFile {
     error: str = ""
 }
 
-priv fn post_notice(notices: std.sync.Mutex<Vec<ChildNotice>>, move notice: ChildNotice) {
-    notices.with { mut list => list.push(move notice) }
+priv fn post_notice(notices: std.sync.Mutex<ChildBoard>, move notice: ChildNotice) {
+    notices.with { mut board => board.events.push(move notice) }
 }
 
 @derive(Copy)
@@ -49,8 +51,8 @@ priv struct ChildSlot {
 // Only the event thread edits visible rows. Small files produce two
 // records, with no timer or task per file. A worker's byte counter supplies
 // intermediate progress for large files while its child is active.
-priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.sync.Mutex<Vec<ChildNotice>>) {
-    let updates = notices.with { mut list => std.mem.replace(mut list, []) }
+priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.sync.Mutex<ChildBoard>) {
+    let updates = notices.with { mut board => std.mem.replace(mut board.events, []) }
     for event in move updates {
         let i = 0u64
         while i < live.len() && live[i].id != event.batch { i += 1 }
@@ -86,6 +88,8 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
             else { s.running[row].children[pos.index].error = move event.error }
             dirty_children(mut s.running[row], pos.index)
             s.running[row].children[pos.index].outcome = event.outcome
+            s.running[row].children[pos.index].paused = false
+            if event.outcome != FILE_FAILED { s.running[row].children[pos.index].cancelled = false }
             s.running[row].children[pos.index].active = false
             queue_changed(mut s)
         }
@@ -113,7 +117,7 @@ priv fn child_row(parent: TransferRow, file: ChildFile) -> TransferRow {
     TransferRow {
         op: parent.op, local: std.path.join(parent.local, file.name), remote: join_remote_path(parent.remote, file.name),
         host: parent.host.clone(), user: parent.user.clone(), protocol: parent.protocol.clone(), port: parent.port,
-        priority: parent.priority, started: file.active || file.outcome != 0, paused: parent.paused && file.outcome == 0, size: file.size, status,
+        priority: parent.priority, started: file.active || file.outcome != 0, paused: (parent.paused || file.paused) && file.outcome == 0, cancelled: file.cancelled, size: file.size, status,
         verify: parent.verify, policy: parent.policy, filters: parent.filters.clone(),
         outcome: file.outcome, transferred: file.transferred,
         progress: if file.size > 0 { file.transferred.to_f64()/file.size.to_f64() } else { 0.0 },

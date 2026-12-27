@@ -122,3 +122,26 @@ test "Queue filters keep logical indices for visible ranges, search nested paths
         assert queue_lines(s) == 0 && tab_count(s, .Failed) == 1
     }
 }
+
+test "Paused and cancelled folder children keep their own commands when the queue reopens" {
+    let s = fixture()
+    s.connected = true
+    let job = new_job(s, .Upload)
+    job.paths = ["/tmp/folder"]
+    job.destination = "/data"
+    begin_job(mut s, move job)
+    s.running[0].scanned = true
+    s.running[0].children = [ChildFile { name: "first", size: 100 }, ChildFile { name: "other", size: 5 },
+                             ChildFile { name: "done", size: 10, outcome: FILE_OK }]
+    change_child(mut s, 0, 0, false)
+    change_child(mut s, 0, 1, true)
+    change_child(mut s, 0, 2, true)
+    assert s.child_edits.len() == 2 && s.queue_dirty && !s.running[0].paused
+    s.running[0].children[1].outcome = FILE_FAILED
+    let next = fixture()
+    assert restore_queue(mut next, queue_text(s))
+    next.connected = true
+    restore_connected_queue(mut next)
+    assert next.queue.get(0) is .Some(work) && work.resume_tree is .Some(tree) &&
+           tree.files[0].paused && tree.files[1].cancelled && tree.files[2].outcome == FILE_OK && !tree.files[2].cancelled
+}
