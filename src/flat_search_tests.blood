@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Flat waiting search resumes a partial job before End and Select all" {
+    provide { Sol } {
+        let s = fixture()
+        let before = queue_test_job(s, .Upload, "/src/other.bin", "/dest", 2)
+        let after = before.clone()
+        let job = new_job(s, .Upload)
+        job.destination = "/dest"
+        for i in 0..65536 { job.paths.push("/src/file-$i.txt") }
+        job.aliases.insert("file-65535.txt", "Été.log")
+        s.queue.push_back(move before)
+        s.queue.push_back(move job)
+        s.queue.push_back(move after)
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.txt")
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        assert s.queue.get(1) is .Some(batch) && batch.search.names.len() > 0 && batch.search.names.len() < 65536
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.log")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_marked(s) == 0
+        handle_key(mut s, 13, 0, false)
+        handle_key(mut s, KEY_END, 0, false)
+        assert !s.queue_search.scanning && s.queue_caret == .Some(65536)
+        assert queue_lines(s) == 1 && queue_selected(s, 65536)
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.bin")
+        refresh_matches(mut s)
+        handle_key(mut s, 13, 0, false)
+        handle_key(mut s, 'a', 0xc0, false)
+        assert queue_marked(s) == 2 && queue_selected(s, 0) && queue_selected(s, 65537)
+        handle_key(mut s, 127, 0, false)
+        assert s.queue.len() == 1 && waiting_count(s) == 65536
+    }
+}
+
+test "Flat waiting search rechecks completed, moved and status-only matches before Delete" {
+    provide { Sol } {
+        let s = fixture()
+        let job = queue_test_job(s, .Upload, "/src/plain.bin", "/dest", 2)
+        let row = transfer_row(job, 0)
+        for i in 0..32768 { s.running.push(row.clone()); s.offline.push(row.clone()) }
+        s.running[0].local = "/src/done.txt"
+        s.running[1].status = "old.txt"
+        s.offline[32767].remote = "/dest/last.txt"
+        sync_queue_rows(mut s)
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.txt")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0 && s.queue_search.examined > 0
+        s.running[0].outcome = FILE_OK
+        s.running[1].status = ""
+        s.running[2].status = "new.txt"
+        update_pending_rows(mut s, RowChanges { finished: [0u64] })
+        adjust_waiting(mut s, 1, .Last)
+        sync_queue_rows(mut s)
+        while s.queue_search.scanning { refresh_matches(mut s) }
+        assert s.queue_search.order == [32766u64, 65534u64]
+        assert s.queue_search.order == queue_projection(mut s).order
+        handle_key(mut s, KEY_DOWN, 0, false)
+        handle_key(mut s, 127, 0, false)
+        assert s.running[2].cancelled && !s.running[1].cancelled && s.offline.len() == 32768
+    }
+}

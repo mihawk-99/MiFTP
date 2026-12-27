@@ -72,6 +72,8 @@ priv fn large_search(s: SolState) -> bool {
         }
         return false
     }
+    count = s.pending_rows.len() + s.offline.len()
+    if count >= INTERACTIVE_SEARCH_ROWS { return true }
     for i in s.pending_rows {
         count += s.running[i].children.len()
         if count >= INTERACTIVE_SEARCH_ROWS { return true }
@@ -81,8 +83,9 @@ priv fn large_search(s: SolState) -> bool {
         if count >= INTERACTIVE_SEARCH_ROWS { return true }
     }
     for i in 0..s.queue.len() {
-        if s.queue.get(i) is .Some(job) && job.resume_tree is .Some(tree) {
-            count += tree.files.len()
+        if s.queue.get(i) is .Some(job) {
+            count += job.paths.len()
+            if job.resume_tree is .Some(tree) { count += tree.files.len() }
             if count >= INTERACTIVE_SEARCH_ROWS { return true }
         }
     }
@@ -386,31 +389,79 @@ priv fn inventory_parent(mut job: SolJob, term: QueuePattern, revision: u64) -> 
     term.all || job.search.parent
 }
 
+priv fn waiting_pattern(s: SolState) -> QueuePattern {
+    let term = queue_pattern(std.text.lower(s.queue_search.phrase.trim()))
+    if !term.all {
+        if s.pending_rows.len() > 1 { term.common = .Some(queue_labels(term, s.running[s.pending_rows[0]])) }
+        else if s.offline.len() > 1 { term.common = .Some(queue_labels(term, s.offline[0])) }
+    }
+    move term
+}
+
+// Reuse only the prefix of names actually checked. End and Select all
+// can request a synchronous projection between two slices of the same job.
+priv fn cache_waiting_paths(mut job: SolJob, term: QueuePattern, revision: u64, mut slice: NameSlice) -> bool {
+    if job.search.revision != revision {
+        let parent = term.all || queue_match(term, job.cfg.host) || queue_match(term, job.cfg.user) ||
+                     (!term.glob && queue_match(term, job.destination))
+        job.search = PathMatches { revision, parent }
+    }
+    if job.search.parent { return true }
+    // A suffix like "*.log" must not select a whole directory named logs.log.
+    let target = term.slash || (term.glob && !term.suffix) || !job.target_name.is_empty() || !job.aliases.is_empty()
+    for i in job.search.names.len()..job.paths.len() {
+        if slice.start != 0 && yield_search(slice.start, slice.examined) { return false }
+        let path = job.paths[i]
+        let hit = queue_path_match(term, path) ||
+                  (target && queue_path_match(term, std.path.join(job.destination, transfer_name(job, path))))
+        job.search.names.push(hit)
+        slice.examined += 1
+    }
+    true
+}
+
+priv fn warm_waiting_row(mut row: TransferRow, term: QueuePattern, revision: u64, mode: QueueScope,
+                         mut slice: NameSlice, offline: bool, paused: bool) -> bool {
+    if !row.children.is_empty() { return ready_folder(mut row, term, revision, mode, mut slice, offline) }
+    if yield_search(slice.start, slice.examined) { return false }
+    if scoped(mode, row.op, !offline && row.started && row.outcome == 0, paused || row.paused, row.priority, offline, row.start_utc) {
+        let _ = match_parent(mut row, term, revision)
+    }
+    slice.examined += 1
+    true
+}
+
 priv fn waiting_names_ready(mut s: SolState) -> bool {
     let slice = NameSlice { start: std.perf.now_ns() }
-    let term = queue_pattern(std.text.lower(s.queue_search.phrase.trim()))
+    let term = waiting_pattern(s)
     if term.all { return true }
     let revision = s.queue_search.revision
     let mode = s.queue_search.mode
-    if !(mode is .Offline) {
-        for i in s.pending_rows {
-            if !ready_folder(mut s.running[i], term, revision, mode, mut slice, false) { return false }
-        }
+    // A completion can shift every index between frames. This cursor is
+    // only a hint for warming names. Always project the current rows,
+    // including skipped, inserted or reordered rows, before exposing hits.
+    let live = if mode is .Offline { 0u64 } else { s.pending_rows.len() }
+    let offline = if mode is .Active { 0u64 } else { s.offline.len() }
+    while s.queue_search.examined < live + offline {
+        let i = s.queue_search.examined
+        if i < live {
+            if !warm_waiting_row(mut s.running[s.pending_rows[i]], term, revision, mode, mut slice, false, s.paused) { return false }
+        } else if !warm_waiting_row(mut s.offline[i-live], term, revision, mode, mut slice, true, s.paused) { return false }
+        s.queue_search.examined += 1
     }
-    if mode is .Active { return true }
-    for row in mut s.offline {
-        if !ready_folder(mut row, term, revision, mode, mut slice, true) { return false }
-    }
-    if mode is .Offline { return true }
+    if mode is .Active | .Offline { return true }
     let ready = true
     let n = s.queue.len()
     // Always restore dispatch order, including after a partial scan.
     for _ in 0..n {
         let .Some(job) = s.queue.pop_front() else { break }
-        if ready && job.resume_tree is .Some(tree) && !tree.files.is_empty() &&
-           (mode is .Paused || scoped(mode, job.op, false, s.paused || job.paused, job.priority, false, job.start_utc)) &&
-           !inventory_parent(mut job, term, revision) {
-            ready = scan_names(mut slice, mut job.search, term, tree.files)
+        let in_scope = scoped(mode, job.op, false, s.paused || job.paused, job.priority, false, job.start_utc)
+        if ready && (mode is .Paused || in_scope) {
+            if job.resume_tree is .Some(tree) && !tree.files.is_empty() {
+                if !inventory_parent(mut job, term, revision) {
+                    ready = scan_names(mut slice, mut job.search, term, tree.files)
+                }
+            } else if in_scope { ready = cache_waiting_paths(mut job, term, revision, mut slice) }
         }
         s.queue.push_back(move job)
     }
@@ -427,21 +478,8 @@ priv fn match_waiting(mut out: QueueSearch, term: QueuePattern, mut job: SolJob,
         return
     }
     if !in_scope { return }
-    if job.search.revision != out.revision {
-        let parent = term.all || queue_match(term, job.cfg.host) || queue_match(term, job.cfg.user) ||
-                     (!term.glob && queue_match(term, job.destination))
-        job.search = PathMatches { revision: out.revision, parent }
-        if !parent {
-            // Match the same two paths as offline and live rows. A suffix
-            // like "*.log" must not select an entire directory named logs.log.
-            let target = term.slash || (term.glob && !term.suffix) || !job.target_name.is_empty() || !job.aliases.is_empty()
-            for path in job.paths {
-                let hit = queue_path_match(term, path) ||
-                          (target && queue_path_match(term, std.path.join(job.destination, transfer_name(job, path))))
-                job.search.names.push(hit)
-            }
-        }
-    }
+    let slice = NameSlice { start: 0 }
+    let _ = cache_waiting_paths(mut job, term, out.revision, mut slice)
     for i in 0..job.paths.len() {
         if job.search.parent || job.search.names[i] {
             append_hit(mut out, QueueHit { index: base+i, job: .Some(j), offset: i })
@@ -500,12 +538,8 @@ priv fn queue_projection(mut s: SolState) -> QueueSearch {
         else { append_history(mut out, mut s.succeeded) }
         return move out
     }
-    let term = queue_pattern(std.text.lower(out.phrase.trim()))
+    let term = waiting_pattern(s)
     let base = s.pending_rows.len()
-    if !term.all {
-        if base > 1 { term.common = .Some(queue_labels(term, s.running[s.pending_rows[0]])) }
-        else if s.offline.len() > 1 { term.common = .Some(queue_labels(term, s.offline[0])) }
-    }
     for i in 0..base {
         let row = s.pending_rows[i]
         match_transfer(mut out, term, mut s.running[row], i, s.paused)
