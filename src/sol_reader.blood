@@ -126,11 +126,17 @@ priv fn panel_focus(s: SolState) -> str {
             }
         }
         if wants_text(s) { return "$title. ${field_label(s)}" }
-        if s.dialog_focus is .None && s.page is .Delete && s.held is .Some(job) {
+        if s.dialog_focus is .None | .Cancel && s.page is .Delete && s.held is .Some(job) {
             let warning = if job.change.permanent { tr(s, "This action cannot be undone.") }
                           else { tr(s, "You can restore the selection from your desktop Trash.") }
-            let unit = tr(s, if job.paths.len() == 1 { "item" } else { "items" })
-            return "$title ${job.paths.len()} $unit. $warning"
+            if job.change.permanent && !job.change.folders.is_empty() {
+                warning = "${tr(s, "This includes all subfolders and files, including hidden items.")} $warning"
+            }
+            // The caret can be on an unselected row. Use only the captured
+            // basename or count and keep warnings ahead of long names.
+            let side = tr(s, if job.side is .Local { "Local site:" } else { "Remote site:" })
+            let target = terminal.sanitize_visible(batch_label(s, job))
+            return "$title $warning $side $target"
         }
         if s.dialog_focus is .None && !(s.confirm is .Idle) {
             return "$title. ${tr(s, "Conflicts")} ${s.conflicts.len()}. ${tr(s, "Enter")} ${tr(s, "Replace")}"
@@ -172,6 +178,9 @@ priv fn panel_focus(s: SolState) -> str {
 // bar are safe to broadcast, and live transfer counters can change every frame.
 priv fn panel_summary(s: SolState) -> str {
     if !s.queue_notice.is_empty() { return s.queue_notice.clone() }
+    // Surface the pending deletion before unrelated errors. The queue
+    // warning returns as soon as the confirmation closes.
+    if s.page is .Delete { return panel_focus(s) }
     if s.queue_save_error { return tr(s, "Queue not saved. Check free space and permissions.") }
     let focus = panel_focus(s)
     if s.error || (!(s.naming is .Idle) && !s.naming_error.is_empty()) { return "${tr(s, "Error:")} $focus" }

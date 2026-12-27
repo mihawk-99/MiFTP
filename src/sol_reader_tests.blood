@@ -44,12 +44,39 @@ test "AT-SPI summarizes file focus, selection, queue rows and modal choices" {
     s.page = .Delete
     let job = new_job(s, .Delete)
     job.change.permanent = true
-    job.paths = ["/private/secret"]
+    job.paths = ["/private/report\nRésumé"]
     s.held = .Some(move job)
+    assert panel_summary(s).contains("Remote site: report") && !panel_summary(s).contains("\n")
     assert panel_summary(s).contains("This action cannot be undone.") && !panel_summary(s).contains("private")
     s.dialog_focus = .Confirm
     assert panel_summary(s) == "Delete permanently? Delete"
     assert button_label(s, .Notify, "Off") == "Desktop notifications, Off"
+}
+
+test "AT-SPI names the captured deletion target even when the caret moved" {
+    provide { Sol } {
+        let s = fixture()
+        handle_key(mut s, KEY_DOWN, 0x40, false)
+        assert panel_summary(s).contains("Documents") && active_paths(s) == ["/home/mihawk/Desktop"]
+        handle_key(mut s, 127, 0, false)
+        let trash = panel_summary(s)
+        assert trash.contains("Local site: Desktop") && !trash.contains("Documents") && !trash.contains("/home")
+        assert trash.contains("You can restore the selection from your desktop Trash.")
+        s.queue_save_error = true
+        assert panel_summary(s) == trash
+        handle_key(mut s, 27, 0, false)
+        assert panel_summary(s).starts_with("Queue not saved.")
+        s.queue_save_error = false
+        s.prefs.french = true
+        handle_key(mut s, 127, 1, false)
+        let permanent = panel_summary(s)
+        assert permanent.contains("Site local") && permanent.contains("Desktop")
+        assert permanent.contains("même cachés") && permanent.contains("Cette action est irréversible.")
+        handle_key(mut s, 27, 0, false)
+        handle_key(mut s, 'a', 0x40, false)
+        handle_key(mut s, 127, 1, false)
+        assert panel_summary(s).contains("8 éléments") && !panel_summary(s).contains("/home")
+    }
 }
 
 test "AT-SPI permission toggles announce their state and warn about recursive changes" {

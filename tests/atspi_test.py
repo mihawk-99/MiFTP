@@ -106,6 +106,19 @@ class AnnouncementTest(DesktopTest):
         self.expect("AAA")
         self.tool("key", "Down")
         self.expect("BBB")
+        # The caret can move to AAA without changing the selected folder.
+        self.tool("key", "ctrl+Up")
+        self.expect("AAA")
+        self.tool("key", "shift+Delete")
+        source = self.expect("Delete permanently?")
+        source.clear_cache()
+        summary = source.get_name()
+        self.assertTrue(summary.startswith("Delete permanently?"), summary)
+        self.assertIn("Local site: BBB", summary)
+        self.assertIn("including hidden items", summary)
+        self.assertNotIn(str(self.home), summary)
+        self.tool("key", "Escape", "Down")
+        self.expect("BBB")
         # Select Change permissions for the disposable folder. From the
         # numeric field, back-tab over Apply to the recursion checkbox.
         self.tool("key", "shift+F10", "Home", *["Down"] * 5)

@@ -27,6 +27,51 @@ test "Only a complete cut with an inventory can prompt to remove the source" {
     assert s.after_cut is .Some(cut) && cut.receipt.len() == 2 && !cut.approved
 }
 
+priv fn pending_cut_prompt() -> SolState {
+    let s = fixture()
+    s.connected = true
+    s.active = .Remote
+    let job = new_job(s, .Download)
+    job.cut = true
+    job.source_parent = "/source"
+    job.destination = "/out"
+    job.paths = ["/source/archive"]
+    let sum = TransferSummary { total_files: 1, completed_files: 1,
+        receipt: [CutItem { local: "/out/archive", remote: "/source/archive" }] }
+    confirm_cut(mut s, job, SolReply { summary: .Some(move sum) })
+    assert s.after_cut is .Some(next) && next.change.permanent && !next.approved
+    move s
+}
+
+test "Enter aimed at the previous control cannot approve an incoming cut prompt" {
+    provide { Sol } {
+        let s = pending_cut_prompt()
+        let hits: Vec<Target> = []
+        target(mut hits, box(0.0, 0.0, 110.0, 34.0), .Cancel)
+        target(mut hits, box(120.0, 0.0, 120.0, 34.0), .Confirm)
+        show_cut_prompt(mut s)
+        assert s.page is .Delete
+        if !dialog_key(mut s, hits, 13, 0, false) { handle_key(mut s, 13, 0, false) }
+        assert s.held is .None && s.pending is .None && s.busy is .Idle
+        let other = pending_cut_prompt()
+        show_cut_prompt(mut other)
+        assert other.dialog_focus is .Cancel && panel_summary(other).contains("Remote site: archive")
+        assert dialog_key(mut other, hits, 9, 0, false) && other.dialog_focus is .Confirm
+        assert dialog_key(mut other, hits, 13, 0, false)
+        assert other.pending is .Some(job) && job.approved && job.paths == ["/source/archive"]
+    }
+}
+
+test "An incoming cut prompt never traps Escape behind a hidden menu" {
+    provide { Sol } {
+        let s = pending_cut_prompt()
+        s.menu = .Some(Popup { menu: .File, x: 3.0, y: 26.0 })
+        show_cut_prompt(mut s)
+        handle_key(mut s, 27, 0, false)
+        assert s.page is .None && s.held is .None && s.pending is .None
+    }
+}
+
 priv fn desktop_cut_test(s: SolState, root: str)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
 {
