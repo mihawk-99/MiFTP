@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "File pane range drags select and shrink through detail cells on either side" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        for side in [ActivePane.Local, .Remote] {
+            let s = fixture()
+            s.connected = true
+            s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+            s.prefs.queue = false
+            d.layout = layout_custom(1280, 760, s.prefs)
+            sync_rows(mut s, d.layout)
+            d.hits.clear()
+            sites(c, d.layout, s, mut d.hits)
+            let r = if side is .Local { d.layout.local } else { d.layout.remote }
+            let x = r.x + columns(r, side is .Local, s.prefs).name + 10.0
+            let y = r.y + LIST_TOP + 0.5*LINE_H
+            mouse_event(mut d, mut s, 0x401, 0x010101, x, y + 4.0*LINE_H)
+            mouse_event(mut d, mut s, 0x400, 1, x + 4.0, y + 7.0*LINE_H)
+            assert s.active == side && selected_count(s, side) == 4
+            mouse_event(mut d, mut s, 0x400, 1, x, y + 5.0*LINE_H)
+            assert selected_count(s, side) == 2
+            mouse_event(mut d, mut s, 0x402, 1, x, y + 2.0*LINE_H)
+            assert selected_count(s, side) == 3
+            assert s.drag is .None && s.pending is .None && s.queue.is_empty()
+            // The selection stays on this side even if released over the other pane.
+            let other = if side is .Local { d.layout.remote } else { d.layout.local }
+            mouse_event(mut d, mut s, 0x401, 0x010101, x, y + 9.0*LINE_H)
+            mouse_event(mut d, mut s, 0x400, 1, x, y + 5.0*LINE_H)
+            assert selected_count(s, side) == 3
+            mouse_event(mut d, mut s, 0x402, 1, other.x + 50.0, y + 6.0*LINE_H)
+            assert selected_count(s, side) == 2 && s.pending is .None && s.queue.is_empty()
+            // A horizontal drag on a fresh row still copies to the other pane.
+            s.paused = true
+            mouse_event(mut d, mut s, 0x401, 0x010101, x, y + 4.0*LINE_H)
+            mouse_event(mut d, mut s, 0x402, 1, other.x + 50.0, y + 4.0*LINE_H)
+            assert s.queue.get(0) is .Some(job) && job.paths.len() == 1 && job.paths[0].ends_with("/archive.bin")
+        }
+    }
+}
+
+test "File pane range gestures toggle with Ctrl and extend from the Shift anchor" {
+    let s = fixture()
+    s.local.items[5].size_known = false
+    let v = layout_custom(1280, 760, Preferences { queue: false })
+    sync_rows(mut s, v)
+    let x = v.local.x + v.local.w - 40.0
+    let y = v.local.y + LIST_TOP + 0.5*LINE_H
+    select_row(mut s.local, 4, s.local_rows)
+    mark(mut s.local, 6)
+    begin_drag(mut s, .Local, 4, x, y + 4.0*LINE_H, 0x40, true)
+    update_drag(mut s, v, x, y + 7.0*LINE_H)
+    assert active_paths(s) == ["/home/mihawk/notes.txt", "/home/mihawk/test.bin"]
+    assert s.local.bytes == 1024 && s.local.marked_unknown == 1
+    update_drag(mut s, v, x, y + 5.0*LINE_H)
+    finish_drag(mut s)
+    assert active_paths(s) == ["/home/mihawk/notes.txt", "/home/mihawk/readme.md"]
+    assert s.local.bytes == 4158 && s.local.marked_unknown == 1 && s.local.anchor == 4
+    begin_drag(mut s, .Local, 7, x, y + 7.0*LINE_H, 0x41, true)
+    update_drag(mut s, v, x, y + 3.0*LINE_H)
+    finish_drag(mut s)
+    assert s.local.selected == 3 && s.local.anchor == 4 && s.local.marked.len() == 4
+    assert s.local.marked.contains_str("Pictures") && s.local.marked.contains_str("readme.md")
+    begin_drag(mut s, .Local, 5, x, y + 5.0*LINE_H, 1, true)
+    update_drag(mut s, v, x, y + 2.0*LINE_H)
+    finish_drag(mut s)
+    assert s.local.selected == 2 && s.local.anchor == 4 && s.local.marked.len() == 3
+    assert s.local.bytes == 536870912 && s.local.marked_unknown == 0
+}
+
+test "File pane range scrolling respects the visible boundary, focus loss and parent drops" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = fixture()
+        for i in 0..100 { s.local.items.push(RemoteEntry { name: "file-$i.txt" }) }
+        sync_rows(mut s, d.layout)
+        let r = d.layout.local
+        let x = r.x + r.w - 40.0
+        let y = r.y + LIST_TOP
+        let edge = y + s.local_rows.to_f64()*LINE_H
+        target(mut d.hits, r, .Pane(.Local))
+        // A fraction of an unused row above the footer must never select
+        // everything below the viewport in a long directory.
+        let gap = (edge + r.y + r.h - 24.0)*0.5
+        mouse_event(mut d, mut s, 0x401, 0x010101, x, gap)
+        mouse_event(mut d, mut s, 0x402, 1, x, y + 12.0)
+        assert s.local.marked.len() <= s.local_rows
+        begin_drag(mut s, .Local, 1, x, y + LINE_H + 10.0, 0, true)
+        mouse_event(mut d, mut s, 0x400, 1, x, edge + 3.0)
+        scroll_file_drag(mut d, mut s, 1000000000)
+        assert s.local.top == 0 && s.local.marked.len() == s.local_rows - 1
+        scroll_file_drag(mut d, mut s, 1300000000)
+        assert s.local.top == 1 && s.local.marked.len() == s.local_rows
+        mouse_event(mut d, mut s, 0x400, 1, x, y - 12.0)
+        scroll_file_drag(mut d, mut s, 1400000000)
+        scroll_file_drag(mut d, mut s, 1700000000)
+        assert s.local.top == 0 && s.local.marked.len() == 2
+        let lost: SdlEvent = std.Default.default()
+        lost.kind = 0x20f
+        event(mut d, mut s, lost)
+        mouse_event(mut d, mut s, 0x402, 1, x, y - 12.0)
+        assert s.drag is .None && s.pending is .None && d.outgoing is .None
+        // Dragging a selected row is still a move, even from a detail cell.
+        s.local.top = 1
+        begin_drag(mut s, .Local, 1, x, y + 10.0, 0, true)
+        mouse_event(mut d, mut s, 0x400, 1, x, y - 12.0)
+        scroll_file_drag(mut d, mut s, 2100000000)
+        scroll_file_drag(mut d, mut s, 2400000000)
+        assert s.local.top == 1
+        mouse_event(mut d, mut s, 0x402, 1, x, y - 12.0)
+        assert s.pending is .Some(job) && job.op is .Move && job.destination == "/home" && job.paths.len() == 2
+    }
+}
+
+test "File pane range ends before a refreshed listing can replace its rows" {
+    let s = fixture()
+    let v = layout_for(1280, 760)
+    let x = v.local.x + v.local.w - 45.0
+    let y = v.local.y + LIST_TOP
+    begin_drag(mut s, .Local, 1, x, y + LINE_H, 0, true)
+    update_drag(mut s, v, x, y + 3.0*LINE_H + 10.0)
+    assert s.drag is .Some(_) && s.local.marked.len() == 3
+    s.busy = .Download
+    let next = Browser { path: s.local.path.clone(), items: [RemoteEntry { name: "replacement" }] }
+    finish_job(mut s, SolReply { local: .Some(move next) })
+    assert s.drag is .None && s.local.marked.is_empty()
+}

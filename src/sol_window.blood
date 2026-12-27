@@ -46,6 +46,8 @@ priv struct Desktop {
     drops: Vec<str> = []
     discard_drop: bool = false
     scroll_time: u64 = 0
+    scroll_step: f64 = 0.0
+    scroll_side: ActivePane = .Local
     divider: Option<Divider> = .None
     column: Option<ColumnGrip> = .None
     ew: u64 = 0
@@ -225,6 +227,7 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
             d.column = .None
             if s.drag is .Some(drag) && !drag.external {
                 update_drag(mut s, v, x, y)
+                if s.drag is .Some(held) && held.moving { d.pressed_row = ""; s.hover = .None }
                 finish_drag(mut s)
                 d.dirty = true
             }
@@ -243,6 +246,7 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
     }
     if ev.kind == 0x400 && s.drag is .Some(drag) && !drag.external {
         update_drag(mut s, v, x, y)
+        if s.drag is .Some(held) && held.moving { d.pressed_row = ""; s.hover = .None }
         d.dirty = true
         return
     }
@@ -325,6 +329,7 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
             select_queue(mut s, index, (mods & 0xc0) != 0, (mods & 3) != 0)
             if (mods & 0xc3) == 0 && !double { expand_transfer(mut s, index) }
         } else if a is .Row { pane, index } && interactive(s) {
+            d.scroll_step = 0.0
             let mods = d.modifiers
             // SDL counts nearby clicks across adjacent rows. Only two
             // ordinary clicks on the same item should ever transfer a file.
@@ -334,8 +339,19 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
                 activate(mut s, a, true)
             } else {
                 d.pressed_row = move id
-                begin_drag(mut s, pane, index, x, y, mods)
+                let r = if pane is .Local { v.local } else { v.remote }
+                let details = x >= r.x + columns(r, pane is .Local, s.prefs).name
+                begin_drag(mut s, pane, index, x, y, mods, details)
             }
+        } else if a is .Pane(side) && interactive(s) {
+            let r = if side is .Local { v.local } else { v.remote }
+            let count = if side is .Local { s.local.items.len() } else { s.remote.items.len() }
+            // The blank area is a selection origin only after the last item,
+            // never after the last visible item in a scrolled list.
+            if count > 0 && count < list_rows(r) && y >= r.y + LIST_TOP && y < r.y + r.h - 24.0 {
+                d.scroll_step = 0.0
+                begin_drag(mut s, side, count, x, y, d.modifiers, true)
+            } else { activate(mut s, a, double) }
         } else if a is .Scroll(side) && interactive(s) {
             scroll_to(mut d, mut s, side, y, true)
         } else if a is .Edit(field) {
@@ -472,6 +488,11 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
                 scroll_pane(mut s.remote, s.remote_rows, step)
                 d.dirty = true
             }
+            if s.drag is .Some(drag) && drag.moving {
+                let dx = drag.x
+                let dy = drag.y
+                update_drag(mut s, d.layout, dx, dy)
+            }
         },
         _ => {},
     }
@@ -500,6 +521,39 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
     }
 }
 
+// A brief dwell at an edge lets a quick drop reach the painted folder.
+// Only a range can extend above the list: ".." remains a fixed drop target.
+priv fn scroll_file_drag(mut d: Desktop, mut s: SolState, now: u64) {
+    let .Some(drag) = s.drag else { d.scroll_step = 0.0; return }
+    let side = drag.target ?? drag.source
+    let r = if side is .Local { d.layout.local } else { d.layout.remote }
+    let x = drag.x
+    let y = drag.y
+    let offset = y - r.y - LIST_TOP
+    let height = list_rows(r).to_f64()*d.layout.row_h
+    let edge = std.f64.min(16.0, height*0.5)
+    let eligible = drag.moving && (!drag.external || side is .Remote) &&
+                   x >= r.x && x < r.x + r.w && (drag.sweep is .Some(_) || (offset >= 0.0 && offset < height))
+    let delta: f64 = if !eligible { 0.0 } else if offset < edge { -1.0 }
+                     else if offset >= height - edge { 1.0 } else { 0.0 }
+    if delta != d.scroll_step || side != d.scroll_side {
+        d.scroll_side = side
+        d.scroll_step = delta
+        d.scroll_time = now + 240000000
+        return
+    }
+    if delta == 0.0 || now < d.scroll_time { return }
+    d.scroll_time = now + 90000000
+    let before = if side is .Local { s.local.top } else { s.remote.top }
+    if side is .Local { scroll_pane(mut s.local, s.local_rows, delta) }
+    else { scroll_pane(mut s.remote, s.remote_rows, delta) }
+    let after = if side is .Local { s.local.top } else { s.remote.top }
+    if after != before {
+        update_drag(mut s, d.layout, x, y)
+        d.dirty = true
+    }
+}
+
 priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     save_preferences(mut d, mut s)
     save_rules(mut s)
@@ -513,25 +567,7 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
     if searching && (!s.queue_search.scanning ||
        (previous < s.queue_top+s.queue_visible && previous != s.queue_search.lines.len())) { d.dirty = true }
     checkpoint_queue(mut s, false)
-    if s.drag is .Some(drag) && drag.moving && !drag.external {
-        let now = std.perf.now_ns()
-        // Scroll past ordinary files even though they cannot receive a move.
-        let side = drag.target ?? drag.source
-        let r = if side is .Local { d.layout.local } else { d.layout.remote }
-        if now - d.scroll_time > 90000000 && inside(r, drag.x, drag.y) {
-            let y = drag.y - r.y - LIST_TOP
-            let height = list_rows(r).to_f64()*d.layout.row_h
-            let delta: f64 = if y >= 0.0 && y < 16.0 { -1.0 }
-                        else if y >= height - 16.0 && y < height { 1.0 } else { 0.0 }
-            if delta != 0.0 {
-                if side is .Local { scroll_pane(mut s.local, s.local_rows, delta) }
-                else { scroll_pane(mut s.remote, s.remote_rows, delta) }
-                update_drag(mut s, d.layout, drag.x, drag.y)
-                d.scroll_time = now
-                d.dirty = true
-            }
-        }
-    }
+    scroll_file_drag(mut d, mut s, std.perf.now_ns())
     paint_and_wait(mut d, mut s)
 }
 
