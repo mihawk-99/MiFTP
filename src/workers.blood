@@ -198,9 +198,12 @@ priv fn file_worker(
         let limit = flow_limit(slots, meter.quota, pool.upload)
         // Recovered replacements must go through the same before/after
         // checks as overwrite-if-newer in the standard worker.
-        let wanted = if job.revalidate || job.deferred_check { 1 } else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
+        let resuming_upload = !job.paused_upload.is_empty()
+        let wanted = if job.revalidate || job.deferred_check || resuming_upload { 1 }
+                     else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
-        let first = AttemptGuard {}
+        let first = if resuming_upload { (try job.paused_upload.pop()).ok() ?? AttemptGuard {} }
+                    else { AttemptGuard {} }
         let ok = false
         let skipped = false
         let error = ""
@@ -320,11 +323,17 @@ priv fn file_worker(
                 } else { job.must_create = true }
                 if job.expected_hash.is_empty() { job.expected_hash = first.remote.clone() }
             }
+            if pool.upload { job.paused_upload.push(move first) }
             job.suspended = true
             job.reuse_stage = true
             queue.with { mut ready => ready.files.push_back(move job) }
             let _ = pool.next.fetch_sub(1, .Release)
             continue
+        }
+        // A failed source or destination check can stop a resumed upload
+        // before checked_file takes responsibility for the saved partial.
+        if !ok && resuming_upload && !file_cancelled(slot) && !job.stage_id.is_empty() && !slots.preserve.load(.Acquire) {
+            remove_staged_upload(cfg, feat, stage_job(job, true).remote_path)
         }
         if child {
             post_notice(notices, ChildNotice {
