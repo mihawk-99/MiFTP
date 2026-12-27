@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Cut review checks already verified siblings again before trashing a folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let s = fixture()
+        s.cfg = cut_review_config(root)
+        let blocked = 0u64
+        for name in ["group-late", "group-missing", "group-local", "group-link", "group-clean", "group-extra"] {
+            let job = new_job(s, .Delete)
+            job.cut = true
+            job.approved = true
+            job.side = .Local
+            job.feat = ServerFeatures { probed: true, mlsd: true, mlst: true, size: true }
+            job.remote = "/$name"
+            job.local = "$root/$name"
+            job.source_parent = job.local.clone()
+            job.destination = job.remote.clone()
+            job.paths = ["$root/$name/tree"]
+            let _ = job.change.folders.insert(job.paths[0].clone())
+            for part in ["tree", "tree/sub", "tree/sub/one", "tree/sub/two"] {
+                job.receipt.push(CutItem { local: "$root/$name/$part", remote: "/$name/$part",
+                                            dir: part == "tree" || part == "tree/sub" })
+            }
+            let reply = SolReply {}
+            let ok = (try change_files(job, mut reply)).is_ok()
+            if name == "group-clean" || name == "group-extra" {
+                assert ok && reply.trashed && reply.changed == 1
+            } else if !ok && !reply.trashed && reply.changed == 0 { blocked += 1 }
+        }
+        assert blocked == 4
+    }
+}

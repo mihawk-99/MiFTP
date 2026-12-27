@@ -34,6 +34,43 @@ def run(root):
         (base / "chain/dir/first").write_bytes(b"first")
         (base / "chain/second").write_bytes(b"second")
     copy_changes = set()
+    group_reads = {name: 0 for name in (
+        "group-late", "group-missing", "group-local", "group-link", "group-clean", "group-extra")}
+    for name in group_reads:
+        for base in (local, remote):
+            folder = base / name / "tree/sub"
+            folder.mkdir(parents=True)
+            (folder / "one").write_bytes(b"one")
+            (folder / "two").write_bytes(b"two")
+            os.utime(folder / "two", (1600000000, 1600000000))
+        if name == "group-extra":
+            (remote / name / "tree/previous").write_bytes(b"existing")
+
+    def change_sibling(path):
+        for name in group_reads:
+            if path != remote / name / "tree/sub/one":
+                continue
+            group_reads[name] += 1
+            # Removal verifies two first. Change it while checking one.
+            if group_reads[name] != 2:
+                return
+            sibling = remote / name / "tree/sub/two"
+            if name == "group-late":
+                sibling.write_bytes(b"new")
+                os.utime(sibling, (1700000000, 1700000000))
+            elif name == "group-missing":
+                sibling.unlink()
+            elif name == "group-local":
+                source = local / name / "tree/sub/two"
+                copy = source.with_suffix(".new")
+                copy.write_bytes(source.read_bytes())
+                os.utime(copy, (1600000000, 1600000000))
+                copy.replace(source)
+            elif name == "group-link":
+                sibling.rename(sibling.with_suffix(".saved"))
+                sibling.symlink_to("two.saved")
+            return
+
     ack_files = ("ack-short", "ack-verify-file", "ack-verify-clean-file", "ack-verify-late")
     acknowledged = (*ack_files, "ack-child", "ack-empty", "ack-clean", "ack-verify-tree", "ack-verify-clean-tree",
                     "ack-redirect", "ack-verify-empty-link")
@@ -357,6 +394,7 @@ def run(root):
             return result
 
         def ftp_RETR(self, path):
+            change_sibling(Path(path))
             source = Path(path)
             cut = source in (remote / "late-destination/file", remote / "late-local/file")
             if cut:
@@ -451,6 +489,16 @@ def run(root):
                     file = remote / name / "tree/original"
                 if not file.exists() or file.read_bytes() != b"keep" or file.stat().st_mode & 0o777 != 0o640:
                     damaged.append(file.relative_to(remote))
+        for name, read_count in group_reads.items():
+            assert read_count == 2, (name, read_count)
+            original = local / name / "tree/sub/two"
+            if name in ("group-clean", "group-extra"):
+                assert not original.exists() and (remote / name / "tree/sub/two").read_bytes() == b"two"
+            else:
+                assert original.is_file() and original.read_bytes() == b"two", name
+        assert (remote / "group-extra/tree/previous").read_bytes() == b"existing"
+        assert (remote / "group-late/tree/sub/two").read_bytes() == b"new"
+        assert (remote / "group-link/tree/sub/two").is_symlink()
         assert (remote / "late-link/file").is_symlink()
         assert (remote / "late-link/original").read_bytes() == b"data"
         for name in facts:

@@ -85,6 +85,42 @@ priv fn matching_cut_file(mut cli: FtpClient, item: CutItem, remote_source: bool
     (move last, before)
 }
 
+// Trash removes a whole local folder at once. Each remote read can leave
+// an earlier sibling stale, so refresh one listing per folder after the
+// content checks. Extra destination names never authorize a missing child.
+priv fn check_cut_tree(mut cli: FtpClient, receipt: Vec<CutItem>, start: u64, count: u64,
+                       expected: std.Set<str>, mut entries: std.Map<str, RemoteEntry>, stamps: Vec<LocalStamp>)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs } fails { FtpError }
+{
+    let error = "Cut contents changed. Original folder kept."
+    let seen = 1u64
+    for index in start..(start+count) {
+        let dir: view CutItem = receipt[index]
+        if !dir.dir { continue }
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+        require_remote_folder(mut cli, dir.remote)?
+        for child in move cli.list_dir(dir.remote)? {
+            if !expected.contains_str(std.path.join(dir.local, child.name)) { continue }
+            let path = join_remote_path(dir.remote, child.name)
+            let .Some(first) = move entries.remove(path) else { fail FtpError { msg: error } }
+            if !same_change_item(child, first, false) { fail FtpError { msg: error } }
+            seen += 1
+        }
+        require_remote_folder(mut cli, dir.remote)?
+    }
+    if seen != count { fail FtpError { msg: error } }
+    // A local editor can save a replacement during the network checks,
+    // even one with the same size, modification time and contents.
+    for index in start..(start+count) {
+        let item: view CutItem = receipt[index]
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+        walk_local_folder(parent_remote_dir(item.local), false)?
+        let .Ok(st) = try std.sys.Fs.lstat(item.local) else { fail FtpError { msg: error } }
+        if local_stamp(st) != stamps[index] || (item.dir && !(st.kind is .Dir)) ||
+           (!item.dir && !(st.kind is .File)) { fail FtpError { msg: error } }
+    }
+}
+
 priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, LocalFiles } fails { FtpError }
 {
@@ -110,6 +146,7 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
     }
     for e in cli.list_dir(root)? { entries.insert(join_remote_path(root, e.name), e.clone()) }
     let root_index = 0u64
+    let stamps: Vec<LocalStamp> = []
     // Check all paths and both copies before the first removal. New entries
     // on the destination are fine. A changed source blocks the whole cut.
     for item in job.receipt {
@@ -123,6 +160,7 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
            (!item.dir && (!(st.kind is .File) || st.len != e.size)) {
             fail FtpError { msg: "Cut contents changed. Originals kept." }
         }
+        if !remote_source { stamps.push(local_stamp(st)) }
         // A save by replacement can produce exactly the copied bytes.
         // Check every selected root before removing the first original.
         if root_index < job.paths.len() && job.paths[root_index] == (if remote_source { item.remote } else { item.local }) {
@@ -210,8 +248,10 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
                 }
             }
         }
-        if item.dir { walk_local_folder(item.local, false)? }
-        else {
+        if item.dir {
+            check_cut_tree(mut cli, job.receipt, n, verified.len(), expected, mut entries, stamps)?
+            walk_local_folder(item.local, false)?
+        } else {
             walk_local_folder(parent_remote_dir(item.local), false)?
             if local_snapshot(item.local)? is .None { fail FtpError { msg: "Missing ${item.local}. Original kept." } }
         }
