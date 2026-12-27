@@ -288,35 +288,50 @@ priv fn read_part(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
     .Some(move text)
 }
 
+priv fn restore_page(mut pending: SolState, path: str, move rows: Vec<SavedTransfer>) -> bool needs { std.sys.Fs } {
+    for i in 0..rows.len() {
+        let keys = std.mem.replace(mut rows[i].parts, [])
+        if !keys.is_empty() && !rows[i].children.is_empty() { return false }
+        for key in keys {
+            let .Some(data) = read_part(path, key) else { return false }
+            let .Ok(page) = move (try std.json.decode<Vec<ChildFile>>(data)) else { return false }
+            if page.is_empty() || page.len() > PAGE_ROWS { return false }
+            for file in move page { rows[i].children.push(move file) }
+            let _ = pending.queue_parts.insert(key.clone())
+        }
+    }
+    restore_snapshot(mut pending, SavedQueue { rows: move rows })
+}
+
+priv fn append_restored(mut dest: Vec<TransferRow>, move rows: Vec<TransferRow>) {
+    if dest.is_empty() { dest = move rows }
+    else { for row in move rows { dest.push(move row) } }
+}
+
 priv fn restore_disk_queue(mut s: SolState, path: str, text: str) -> bool needs { std.sys.Fs } {
     let .Ok(saved) = move (try std.json.decode<SavedQueue>(text)) else { return false }
     if saved.version == 1 { return restore_snapshot(mut s, move saved) }
     if saved.version != 2 || (!saved.pages.is_empty() && !saved.rows.is_empty()) { return false }
     let .Ok(st) = try std.sys.Fs.lstat("$path.parts") else { return false }
     if !(st.kind is .Dir) { return false }
-    let parts = std.Set.new<str>()
+    // Convert one page at a time. Keep the final rows private until the
+    // last page validates, so a damaged tail cannot leak into a .new queue.
+    let pending = SolState {}
+    if !saved.rows.is_empty() && !restore_page(mut pending, path, move saved.rows) { return false }
     for key in saved.pages {
         let .Some(data) = read_part(path, key) else { return false }
         let .Ok(page) = move (try std.json.decode<Vec<SavedTransfer>>(data)) else { return false }
-        if page.is_empty() || page.len() > PAGE_ROWS { return false }
-        for row in move page { saved.rows.push(move row) }
-        let _ = parts.insert(key.clone())
+        if page.is_empty() || page.len() > PAGE_ROWS || !restore_page(mut pending, path, move page) { return false }
+        let _ = pending.queue_parts.insert(key.clone())
     }
-    saved.pages.clear()
-    for i in 0..saved.rows.len() {
-        let keys = std.mem.replace(mut saved.rows[i].parts, [])
-        if !keys.is_empty() && !saved.rows[i].children.is_empty() { return false }
-        for key in keys {
-            let .Some(data) = read_part(path, key) else { return false }
-            let .Ok(page) = move (try std.json.decode<Vec<ChildFile>>(data)) else { return false }
-            if page.is_empty() || page.len() > PAGE_ROWS { return false }
-            for file in move page { saved.rows[i].children.push(move file) }
-            let _ = parts.insert(key.clone())
-        }
-    }
-    if parts.is_empty() { return false }
-    saved.version = 1
-    if !restore_snapshot(mut s, move saved) { return false }
-    s.queue_parts = move parts
+    if pending.queue_parts.is_empty() { return false }
+    append_restored(mut s.offline, move pending.offline)
+    append_restored(mut s.failed, move pending.failed)
+    append_restored(mut s.succeeded, move pending.succeeded)
+    remember_start(mut s, pending.next_start)
+    s.paused = saved.paused
+    s.queue_search.dirty = true
+    s.queue_dirty = false
+    s.queue_parts = move pending.queue_parts
     true
 }

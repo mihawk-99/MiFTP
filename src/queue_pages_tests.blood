@@ -100,3 +100,29 @@ test "Queue recovery requires at least one page for a version two manifest" {
         }).is_ok()
     }
 }
+
+priv fn reject_last_page(root: str) needs { std.sys.Fs } {
+    let s = fixture()
+    s.queue_path = "$root/queue.json"
+    s.connected = true
+    s.paused = true
+    let paths: Vec<str> = []
+    for i in 0..PAGE_ROWS+1 { paths.push("/home/mihawk/selection/item-$i") }
+    enqueue(mut s, .Upload, move paths, "/data")
+    checkpoint_queue(mut s, true)
+    assert !s.queue_dirty && s.queue_parts.len() == 2
+    let .Some(job) = s.queue.get(0) else { assert false; return }
+    let last = job.waiting_pages.headers[1]
+    assert (try std.sys.Fs.write_atomic("${s.queue_path}.parts/$last", "[]")).is_ok()
+    let t = fixture()
+    load_queue(mut t, s.queue_path)
+    assert t.queue_path == "${s.queue_path}.new"
+    assert t.offline.is_empty() && t.queue_parts.is_empty() && !t.paused
+    assert t.succeeded.is_empty() && t.failed.is_empty() && !t.queue_dirty
+}
+
+test "Queue recovery keeps the first page private if the last one fails" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => reject_last_page(root) }).is_ok()
+    }
+}
