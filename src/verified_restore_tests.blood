@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Verified restore keeps original checks and SHA-256 consistent on a settings round trip" {
+    let input = fixture()
+    input.prefs.verify = false
+    input.prefs.verify_existing = true
+    let s = fixture()
+    assert restore_settings(mut s, settings_text(input))
+    assert s.opts.verify_existing && s.opts.verify_sha256
+    assert s.prefs.verify_existing && s.prefs.verify
+    let next = fixture()
+    assert restore_settings(mut next, settings_text(s))
+    assert next.prefs.verify && next.prefs.verify_existing
+}
+
+test "Verified restore retains both sync guards on a second comparison of the same path" {
+    let input = fixture()
+    input.local.path = "/local"
+    input.remote.path = "/remote"
+    for revision in [1u64, 2u64] {
+        let job = new_job(input, .Upload)
+        job.opts.verify_existing = true
+        job.opts.verify_sha256 = true
+        job.destination = "/remote/sub"
+        for name in ["a", "b"] {
+            job.paths.push("/local/sub/$name")
+            job.guards.insert_str_view(name, Difference {
+                path: "sub/$name",
+                local: .Some(TreeItem { path: "sub/$name", dir: false, size: revision, modified: "20261225000000" }),
+                remote: .Some(TreeItem { path: "sub/$name", dir: false, size: 3, modified: "20261224000000" }),
+            })
+        }
+        input.queue.push_back(move job)
+    }
+    let text = queue_text(input)
+    let s = fixture()
+    s.connected = true
+    assert restore_queue(mut s, text)
+    restore_connected_queue(mut s)
+    assert queue_text(s) == text && s.queue.len() == 2 && waiting_count(s) == 4
+    for i in 0..2 {
+        let .Some(job) = s.queue.get(i) else { assert false; return }
+        assert job.approved && job.local == "/local" && job.remote == "/remote"
+        assert job.guards.len() == 2 && job.opts.verify_existing && job.opts.verify_sha256
+        for name in ["a", "b"] {
+            let .Some(guard) = job.guards.get_cloned_str(name) else { assert false; return }
+            assert guard.direction is .Upload && guard.path == "sub/$name"
+            assert guard.local is .Some(old) && old.size == i+1
+            assert guard.remote is .Some(target) && target.size == 3
+        }
+    }
+}
+
+test "Verified restore groups by effective checks and keeps unrelated accounts offline" {
+    let input = fixture()
+    for i in 0..7 {
+        let row = transfer_row(queue_test_job(input, .Download, "/remote/$i", "/local", 2), 0)
+        row.verify_existing = i == 2 || i == 3 || i == 6
+        row.verify = i == 1 || i == 2 || i == 5
+        if i == 4 { row.user = "disconnected" }
+        if i == 5 { row.encoding = "SHIFT_JIS" }
+        if i == 6 { row.user = "other" }
+        input.offline.push(move row)
+    }
+    let text = queue_text(input)
+    for strict in [false, true] {
+        let s = fixture()
+        s.connected = true
+        s.cfg.pass = "fixture-secret"
+        s.opts.verify_sha256 = strict
+        s.opts.verify_existing = strict
+        s.tabs = [SiteTab {}, SiteTab { id: 88, connected: true, cfg: ServerConfig {
+            user: "other", pass: "tab-secret", ..s.cfg.clone()
+        } }]
+        assert restore_queue(mut s, text)
+        restore_connected_queue(mut s)
+        assert s.offline.len() == 2 && s.offline[0].user == "disconnected" && s.offline[1].encoding == "SHIFT_JIS"
+        assert s.queue.len() == (if strict { 2 } else { 4 })
+        let n = 0u64
+        while s.queue.pop_front() is .Some(job) {
+            for path in job.paths {
+                if n < 4 {
+                    assert path == "/remote/$n" && job.cfg.pass == "fixture-secret"
+                    assert job.opts.verify_sha256 == (strict || n >= 1)
+                    assert job.opts.verify_existing == (strict || n >= 2)
+                } else {
+                    assert path == "/remote/6" && job.cfg.pass == "tab-secret" && job.tab_id == 88
+                    assert job.opts.verify_existing && job.opts.verify_sha256
+                }
+                n += 1
+            }
+        }
+        assert n == 5
+    }
+}
