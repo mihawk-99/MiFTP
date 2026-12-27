@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Sample monotonic time and newly transferred bytes, excluding verified
+// prefixes. Keep only active files here, never a sample per queued path.
+@derive(Copy)
+priv struct RateWindow {
+    since: u64 = 0
+    base: u64 = 0
+    last: u64 = 0
+    bytes: u64 = 0
+    duration: u64 = 0
+}
+
+priv fn next_rate(previous: RateWindow, start: u64, now: u64, done: u64) -> RateWindow {
+    let rate = previous
+    if now < start || now < rate.since || done < rate.last {
+        // A retry may discard bytes from the previous attempt.
+        return RateWindow { since: now, base: done, last: done }
+    }
+    rate.last = done
+    if rate.since < start { rate = RateWindow { since: start, last: done } }
+    let elapsed = now - rate.since
+    if elapsed >= 1000000000 || (rate.duration == 0 && elapsed >= 125000000) {
+        rate.duration = elapsed
+        rate.bytes = done - rate.base
+        if elapsed >= 1000000000 { rate.since = now; rate.base = done }
+    }
+    rate
+}
+
+priv fn rate_text(bytes: u64, ns: u64) -> str {
+    if ns == 0 { return "" }
+    let bps = bytes.to_f64()*1000000000.0/ns.to_f64()
+    if bps < 1048576.0 { "${fmt_bytes(bps.to_u64())}/s" } else { short_speed(bytes, ns) }
+}
+
+@derive(Copy)
+priv struct ScreenRate {
+    batch: u64
+    row: u64
+    index: u64
+    child: Option<u64>
+    started: u64
+    elapsed: u64
+    done: u64
+    left: u64
+    recent: RateWindow = RateWindow {}
+}
+
+priv fn add_rate(mut out: Vec<ScreenRate>, prior: Vec<ScreenRate>, batch: LiveBatch,
+                 row: u64, child: Option<u64>, now: u64, start: u64, done: u64, left: u64) {
+    if now <= start || start == 0 { return }
+    let window = RateWindow {}
+    for item in prior {
+        if item.batch == batch.id && item.row == row && item.child == child && item.started == start {
+            window = item.recent
+            break
+        }
+    }
+    out.push(ScreenRate {
+        batch: batch.id, row, index: batch.first+row, child,
+        started: start, elapsed: now-start, done, left, recent: next_rate(window, start, now, done),
+    })
+}
+
+// A worker can finish a short file and start another between the event
+// thread draining notices and reading its counters. Check both identities.
+priv fn sample_worker(worker: WorkerFile, child: ChildSlot) -> Option<FileReading> {
+    if worker.row.load(.Acquire) != child.row || worker.index.load(.Acquire) != child.index { return .None }
+    let file = read_meter(worker.file)
+    if worker.index.load(.Acquire) != child.index || worker.row.load(.Acquire) != child.row ||
+       worker.file.started.load(.Acquire) != file.started { return .None }
+    .Some(file)
+}
+
+priv fn rate_start(slot: FileMeter) -> u64 { slot.started.load(.Acquire) }
+
+priv fn sample_rates(mut out: Vec<ScreenRate>, prior: Vec<ScreenRate>, rows: Vec<TransferRow>,
+                     batch: LiveBatch, now: u64) {
+    batch.meter.with { meter =>
+        let scanning = meter.scanning.load(.Acquire)
+        for i in 0..batch.count {
+            let row: view TransferRow = rows[batch.first+i]
+            if !row.started || row.paused || row.cancelled || row.archived || row.outcome != 0 { continue }
+            let left = if scanning && row.scanned { 0u64 }
+                       else { ((1.0-row.progress)*row.size.to_f64()).to_u64() }
+            add_rate(mut out, prior, batch, i, .None, now, rate_start(meter.rows[i]), row.transferred, left)
+        }
+        for i in 0..batch.children.len() {
+            let child = batch.children[i]
+            if !child.active { continue }
+            let parent: view TransferRow = rows[batch.first+child.row]
+            if parent.paused || parent.cancelled || child.index >= parent.children.len() { continue }
+            let file: view ChildFile = parent.children[child.index]
+            if file.paused || file.cancelled || !file.active { continue }
+            let .Some(part) = sample_worker(meter.controls[i], child) else { continue }
+            let left = file.size - std.num.min(file.size, part.done + part.existing)
+            add_rate(mut out, prior, batch, child.row, .Some(child.index), now, part.started, part.done, left)
+        }
+    }
+}
+
+priv fn detailed_status(c: Canvas, s: SolState, row: TransferRow, position: u64, child: Option<u64>, width: f64) -> str
+    needs { Sol }
+{
+    if s.paused { return "Paused" }
+    if !row.started || row.paused || row.cancelled || row.outcome != 0 || row.progress >= 1.0 ||
+       position >= s.pending_rows.len() { return row_status(row) }
+    let index = s.pending_rows[position]
+    for item in s.active_rates {
+        if item.index != index || item.child != child { continue }
+        let actual = s.prefs.live_speed
+        let bytes = if actual { item.recent.bytes } else { item.done }
+        let elapsed = if actual { item.recent.duration } else { item.elapsed }
+        if elapsed == 0 || (item.done == 0 && row.progress == 0.0) { break }
+        let value = (row.progress*1000.0).to_u64()
+        let percent = if row.size == 0 { fmt_bytes(row.transferred) } else { "${value/10}.${value%10}%" }
+        let speed = rate_text(bytes, elapsed)
+        let line = "$percent   $speed"
+        let eta = eta_text(item.left, bytes, elapsed)
+        if !eta.is_empty() {
+            let full = "$line   $eta"
+            if ui_width(c, full) <= width-10.0 { return full }
+        }
+        if ui_width(c, line) <= width-10.0 { return line }
+        return percent
+    }
+    row_status(row)
+}

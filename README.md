@@ -116,7 +116,7 @@ On a connected site, **Find optimized settings** saves a separate upload or down
 
 ![Three simultaneous uploads showing different progress and speeds, and the aggregate queue status](docs/progress.png)
 
-The desktop starts transfers while it scans a tree. A bounded work queue feeds reusable connections. Each row shows its own progress and average speed. Expand a folder to see its files. The status bar reports the overall average rate, active transfers, file count, files per second, bytes remaining and estimated time. While scanning, more files can still join the total.
+The desktop starts transfers while it scans a tree. A bounded work queue feeds reusable connections. Each row shows its own progress and average speed. Expand a folder to see its files. Enable **View → Live transfer speeds** to display the recent rate instead. The status column shows a time estimate where it fits. Widen it by dragging the divider if needed. Resumed bytes count towards completion and are excluded from transfer rates. The status bar reports the combined rate, active transfers, file count, files per second, bytes remaining and estimated time. While scanning, more files can still join the total.
 
 Use [**Search transfers**](docs/queue-filter.png) or Ctrl+F with the queue focused. Search by path, account or server, including filenames inside a folder. Use `*` and `?` for glob patterns. The adjacent menu filters uploads, downloads, active, waiting or paused rows. Clear both with **×**. Ctrl+A selects the visible matches.
 

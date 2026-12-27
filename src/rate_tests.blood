@@ -1,0 +1,78 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Live transfer speeds respond to stalls, retries and slow links without counting existing data" {
+    let sec = 1000000000u64
+    let mib = 1048576u64
+    let first = next_rate(RateWindow {}, sec, 2*sec, 12*mib)
+    assert rate_text(first.bytes, first.duration) == "12.00 MiB/s"
+    let idle = next_rate(first, sec, 3*sec, 12*mib)
+    assert rate_text(idle.bytes, idle.duration) == "0 B/s"
+    let resumed = next_rate(idle, sec, 4*sec, 12*mib+1024)
+    assert rate_text(resumed.bytes, resumed.duration) == "1.00 KiB/s"
+    assert eta_text(8192, resumed.bytes, resumed.duration) == "ETA 8s"
+    let rollback = next_rate(resumed, sec, 5*sec, 0)
+    assert rollback.duration == 0 && rollback.bytes == 0
+    let retry = next_rate(rollback, sec, 6*sec, 500)
+    assert rate_text(retry.bytes, retry.duration) == "500 B/s"
+    let s = fixture()
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    let meter = TransferMeter {}
+    meter.restored.store(1000, .Release)
+    meter.discovered.store(4, .Release)
+    meter.completed.store(2, .Release)
+    live.push_linear(LiveBatch { id: 0, first: 0, count: 0, meter: std.sync.Shared.new(move meter) })
+    report_batches(mut s, live, transfer_slots(4), TransferTotals {}, sec, 2*sec)
+    for batch in move live { release_monitor(move batch) }
+    assert s.status.contains("1002/1004 files  ·  2.00 files/s")
+    view_action(mut s, .LiveSpeed)
+    view_action(mut s, .Reset)
+    let t = fixture()
+    assert restore_settings(mut t, settings_text(s)) && t.prefs.live_speed
+}
+
+priv fn sample_test_start(slot: FileMeter, start: u64) { slot.started.store(start, .Release) }
+
+test "A worker reassigned to a different child cannot leak its speed or progress into the previous file" {
+    let s = fixture()
+    let job = new_job(s, .Download)
+    job.paths = ["/data/docs"]
+    job.destination = "/tmp"
+    begin_job(mut s, move job)
+    s.running[0].children = [
+        ChildFile { name: "a", size: 8192, active: true },
+        ChildFile { name: "b", size: 8192 },
+    ]
+    let meter = TransferMeter {}
+    watch_rows(mut meter, s.running, 0)
+    let start = 1000000000u64
+    let child = ChildSlot { row: 0, index: 0, active: true }
+    let row = file_meter(meter, "/data/docs")
+    start_file(row, start)
+    expect_file(row, 16384)
+    let work = FileJob { local_path: "/tmp/docs/a", remote_path: "/data/docs/a", size: 8192 }
+    activate_worker(meter.controls[0], work, false)
+    let slot = worker_meter(meter, 0, 0, true)
+    sample_test_start(slot, start)
+    credit_existing(slot, 4096)
+    test_bytes(slot, 1024)
+    assert sample_worker(meter.controls[0], child) is .Some(part) && part.done == 1024 && part.existing == 4096
+    let batch = LiveBatch { id: 1, first: 0, count: 1, meter: std.sync.Shared.new(move meter), children: [child] }
+    let _ = refresh_batch(mut s.running, batch, 2*start, false)
+    sample_rates(mut s.active_rates, [], s.running, batch, 2*start)
+    assert s.running[0].children[0].transferred == 5120
+    assert s.active_rates.len() == 2 && s.active_rates[1].child == .Some(0)
+    assert s.active_rates[1].done == 1024 && s.active_rates[1].left == 3072
+    work.child_index = 1
+    batch.meter.with { m =>
+        settle_child(m.rows[0], m.controls[0])
+        activate_worker(m.controls[0], work, false)
+        test_bytes(worker_meter(m, 0, 0, true), 7800)
+        assert sample_worker(m.controls[0], child) is .None
+        sample_children(mut s.running, batch, m)
+    }
+    assert s.running[0].children[0].transferred == 5120
+    release_monitor(move batch)
+}
