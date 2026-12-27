@@ -1384,6 +1384,55 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(len(reads), 1, result)
         self.assertEqual(result.returncode, 1, result)
 
+    def test_substituted_local_ancestor_preserves_the_child_inode(self):
+        for direction in ("upload", "download"):
+            with self.subTest(direction=direction):
+                folder = self.local / direction
+                sub = folder / "sub"
+                sub.mkdir(parents=True)
+                moved = folder.with_name(direction + "-moved")
+                before = sub.stat().st_ino
+                self.target.unlink(missing_ok=True)
+                if direction == "upload":
+                    write(sub / "report", b"client", MIDDLE)
+                else:
+                    write(self.target, b"server", MIDDLE)
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        if not moved.exists():
+                            folder.rename(moved)
+                            folder.symlink_to(moved.name, target_is_directory=True)
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    args = (sub / "report", "/") if direction == "upload" else ("/report", sub)
+                    result = run("--verify", direction, *args)
+                self.assertTrue(folder.is_symlink(), result)
+                self.assertEqual(before, sub.stat().st_ino)
+                dest = self.target if direction == "upload" else sub / "report"
+                self.assertFalse(dest.exists(), result)
+                self.assertEqual(result.returncode, 1, result)
+
+    def test_no_listings_on_empty_root(self):
+        write(self.client, b"client", MIDDLE)
+
+        class Handler(FTPHandler):
+            def ftp_MLSD(self, path):
+                return self.respond("502 MLSD unavailable.")
+
+            def ftp_LIST(self, path):
+                return self.respond("502 LIST unavailable.")
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", self.client, "/")
+            self.assertEqual(result.returncode, 0, result)
+            self.assertEqual(self.target.read_bytes(), b"client")
+            self.client.unlink()
+            result = run("download", "/report", self.local)
+            self.assertEqual(result.returncode, 0, result)
+            self.assertEqual(self.client.read_bytes(), b"client")
+
     def test_remote_parent_changed_during_retry(self):
         for direction in ("upload", "download"):
             with self.subTest(direction=direction):

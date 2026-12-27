@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Transfer folder checks reject a replaced parent for later siblings" {
+    provide { SecureIO, std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-parents-${std.perf.now_ns()}")
+        let folder = "$root/Photos/2026/Trip/Originals"
+        assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$folder/01.jpg"
+        let .Ok(parent) = try transfer_parent(path, .None) else { assert false; return }
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1u64 }
+        let start = std.perf.now_ns()
+        for _ in 0..count {
+            assert (try transfer_parent(path, .Some(parent))).is_ok()
+        }
+        let elapsed = std.perf.now_ns() - start
+        if count > 1 { std.sys.Stdio.eprintln("Transfer parent $count checks in ${elapsed/1000} us") }
+        assert (try std.sys.Fs.rename(folder, "$root/Archive")).is_ok()
+        assert (try std.sys.Fs.create_dir(folder)).is_ok()
+        assert (try transfer_parent("$folder/02.jpg", .Some(parent))).is_err()
+    }
+}
