@@ -13,6 +13,7 @@ import select
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -38,7 +39,7 @@ def receive(master, seconds):
     return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output).decode(errors="replace")
 
 
-def exercise(root, port):
+def exercise(root, port, isolated):
     local, remote = root / "local", root / "remote"
     local.mkdir()
     remote.mkdir()
@@ -52,7 +53,7 @@ def exercise(root, port):
         os.environ.update(HOME=str(local), TERM="xterm-256color",
                           XDG_CONFIG_HOME=str(root / "config"))
         os.execv(MIFTP_BIN, [str(MIFTP_BIN), "-H", "127.0.0.1", "-P", str(port),
-                            "tui", str(remote)])
+                            "tui", "/remote" if isolated else str(remote)])
 
     def send(keys, seconds=.25):
         os.write(master, keys)
@@ -104,11 +105,15 @@ def exercise(root, port):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="miftp-terminal-") as tmp:
         port = free_port()
-        server = subprocess.Popen([FTPSRV_BIN, "-p", str(port)], stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL)
+        # The CI fixture serves only the generated directory on loopback.
+        # Keep the tuned server available for coverage of its dialect.
+        isolated = "--loopback" in sys.argv
+        command = ([sys.executable, "-m", "pyftpdlib", "-i", "127.0.0.1", "-p", str(port), "-w", "-d", tmp]
+                   if isolated else [FTPSRV_BIN, "-p", str(port)])
+        server = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             wait_port(port)
-            exercise(Path(tmp), port)
+            exercise(Path(tmp), port, isolated)
         finally:
             server.terminate()
             server.wait(timeout=4)
