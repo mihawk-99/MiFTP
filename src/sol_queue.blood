@@ -46,7 +46,7 @@ priv fn row_status(row: TransferRow) -> str {
 }
 
 priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRow, index: u64, y: f64,
-                  cols: QueueColumns, queued_job: Option<u64>) needs { Sol } {
+                  cols: QueueColumns, queued_job: Option<u64>, offline: bool) needs { Sol } {
     let p = palette(s)
     let waiting = s.chosen_tab is .Waiting
     let active = waiting && queued_job is .None
@@ -56,7 +56,10 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
                  else { Action.None }
     let h = LINE_H
     let bounds = box(0.0, y, cols.local + cols.arrow + cols.remote + cols.size + cols.priority + cols.status, h)
-    if row.selected { fill(c.cr, bounds, 0.0, if s.queue_focus { p.active } else { p.selected }, 1.0) }
+    if row.selected {
+        fill(c.cr, bounds, 0.0, p.selected, 1.0)
+        if s.queue_focus { fill(c.cr, box(0.0, y, 3.0, h), 0.0, p.focus, 1.0) }
+    }
     else if s.hover == .QueueItem(index) { fill(c.cr, bounds, 0.0, p.hovered, 1.0) }
     target(mut hits, bounds, .QueueItem(index))
     let fg = if s.chosen_tab is .Failed || row.outcome == FILE_FAILED { p.error } else { p.text }
@@ -80,7 +83,7 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     let text = if active {
         if !(s.confirm is .Idle) { "Waiting for confirmation" }
         else if s.paused { "Paused" } else { row_status(row) }
-    } else if waiting {
+    } else if offline { "Waiting for ${row.host}:${row.port}" } else if waiting {
         if !row.status.is_empty() { row.status.clone() }
         else if s.paused || row.paused { "Paused" } else { "Queued" }
     } else { row.status.clone() }
@@ -141,47 +144,13 @@ priv fn queue_view(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) nee
     let start = std.num.min(s.queue_top, count - std.num.min(count, slots))
     let end = std.num.min(start + slots, count)
     let y = q.y + 32.0
-    let offset = 0u64
-    let rows = if s.chosen_tab is .Waiting { s.pending_rows.len() } else { tab_count(s, s.chosen_tab) }
-    for i in 0..rows {
-        if offset >= end { break }
-        let parent = queue_parent(s, i)
-        let stop = offset + 1 + if parent.expanded { parent.children.len() } else { 0 }
-        if offset >= start {
-            queue_row(c, s, mut hits, parent, i, y, cols, .None)
+    if filtering(s.queue_search) {
+        if count == 0 { ui_text(c, "No matching transfers", box(0.0, y, q.w, LINE_H), p.muted, .Center) }
+        for line in start..end {
+            filtered_line(c, s, mut hits, s.queue_search.lines[line], y, cols)
             y += LINE_H
         }
-        if stop > start && offset + 1 < end {
-            for line in std.num.max(offset + 1, start)..std.num.min(stop, end) {
-                child_line(c, s, parent, parent.children[line - offset - 1], y, cols)
-                y += LINE_H
-            }
-        }
-        offset = stop
-    }
-    if s.chosen_tab is .Waiting {
-        let base = offset
-        for j in 0..s.queue.len() {
-            if offset >= end { break }
-            let .Some(job) = s.queue.get(j) else { break }
-            let limit = offset + job.paths.len()
-            if limit > start {
-                for i in std.num.max(offset, start)..std.num.min(limit, end) {
-                    queue_row(c, s, mut hits, transfer_row(job, i - offset), s.pending_rows.len() + i - base, y, cols, .Some(i - base))
-                    y += LINE_H
-                }
-            }
-            offset = limit
-        }
-        if offset < end {
-            for i in std.num.max(offset, start)..end {
-                let row = s.offline[i - offset].clone()
-                row.status = "Waiting for ${row.host}:${row.port}"
-                queue_row(c, s, mut hits, row, s.pending_rows.len() + i - base, y, cols, .Some(i - base))
-                y += LINE_H
-            }
-        }
-    }
+    } else { unfiltered_lines(c, s, mut hits, start, end, y, cols) }
     let tabs = q.y + q.h - TAB_H
     segment(c.cr, 0.0, tabs, v.w, tabs, p.border, 1.0)
     let a = if waiting_count(s) > 0 { 147.0 } else { 105.0 }
@@ -190,9 +159,12 @@ priv fn queue_view(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) nee
     queue_tab(c, s, mut hits, 0.0, tabs, a, "Queued files", .Waiting)
     queue_tab(c, s, mut hits, a, tabs, b, "Failed transfers", .Failed)
     queue_tab(c, s, mut hits, a + b, tabs, d, "Successful transfers", .Successful)
+    let left = a+b+d+10.0
     if s.chosen_tab is .Failed && !s.failed.is_empty() {
+        left += 105.0
         button(c, s, mut hits, box(a+b+d+9.0, tabs+1.0, 96.0, TAB_H-2.0), "Retry all", .RetryAll, false)
     }
+    queue_search_bar(c, s, mut hits, tabs, left, q.w)
 }
 
 priv fn status_bar(c: Canvas, v: Layout, s: SolState) needs { Sol } {
@@ -230,6 +202,7 @@ priv fn queue_parent(s: SolState, index: u64) -> view TransferRow {
 }
 
 priv fn queue_lines(s: SolState) -> u64 {
+    if filtering(s.queue_search) { return s.queue_search.lines.len() }
     let count = tab_count(s, s.chosen_tab)
     let top = if s.chosen_tab is .Waiting { s.pending_rows.len() } else { count }
     for i in 0..top {
@@ -254,4 +227,67 @@ priv fn child_line(c: Canvas, s: SolState, parent: TransferRow, file: ChildFile,
     x += cols.size + cols.priority
     let text = if row.status.is_empty() { row_status(row) } else { row.status.clone() }
     cell(c, box(x, y, cols.status - 5.0, LINE_H), text, fg, .Left)
+}
+
+
+priv fn unfiltered_lines(c: Canvas, s: SolState, mut hits: Vec<Target>, start: u64, end: u64, first_y: f64,
+                         cols: QueueColumns) needs { Sol } {
+    let y = first_y
+    let offset = 0u64
+    let rows = if s.chosen_tab is .Waiting { s.pending_rows.len() } else { tab_count(s, s.chosen_tab) }
+    for i in 0..rows {
+        if offset >= end { break }
+        let parent = queue_parent(s, i)
+        let stop = offset + 1 + if parent.expanded { parent.children.len() } else { 0 }
+        if offset >= start {
+            queue_row(c, s, mut hits, parent, i, y, cols, .None, false)
+            y += LINE_H
+        }
+        if stop > start && offset + 1 < end {
+            for line in std.num.max(offset + 1, start)..std.num.min(stop, end) {
+                child_line(c, s, parent, parent.children[line - offset - 1], y, cols)
+                y += LINE_H
+            }
+        }
+        offset = stop
+    }
+    if s.chosen_tab is .Waiting {
+        let base = offset
+        for j in 0..s.queue.len() {
+            if offset >= end { break }
+            let .Some(job) = s.queue.get(j) else { break }
+            let limit = offset + job.paths.len()
+            if limit > start {
+                for i in std.num.max(offset, start)..std.num.min(limit, end) {
+                    queue_row(c, s, mut hits, transfer_row(job, i - offset), s.pending_rows.len() + i - base, y, cols, .Some(i - base), false)
+                    y += LINE_H
+                }
+            }
+            offset = limit
+        }
+        if offset < end {
+            for i in std.num.max(offset, start)..end {
+                queue_row(c, s, mut hits, s.offline[i - offset], s.pending_rows.len() + i - base, y, cols, .Some(i - base), true)
+                y += LINE_H
+            }
+        }
+    }
+}
+
+priv fn filtered_line(c: Canvas, s: SolState, mut hits: Vec<Target>, hit: QueueHit, y: f64, cols: QueueColumns) needs { Sol } {
+    if hit.index >= tab_count(s, s.chosen_tab) { return }
+    if hit.job is .Some(j) {
+        if s.queue.get(j) is .Some(job) && hit.offset < job.paths.len() {
+            queue_row(c, s, mut hits, transfer_row(job, hit.offset), hit.index, y, cols, .Some(hit.index - s.pending_rows.len()), false)
+        }
+    } else if hit.offline {
+        if hit.offset >= s.offline.len() { return }
+        queue_row(c, s, mut hits, s.offline[hit.offset], hit.index, y, cols, .Some(hit.index - s.pending_rows.len()), true)
+    } else {
+        if s.chosen_tab is .Waiting && hit.index >= s.pending_rows.len() { return }
+        let row = queue_parent(s, hit.index)
+        if hit.child is .Some(i) {
+            if i < row.children.len() { child_line(c, s, row, row.children[i], y, cols) }
+        } else { queue_row(c, s, mut hits, row, hit.index, y, cols, .None, false) }
+    }
 }

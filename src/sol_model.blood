@@ -152,7 +152,7 @@ priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter
 priv fn archive_row(mut s: SolState, move row: TransferRow, failed: bool, status: str) {
     if row.archived { return }
     row.selected = false
-    s.queue_dirty = true
+    queue_changed(mut s)
     if row.cancelled { row.status = "Cancelled"; row.paused = false; s.failed.push(move row); return }
     if row.outcome == FILE_FAILED || (failed && row.outcome == 0) {
         if row.status.is_empty() { row.status = status.clone() }
@@ -166,6 +166,7 @@ priv fn archive_row(mut s: SolState, move row: TransferRow, failed: bool, status
 // Meters use stable offsets until their whole batch finishes. Move finished
 // paths to history immediately and index just the rows still in the queue.
 priv fn sync_queue_rows(mut s: SolState) {
+    s.queue_search.dirty = true
     s.pending_rows.clear()
     let started = 0u64
     for i in 0..s.running.len() {
@@ -179,7 +180,7 @@ priv fn sync_queue_rows(mut s: SolState) {
         let row = std.mem.replace(mut s.running[i], move empty)
         archive_row(mut s, move row, false, "Failed")
     }
-    if s.live_started != started { s.queue_dirty = true; s.live_started = started }
+    if s.live_started != started { queue_changed(mut s); s.live_started = started }
     if s.queue_sorted {
         let ranks: Vec<u64> = []
         for row in s.running { ranks.push(if row.rank == 0 { 500000000 } else { row.rank }) }
@@ -325,7 +326,7 @@ priv fn scroll_tree(mut tree: FolderTree, rows: u64, amount: f64) {
 }
 
 priv fn remove_waiting(mut s: SolState, row: u64) {
-    s.queue_dirty = true
+    queue_changed(mut s)
     let offset = 0u64
     let n = s.queue.len()
     for _ in 0..n {

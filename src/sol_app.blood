@@ -4,10 +4,10 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Field { ExcludeFiles, ExcludeFolders, Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
+priv enum Field { QueueSearch, ExcludeFiles, ExcludeFolders, Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
 
 @derive(Copy, Eq)
-priv enum Menu { Transport, Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
+priv enum Menu { QueueFilter, Transport, Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
 
 @derive(Copy, Eq)
 priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, Reset }
@@ -74,6 +74,8 @@ priv enum Action {
     RetrySelected
     RemoveSelected
     SelectQueue
+    FilterQueue { mode: QueueScope }
+    ClearSearch
     ClearHistory
     Unqueue { index: u64 }
     Skip
@@ -198,6 +200,7 @@ priv struct SolState {
     queue_edits: bool = false
     queue_sorted: bool = false
     queue_focus: bool = false
+    queue_search: QueueSearch = QueueSearch {}
     queue_anchor: Option<u64> = .None
     queue_caret: Option<u64> = .None
     queue_visible: u64 = 5
@@ -229,6 +232,7 @@ priv struct SolState {
 priv fn field_value(s: SolState, field: Field) -> str {
     if field == s.field { return s.input.clone() }
     match field {
+        .QueueSearch => s.queue_search.phrase.clone(),
         .ExcludeFiles => s.filters.files.clone(),
         .ExcludeFolders => s.filters.folders.clone(),
         .Limit(f) => "${limit_value(s, f)}",
@@ -251,6 +255,11 @@ priv fn field_value(s: SolState, field: Field) -> str {
 
 priv fn blur(mut s: SolState) {
     match s.field {
+        .QueueSearch => {
+            let text = s.input.clone()
+            let mode = s.queue_search.mode
+            apply_query(mut s, text, mode)
+        },
         .ExcludeFiles | .ExcludeFolders => {
             if s.field is .ExcludeFiles { s.filters.files = s.input.trim() }
             else { s.filters.folders = s.input.trim() }
@@ -289,10 +298,12 @@ priv fn edit(mut s: SolState, field: Field) {
     s.field = field
     s.cursor = s.input.len()
     s.all_selected = !s.input.is_empty()
-    if !(field is .ExcludeFiles | .ExcludeFolders | .Site(_) | .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
+    if field is .QueueSearch { s.queue_focus = true }
+    if !(field is .QueueSearch | .ExcludeFiles | .ExcludeFolders | .Site(_) | .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
 }
 
 priv fn insert_text(mut s: SolState, text: str) {
+    defer { if s.field is .QueueSearch { let phrase = s.input.clone(); let mode = s.queue_search.mode; apply_query(mut s, phrase, mode) } }
     if s.field is .None || text.contains("\n") || text.contains("\r") || text.contains("\t") { return }
     if s.field is .Site(.Port) | .Site(.Limit) | .Limit(_) | .Port | .MaxTransfers | .UpLimit | .DownLimit | .MinSize | .MaxSize {
         let bytes: [u8] = text
@@ -362,7 +373,7 @@ priv fn batch_label(job: SolJob) -> str {
 priv fn begin_job(mut s: SolState, move job: SolJob) {
     s.typeahead = TypeAhead {}
     if copying(job.op) {
-        s.queue_dirty = true
+        queue_changed(mut s)
         s.chosen_tab = .Waiting
         s.running = transfer_rows(job)
         sync_queue_rows(mut s)
@@ -508,7 +519,7 @@ priv fn open_item(mut s: SolState) {
 
 priv fn enqueue(mut s: SolState, op: Operation, move paths: Vec<str>, destination: str) {
     if !s.connected || paths.is_empty() { return }
-    s.queue_dirty = true
+    queue_changed(mut s)
     let job = new_job(s, op)
     job.paths = move paths
     job.destination = destination.clone()

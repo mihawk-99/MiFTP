@@ -158,18 +158,32 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
             let _ = Sol.set_clipboard(terminated(text))
         },
         .Open => open_item(mut s),
-        .ClearQueue => { s.queue.clear(); s.offline.clear(); s.queue_dirty = true; s.queue_top = 0 },
+        .ClearQueue => { s.queue.clear(); s.offline.clear(); queue_changed(mut s); s.queue_top = 0 },
         .Adjust(command) => adjust_chosen(mut s, command),
         .QueueItem(index) => { select_queue(mut s, index, false, false); expand_transfer(mut s, index) },
         .RemoveSelected => remove_selected(mut s),
         .SelectQueue => { s.queue_focus = true; mark_queue(mut s, QueueRange { start: 0, end: tab_count(s, s.chosen_tab) }) },
         .RemoveItem(index) => adjust_waiting(mut s, index, .Cancel),
-        .QueueTab(tab) => { clear_queue_marks(mut s); s.queue_focus = true; s.chosen_tab = tab; s.queue_top = 0 },
-        .Pause => { s.paused = !s.paused; s.queue_dirty = true },
+        .FilterQueue(scope) => {
+            let term = s.queue_search.phrase.clone()
+            s.queue_focus = true
+            apply_query(mut s, term, scope)
+        },
+        .ClearSearch => apply_query(mut s, "", .All),
+        .QueueTab(tab) => {
+            clear_queue_marks(mut s)
+            s.queue_focus = true
+            s.chosen_tab = tab
+            s.queue_top = 0
+            if !(tab is .Waiting) && s.queue_search.mode is .Active | .Paused | .Queued { s.queue_search.mode = .All }
+            s.queue_search.dirty = true
+            refresh_matches(mut s)
+        },
+        .Pause => { s.paused = !s.paused; queue_changed(mut s) },
         .Tree { pane, index, expand } => tree_action(mut s, pane, index, expand),
         .ClearLog => { s.log.clear(); s.log_offset = 0 },
         .ClearHistory => {
-            s.queue_dirty = true
+            queue_changed(mut s)
             if s.chosen_tab is .Failed { s.failed.clear() }
             else if s.chosen_tab is .Successful { s.succeeded.clear() }
             s.queue_top = 0
@@ -363,6 +377,20 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
     if !interactive(s) {
         if key == 27 { activate(mut s, .Cancel, false) }
         else if enter && !repeated { activate(mut s, .Confirm, false) }
+        return
+    }
+    if s.queue_focus && ctrl && key == 'f' { edit(mut s, .QueueSearch); return }
+    if s.field is .QueueSearch {
+        if key == 27 { blur(mut s); apply_query(mut s, "", .All) }
+        else if enter || key == KEY_DOWN || key == 9 {
+            blur(mut s)
+            if key == KEY_DOWN { queue_key(mut s, key, false, false, false) }
+        } else {
+            edit_key(mut s, key, ctrl)
+            let term = s.input.clone()
+            let mode = s.queue_search.mode
+            apply_query(mut s, term, mode)
+        }
         return
     }
     if s.queue_focus && s.field is .None && (!ctrl || key == 'a' || key == 32) && key != 9 && key != 0x4000003a {

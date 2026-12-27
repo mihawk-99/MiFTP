@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum QueueScope { All, Uploads, Downloads, Active, Queued, Paused }
+
+priv fn scope_label(mode: QueueScope) -> str {
+    match mode {
+        .All => "All", .Uploads => "Uploads", .Downloads => "Downloads",
+        .Active => "Active", .Queued => "Waiting", .Paused => "Paused",
+    }
+}
+
+// The projection stores indices only. Keep the unfiltered fast path for
+// ordinary scrolling and build matches independently of animation frames.
+@derive(Copy)
+priv struct QueueHit {
+    index: u64
+    child: Option<u64> = .None
+    job: Option<u64> = .None
+    offset: u64 = 0
+    offline: bool = false
+}
+
+priv struct QueueSearch {
+    phrase: str = ""
+    mode: QueueScope = .All
+    dirty: bool = false
+    lines: Vec<QueueHit> = []
+    order: Vec<u64> = []
+    included: std.Set<u64> = std.Set.new<u64>()
+}
+
+priv fn filtering(search: QueueSearch) -> bool {
+    !search.phrase.is_empty() || !(search.mode is .All)
+}
+
+priv fn scoped(mode: QueueScope, op: Operation, active: bool, paused: bool) -> bool {
+    match mode {
+        .All => true, .Uploads => op is .Upload, .Downloads => op is .Download,
+        .Active => active && !paused, .Paused => paused, .Queued => !active && !paused,
+    }
+}
+
+priv fn append_hit(mut out: QueueSearch, hit: QueueHit) {
+    if hit.child is .None {
+        let _ = out.included.insert(hit.index)
+        out.order.push(hit.index)
+    }
+    out.lines.push(hit)
+}
+
+priv fn match_transfer(mut out: QueueSearch, term: str, row: TransferRow, index: u64, paused: bool) {
+    let state = out.mode is .Active | .Queued | .Paused
+    let parent = scoped(out.mode, row.op, row.started && row.outcome == 0, paused || row.paused) &&
+        (term.is_empty() || matches_pattern(term, row.local) || matches_pattern(term, row.remote) ||
+         matches_pattern(term, row.host) || matches_pattern(term, row.user) || matches_pattern(term, row.status))
+    let added = false
+    if parent { append_hit(mut out, QueueHit { index }); added = true }
+    if !row.expanded && (parent || (term.is_empty() && !state)) { return }
+    for i in 0..row.children.len() {
+        let file = row.children[i]
+        if state && file.outcome != 0 { continue }
+        if !scoped(out.mode, row.op, file.active, paused || row.paused) { continue }
+        if !parent && !term.is_empty() && !matches_pattern(term, file.name) && !matches_pattern(term, file.error) { continue }
+        if !added { append_hit(mut out, QueueHit { index }); added = true }
+        append_hit(mut out, QueueHit { index, child: .Some(i) })
+    }
+}
+
+priv fn queue_projection(s: SolState) -> QueueSearch {
+    let out = QueueSearch { phrase: s.queue_search.phrase.clone(), mode: s.queue_search.mode }
+    if !filtering(out) { return move out }
+    let term = std.text.lower(out.phrase.trim())
+    let waiting = s.chosen_tab is .Waiting
+    let base = if waiting { s.pending_rows.len() } else { tab_count(s, s.chosen_tab) }
+    for i in 0..base { match_transfer(mut out, term, queue_parent(s, i), i, waiting && s.paused) }
+    if !waiting { return move out }
+    for j in 0..s.queue.len() {
+        let .Some(job) = s.queue.get(j) else { break }
+        if scoped(out.mode, job.op, false, s.paused || job.paused) {
+            let group = term.is_empty() || matches_pattern(term, job.cfg.host) || matches_pattern(term, job.cfg.user) ||
+                        matches_pattern(term, job.destination)
+            for i in 0..job.paths.len() {
+                if group || matches_pattern(term, job.paths[i]) || matches_pattern(term, transfer_name(job, job.paths[i])) {
+                    append_hit(mut out, QueueHit { index: base+i, job: .Some(j), offset: i })
+                }
+            }
+        }
+        base += job.paths.len()
+    }
+    for i in 0..s.offline.len() {
+        let row = s.offline[i]
+        if scoped(out.mode, row.op, false, s.paused || row.paused) &&
+           (term.is_empty() || matches_pattern(term, row.local) || matches_pattern(term, row.remote) ||
+            matches_pattern(term, row.host) || matches_pattern(term, row.user)) {
+            append_hit(mut out, QueueHit { index: base+i, offline: true, offset: i })
+        }
+    }
+    move out
+}
+
+priv fn refresh_matches(mut s: SolState) {
+    if !s.queue_search.dirty { return }
+    if !filtering(s.queue_search) && s.queue_search.lines.is_empty() { s.queue_search.dirty = false; return }
+    s.queue_search = queue_projection(s)
+    // Do not let a status transition leave an invisible selection behind.
+    if filtering(s.queue_search) && queue_marked(s) != 0 {
+        mark_queue(mut s, QueueRange { start: 0, end: 0, keep: true })
+    }
+}
+
+priv fn apply_query(mut s: SolState, text: str, mode: QueueScope) {
+    if s.queue_search.phrase == text && s.queue_search.mode == mode { return }
+    clear_queue_marks(mut s)
+    s.queue_top = 0
+    s.queue_search = QueueSearch { phrase: text.clone(), mode, dirty: true }
+    refresh_matches(mut s)
+}
+
+priv fn queue_search_bar(c: Canvas, s: SolState, mut hits: Vec<Target>, y: f64, left: f64, width: f64) needs { Sol } {
+    let w = std.f64.min(300.0, width - left - 124.0)
+    if w < 66.0 { return }
+    let p = palette(s)
+    let name = scope_label(s.queue_search.mode)
+    button(c, s, mut hits, box(width - 112.0, y + 1.0, 110.0, TAB_H - 2.0), "$name  ▾", .MenuBar(.QueueFilter), !(s.queue_search.mode is .All))
+    let x = width - 118.0 - w
+    let r = box(x, y + 1.0, w, TAB_H - 2.0)
+    text_field(c, s, mut hits, r, .QueueSearch, "")
+    if s.queue_search.phrase.is_empty() && !(s.field is .QueueSearch) {
+        ui_text(c, "Search transfers", field_bounds(r), p.muted, .Left)
+    }
+    if filtering(s.queue_search) {
+        let clear = box(x+w-26.0, y + 2.0, 25.0, TAB_H - 4.0)
+        fill(c.cr, clear, 3.0, p.input, 1.0)
+        label(c, "×", clear, 17.0, true, p.accent, .Center)
+        target(mut hits, clear, .ClearSearch)
+        if x - left > 115.0 {
+            ui_text(c, if s.queue_search.order.len() == 1 { "1 match" } else { "${s.queue_search.order.len()} matches" }, box(left, y, x-left-9.0, TAB_H), p.muted, .Right)
+        }
+    }
+}
+
+priv fn queue_changed(mut s: SolState) {
+    s.queue_dirty = true
+    s.queue_search.dirty = true
+}

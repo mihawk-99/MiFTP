@@ -13,7 +13,8 @@ priv struct QueueRange {
     toggle: bool = false
 }
 
-priv fn in_selection(range: QueueRange, previous: bool, index: u64) -> bool {
+priv fn in_selection(search: QueueSearch, range: QueueRange, previous: bool, index: u64) -> bool {
+    if filtering(search) && !search.included.contains(index) { return false }
     if index >= range.start && index < range.end { return !range.toggle || !previous }
     range.keep && previous
 }
@@ -47,16 +48,16 @@ priv fn queue_selected(s: SolState, index: u64) -> bool {
     n < s.offline.len() && s.offline[n].selected
 }
 
-priv fn mark_rows(mut rows: Vec<TransferRow>, range: QueueRange, base: u64) {
-    for i in 0..rows.len() { rows[i].selected = in_selection(range, rows[i].selected, base + i) }
+priv fn mark_rows(mut rows: Vec<TransferRow>, search: QueueSearch, range: QueueRange, base: u64) {
+    for i in 0..rows.len() { rows[i].selected = in_selection(search, range, rows[i].selected, base + i) }
 }
 
 priv fn mark_queue(mut s: SolState, range: QueueRange) {
-    if s.chosen_tab is .Failed { mark_rows(mut s.failed, range, 0); return }
-    if s.chosen_tab is .Successful { mark_rows(mut s.succeeded, range, 0); return }
+    if s.chosen_tab is .Failed { mark_rows(mut s.failed, s.queue_search, range, 0); return }
+    if s.chosen_tab is .Successful { mark_rows(mut s.succeeded, s.queue_search, range, 0); return }
     for i in 0..s.pending_rows.len() {
         let row = s.pending_rows[i]
-        s.running[row].selected = in_selection(range, s.running[row].selected, i)
+        s.running[row].selected = in_selection(s.queue_search, range, s.running[row].selected, i)
     }
     let base = s.pending_rows.len()
     let n = s.queue.len()
@@ -64,8 +65,14 @@ priv fn mark_queue(mut s: SolState, range: QueueRange) {
         let .Some(job) = s.queue.pop_front() else { break }
         if !range.keep { job.picks.clear() }
         let end = base + job.paths.len()
+        if range.keep && filtering(s.queue_search) && !job.picks.is_empty() {
+            for i in 0..job.paths.len() {
+                if !s.queue_search.included.contains(base + i) { let _ = job.picks.remove(job.paths[i].clone()) }
+            }
+        }
         if base < range.end && end > range.start {
             for i in std.num.max(range.start, base)..std.num.min(range.end, end) {
+                if filtering(s.queue_search) && !s.queue_search.included.contains(i) { continue }
                 let path = job.paths[i - base]
                 if range.toggle && job.picks.contains_str(path) { let _ = job.picks.remove(path.clone()) }
                 else { let _ = job.picks.insert(path.clone()) }
@@ -74,7 +81,7 @@ priv fn mark_queue(mut s: SolState, range: QueueRange) {
         base = end
         s.queue.push_back(move job)
     }
-    mark_rows(mut s.offline, range, base)
+    mark_rows(mut s.offline, s.queue_search, range, base)
 }
 
 priv fn clear_queue_marks(mut s: SolState) {
@@ -107,7 +114,7 @@ priv fn remove_selected(mut s: SolState) {
     else { remove_history(mut s.succeeded) }
     s.queue_caret = .None
     s.queue_anchor = .None
-    s.queue_dirty = true
+    queue_changed(mut s)
 }
 
 priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: bool) {
@@ -127,7 +134,23 @@ priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: 
              else if key == KEY_UP || key == KEY_PAGE_UP { i-std.num.min(i, step) }
              else if key == KEY_DOWN || key == KEY_PAGE_DOWN { if s.queue_caret is .None { 0 } else { std.num.min(count-1, i+step) } }
              else { return }
+    if filtering(s.queue_search) {
+        if s.queue_search.order.is_empty() { return }
+        let rank = 0u64
+        while rank+1 < s.queue_search.order.len() && s.queue_search.order[rank] < i { rank += 1 }
+        let last = s.queue_search.order.len()-1
+        if key == KEY_HOME || s.queue_caret is .None { rank = 0 }
+        else if key == KEY_END { rank = last }
+        else if key == KEY_UP || key == KEY_PAGE_UP { rank -= std.num.min(rank, step) }
+        else { rank = std.num.min(last, rank+step) }
+        to = s.queue_search.order[rank]
+    }
     select_queue(mut s, to, false, shift)
+    if filtering(s.queue_search) {
+        let line = 0u64
+        while line < s.queue_search.lines.len() && s.queue_search.lines[line].index < to { line += 1 }
+        to = line
+    }
     if to < s.queue_top { s.queue_top = to }
     else if to >= s.queue_top + s.queue_visible { s.queue_top = to+1-s.queue_visible }
 }

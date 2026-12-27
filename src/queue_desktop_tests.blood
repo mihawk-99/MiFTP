@@ -83,3 +83,42 @@ test "Queue focus keeps Delete out of the browser and retry selected respects hi
         assert waiting_count(s) == 0 && s.page is .None
     }
 }
+
+test "Queue filters keep logical indices for visible ranges, search nested paths and clear hidden marks" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        enqueue(mut s, .Upload, ["/tmp/a.BIN", "/tmp/no.txt", "/tmp/b.bin"], "/data")
+        enqueue(mut s, .Download, ["/data/other.bin"], "/tmp")
+        activate(mut s, .QueueTab(.Waiting), false)
+        handle_key(mut s, 'f', 0xc0, false)
+        assert s.field is .QueueSearch
+        insert_text(mut s, "*.bin")
+        handle_key(mut s, 13, 0, false)
+        assert s.queue_search.order == [0u64, 2u64, 3u64] && queue_lines(s) == 3
+        activate(mut s, .FilterQueue(.Uploads), false)
+        assert queue_lines(s) == 2 && s.queue_search.order == [0u64, 2u64]
+        handle_key(mut s, KEY_DOWN, 0, false)
+        handle_key(mut s, KEY_DOWN, 1, false)
+        assert queue_marked(s) == 2 && !queue_selected(s, 1)
+        handle_key(mut s, 'a', 0xc0, false)
+        assert queue_marked(s) == 2
+        handle_key(mut s, 127, 0, false)
+        refresh_matches(mut s)
+        assert queue_lines(s) == 0 && waiting_count(s) == 2
+        activate(mut s, .ClearSearch, false)
+        assert queue_lines(s) == 2 && queue_marked(s) == 0
+        let job = new_job(s, .Download)
+        job.paths = ["/data/tree"]
+        job.destination = "/tmp"
+        s.failed = transfer_rows(job)
+        s.failed[0].children = [ChildFile { name: "one/UNIQUE.jpg", size: 1, outcome: FILE_FAILED },
+                                ChildFile { name: "two/other.jpg", size: 1, outcome: FILE_OK }]
+        activate(mut s, .QueueTab(.Failed), false)
+        apply_query(mut s, "unique", .All)
+        assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(0)
+        apply_query(mut s, "nonmatching term", .All)
+        assert queue_lines(s) == 0 && tab_count(s, .Failed) == 1
+    }
+}
