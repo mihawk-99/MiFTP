@@ -597,9 +597,12 @@ priv fn prompt_name(mut s: SolState, op: Operation) {
     if !(s.busy is .Idle) || (s.active is .Remote && !s.connected) { return }
     let name = tr(s, "New folder")
     if op is .Rename {
-        let paths = active_paths(s)
-        if paths.len() != 1 { return }
-        name = basename_of(paths[0])
+        let job = new_job(s, .Rename)
+        if job.side is .Local { capture_targets(mut job, s.local); capture_origins(mut job, s.local) }
+        else { capture_targets(mut job, s.remote); capture_origins(mut job, s.remote) }
+        if job.paths.len() != 1 { return }
+        name = basename_of(job.paths[0])
+        s.held = .Some(move job)
     }
     s.naming = op
     s.naming_error = ""
@@ -614,10 +617,18 @@ priv fn apply_name(mut s: SolState) {
         s.naming_error = tr(s, "Use a single file or folder name.")
         return
     }
-    let job = new_job(s, s.naming)
-    let folder = if s.active is .Local { s.local.path.clone() } else { s.remote.path.clone() }
+    // Preserve the source that opened the dialog even if focus changes.
+    let job = if s.naming is .Rename {
+        let .Some(held) = std.mem.replace(mut s.held, .None) else { return }
+        move held
+    } else { new_job(s, s.naming) }
+    let folder = if job.side is .Local { job.local.clone() } else { job.remote.clone() }
     job.destination = std.path.join(folder, s.input)
-    if s.naming is .Rename { job.paths = active_paths(s) }
+    if job.op is .Rename && paths_in_use(s, job) {
+        s.held = .Some(move job)
+        s.naming_error = tr(s, "An active or queued transfer is using this selection.")
+        return
+    }
     blur(mut s)
     s.naming = .Idle
     begin_job(mut s, move job)

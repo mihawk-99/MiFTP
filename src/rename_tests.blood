@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Rename keeps a local replacement when size and modification time match" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-rename") { root =>
+            let s = fixture()
+            s.local.path = root.clone()
+            let path = "$root/original"
+            assert (try std.sys.Fs.write_atomic(path, "data")).is_ok()
+            let .Ok(before) = try std.sys.Fs.lstat(path) else { assert false; return }
+            let .Ok(items) = move (try read_local_items(root, false)) else { assert false; return }
+            s.local.items = move items
+            select_row(mut s.local, 0, s.local_rows)
+            prompt_name(mut s, .Rename)
+            assert (try std.sys.Fs.write_atomic(path, "keep")).is_ok()
+            assert (try std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: before.modified })).is_ok()
+            s.input = "result"
+            apply_name(mut s)
+            let .Some(job) = move s.pending else { assert false; return }
+            assert (try change_name(job)).is_err()
+            assert (try std.sys.Fs.read_text(path)).ok() == .Some("keep")
+            assert (try std.sys.Fs.lstat("$root/result")).is_err()
+        }).is_ok()
+    }
+}
+
+test "Rename keeps the original selection when focus moves while naming it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-rename") { root =>
+            let s = fixture()
+            s.local.path = root.clone()
+            assert (try std.sys.Fs.write_atomic("$root/first", "first")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/second", "second")).is_ok()
+            let .Ok(items) = move (try read_local_items(root, false)) else { assert false; return }
+            s.local.items = move items
+            select_row(mut s.local, 0, s.local_rows)
+            prompt_name(mut s, .Rename)
+            select_row(mut s.local, 1, s.local_rows)
+            s.input = "result"
+            apply_name(mut s)
+            let .Some(job) = move s.pending else { assert false; return }
+            assert (try change_name(job)).is_ok()
+            assert (try std.sys.Fs.read_text("$root/result")).ok() == .Some("first")
+            assert (try std.sys.Fs.read_text("$root/second")).ok() == .Some("second")
+        }).is_ok()
+    }
+}
+
+test "Rename rejects active queue sources and destinations" {
+    for name in ["Desktop", "renamed"] {
+        let s = fixture()
+        let upload = new_job(s, .Upload)
+        upload.paths = ["${s.local.path}/$name"]
+        upload.destination = "/"
+        s.queue.push_back(move upload)
+        prompt_name(mut s, .Rename)
+        if s.naming is .Rename {
+            s.input = "renamed"
+            apply_name(mut s)
+        }
+        assert s.pending is .None && s.busy is .Idle
+    }
+}
+
+test "Cut review rejects a remote rename when a different file replaced the selection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let s = fixture()
+        s.cfg = cut_review_config(root)
+        s.connected = true
+        s.active = .Remote
+        s.remote.path = "/rename"
+        for name in ["changed", "clean"] {
+            s.remote.items = [RemoteEntry { name: name.clone(), size: 4 }]
+            select_row(mut s.remote, 0, s.remote_rows)
+            prompt_name(mut s, .Rename)
+            s.input = if name == "clean" { "renamed" } else { "result" }
+            apply_name(mut s)
+            let .Some(job) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+            assert (try change_name(job)).is_ok() == (name == "clean")
+            s.busy = .Idle
+        }
+    }
+}

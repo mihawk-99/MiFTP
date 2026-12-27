@@ -447,17 +447,33 @@ priv fn change_name(job: SolJob) needs { LocalFiles, std.sys.Net, std.tasks.Task
         if job.op is .Create {
             try { std.sys.Fs.make_dir_all(job.destination)? }
             catch { e => fail FtpError { msg: "Cannot create $name ($e)" } }
-        } else { move_local(job.paths[0], job.destination)? }
+        } else {
+            let .Ok(before) = try std.sys.Fs.lstat(job.paths[0]) else {
+                fail FtpError { msg: "Cannot check ${job.paths[0]}" }
+            }
+            check_local_origin(job, 0, before)?
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+            move_local(job.paths[0], job.destination)?
+        }
     } else {
         let cli = FtpClient.connect(job.cfg, job.feat)?
         defer FtpClient.close(move cli)
         require_remote_folder(mut cli, folder)?
+        let found = false
+        let source = if job.op is .Rename { basename_of(job.paths[0]) } else { "" }
         for e in cli.list_dir(folder)? {
             if e.name == name { fail FtpError { msg: "Already exists: $name" } }
+            if e.name == source {
+                check_move_origin(job, 0, e.is_dir, e.is_symlink, e.size, remote_time_ns(e.modify))?
+                found = true
+            }
         }
         if job.op is .Create {
             cli.make_dir(job.destination)?
         } else {
+            if !found { fail FtpError { msg: "The selection changed. Refresh and try again." } }
+            require_remote_absent(mut cli, job.destination)?
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
             move_remote(mut cli, job.paths[0], job.destination)?
         }
     }

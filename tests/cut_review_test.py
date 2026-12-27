@@ -89,6 +89,9 @@ def run(root):
     (trash / "link").symlink_to(".target")
     (trash / "file").write_bytes(b"discard")
     os.utime(trash / "file", ns=(1600000000123456789, 1600000000123456789))
+    (remote / "rename").mkdir()
+    (remote / "rename/changed").write_bytes(b"replacement")
+    (remote / "rename/clean").write_bytes(b"data")
     consent = remote / "consent"
     consent.mkdir()
     stale = ("link-delete", "link-mode", "edit-delete", "edit-mode")
@@ -281,6 +284,9 @@ def run(root):
         assert (root / "xdg/Trash/files/link").is_symlink()
         assert (root / "xdg/Trash/files/file").read_bytes() == b"discard"
         assert not damaged, damaged
+        assert (remote / "rename/changed").read_bytes() == b"replacement"
+        assert not (remote / "rename/result").exists()
+        assert (remote / "rename/renamed").read_bytes() == b"data"
         for name in ("dos-view", "legacy-view", "mixed-view"):
             assert (remote / name / ".work").stat().st_mode & 0o777 == 0o600, name
         for name in ("clean-delete", "clean-cli"):
