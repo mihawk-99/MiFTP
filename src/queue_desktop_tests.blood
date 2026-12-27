@@ -300,3 +300,47 @@ test "Keyboard navigation scrolls past expanded children to the selected transfe
         assert s.queue_top + s.queue_visible == queue_lines(s)
     }
 }
+
+test "Waiting folder redraws preserve the recovered inventory and destination" {
+    provide { Sol, std.sys.Host } {
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 512u64 }
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        let job = queue_test_job(s, .Download, "/data/tree", "/target", 2)
+        let row = transfer_row(job, 0)
+        row.scanned = true
+        row.recovering = true
+        row.size = 4
+        row.remaining_dirs = ["later"]
+        for i in 0..count { row.children.push(ChildFile { name: "file-$i", size: 4 }) }
+        s.offline.push(move row)
+        restore_connected_queue(mut s)
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 900)
+        defer Sol.drop_surface(surface)
+        let v = layout_custom(1280, 900, s.prefs)
+        let c = canvas(surface, art, v.scale)
+        defer drop_canvas(c)
+        let hits: Vec<Target> = []
+        for phrase in ["", "tree"] {
+            apply_query(mut s, phrase, .All)
+            queue_view(c, v, s, mut hits)
+            let start = std.perf.now_ns()
+            for _ in 0..20 {
+                hits.clear()
+                queue_view(c, v, s, mut hits)
+            }
+            let end = std.perf.now_ns()
+            assert fit_target(hits, .QueueItem(0)).w > 0.0 && fit_target(hits, .Unqueue(0)).w > 0.0
+            if count > 10000 { std.sys.Stdio.eprintln("Waiting folder $count files, filter '$phrase', 20 redraws ${(end-start)/1000} us") }
+        }
+        assert choose_waiting(s, 0) is .Some(choice) && choice.local == "/target/tree" && choice.remote == "/data/tree"
+        let .Some(work) = next_ready(mut s) else { assert false; return }
+        let header = transfer_header(work, 0)
+        assert header.children.is_empty() && header.size == 4*count
+        let full = transfer_row(work, 0)
+        assert full.children.len() == count && full.size == 4*count && full.remaining_dirs == ["later"]
+    }
+}
