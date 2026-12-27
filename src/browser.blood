@@ -268,7 +268,19 @@ priv enum Operation { Idle, LaunchEditor, UploadEdit, Connect, Local, Remote, Re
 
 priv fn copying(op: Operation) -> bool { op is .Upload | .Download }
 
+// Replacement approval applies only to the names that were in the
+// dialog. A restored queue must pass a new preflight or recovery check.
+@derive(Copy)
+priv struct Replacement {
+    folder: bool
+    size: u64
+    modified: Option<i64> = .None
+    changed: Option<i64> = .None
+    mode: Option<u32> = .None
+}
+
 priv struct SolJob {
+    replacements: std.Map<str, Replacement> = std.Map.new<str, Replacement>()
     start_utc: i64 = 0
     search: PathMatches = PathMatches {}
     waiting_pages: WaitingPages = WaitingPages {}
@@ -322,6 +334,7 @@ priv struct SolReply {
     feat: ServerFeatures = ServerFeatures {}
     summary: Option<TransferSummary> = .None
     conflicts: Vec<str> = []
+    replacements: std.Map<str, Replacement> = std.Map.new<str, Replacement>()
     alternatives: std.Map<str, str> = std.Map.new<str, str>()
     error: str = ""
 }
@@ -365,12 +378,8 @@ priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: 
 {
     let rules = compile_exclusions(job.filters)
     let seen = std.Set.new<str>()
-    let existing = std.Set.new<str>()
-    let links = std.Set.new<str>()
-    for e in listing {
-        if e.is_symlink { let _ = links.insert(e.name.clone()) }
-        let _ = existing.insert(e.name.clone())
-    }
+    let existing = std.Map.new<str, u64>()
+    for i in 0..listing.len() { existing.insert_str_view(listing[i].name, i) }
     for path in job.paths {
         let name = transfer_name(job, path)
         if !listing_name(name) || !listing_name(basename_of(path)) || path.contains("\n") || path.contains("\r") {
@@ -381,16 +390,22 @@ priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: 
         if !seen.insert(name.clone()) {
             fail FtpError { msg: "Two items use the same name: $name" }
         }
-        if links.contains_str(name) { fail FtpError { msg: "Destination is a link: $name" } }
-        let found = existing.contains_str(name)
-        if job.op is .Download {
+        let found: Option<Replacement> = .None
+        if job.op is .Upload && existing.get_cloned_str(name) is .Some(index) {
+            let entry: view RemoteEntry = listing[index]
+            if entry.is_symlink { fail FtpError { msg: "Destination is a link: $name" } }
+            found = .Some(Replacement { folder: entry.is_dir, size: entry.size,
+                modified: remote_time_ns(entry.modify), mode: access_bits(entry.mode) })
+        } else if job.op is .Download {
             let dest = std.path.join(job.destination, name)
             if (try std.sys.Fs.lstat(dest)).ok() is .Some(info) {
                 if info.kind is .Symlink { fail FtpError { msg: "Destination is a link: $name" } }
-                found = true
+                found = .Some(Replacement { folder: info.kind is .Dir, size: info.len,
+                    modified: .Some(info.modified.ns), changed: .Some(info.changed.ns) })
             }
         }
-        if found && !job.approved && !job.recovering && job.opts.conflict is .Overwrite {
+        if found is .Some(target) && !job.approved && !job.recovering && job.opts.conflict is .Overwrite {
+            reply.replacements.insert_str_view(name, target)
             reply.conflicts.push(name)
         }
     }

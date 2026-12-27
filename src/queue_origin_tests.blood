@@ -58,3 +58,79 @@ test "Queue origin metadata never comes from a different folder with the same na
     assert !unchanged_source(job, 0, 1058, .Some(ns+1000000000))
     assert !unchanged_source(job, 0, 1058, .None)
 }
+
+// Split the second preflight and the worker scan. This makes the point
+// at which a second writer intervenes independent of scheduling.
+priv fn race_after_preflight(upload: bool, approved: bool)
+    needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, SecureIO } {
+    let .Some(root) = std.sys.Env.var("MIFTP_PROMPT_ROOT") else { return }
+    let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_PROMPT_PORT") ?? "")).ok() ?? 0).to_u16()
+    assert port > 0 && root.starts_with("/tmp/miftp-lifecycle-")
+    let s = fixture()
+    s.connected = true
+    s.cfg = ServerConfig { port }
+    let name = if upload { if approved { "send-prompt" } else { "send-new" } }
+               else { if approved { "get-prompt" } else { "get-new" } }
+    let job = new_job(s, if upload { .Upload } else { .Download })
+    job.opts = EngineOptions { max_workers: 1, max_retries: 0, show_progress: false }
+    job.local = "$root/local/$name"
+    job.remote = "/$name"
+    job.source_parent = if upload { job.local.clone() } else { job.remote.clone() }
+    job.destination = if upload { job.remote.clone() } else { job.local.clone() }
+    let target = if upload { "$root/remote/$name" } else { job.local.clone() }
+    let slots = transfer_slots(1)
+    job.paths = ["${job.source_parent}/late", "${job.source_parent}/tree"]
+    if approved {
+        job.paths.push("${job.source_parent}/stable")
+        job.paths.push("${job.source_parent}/changed")
+        let reply = SolReply {}
+        let .Ok(first) = move (try preflight(job, slots, mut reply)) else { assert false; return }
+        if move first is .Some(cli) { FtpClient.close(move cli) }
+        assert reply.conflicts == ["stable","changed"]
+        begin_job(mut s, job.clone())
+        let live: Vec<LiveBatch> = []
+        let inbox = std.sync.Channel.unbounded<BatchWork>()
+        submit_batch(mut s, mut live, inbox, job.clone(), 0, slots)
+        std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
+        let totals = TransferTotals {}
+        let batch = BatchResult { id: 0, job: job.clone(), reply: move reply }
+        assert complete_batch(mut s, mut live, mut totals, move batch)
+        for pending in move live { release_monitor(move pending) }
+        resolve_conflict(mut s, .Confirm)
+        let .Some(accepted) = move s.pending else { assert false; return }
+        job = move accepted
+    }
+    let reply = SolReply {}
+    let .Ok(initial) = move (try preflight(job, slots, mut reply)) else { assert false; return }
+    assert reply.conflicts.is_empty()
+    assert (try std.sys.Fs.write_atomic("$target/late", "independent")).is_ok()
+    assert (try std.sys.Fs.make_dir_all("$target/tree")).is_ok()
+    assert (try std.sys.Fs.write_atomic("$target/tree/child", "independent")).is_ok()
+    if approved { assert (try std.sys.Fs.write_atomic("$target/changed", "independent")).is_ok() }
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    let result = stream_with_session(job, slots, TransferMeter {}, notices, move initial)
+    let _ = std.sync.Mutex.into_inner(move notices)
+    assert (try std.sys.Fs.read_text("$target/late")).ok() == .Some("independent")
+    assert (try std.sys.Fs.read_text("$target/tree/child")).ok() == .Some("independent")
+    if approved {
+        assert (try std.sys.Fs.read_text("$target/changed")).ok() == .Some("independent")
+        assert (try std.sys.Fs.read_text("$target/stable")).ok() == .Some("source")
+    }
+    assert result.failed_files == (if approved { 3 } else { 2 })
+}
+
+test "Destination approval covers only the named uploads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { race_after_preflight(true, true) }
+}
+
+test "Destination approval covers only the named downloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { race_after_preflight(false, true) }
+}
+
+test "Destination approval protects new upload names" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { race_after_preflight(true, false) }
+}
+
+test "Destination approval protects new download names" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { race_after_preflight(false, false) }
+}

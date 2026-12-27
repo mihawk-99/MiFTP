@@ -91,6 +91,39 @@ class DesktopQueue(unittest.TestCase):
         path.write_bytes(data)
         os.utime(path, (modified, modified))
 
+    def test_approval_after_preflight(self):
+        for name in ("send-new", "get-new", "send-prompt", "get-prompt"):
+            source, target = (self.local, self.remote) if name.startswith("send") else (self.remote, self.local)
+            (source / name / "tree").mkdir(parents=True)
+            (target / name).mkdir()
+            for item in ("late", "tree/child"):
+                self.put(source / name / item, b"source")
+            if name.endswith("prompt"):
+                for item in ("stable", "changed"):
+                    self.put(source / name / item, b"source")
+                    self.put(target / name / item, b"before")
+        env = dict(os.environ, MIFTP_PROMPT_PORT=str(self.port),
+                   MIFTP_PROMPT_ROOT=str(self.local.parent), BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run(["blood", "test", "-k", "Destination approval"], env=env,
+                       cwd=Path(__file__).resolve().parents[1], timeout=120, check=True)
+
+    def test_conflicting_child_is_a_file_failure_not_an_interrupted_scan(self):
+        source = self.local / "children"
+        target = self.remote / "children"
+        source.mkdir()
+        (target / "conflict").mkdir(parents=True)
+        for name in ("conflict", "independent"):
+            self.put(source / name, b"source")
+        self.save(self.item("children", upload=True))
+        self.finish()
+        row = self.saved()["children"]
+        self.assertEqual(row["outcome"], 4)
+        self.assertFalse(row["incomplete_scan"])
+        self.assertEqual({c["name"]: c["outcome"] for c in row["children"]},
+                         {"conflict": 4, "independent": 1})
+        self.assertTrue((target / "conflict").is_dir())
+        self.assertEqual((target / "independent").read_bytes(), b"source")
+
     def test_changed_download_source_during_recovery(self):
         self.replace_source = self.remote / "restore"
         self.put(self.replace_source, b"initial")

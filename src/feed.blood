@@ -119,6 +119,7 @@ priv fn scan_result(meter: TransferMeter, mut report: ScanReport, outcome: u8) {
 }
 
 priv struct ScanDir {
+    must_create: bool = false
     local: str
     remote: str
 }
@@ -127,6 +128,7 @@ priv struct ScanDir {
 // reconnect or a resume fallback must not approve a different file.
 priv fn remember_target(mut job: FileJob, entry: Option<RemoteEntry>) fails { FtpError } {
     let .Some(e) = entry else { job.must_create = true; return }
+    if job.must_create { fail FtpError { msg: "Destination already exists: ${job.remote_path}" } }
     if e.is_symlink { fail FtpError { msg: "Destination is a link: ${job.remote_path}" } }
     if e.is_dir { fail FtpError { msg: "Destination is a folder: ${job.remote_path}" } }
     if e.size_known { job.target_size = .Some(e.size) }
@@ -170,10 +172,29 @@ priv fn enqueue_children(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
         if report.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let item = FileJob {
             local_path: move local, remote_path: move remote, size: file.size, child: file.name.clone(),
-            source_ns: file.modified, row, child_index: first + n,
+            source_ns: file.modified, row, child_index: first + n, must_create: root.must_create,
             suspended: saved && (file.cancelled || file.paused), deferred_check: saved && file.paused,
         }
-        if upload && !job.recovering { remember_target(mut item, cached_entry(mut cli, queue, item.remote_path)?)? }
+        if upload && !job.recovering {
+            // A failed listing invalidates discovery. A known conflict
+            // belongs to just this child, so keep scanning its siblings
+            // and let Retry select the failed child alone.
+            let entry = cached_entry(mut cli, queue, item.remote_path)?
+            if (try remember_target(mut item, entry)) is .Err(FtpError { msg }) {
+                report.issues.push("${file.name}: $msg")
+                let _ = meter.batch.total.fetch_add(file.size, .Relaxed)
+                if !meter.rows.is_empty() {
+                    expect_file(slot, file.size)
+                    finish_file(slot, false, false)
+                    post_notice(notices, ChildNotice {
+                        batch: meter.id, row, worker: 0, index: item.child_index,
+                        revalidated: true, outcome: FILE_FAILED, error: move msg,
+                    })
+                }
+                scan_result(meter, mut report, FILE_FAILED)
+                continue
+            }
+        }
         if job.recovering {
             if saved { recovery_folder(mut cli, queue, root, parent_remote_dir(item.local_path), upload, mut checked)? }
             // Cancelled work still goes through the normal worker for stage cleanup.
@@ -412,6 +433,14 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
     }
     let local = if upload { std.path.normalize(path) } else { std.path.join(job.destination, name) }
     let remote = if upload { join_remote_path(job.destination, name) } else { path.clone() }
+    // An approved folder covers its children. An unapproved folder
+    // must not acquire replacement rights if created by another writer.
+    let approved = job.replacements.get_cloned_str(name)
+    let must_create = !job.recovering && job.guards.is_empty() && approved is .None &&
+        (!job.replacements.is_empty() || (!job.approved && job.opts.conflict is .Overwrite))
+    if approved is .Some(target) && target.folder != dir {
+        fail FtpError { msg: "Destination type differs from source: $name" }
+    }
     if dir && job.folders_only {
         if upload { let _ = scan_directory(mut cli, .CreateChild, remote, job.opts.max_retries, slots)? } else { ensure_download_dir(local)? }
         if !meter.rows.is_empty() {
@@ -425,7 +454,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
                 require_space(report.capacity, add_size(report.accounted, total), false)?
             }
         }
-        scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote }, job, slots, notices, mut report)?
+        scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote, must_create }, job, slots, notices, mut report)?
     } else {
         reserve_size(mut report, size, upload)?
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
@@ -435,10 +464,18 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
             return
         }
         let item = FileJob {
-            local_path: local, remote_path: remote, size, source_ns: if upload { local_ns } else { remote_ns }, row: i,
+            local_path: local, remote_path: remote, size, source_ns: if upload { local_ns } else { remote_ns }, row: i, must_create,
         }
         if upload && !job.recovering && job.guards.is_empty() {
             inspect_upload(mut cli, queue, mut item, job.paths.len() == 1, job.opts.max_retries, slots)?
+            if approved is .Some(target) && (item.must_create || item.target_size != .Some(target.size) ||
+               item.target_ns != target.modified || item.target_mode != target.mode) {
+                fail FtpError { msg: "Destination changed since confirmation: $name" }
+            }
+        } else if !upload && approved is .Some(target) {
+            item.target_size = .Some(target.size)
+            item.target_ns = target.modified
+            item.target_changed = target.changed
         }
         if job.guards.get_cloned_str(basename_of(path)) is .Some(pair) {
             item.must_create = if upload { pair.remote is .None } else { pair.local is .None }
