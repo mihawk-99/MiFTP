@@ -194,6 +194,13 @@ async def explicit_tls(root):
         tls_control_required = True
         tls_data_required = True
 
+        def _on_dtp_connection(self):
+            # pyftpdlib 2.0.1 retains the active connector after handing
+            # its socket to the data handler. Closing that stale connector
+            # can unregister a different transfer which reused its fd.
+            self._dtp_connector = None
+            super()._on_dtp_connection()
+
         def on_login(self, username):
             logins.append(username)
 
