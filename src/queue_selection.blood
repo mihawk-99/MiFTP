@@ -98,10 +98,70 @@ priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 
     extra
 }
 
-priv fn clear_queue_marks(mut s: SolState) {
-    mark_queue(mut s, QueueRange { start: 0, end: 0 })
+priv fn clear_queue_cursor(mut s: SolState) {
     s.queue_caret = .None
     s.queue_anchor = .None
+    s.caret_row = .None
+    s.anchor_row = .None
+}
+
+// A waiting position can move while a key is held down. Remember just
+// the two endpoints, independently of the size of the highlighted range.
+priv fn same_position(row: TransferRow, old: RowChoice) -> bool {
+    row.selected == old.selected && row.op == old.op && row.local == old.local && row.remote == old.remote &&
+    "${row.protocol}/${row.host}:${row.port}/${row.user}" == old.owner
+}
+
+priv fn waiting_position(s: SolState, old: RowChoice, index: u64) -> Option<u64> {
+    if (!filtering(s.queue_search) || s.queue_search.included.contains(index)) &&
+       choose_waiting(s, index) is .Some(now) && now.selected == old.selected && now.op == old.op &&
+       now.owner == old.owner && now.local == old.local && now.remote == old.remote { return .Some(index) }
+    // Ctrl+Space can leave focus on an unselected file. Do not move that
+    // focus to another, possibly unrelated, unselected copy of the path.
+    if !old.selected { return .None }
+    for i in 0..s.pending_rows.len() {
+        if same_position(s.running[s.pending_rows[i]], old) { return .Some(i) }
+    }
+    let base = s.pending_rows.len()
+    let path = if old.op is .Upload { old.local } else { old.remote }
+    for j in 0..s.queue.len() {
+        let .Some(job) = s.queue.get(j) else { break }
+        if job.op == old.op && job.picks.contains_str(path) {
+            for i in 0..job.paths.len() {
+                if job.paths[i] == path && same_position(transfer_header(job, i), old) { return .Some(base + i) }
+            }
+        }
+        base += job.paths.len()
+    }
+    for i in 0..s.offline.len() {
+        if same_position(s.offline[i], old) { return .Some(base + i) }
+    }
+    .None
+}
+
+priv fn refresh_queue_cursor(mut s: SolState) {
+    if !(s.chosen_tab is .Waiting) { return }
+    let together = s.queue_anchor == s.queue_caret
+    if s.queue_caret is .Some(i) && s.caret_row is .Some(old) {
+        s.queue_caret = waiting_position(s, old, i)
+    }
+    if together { s.queue_anchor = s.queue_caret }
+    else if s.queue_anchor is .Some(i) && s.anchor_row is .Some(old) {
+        s.queue_anchor = waiting_position(s, old, i)
+    }
+    if s.queue_caret is .None { s.caret_row = .None }
+    if s.queue_anchor is .None { s.anchor_row = .None }
+}
+
+priv fn show_waiting(mut s: SolState) {
+    if s.chosen_tab is .Waiting { return }
+    clear_queue_marks(mut s)
+    s.chosen_tab = .Waiting
+}
+
+priv fn clear_queue_marks(mut s: SolState) {
+    mark_queue(mut s, QueueRange { start: 0, end: 0 })
+    clear_queue_cursor(mut s)
 }
 
 priv fn select_queue(mut s: SolState, index: u64, ctrl: bool, shift: bool) {
@@ -110,15 +170,21 @@ priv fn select_queue(mut s: SolState, index: u64, ctrl: bool, shift: bool) {
 
 priv fn select_queue_row(mut s: SolState, index: u64, ctrl: bool, shift: bool) -> u64 {
     blur(mut s)
+    refresh_matches(mut s)
     let count = tab_count(s, s.chosen_tab)
     if index >= count { return 0 }
     s.queue_focus = true
-    if !shift || s.queue_anchor is .None { s.queue_anchor = .Some(index) }
+    let anchor = !shift || s.queue_anchor is .None
+    if anchor { s.queue_anchor = .Some(index) }
     let from = if shift { std.num.min(s.queue_anchor ?? index, count-1) } else { index }
     let extra = mark_queue_rows(mut s, QueueRange {
         start: std.num.min(from, index), end: std.num.max(from, index)+1, keep: ctrl, toggle: ctrl && !shift,
     }, if filtering(s.queue_search) { 0 } else { index })
     s.queue_caret = .Some(index)
+    if s.chosen_tab is .Waiting {
+        s.caret_row = choose_waiting(s, index)
+        if anchor { s.anchor_row = s.caret_row.clone() }
+    }
     index + extra
 }
 
@@ -131,8 +197,7 @@ priv fn remove_selected(mut s: SolState) {
     if s.chosen_tab is .Waiting { adjust_selected(mut s, .Cancel, false) }
     else if s.chosen_tab is .Failed { remove_history(mut s.failed) }
     else { remove_history(mut s.succeeded) }
-    s.queue_caret = .None
-    s.queue_anchor = .None
+    clear_queue_cursor(mut s)
     queue_changed(mut s)
 }
 

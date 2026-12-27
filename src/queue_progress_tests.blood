@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Queue cursor follows the selected path when an earlier file completes" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c", "/tmp/d"], "/data")
+    select_queue(mut s, 1, false, false)
+    s.running[0].outcome = FILE_OK
+    sync_queue_rows(mut s)
+    queue_key(mut s, KEY_DOWN, false, true, false)
+    assert s.running[1].selected && s.running[2].selected && !s.running[3].selected
+    assert s.queue_anchor == .Some(0) && s.queue_caret == .Some(1)
+}
+
+test "Queue cursor follows a selection split by a priority change" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c", "/tmp/d"], "/data")
+    apply_query(mut s, "", .Uploads)
+    select_queue(mut s, 0, false, false)
+    queue_key(mut s, '1', true, false, false)
+    assert queue_marked(s) == 1 && queue_selected(s, 3)
+    queue_key(mut s, KEY_UP, false, true, false)
+    assert queue_marked(s) == 2 && queue_selected(s, 2) && queue_selected(s, 3)
+    assert s.queue_anchor == .Some(3) && s.queue_caret == .Some(2)
+}
+
+test "Queue cursor retires a completed selection before a new range" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c", "/tmp/d"], "/data")
+    select_queue(mut s, 1, false, false)
+    s.running[1].outcome = FILE_OK
+    sync_queue_rows(mut s)
+    queue_key(mut s, KEY_END, false, true, false)
+    assert queue_marked(s) == 1 && s.running[3].selected
+}
+
+test "Queue cursor cannot arm an unrelated failed transfer after an individual retry" {
+    provide { Sol } {
+        let s = fixture()
+        s.paused = true
+        let job = new_job(s, .Download)
+        job.paths = ["/data/a", "/data/b"]
+        job.destination = "/tmp"
+        s.failed = transfer_rows(job)
+        activate(mut s, .QueueTab(.Failed), false)
+        queue_key(mut s, KEY_HOME, false, false, false)
+        activate(mut s, .Retry(1), false)
+        assert s.chosen_tab is .Waiting
+        activate(mut s, .QueueTab(.Failed), false)
+        queue_key(mut s, 127, false, false, false)
+        assert s.failed.len() == 1 && s.failed[0].remote == "/data/a"
+    }
+}
+
+test "Queue cursor leaves filtered rows when their state changes" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/a.txt", "/tmp/b.jpg", "/tmp/c.jpg", "/tmp/d.jpg"], "/data")
+    apply_query(mut s, "*.jpg", .Queued)
+    queue_key(mut s, KEY_HOME, false, false, false)
+    s.running[1].started = true
+    sync_queue_rows(mut s)
+    queue_key(mut s, KEY_DOWN, false, true, false)
+    assert queue_marked(s) == 1 && s.running[2].selected
+}
+
+test "Queue cursor leaves a toggled off file when it stops matching" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c"], "/data")
+    apply_query(mut s, "", .Queued)
+    queue_key(mut s, KEY_HOME, false, false, false)
+    queue_key(mut s, 32, true, false, false)
+    assert s.queue_caret == .Some(0) && queue_marked(s) == 0
+    s.running[0].started = true
+    sync_queue_rows(mut s)
+    queue_key(mut s, KEY_DOWN, false, false, false)
+    assert s.running[1].selected && !s.running[2].selected
+}
+
+test "Queue cursor resolves both ends of a filtered range after a completion" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        enqueue(mut s, .Upload, ["/tmp/a.jpg", "/tmp/b.jpg", "/tmp/c.txt", "/tmp/d.jpg", "/tmp/e.jpg"], "/data")
+        activate(mut s, .QueueTab(.Waiting), false)
+        apply_query(mut s, "*.jpg", .All)
+        handle_key(mut s, KEY_HOME, 0, false)
+        handle_key(mut s, KEY_DOWN, 0, true)
+        handle_key(mut s, KEY_DOWN, 1, true)
+        assert s.queue_anchor == .Some(1) && s.queue_caret == .Some(3)
+        s.running[0].outcome = FILE_OK
+        sync_queue_rows(mut s)
+        handle_key(mut s, KEY_DOWN, 1, true)
+        assert s.queue_anchor == .Some(0) && s.queue_caret == .Some(3)
+        assert queue_marked(s) == 3 && !s.running[2].selected
+        handle_key(mut s, KEY_PAGE_UP, 0, false)
+        assert queue_marked(s) == 1 && s.running[1].selected
+        handle_key(mut s, KEY_PAGE_DOWN, 0, false)
+        assert queue_marked(s) == 1 && s.running[4].selected
+    }
+}
+
+test "Queue cursor cannot jump to a later drop of the same path" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/same"], "/data")
+    enqueue(mut s, .Upload, ["/tmp/same", "/tmp/other"], "/data")
+    queue_key(mut s, KEY_HOME, false, false, false)
+    s.running[0].outcome = FILE_OK
+    sync_queue_rows(mut s)
+    queue_key(mut s, KEY_END, false, true, false)
+    assert queue_marked(s) == 1 && queue_selected(s, 1)
+}
