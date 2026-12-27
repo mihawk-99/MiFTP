@@ -86,6 +86,14 @@ priv fn paired_limit(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f
     text_field(c, s, mut hits, box(x + 406.0, y, 120.0, 32.0), down, "")
 }
 
+priv fn download_limits(s: SolState, p: TransferProfile) -> str {
+    let limit = probe_limit(s.opts, s.quota, false)
+    let small = std.num.min(p.small_files, limit)
+    let large = std.num.min(p.large_files, limit)
+    if s.prefs.french { "Téléchargements  ·  $small jusqu’à 64 Kio  ·  $large au-delà" }
+    else { "Downloads  ·  $small up to 64 KiB  ·  $large above 64 KiB" }
+}
+
 priv fn draw_settings(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64) needs { Sol } {
     let p = palette(s)
     button(c, s, mut hits, box(x, y + 59.0, 117.0, 30.0), tr(s, "Transfers"), .SettingsTab(.General), s.settings_tab is .General)
@@ -145,12 +153,23 @@ priv fn draw_settings(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: 
         paired_limit(c, s, mut hits, x, y + 202.0, .Limit(.Upload), .Limit(.Download))
         ui_text(c, tr(s, "Use 0 to inherit the overall limit. The lowest limit applies."), box(x, y + 239.0, 526.0, 24.0), p.muted, .Left)
         if s.connected {
-            label(c, if s.prefs.french { "Profil de ${s.cfg.user}@${s.cfg.host}  ·  ${s.cfg.port}" } else { "Profile for ${s.cfg.user}@${s.cfg.host}  ·  ${s.cfg.port}" }, box(x, y + 271.0, 526.0, 24.0), 15.0, true, p.accent, .MiddleEllipsis)
+            let protocol = std.text.upper(s.cfg.protocol)
+            let profile_title = if s.prefs.french { "Profil $protocol" } else { "$protocol profile" }
+            label(c, "$profile_title  ·  ${s.cfg.user}@${s.cfg.host}  ·  ${s.cfg.port}", box(x, y + 271.0, 526.0, 24.0), 15.0, true, p.accent, .MiddleEllipsis)
             paired_limit(c, s, mut hits, x, y + 301.0, .Limit(.SiteUp), .Limit(.SiteDown))
             button(c, s, mut hits, box(x + 397.0, y + 348.0, 129.0, 30.0), tr(s, "Reset profile"), .ResetProfile, false)
             let details = tr(s, "Applies to new transfers on this account.")
-            if profile_index(s.profiles, s.cfg, false) is .Some(i) && s.profiles[i].streams > 0 {
-                details = if s.profiles[i].turbo { tr_value(s, "Download profile  ·  %1 Turbo streams", "${s.profiles[i].streams}") } else { tr(s, "Download profile  ·  Standard transfers") }
+            if profile_index(s.profiles, s.cfg, false) is .Some(i) {
+                let profile = s.profiles[i]
+                if profile.streams > 0 {
+                    let files = if profile.large_files == 0 { profile.files } else { profile.large_files }
+                    let streams = download_stream_limit(s, files, profile.streams, profile.turbo)
+                    details = if streams > 1 { tr_value(s, "Download  ·  Up to %1 Turbo streams", "$streams") } else { tr(s, "Download profile  ·  Standard transfers") }
+                }
+                if profile.small_files > 0 && profile.large_files > 0 {
+                    ui_text(c, download_limits(s, profile), box(x, y + 382.0, 526.0, 24.0), p.text, .Left)
+                    ui_text(c, tr(s, "Change Download to use one limit for both sizes."), box(x, y + 408.0, 526.0, 24.0), p.muted, .Left)
+                }
             }
             ui_text(c, details, box(x, y + 348.0, 388.0, 30.0), p.muted, .Left)
         } else { ui_text(c, tr(s, "Connect to edit this server’s upload and download profile."), box(x, y + 280.0, 526.0, 30.0), p.muted, .Left) }

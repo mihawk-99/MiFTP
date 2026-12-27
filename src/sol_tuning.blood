@@ -3,6 +3,8 @@
 
 namespace miftp
 
+priv const SMALL_PROBE_BYTES: u64 = 65536
+
 // Read only from the current selection (or the folder if nothing is
 // selected). Keep a bounded sample even in a million-entry directory.
 priv struct ProbeFile {
@@ -30,7 +32,7 @@ priv fn probe_sample(pane: Browser, feat: ServerFeatures) -> ProbeSample {
         if entry.is_dir || entry.is_symlink || !entry.size_known || entry.size == 0 || !listing_name(entry.name) { continue }
         if !feat.pretr && !feat.rest_stream && entry.size > cap { continue }
         count += 1
-        if entry.size <= 65536 {
+        if entry.size <= SMALL_PROBE_BYTES {
             if tiny < 16 { small.push(ProbeFile { path: join_remote_path(pane.path, entry.name), length: entry.size }) }
             tiny += 1
         }
@@ -249,12 +251,13 @@ priv fn apply_tuning(mut s: SolState, result: Tuning) {
         }
         save_measured_profile(mut s, result)
         if result.upload {
-            s.tuning_note = if s.prefs.french { "Petits envois   ·   $files   ·   Jusqu’à ${result.tested} en parallèle" } else { "Small uploads   ·   $files   ·   tested up to ${result.tested} workers" }
+            s.tuning_note = if s.prefs.french { "Petits envois  ·  $files  ·  ${result.rate} fichiers/s  ·  Test jusqu’à ${result.tested}" } else { "Small uploads  ·  $files  ·  ${result.rate} files/s  ·  tested up to ${result.tested} workers" }
         } else if result.small {
             s.tuning_note = if s.prefs.french { "Lecture   ·   Petits fichiers   ·   $files   ·   ${result.rate} fichiers/s" } else { "Read test   ·   Small files   ·   $files   ·   ${result.rate} files/s" }
         } else {
             let rate = fmt_bytes(result.rate)
-            let streams = if result.turbo { if s.prefs.french { "   ·   ${result.streams} flux" } else { "   ·   ${result.streams} streams" } } else { "" }
+            let n = download_stream_limit(s, result.files, result.streams, result.turbo)
+            let streams = if n > 1 { if s.prefs.french { "   ·   jusqu’à $n flux" } else { "   ·   up to $n streams" } } else { "" }
             s.tuning_note = if s.prefs.french { "Lecture   ·   $files   ·   $rate/s$streams" } else { "Read test   ·   $files   ·   $rate/s$streams" }
         }
     } else {

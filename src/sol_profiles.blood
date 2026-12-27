@@ -13,6 +13,8 @@ priv struct TransferProfile {
     port: u16
     upload: bool
     files: u64 = 0
+    small_files: u64 = 0
+    large_files: u64 = 0
     streams: u64 = 0
     turbo: bool = true
 }
@@ -41,7 +43,21 @@ priv fn profile_workers(s: SolState, upload: bool) -> u64 {
     s.profiles[i].files
 }
 
+// Show the maximum for one large download. Concurrent files share that
+// budget, and disabling Turbo takes precedence over an earlier measurement.
+priv fn download_stream_limit(s: SolState, files: u64, streams: u64, turbo: bool) -> u64 {
+    if !turbo { return 1 }
+    let limit = std.num.min(files, probe_limit(s.opts, s.quota, false))
+    std.num.min(streams, file_streams(s.opts, s.feat, false, s.opts.chunk_threshold, 1, limit))
+}
+
 priv fn save_transfer_profile(mut s: SolState, upload: bool, files: u64, streams: u64, turbo: bool) {
+    // A manual edit replaces the automatic file limits with one ceiling.
+    store_profile(mut s, upload, files, streams, turbo, 0, 0)
+}
+
+priv fn store_profile(mut s: SolState, upload: bool, files: u64, streams: u64, turbo: bool,
+                      small_files: u64, large_files: u64) {
     if !s.connected { return }
     if profile_index(s.profiles, s.cfg, upload) is .Some(i) {
         let _ = try s.profiles.remove(i)
@@ -49,7 +65,7 @@ priv fn save_transfer_profile(mut s: SolState, upload: bool, files: u64, streams
     if files > 0 {
         s.profiles.push(TransferProfile {
             host: s.cfg.host.clone(), port: s.cfg.port, user: s.cfg.user.clone(), protocol: s.cfg.protocol.clone(),
-            upload, files: std.num.min(files, 128), streams, turbo,
+            upload, files: std.num.min(files, 128), small_files, large_files, streams, turbo,
         })
     }
     s.sites_changed = true
@@ -60,17 +76,56 @@ priv fn save_transfer_profile(mut s: SolState, upload: bool, files: u64, streams
 priv fn save_measured_profile(mut s: SolState, result: Tuning) {
     let streams = if result.upload { 0u64 } else { result.streams }
     let turbo = result.turbo
-    if streams == 0 && profile_index(s.profiles, s.cfg, result.upload) is .Some(i) {
-        streams = s.profiles[i].streams
-        turbo = s.profiles[i].turbo
+    let small = 0u64
+    let large = 0u64
+    if profile_index(s.profiles, s.cfg, result.upload) is .Some(i) {
+        let p = s.profiles[i]
+        if streams == 0 { streams = p.streams; turbo = p.turbo }
+        small = p.small_files
+        large = p.large_files
     }
-    save_transfer_profile(mut s, result.upload, result.files, streams, turbo)
+    // Upload tests measure only small files, so keep their single ceiling.
+    let files = std.num.min(result.files, 128)
+    if !result.upload {
+        if result.small { small = files } else { large = files }
+        files = std.num.max(small, large)
+    }
+    store_profile(mut s, result.upload, files, streams, turbo, small, large)
+}
+
+priv fn profile_size(job: SolJob, i: u64) -> u64 {
+    if job.resume_tree is .Some(tree) {
+        let file: view ChildFile = tree.files[i]
+        if file.cancelled || file.outcome == FILE_OK || file.outcome == FILE_SKIPPED { return 0 }
+        return file.size
+    }
+    if selection_origin(job, i) is .Some(origin) && (origin.dir || !origin.size_known) { return 0 }
+    job.sizes[i]
+}
+
+// The scheduler can check a waiting batch repeatedly. Sample at most 64
+// evenly spaced sizes from its snapshot, without rescanning any directory.
+priv fn profile_limit(p: TransferProfile, job: SolJob) -> u64 {
+    if p.small_files == 0 || p.large_files == 0 || p.small_files == p.large_files { return p.files }
+    let n = if job.resume_tree is .Some(tree) { tree.files.len() } else { job.sizes.len() }
+    let samples = std.num.min(n, 64)
+    let small = 0u64
+    let count = 0u64
+    for i in 0..samples {
+        let size = profile_size(job, (2*i+1)*n/(2*samples))
+        if size == 0 { continue }
+        count += 1
+        if size <= SMALL_PROBE_BYTES { small += 1 }
+    }
+    if count == 0 { return p.files }
+    if small*2 > count { p.small_files } else { p.large_files }
 }
 
 priv fn apply_profile(profiles: Vec<TransferProfile>, mut job: SolJob) {
+    job.quota.direction = 0
     let .Some(i) = profile_index(profiles, job.cfg, job.op is .Upload) else { return }
     let p = profiles[i]
-    job.quota.direction = p.files
+    job.quota.direction = profile_limit(p, job)
     if p.streams > 0 {
         job.opts.streams_per_file = std.num.min(job.opts.streams_per_file, p.streams)
         job.opts.prefer_turbo = job.opts.prefer_turbo && p.turbo

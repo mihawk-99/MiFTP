@@ -1,0 +1,54 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Two windows keep both download measurements regardless of save order" {
+    let original = SolState { connected: true }
+    original.cfg.host = "workloads.example"
+    let small = Tuning { small: true, files: 8, streams: 0, measured_data: true }
+    let large = Tuning { files: 2, streams: 2, turbo: true, measured_data: true }
+    for small_first in [true, false] {
+        let a = original.clone()
+        let b = original.clone()
+        save_measured_profile(mut a, if small_first { small } else { large })
+        save_measured_profile(mut b, if small_first { large } else { small })
+        let .Some(text) = merged_settings(settings_text(original), b, settings_text(a)) else { assert false; return }
+        let t = SolState {}
+        assert restore_settings(mut t, text)
+        assert t.profiles.len() == 1
+        let p = t.profiles[0]
+        assert p.small_files == 8 && p.large_files == 2 && p.files == 8 && p.streams == 2
+    }
+}
+
+test "Two windows reducing a measured ceiling always save a readable account profile" {
+    let original = SolState { connected: true }
+    original.cfg.host = "workloads.example"
+    save_measured_profile(mut original, Tuning { small: true, files: 8, streams: 0 })
+    save_measured_profile(mut original, Tuning { files: 2, streams: 2, turbo: true })
+    let a = original.clone()
+    let b = original.clone()
+    save_measured_profile(mut a, Tuning { small: true, files: 4, streams: 0 })
+    save_measured_profile(mut b, Tuning { files: 3, streams: 3, turbo: true })
+    let .Some(text) = merged_settings(settings_text(original), b, settings_text(a)) else { assert false; return }
+    let t = SolState {}
+    assert restore_settings(mut t, text)
+    let p = t.profiles[0]
+    assert p.files == 4 && p.small_files == 4 && p.large_files == 3 && p.streams == 3
+    a.input = "5"
+    commit_limit(mut a, .SiteDown)
+    let .Some(manual) = merged_settings(settings_text(original), a, text) else { assert false; return }
+    assert restore_settings(mut t, manual)
+    let edited = t.profiles[0]
+    assert edited.files == 5 && edited.small_files == 0 && edited.large_files == 0 && edited.streams == 3
+
+    // A stream-only update cannot resurrect a retired workload limit.
+    let streams = original.clone()
+    save_measured_profile(mut streams, Tuning { files: 2, streams: 1, turbo: false })
+    let .Some(capped) = merged_settings(settings_text(original), streams, manual) else { assert false; return }
+    assert restore_settings(mut t, capped)
+    assert t.profiles[0].files == 5 && t.profiles[0].large_files == 0 && t.profiles[0].streams == 1
+    let .Some(reset) = merged_settings(settings_text(original), streams, settings_text(SolState {})) else { assert false; return }
+    assert restore_settings(mut t, reset) && t.profiles.is_empty()
+}

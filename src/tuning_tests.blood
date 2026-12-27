@@ -80,3 +80,185 @@ test "Probe limits combine global, directional and site caps" {
         assert total <= 16252928
     }
 }
+
+test "Read recommendations survive both test orders, restored folders and manual overrides" {
+    let small = Tuning { files: 8, streams: 0, measured_data: true, small: true, tested: 8 }
+    let bulk = Tuning { files: 2, streams: 2, turbo: true, measured_data: true, tested: 8 }
+    for small_first in [true, false] {
+        let s = SolState { connected: true }
+        apply_tuning(mut s, if small_first { small } else { bulk })
+        apply_tuning(mut s, Tuning { files: 7, upload: true, tested: 8 })
+        apply_tuning(mut s, if small_first { bulk } else { small })
+        let t = SolState { connected: true }
+        assert restore_settings(mut t, settings_text(s))
+        let download = new_job(t, .Download)
+        download.paths = ["/one", "/two", "/three"]
+        download.sizes = [65536, 4096, 9000000]
+        apply_profile(t.profiles, mut download)
+        assert download.quota.direction == 8
+        download.sizes[1] = 65537
+        apply_profile(t.profiles, mut download)
+        assert download.quota.direction == 2 && download.opts.streams_per_file == 2
+        download.resume_tree = .Some(FolderResume { files: [
+            ChildFile { name: "one", size: 1 }, ChildFile { name: "two", size: 2 },
+        ], dirs: [] })
+        apply_profile(t.profiles, mut download)
+        assert download.quota.direction == 8
+        assert profile_workers(t, true) == 7 && profile_workers(t, false) == 8
+        t.input = "4"
+        commit_limit(mut t, .SiteDown)
+        apply_profile(t.profiles, mut download)
+        assert download.quota.direction == 4
+        download.resume_tree = .None
+        apply_profile(t.profiles, mut download)
+        assert download.quota.direction == 4 && download.opts.streams_per_file == 2
+    }
+}
+
+test "Upload advice reports the measured file rate in either language" {
+    for fr in [false, true] {
+        let s = SolState { connected: true }
+        s.prefs.french = fr
+        apply_tuning(mut s, Tuning { files: 3, upload: true, tested: 4, rate: 89 })
+        assert s.tuning_note.contains(if fr { "89 fichiers/s" } else { "89 files/s" })
+    }
+}
+
+test "Resetting a profile clears a queued job's previous limit on dispatch" {
+    let s = SolState { connected: true }
+    save_transfer_profile(mut s, true, 3, 0, false)
+    let upload = new_job(s, .Upload)
+    apply_profile(s.profiles, mut upload)
+    assert upload.quota.direction == 3
+    save_transfer_profile(mut s, true, 0, 0, false)
+    apply_profile(s.profiles, mut upload)
+    assert upload.quota.direction == 0
+}
+
+test "Measured limits and rates fit transfer settings in English and French" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 128)
+        defer Sol.drop_surface(surface)
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for fr in [false, true] {
+                let s = SolState { connected: true, feat: ServerFeatures { pretr: true } }
+                s.prefs.french = fr
+                apply_tuning(mut s, Tuning { files: 16, small: true, streams: 0, measured_data: true })
+                apply_tuning(mut s, Tuning { files: 12, streams: 8, turbo: true, measured_data: true, rate: 5000000000 })
+                assert ui_width(c, s.tuning_note) <= 526.0
+                assert ui_width(c, download_limits(s, s.profiles[0])) <= 526.0
+                assert ui_width(c, tr(s, "Change Download to use one limit for both sizes.")) <= 526.0
+                apply_tuning(mut s, Tuning { files: 128, upload: true, tested: 128, rate: 123456 })
+                assert ui_width(c, s.tuning_note) <= 526.0
+            }
+        }
+    }
+}
+
+test "Saved single limits remain valid and new size limits respect site and global ceilings" {
+    let s = SolState { connected: true }
+    save_transfer_profile(mut s, false, 6, 2, true)
+    let old = settings_text(s).replace("\"small_files\":0,", "").replace("\"large_files\":0,", "")
+    let t = SolState { connected: true }
+    assert !old.contains("small_files") && !old.contains("large_files") && restore_settings(mut t, old)
+    let download = new_job(t, .Download)
+    download.paths = ["/video"]
+    download.sizes = [10000000]
+    apply_profile(t.profiles, mut download)
+    assert download.quota.direction == 6 && download.opts.streams_per_file == 2
+    apply_tuning(mut t, Tuning { files: 4, small: true, streams: 0, measured_data: true })
+    apply_tuning(mut t, Tuning { files: 8, streams: 8, turbo: true, measured_data: true })
+    let slots = transfer_slots(7)
+    apply_profile(t.profiles, mut download)
+    assert flow_limit(slots, download.quota, false) == 7
+    download.quota.maximum = 5
+    assert flow_limit(slots, download.quota, false) == 5
+    download.sizes = [1]
+    apply_profile(t.profiles, mut download)
+    assert flow_limit(slots, download.quota, false) == 4
+    update_limits(slots, EngineOptions { max_workers: 7, download_workers: 3 })
+    assert flow_limit(slots, download.quota, false) == 3
+    let bad = settings_text(t).replace("\"small_files\":4", "\"small_files\":9")
+    assert !restore_settings(mut t, bad)
+}
+
+test "Admission uses the queued download's measured size limit for this account only" {
+    let s = SolState { connected: true }
+    apply_tuning(mut s, Tuning { files: 1, streams: 1, measured_data: true })
+    apply_tuning(mut s, Tuning { files: 4, small: true, streams: 0, measured_data: true })
+    let slots = transfer_slots(4)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch {
+        id: 0, first: 0, count: 1, endpoint: endpoint_key(s.cfg),
+        meter: std.sync.Shared.new(TransferMeter {}),
+    })
+    assert take_transfer(slots, s.quota, false)
+    let job = new_job(s, .Download)
+    job.paths = ["/video", "/track"]
+    job.sizes = [10000000, 1024]
+    assert !batch_capacity(job, s.profiles, live, slots)
+    job.sizes = [65536, 1024]
+    assert batch_capacity(job, s.profiles, live, slots)
+    job.sizes = [10000000, 1024]
+    job.cfg.host = "other.example"
+    assert batch_capacity(job, s.profiles, live, slots)
+    release_transfer(slots, s.quota, false)
+    for batch in move live { release_monitor(move batch) }
+}
+
+test "The read result respects current Turbo limits on a single file and across batches" {
+    let s = SolState { connected: true, feat: ServerFeatures { pretr: true, pstor: true, alloc: true } }
+    s.opts.streams_per_file = 2
+    let result = Tuning { files: 8, streams: 8, turbo: true, measured_data: true, tested: 8 }
+    apply_tuning(mut s, result)
+    assert s.tuning_note.contains("2 streams")
+    apply_tuning(mut s, Tuning { files: 4, streams: 0, small: true, measured_data: true })
+    apply_tuning(mut s, Tuning { files: 3, streams: 0, upload: true })
+    let slots = transfer_slots(16)
+    for op in [Operation.Download, .Upload] {
+        let up = op is .Upload
+        let job = new_job(s, op)
+        job.paths = ["/video"]
+        job.sizes = [50000000]
+        apply_profile(s.profiles, mut job)
+        let cap = flow_limit(slots, job.quota, up)
+        assert cap == limit_value(s, if up { .SiteUp } else { .SiteDown })
+        assert file_streams(job.opts, s.feat, up, job.sizes[0], 1, cap) == 2
+        assert file_streams(job.opts, s.feat, up, job.sizes[0], 8, cap) == 1
+        job.sizes = [65536, 4000, 1000, 2000]
+        apply_profile(s.profiles, mut job)
+        let small = flow_limit(slots, job.quota, up)
+        assert small == if up { 3 } else { 4 }
+        assert file_streams(job.opts, s.feat, up, job.sizes[0], 4, small) == 1
+    }
+    s.opts.prefer_turbo = false
+    apply_tuning(mut s, result)
+    assert !s.tuning_note.contains("streams")
+}
+
+test "Worker pools stop growing at the batch profile even when global capacity grows" {
+    let s = SolState { connected: true }
+    apply_tuning(mut s, Tuning { files: 8, streams: 0, small: true, measured_data: true })
+    apply_tuning(mut s, Tuning { files: 2, streams: 2, turbo: true, measured_data: true })
+    apply_tuning(mut s, Tuning { files: 3, upload: true })
+    let slots = transfer_slots(128)
+    for op in [Operation.Download, .Upload] {
+        let job = new_job(s, op)
+        job.sizes = [9000000]
+        apply_profile(s.profiles, mut job)
+        assert worker_ceiling(slots, job.quota) == if op is .Upload { 3 } else { 2 }
+        job.sizes = [4096]
+        apply_profile(s.profiles, mut job)
+        assert worker_ceiling(slots, job.quota) == if op is .Upload { 3 } else { 8 }
+        job.quota.maximum = 2
+        assert worker_ceiling(slots, job.quota) == 2
+        slots.limit.store(1, .Release)
+        assert worker_ceiling(slots, job.quota) == 1
+        slots.limit.store(128, .Release)
+    }
+    assert worker_ceiling(slots, SiteQuota {}) == 128
+}

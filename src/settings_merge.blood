@@ -96,8 +96,22 @@ priv fn merge_profiles(base: Vec<TransferProfile>, mine: Vec<TransferProfile>, m
         // the latest stream recommendation, even if it was reset.
         let keep_streams = p.streams == 0 ||
             (old is .Some(i) && base[i].streams == p.streams && base[i].turbo == p.turbo)
-        if current.get_cloned_str(key) is .Some(j) {
-            if old is .Some(i) && base[i].files == p.files { next.files = disk[j].files }
+        let saved = current.get_cloned_str(key)
+        // A manual limit clears both workload measurements. Otherwise
+        // merge each measurement and derive the ceiling from the result.
+        if p.small_files > 0 || p.large_files > 0 {
+            let small = if old is .Some(i) { base[i].small_files } else { 0u64 }
+            let large = if old is .Some(i) { base[i].large_files } else { 0u64 }
+            if p.small_files == small { next.small_files = if saved is .Some(j) { disk[j].small_files } else { 0u64 } }
+            if p.large_files == large { next.large_files = if saved is .Some(j) { disk[j].large_files } else { 0u64 } }
+            next.files = std.num.max(next.small_files, next.large_files)
+            if next.files == 0 {
+                // Only streams changed locally. Respect a manual limit or reset.
+                let .Some(j) = saved else { continue }
+                next.files = disk[j].files
+            }
+        }
+        if saved is .Some(j) {
             if keep_streams { next.streams = disk[j].streams; next.turbo = disk[j].turbo }
             disk[j] = move next
         } else {

@@ -49,9 +49,11 @@ priv fn reserve_streams(slots: TransferSlots, wanted: u64, cap: u64) -> u64 {
     }
 }
 
+// The account profile and site cap are fixed at dispatch. Avoid starting
+// idle workers that can never claim a file in this batch.
 priv fn worker_ceiling(slots: TransferSlots, quota: SiteQuota) -> u64 {
-    let global = slots.limit.load(.Acquire)
-    if quota.maximum == 0 { global } else { std.num.min(global, quota.maximum) }
+    let batch = std.num.min(bounded_workers(quota.maximum), bounded_workers(quota.direction))
+    std.num.min(slots.limit.load(.Acquire), batch)
 }
 
 priv fn site_counter(slots: TransferSlots, index: u64) -> view std.sync.Atomic<u64> {
@@ -533,7 +535,7 @@ priv fn consume_files(
             let complete = meter.completed.load(.Acquire)
             if !scanning && complete >= count { break }
             let demand = if scanning { std.num.max(count, meter.preparing.load(.Acquire)) } else { count }
-            let wanted = std.num.min(demand, std.num.min(128, worker_ceiling(slots, meter.quota)))
+            let wanted = std.num.min(demand, worker_ceiling(slots, meter.quota))
             while tasks.len() < wanted {
                 let id = tasks.len()
                 let worker = fork {
