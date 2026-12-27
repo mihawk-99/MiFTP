@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
-"""Drag a remote selection into a real Dolphin on an isolated X11 or Wayland desktop."""
+"""Drag between MiFTP and Dolphin in a private desktop and verify the loopback transfer."""
 
 from contextlib import contextmanager, ExitStack
 import json
@@ -96,10 +96,14 @@ def test():
         assert os.environ["DISPLAY"] == (root / "display").read_text()
     home = Path.home()
     assert home == root / "home"
-    source = root / "server"
-    dest = home / "Incoming"
-    source.mkdir()
-    dest.mkdir()
+    server = root / "server"
+    dolphin = home / "Incoming"
+    server.mkdir()
+    dolphin.mkdir()
+    upload = "--upload" in sys.argv
+    if upload:
+        (server / "Incoming").mkdir()
+    source, dest = (dolphin, server / "Incoming") if upload else (server, dolphin)
     nested = "--folders" in sys.argv
     portable = "--portable" in sys.argv
     files = ["A file #1.txt", "B Étoile 水 %.bin"]
@@ -113,11 +117,11 @@ def test():
     queue = home / ".config/miftp/queue.json"
     with ExitStack() as stack:
         delay = .7 if "--slow" in sys.argv else 0
-        port, events = stack.enter_context(ftp(source, "127.0.0.1", delay_download=delay))
+        port, events = stack.enter_context(ftp(server, "127.0.0.1", delay_download=delay))
         wayland = "--wayland" in sys.argv
         if wayland:
             nested_wayland(stack, root)
-        stack.enter_context(background("dolphin", "--new-window", dest))
+        stack.enter_context(background("dolphin", "--new-window", dolphin))
         time.sleep(1.1)
         screenshot("initial")
         if not wayland:
@@ -134,7 +138,22 @@ def test():
         time.sleep(.7)
 
         def drag():
-            if wayland:
+            if upload:
+                # Cancel over MiFTP first. Then drop onto the first remote
+                # folder, so a misplaced drop into the parent fails the test.
+                mouse("windowfocus", manager, "key", "ctrl+a")
+                mouse("mousemove", 1580, 95, "mousedown", 1, "mousemove", 1510, 95, "sleep", .25,
+                      "mousemove", 1250, 500, "sleep", .33, "key", "Escape", "mouseup", 1)
+                time.sleep(.4)
+                assert "STOR" not in events and list(server.iterdir()) == [dest], events
+                mouse("key", "ctrl+a", "mousemove", 1580, 95, "mousedown", 1)
+                for x, y in [(1510, 95), (1400, 165), (1300, 235), (1080, 330),
+                             (900, 385), (810, 415), (770, 416)]:
+                    mouse("mousemove", x, y)
+                    time.sleep(.1)
+                screenshot("motion")
+                mouse("mouseup", 1)
+            elif wayland:
                 run(root / "kwin-drag", "copy" if portable else "drop")
             else:
                 # A cancelled drag into unused desktop space must not start a job.
@@ -182,14 +201,19 @@ def test():
             if nested:
                 wait_for(lambda: (dest / "A directory/empty").is_dir())
             if not portable:
-                assert {Path(r["local"]) for r in rows} == set(dest.iterdir())
+                assert {Path(r["local"]) for r in rows} == set(dolphin.iterdir())
                 assert not (home / ".cache/miftp/drops").exists()
             else:
                 assert all(Path(r["local"]).is_relative_to(home / ".cache/miftp/drops") for r in rows)
-            assert events.count("RETR") == 2, events
+            if upload:
+                assert events.count("STOR") == 2 and list(server.iterdir()) == [dest], events
+                assert {r["remote"] for r in rows} == {"/Incoming/" + f.name for f in dolphin.iterdir()}
+            else:
+                assert events.count("RETR") == 2, events
             assert client.poll() is None
             print("PASS", "Wayland" if wayland else "X11", "folder" if nested else "file",
-                  "drag into Dolphin, exactly two downloads, Unicode, spaces, # and %")
+                  "drag from Dolphin, exactly two uploads" if upload else "drag into Dolphin, exactly two downloads",
+                  "Unicode, spaces, # and %")
         finally:
             screenshot("end")
             print("Server commands", events)
@@ -199,6 +223,8 @@ def test():
 
 def isolated():
     # Never inject events into the user's desktop or send files there.
+    if "--upload" in sys.argv and {"--wayland", "--portable", "--slow"}.intersection(sys.argv):
+        raise SystemExit("Use --upload alone or with --folders on X11")
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="miftp-display-") as tmp:
         root = Path(tmp)
         home = root / "home"
