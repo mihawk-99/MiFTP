@@ -45,7 +45,7 @@ priv fn scan_checked(cfg: ServerConfig, feat: ServerFeatures, retries: u64, mut 
 }
 
 @derive(Copy)
-priv enum ScanRequest { List, Create, CreateChild, Inspect, CheckUpload }
+priv enum ScanRequest { List, Create, CreateChild, NewFolder, ExistingFolder, Inspect, CheckUpload }
 
 priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
@@ -55,6 +55,18 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
         if kind is .Create { cli.mkdir_recursive(path)? }
         else { remote_folder_step(mut cli, path, true)? }
         return []
+    }
+    if kind is .NewFolder {
+        // Only single-component MKD or SFTP MKDIR proves creation.
+        // A recursive command may silently adopt an existing folder.
+        cli.make_dir(path)?
+        return []
+    }
+    if kind is .ExistingFolder {
+        if move remote_child(mut cli, path, false)? is .Some(item) {
+            if item.is_dir && !item.is_symlink { return [move item] }
+        }
+        fail FtpError { msg: "Destination changed since listing: $path" }
     }
     if kind is .CheckUpload {
         // Prefer a complete view, including any links exposed only by LIST.

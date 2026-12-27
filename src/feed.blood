@@ -126,6 +126,7 @@ priv fn scan_result(meter: TransferMeter, mut report: ScanReport, outcome: u8) {
 }
 
 priv struct ScanDir {
+    target: Option<Replacement> = .None
     must_create: bool = false
     local: str
     remote: str
@@ -257,6 +258,27 @@ priv fn scan_folder(root: ScanDir, relative: str, upload: bool) -> ScanDir
     dir
 }
 
+// A selected directory gets the same presence and identity check as
+// an individual file. Do this even for empty directories and even if
+// login overlapped local discovery. Never recreate a missing original.
+priv fn enter_upload_folder(mut cli: FtpClient, folder: str, required: bool, target: Option<Replacement>,
+                            retries: u64, slots: TransferSlots)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if target is .Some(expected) {
+        let entries = scan_directory(mut cli, .ExistingFolder, folder, retries, slots)?
+        let entry: view RemoteEntry = entries[0]
+        if (!expected.identity.is_empty() && expected.identity != listing_unique(entry)) ||
+           (expected.mode is .Some(_) && expected.mode != access_bits(entry.mode)) ||
+           (expected.modified is .Some(_) && expected.modified != remote_time_ns(entry.modify)) {
+            fail FtpError { msg: "Destination changed since listing: $folder" }
+        }
+        return
+    }
+    let kind: ScanRequest = if required { .NewFolder } else { .CreateChild }
+    let _ = scan_directory(mut cli, kind, folder, retries, slots)?
+}
+
 priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
                   upload: bool, row: u64, root: ScanDir, job: SolJob, slots: TransferSlots,
                   notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport)
@@ -302,7 +324,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
             cli.feat == job.feat && cli.feat.probed && cli.feat.mlsd && cli.feat.mlst &&
             !cli.feat.turbo && !cli.list_unsupported && !(job.opts.prefer_turbo && cli.feat.pstor && cli.feat.alloc)
         if upload {
-            if !job.recovering && !prepare { let _ = scan_directory(mut cli, .CreateChild, dir.remote, retries, slots)? }
+            if !job.recovering && !prepare { enter_upload_folder(mut cli, dir.remote, root.must_create, dir.target, retries, slots)? }
             let entries = try { std.sys.Fs.list(dir.local)? }
                           catch { e => fail FtpError { msg: "Cannot list ${dir.local} ($e)" } }
             for ent in entries {
@@ -348,7 +370,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
                     meter.preparing.store(width, .Release)
                 }
             }
-            let _ = scan_directory(mut cli, .CreateChild, dir.remote, retries, slots)?
+            enter_upload_folder(mut cli, dir.remote, root.must_create, dir.target, retries, slots)?
         }
         for dir_name in page.dirs { stack.push(dir_name.clone()) }
         if !meter.rows.is_empty() {
@@ -530,7 +552,8 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
                 fail FtpError { msg: "$path changed since comparison. Compare again." }
             }
         }
-        if upload { let _ = scan_directory(mut cli, .CreateChild, remote, job.opts.max_retries, slots)? } else { ensure_download_dir(local)? }
+        if upload { enter_upload_folder(mut cli, remote, must_create, approved, job.opts.max_retries, slots)? }
+        else { ensure_download_dir(local)? }
         if !meter.rows.is_empty() {
             expect_file(row_meter(meter, i), 0)
             finish_file(row_meter(meter, i), true, false)
@@ -542,7 +565,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
                 require_space(report.capacity, add_size(report.accounted, total), false)?
             }
         }
-        scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote, must_create }, job, slots, notices, mut report)?
+        scan_tree(mut cli, queue, meter, upload, i, ScanDir { local, remote, must_create, target: move approved }, job, slots, notices, mut report)?
     } else {
         reserve_size(mut report, size, upload)?
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }

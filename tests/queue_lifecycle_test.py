@@ -364,6 +364,59 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual(len(rows), 513)
         self.assertTrue(all(row["paused"] for row in rows if row["remote"].startswith("/waiting-")))
 
+    def upload_root_race(self, change, empty=False):
+        folder = self.remote / "tree"
+        source = self.local / "tree"
+        source.mkdir()
+        if not empty:
+            self.put(source / "report", b"upload", 1_750_000_000)
+        if change != "appeared":
+            folder.mkdir()
+        calls, stores = [], []
+
+        def before_list(path):
+            if path == self.remote:
+                calls.append(path)
+                if len(calls) == 2:
+                    # Return the preflight snapshot while swapping its
+                    # directory. The next check sees a different inode.
+                    if change != "appeared":
+                        folder.rename(self.local / "original")
+                    if change != "removed":
+                        folder.mkdir()
+                        self.put(folder / "other", b"unrelated")
+                        if change == "replaced" and not empty:
+                            self.put(folder / "report", b"existing")
+                    return b"" if change == "appeared" else b"drwxr-xr-x 1 user group 0 Jun 6 12:34 tree\r\n"
+
+        self.before_list = before_list
+        self.on_file_command = lambda cmd, path: stores.append(path) if cmd == "STOR" else None
+        self.save(self.item("tree", upload=True, policy="newer"))
+        self.finish()
+        self.assertGreaterEqual(len(calls), 2)
+        if change == "removed":
+            self.assertFalse(folder.exists())
+        else:
+            self.assertEqual((folder / "other").read_bytes(), b"unrelated")
+            if change == "replaced" and not empty:
+                self.assertEqual((folder / "report").read_bytes(), b"existing")
+            else:
+                self.assertFalse((folder / "report").exists())
+        self.assertEqual(self.saved()["tree"]["outcome"], 4)
+        self.assertEqual(stores, [])
+
+    def test_upload_root_rejects_replaced_directory(self):
+        self.upload_root_race("replaced")
+
+    def test_upload_root_rejects_appearing_directory(self):
+        self.upload_root_race("appeared")
+
+    def test_upload_root_rejects_missing_directory(self):
+        self.upload_root_race("removed")
+
+    def test_upload_root_guards_empty_folder(self):
+        self.upload_root_race("replaced", empty=True)
+
     def check_observed_upload(self, change):
         name = "report"
         target = self.remote / name
