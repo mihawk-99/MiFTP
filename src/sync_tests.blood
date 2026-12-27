@@ -216,3 +216,75 @@ test "Sync direction and view filters preserve explicit choices and byte totals"
     scan_action(mut s, .Scan(.ShowAll))
     assert scan_count(s) == 6
 }
+
+priv fn preview_rows() -> SolState {
+    let s = SolState { page: .Synchronize, connected: true }
+    for n in 0..20 {
+        let item = TreeItem { path: "doc$n", size: n + 1, modified: "", dir: false }
+        s.scan.report.differences.push(Difference { path: item.path.clone(), local: .Some(move item),
+                                                   suggested: if n%2 == 0 { .Idle } else { .Upload } })
+    }
+    set_sync_scope(mut s.scan, .New)
+    s
+}
+
+test "Sync preview Space changes the highlighted filtered result once per press" {
+    provide { Sol } {
+        let s = preview_rows()
+        s.hover = .Result(3)
+        s.dialog_focus = .Result(4)
+        assert sync_focus(s) == 4
+        s.dialog_focus = .None
+        handle_key(mut s, 32, 0, false)
+        assert s.scan.report.differences[7].direction is .Upload
+        assert s.scan.report.differences[1].direction is .Idle
+        assert s.scan.cursor == 3 && s.scan.selected == 1 && s.scan.totals.bytes_up == 8
+    }
+}
+
+test "Sync preview holding Space cannot cycle multiple decisions" {
+    provide { Sol } {
+        let s = preview_rows()
+        s.scan.cursor = 3
+        handle_key(mut s, 32, 0, false)
+        handle_key(mut s, 32, 0, true)
+        assert s.scan.report.differences[7].direction is .Upload && s.scan.selected == 1
+    }
+}
+
+test "Sync preview arrows move the highlight and evidence together" {
+    provide { Sol } {
+        let s = preview_rows()
+        s.hover = .Result(4)
+        handle_key(mut s, KEY_UP, 0, false)
+        assert s.scan.cursor == 3 && s.hover is .None
+        handle_key(mut s, 32, 0, false)
+        assert s.scan.report.differences[7].direction is .Upload
+    }
+}
+
+test "Sync preview scrolling drops stale pointer and keyboard targets" {
+    provide { Sol } {
+        let s = preview_rows()
+        s.hover = .Result(0)
+        s.dialog_focus = .Result(1)
+        scroll_scan(mut s, 2.0)
+        assert s.scan.top == 2 && s.hover is .None && s.dialog_focus is .None
+    }
+}
+
+test "Sync preview Ctrl Enter still queues from a focused control" {
+    provide { Sol } {
+        let s = preview_rows()
+        s.local.path = "/local"
+        s.remote.path = "/remote"
+        s.scan.local = "/local"
+        s.scan.remote = "/remote"
+        toggle_sync(mut s.scan, 3)
+        s.dialog_focus = .Scan(.Start)
+        assert !dialog_key(mut s, [], 13, 0x40, false)
+        handle_key(mut s, 13, 0x40, false)
+        assert s.page is .None && s.queue.len() == 1
+        assert s.queue.get(0) is .Some(job) && job.paths[0] == "/local/doc7"
+    }
+}

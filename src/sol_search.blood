@@ -94,10 +94,25 @@ priv fn scan_count(s: SolState) -> u64 {
     if s.scan.scope_filter is .All { s.scan.report.differences.len() } else { s.scan.visible.len() }
 }
 
+// The evidence displayed below the preview and the next keyboard action
+// must describe the same visible row, including after filtering or paging.
+priv fn sync_focus(s: SolState) -> u64 {
+    let end = std.num.min(scan_count(s), s.scan.top + SCAN_ROWS)
+    for action in [s.dialog_focus, s.hover] {
+        if action is .Result(i) && i >= s.scan.top && i < end { return i }
+    }
+    s.scan.cursor
+}
+
 priv fn scroll_scan(mut s: SolState, delta: f64) {
     let count = scan_count(s)
     let end = count - std.num.min(count, SCAN_ROWS)
-    s.scan.top = std.f64.clamp(s.scan.top.to_f64() + delta, 0.0, end.to_f64()).to_u64()
+    let top = std.f64.clamp(s.scan.top.to_f64() + delta, 0.0, end.to_f64()).to_u64()
+    if top != s.scan.top {
+        if s.hover is .Result(_) { s.hover = .None }
+        if s.dialog_focus is .Result(_) { s.dialog_focus = .None }
+        s.scan.top = top
+    }
     if s.scan.cursor < s.scan.top || s.scan.cursor >= s.scan.top + SCAN_ROWS { s.scan.cursor = s.scan.top }
 }
 
@@ -167,6 +182,10 @@ priv fn scan_field(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: bo
     if s.busy is .FindTree | .CompareTree { return }
     if s.page is .Synchronize {
         if ctrl && enter { schedule_sync(mut s); return }
+        if key == ' ' || key == KEY_DOWN || key == KEY_UP {
+            s.scan.cursor = sync_focus(s)
+            if s.hover is .Result(_) { s.hover = .None }
+        }
         if key == ' ' { open_result(mut s, s.scan.cursor); return }
         if key == '1' { sync_choices(mut s.scan, .Both); return }
         if key == '2' { sync_choices(mut s.scan, .UpdateRemote); return }
