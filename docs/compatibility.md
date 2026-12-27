@@ -23,6 +23,8 @@ The test pins each case individually. The first pass disables the server’s `SI
 
 Recognized formats include Unix and DOS/IIS variants, EPLF, VMS, OS/2, IBM i, Connect:Enterprise binary files, selected MVS datasets and members, Nortel WfFTP and VxWorks, OS-9 and HP NonStop. A matched row confirms listing behavior. The tests do not exercise host-specific navigation or mutation commands on those operating systems.
 
+MiFTP rejects MLSD or EPLF rows when a full Unix mode contradicts the advertised file type. It also rejects a VMS or MVS directory name that would collapse to `.` or `..`. A second clock, a time zone or a separate AM/PM marker can make the start of a filename uncertain on a legacy server. In those cases the client stops before deciding which destination to replace. The loopback tests include 12 examples where a misread name could otherwise cause **Overwrite if newer** to replace a newer file.
+
 A valid empty data stream followed by a positive completion is allowed. An incomplete last record, an unrecognized line mixed with valid rows, a duplicate name, a failed final reply or an invalid encoding fails the whole listing. A server that deliberately omits complete rows and reports an otherwise valid success cannot be detected from a single listing.
 
 ## Connection and queue behavior
