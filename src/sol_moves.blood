@@ -125,9 +125,19 @@ priv fn copy_inventory(mut cli: FtpClient, move root: FileNode) -> CopyTree
     move tree
 }
 
+priv fn verify_copy_pair(mut cli: FtpClient, source: str, target: str, size: u64, slots: TransferSlots)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let expected = checked_copy_hash(mut cli, source, size, slots)?
+    if checked_copy_hash(mut cli, target, size, slots)? != expected {
+        fail FtpError { msg: "SHA-256 mismatch for $target. Original kept. Check the server copy." }
+    }
+}
+
 // A positive SITE CPTO reply only acknowledges the operation. Check the
 // resulting tree against discovery before counting this selection as copied.
-priv fn check_server_copy(mut cli: FtpClient, target: str, original: RemoteEntry, move tree: CopyTree)
+priv fn check_server_copy(mut cli: FtpClient, source: str, target: str, original: RemoteEntry, move tree: CopyTree,
+                          verify: bool, slots: TransferSlots)
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let error = "Cannot verify the server copy at $target. Check the destination."
@@ -137,6 +147,7 @@ priv fn check_server_copy(mut cli: FtpClient, target: str, original: RemoteEntry
     if item.is_symlink || item.is_dir != original.is_dir { fail FtpError { msg: error } }
     if !item.is_dir {
         if !item.size_known || item.size != original.size { fail FtpError { msg: error } }
+        if verify { verify_copy_pair(mut cli, source, target, item.size, slots)? }
         return
     }
     let pending: Vec<str> = [target.clone()]
@@ -148,6 +159,10 @@ priv fn check_server_copy(mut cli: FtpClient, target: str, original: RemoteEntry
             if child.is_symlink || (size is .None) != child.is_dir { fail FtpError { msg: error } }
             if child.is_dir { pending.push(move path) }
             else if !child.size_known || size != .Some(child.size) { fail FtpError { msg: error } }
+            else if verify {
+                let original_path = join_remote_path(source, path[(target.len()+1)..].clone())
+                verify_copy_pair(mut cli, original_path, path, child.size, slots)?
+            }
         }
     }
     if !tree.entries.is_empty() { fail FtpError { msg: error } }
@@ -253,6 +268,8 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
             if duplicate { names.insert_str_view(path, copy_name(mut existing, name)); continue }
             if existing.contains_str(name) { fail FtpError { msg: "Already exists: $name. Nothing was moved." } }
         }
+        let slots = TransferSlots { limit: std.sync.Atomic.new<u64>(1) }
+        update_limits(slots, job.opts)
         for path in job.paths {
             let target = join_remote_path(job.destination, names.get_cloned_str(path) ?? basename_of(path))
             // Earlier items can take minutes. Verify both parents and
@@ -276,7 +293,7 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
                         move found
                     } else { CopyTree {} }
                     copy_remote(mut cli, path, target)?
-                    check_server_copy(mut cli, target, entry, move tree)?
+                    check_server_copy(mut cli, path, target, entry, move tree, job.opts.verify_sha256, slots)?
                 } else { relay_copy(mut cli, path, target, entry, job.opts)? }
             } else { move_remote(mut cli, path, target)? }
             reply.moved += 1

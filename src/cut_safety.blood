@@ -50,7 +50,7 @@ priv fn complete_cut(job: SolJob, receipt: Vec<CutItem>, count: Option<u64>) -> 
 
 // A previously listed parent or file can be replaced with a link while
 // another item is being checked. Do not follow a redirected read.
-priv fn cut_remote_hash(mut cli: FtpClient, path: str, size: u64) -> str
+priv fn checked_copy_hash(mut cli: FtpClient, path: str, size: u64, slots: TransferSlots) -> str
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     require_remote_folder(mut cli, parent_remote_dir(path))?
@@ -60,19 +60,18 @@ priv fn cut_remote_hash(mut cli: FtpClient, path: str, size: u64) -> str
     if entry.is_symlink || entry.is_dir || !entry.size_known || entry.size != size {
         fail FtpError { msg: "Cannot verify $path. Original kept." }
     }
-    let slots = TransferSlots { limit: std.sync.Atomic.new<u64>(1) }
     hash_remote_size(mut cli, path, .Some(entry.size), slots, FileMeter {})?
 }
 
 // A first pass validates the entire cut. Recheck content close to each
 // removal too, since verifying later siblings can take a long time.
-priv fn matching_cut_file(mut cli: FtpClient, item: CutItem, remote_source: bool) -> (str, std.sys.Stat)
+priv fn matching_cut_file(mut cli: FtpClient, item: CutItem, remote_source: bool, slots: TransferSlots) -> (str, std.sys.Stat)
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     walk_local_folder(parent_remote_dir(item.local), false)?
     let .Some(before) = local_snapshot(item.local)? else { fail FtpError { msg: "Cut contents changed. Originals kept." } }
-    let first = if remote_source { compute_local_sha256(item.local)? } else { cut_remote_hash(mut cli, item.remote, before.len)? }
-    let last = if remote_source { cut_remote_hash(mut cli, item.remote, before.len)? } else { compute_local_sha256(item.local)? }
+    let first = if remote_source { compute_local_sha256(item.local)? } else { checked_copy_hash(mut cli, item.remote, before.len, slots)? }
+    let last = if remote_source { checked_copy_hash(mut cli, item.remote, before.len, slots)? } else { compute_local_sha256(item.local)? }
     if first != last { fail FtpError { msg: "Copies of ${basename_of(item.remote)} differ. Original kept." } }
     check_local_guard(item.local, .Some(before))?
     if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
@@ -87,6 +86,8 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
     }
     let cli = FtpClient.connect(job.cfg, job.feat)?
     defer FtpClient.close(move cli)
+    let slots = TransferSlots { limit: std.sync.Atomic.new<u64>(1) }
+    update_limits(slots, job.opts)
     let remote_source = job.side is .Remote
     let expected = std.Set.new<str>()
     let entries = std.Map.new<str, RemoteEntry>()
@@ -124,7 +125,7 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
             root_index += 1
         }
         if !item.dir {
-            let _ = matching_cut_file(mut cli, item, remote_source)?
+            let _ = matching_cut_file(mut cli, item, remote_source, slots)?
             continue
         }
         if !remote_source {
@@ -161,7 +162,7 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
                 // The remote ancestry check can take several round trips.
                 // Recheck the remote leaf after that wait and keep the
                 // local identity pinned through the final network request.
-                let (_, before) = matching_cut_file(mut cli, item, true)?
+                let (_, before) = matching_cut_file(mut cli, item, true, slots)?
                 require_remote_folder(mut cli, parent_remote_dir(item.remote))?
                 if !(entries.get_cloned_str(item.remote) is .Some(original) &&
                      remote_item_unchanged(mut cli, item.remote, original, false)?) {
@@ -177,7 +178,7 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
         }
         if item.dir { require_remote_folder(mut cli, item.remote)?; verified.push("") }
         else {
-            let (digest, _) = matching_cut_file(mut cli, item, false)?
+            let (digest, _) = matching_cut_file(mut cli, item, false, slots)?
             verified.push(move digest)
         }
         // GIO trashes a local folder as one unit. Finish the remote reads

@@ -33,13 +33,14 @@ def run(root):
         (base / "chain/dir").mkdir(parents=True)
         (base / "chain/dir/first").write_bytes(b"first")
         (base / "chain/second").write_bytes(b"second")
-    acknowledged = ("ack-short", "ack-child", "ack-empty", "ack-clean")
+    ack_files = ("ack-short", "ack-verify-file", "ack-verify-clean-file")
+    acknowledged = (*ack_files, "ack-child", "ack-empty", "ack-clean", "ack-verify-tree", "ack-verify-clean-tree")
     for name in acknowledged:
         folder = remote / name
         (folder / "src").mkdir(parents=True)
         (folder / "dst").mkdir()
         item = folder / "src/item"
-        if name == "ack-short":
+        if name in ack_files:
             item.write_bytes(b"keep")
         else:
             (item / "nested/empty").mkdir(parents=True)
@@ -268,15 +269,16 @@ def run(root):
         def ftp_SITE_CPTO(self, path):
             target = Path(path)
             name = target.parent.parent.name
-            if name == "ack-short":
-                target.write_bytes(b"ke")
+            if name in ack_files:
+                content = {"ack-short": b"ke", "ack-verify-file": b"bad!"}
+                target.write_bytes(content.get(name, b"keep"))
             elif name in acknowledged:
                 (target / "nested").mkdir(parents=True)
                 (target / "nested/水").touch()
                 if name != "ack-empty":
                     (target / "nested/empty").mkdir()
                 if name != "ack-child":
-                    (target / "nested/.hidden").write_bytes(b"keep")
+                    (target / "nested/.hidden").write_bytes(b"bad!" if name == "ack-verify-tree" else b"keep")
             else:
                 target.write_bytes(self.source.read_bytes())
                 self.saved_during_paste(path)
@@ -381,7 +383,7 @@ def run(root):
         assert (remote / "clean-copy/dst/second").read_text() == "second"
         for name in acknowledged:
             item = remote / name / "src/item"
-            if name == "ack-short":
+            if name in ack_files:
                 assert item.read_bytes() == b"keep"
             else:
                 assert (item / "nested/.hidden").read_bytes() == b"keep"
@@ -389,6 +391,8 @@ def run(root):
         assert (remote / "ack-clean/dst/item/nested/.hidden").read_bytes() == b"keep"
         assert (remote / "ack-clean/dst/item/nested/empty").is_dir()
         assert (remote / "ack-clean/dst/item/nested/水").read_bytes() == b""
+        assert (remote / "ack-verify-file/dst/item").read_bytes() == b"bad!"
+        assert (remote / "ack-verify-tree/dst/item/nested/.hidden").read_bytes() == b"bad!"
         assert not damaged, damaged
         assert (remote / "rename/changed").read_bytes() == b"replacement"
         assert not (remote / "rename/result").exists()
