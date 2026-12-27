@@ -4,7 +4,7 @@
 namespace miftp
 
 // Each drop has its own preflight, meter, target and result. A single set
-// of file slots spans them all. Only the event thread touches SolState.
+// of file slots spans them all. Transfer workers never borrow SolState.
 priv struct BatchWork {
     id: u64
     job: SolJob
@@ -55,8 +55,15 @@ priv fn dispatch_options(current: EngineOptions, queued: EngineOptions) -> Engin
                     verify_existing: queued.verify_existing || current.verify_existing, ..current }
 }
 
-priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.Channel<BatchWork>,
-                     move job: SolJob, id: u64, slots: TransferSlots) needs { std.sys.Fs } {
+priv struct PreparedBatch {
+    job: SolJob
+    first: u64
+    meter: TransferMeter
+}
+
+// Prepare all rows, save the checkpoint and allocate the counters before
+// publishing any work. A close during preparation leaves a recoverable job.
+priv fn prepare_batch(mut s: SolState, move job: SolJob, id: u64) -> PreparedBatch needs { std.sys.Fs } {
     // Dispatch can assign a stage, change connection options and requeue
     // this selection after a conflict. Retire its waiting snapshot now.
     reset_path_caches(mut job)
@@ -70,10 +77,25 @@ priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.
         for row in move transfer_rows(job) { s.running.push(move row) }
         sync_queue_rows(mut s)
     }
+    apply_profile(s.profiles, mut job)
+    if id == 0 {
+        for row in 0..s.running.len() { s.running[row].stage_id = job.stage_id.clone() }
+    }
+    queue_changed(mut s)
+    checkpoint_queue(mut s, true)
+    let meter = TransferMeter { id, stage_id: job.stage_id.clone(), reuse_stage: reuse,
+                                exposed: std.sync.Atomic.new<u64>(PAGE_ROWS) }
+    watch_ordered_rows(mut meter, s.running, first)
+    PreparedBatch { job: move job, first, meter: move meter }
+}
+
+priv fn publish_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.Channel<BatchWork>,
+                      move batch: PreparedBatch, slots: TransferSlots) {
+    let PreparedBatch { job, first, meter } = move batch
+    let id = meter.id
     // At most 128 batches can be live. Allocate one counter for each
     // endpoint, shared by overlapping drops but independent of tab order.
     let endpoint = endpoint_key(job.cfg)
-    apply_profile(s.profiles, mut job)
     let quota = job.quota
     {
         let used = [false; 128]
@@ -92,14 +114,7 @@ priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.
             reset_flow(lane(slots, quota, false))
         }
     }
-    if id == 0 {
-        for row in 0..s.running.len() { s.running[row].stage_id = job.stage_id.clone() }
-    }
-    queue_changed(mut s)
-    checkpoint_queue(mut s, true)
-    let meter = TransferMeter { id, quota, stage_id: job.stage_id.clone(), reuse_stage: reuse,
-                                exposed: std.sync.Atomic.new<u64>(PAGE_ROWS) }
-    watch_ordered_rows(mut meter, s.running, first)
+    meter.quota = quota
     let handle = std.sync.Shared.new(move meter)
     let children: Vec<ChildSlot> = []
     for _ in 0..128 { children.push(ChildSlot {}) }
@@ -110,6 +125,26 @@ priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.
         .Err(.Full { item }) => { drop_batch(move item); s.cancel = true },
         .Err(.Closed { item }) => { drop_batch(move item); s.cancel = true },
     }
+}
+
+priv fn submit_batch(mut s: SolState, mut live: Vec<LiveBatch>, inbox: std.sync.Channel<BatchWork>,
+                     move job: SolJob, id: u64, slots: TransferSlots) needs { std.sys.Fs } {
+    let prepared = prepare_batch(mut s, move job, id)
+    publish_batch(mut s, mut live, inbox, move prepared, slots)
+}
+
+priv fn submit_desktop_batch(mut d: Desktop, mut s: SolState, mut live: Vec<LiveBatch>,
+                             inbox: std.sync.Channel<BatchWork>, move job: SolJob, id: u64, slots: TransferSlots)
+    needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    if !large_job(job) {
+        submit_batch(mut s, mut live, inbox, move job, id, slots)
+        return
+    }
+    let result = desktop_queue_step(mut d, mut s, .Stage { job: move job, id })
+    if s.quit { return }
+    let .Some(prepared) = move result else { s.quit = true; return }
+    publish_batch(mut s, mut live, inbox, move prepared, slots)
 }
 
 // A second drop must never overwrite a file while another transfer is
@@ -371,7 +406,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     let inbox = std.sync.Channel.unbounded<BatchWork>()
     let replies = std.sync.Channel.unbounded<BatchResult>()
     let live: Vec<LiveBatch> = Vec.new_linear()
-    submit_batch(mut s, mut live, inbox, move initial, 0, slots)
+    submit_desktop_batch(mut d, mut s, mut live, inbox, move initial, 0, slots)
     let start = std.perf.now_ns()
     let finished = TransferTotals {}
     let last = start
@@ -380,8 +415,10 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     let blocked_jobs = 0u64
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        let first = fork { run_batch(inbox, replies, slots, notices) }
-        tasks.push_linear(move first)
+        if !s.quit {
+            let first = fork { run_batch(inbox, replies, slots, notices) }
+            tasks.push_linear(move first)
+        }
         while !live.is_empty() && !s.quit && !s.cancel {
             apply_controls(mut s, live, notices)
             update_limits(slots, s.opts)
@@ -401,7 +438,8 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
                     check_after = 0
                     apply_connection_limits(mut job.cfg, s.prefs)
                     job.opts = dispatch_options(s.opts, job.opts)
-                    submit_batch(mut s, mut live, inbox, move job, tasks.len(), slots)
+                    submit_desktop_batch(mut d, mut s, mut live, inbox, move job, tasks.len(), slots)
+                    if s.quit { break }
                     let task = fork { run_batch(inbox, replies, slots, notices) }
                     tasks.push_linear(move task)
                     d.dirty = true

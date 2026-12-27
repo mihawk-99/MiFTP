@@ -18,6 +18,7 @@ from pyftpdlib.handlers import FTPHandler
 from pyftpdlib.servers import FTPServer
 
 from restart_test import BINARY, stop, wait_for
+from scale_test import read_queue, write_paged_queue
 
 
 class DesktopQueue(unittest.TestCase):
@@ -90,6 +91,50 @@ class DesktopQueue(unittest.TestCase):
     def put(self, path, data, modified=1_600_000_000):
         path.write_bytes(data)
         os.utime(path, (modified, modified))
+
+    def test_quit_during_large_queue_preparation(self):
+        # Close the real desktop from a successful read-only frame at each
+        # handoff. The next launch must find every job, still unstarted.
+        root = self.local.parent
+        library = root / "probe.so"
+        probe = Path(__file__).with_name("queue_startup_ui.c")
+        subprocess.run(["cc", "-O2", "-fPIC", "-shared", probe, "-o", library,
+                        "-ldl", "-lSDL3"], check=True)
+        count = 65_536
+        write_paged_queue(self.queue, (self.item(f"{i}.txt", size=1) for i in range(count)))
+        self.put(self.remote / "0.txt", b"z")
+        for message in ("Matching saved transfers…", "Preparing transfers…", "Saving the transfer queue…"):
+            with tempfile.TemporaryFile() as frames:
+                fd = frames.fileno()
+                env = dict(self.env, MIFTP_HISTORY_FD=str(fd), MIFTP_HISTORY_ROWS=str(count),
+                           MIFTP_QUIT_ON_QUEUE_FRAME=message, LD_PRELOAD=str(library))
+                child = subprocess.Popen([BINARY, "-H", "127.0.0.1", "-P", str(self.port),
+                                          "-j", "1", "--no-turbo", "gui", "/"],
+                                         cwd=root, env=env, pass_fds=[fd])
+                try:
+                    for _ in range(200):
+                        try:
+                            child.wait(timeout=.1)
+                            break
+                        except subprocess.TimeoutExpired:
+                            self.assertFalse(self.reads, f"Worker started before displaying {message}")
+                    self.assertEqual(child.poll(), 0, f"Could not close the desktop during {message}")
+                finally:
+                    stop(child, crash=True)
+                frames.seek(0)
+                self.assertIn(b"quit ", frames.read(), message)
+            self.assertFalse(self.reads)
+            self.assertFalse(list(self.local.iterdir()))
+            pending = read_queue(self.queue)
+            self.assertEqual(len(pending), count)
+            # Resume records the stage before dispatch, in case the process
+            # dies before its first progress sample. No payload was read.
+            staged = message == "Saving the transfer queue…"
+            self.assertTrue(all(row["remote"] == f"/{i}.txt" and row["local"] == str(self.local / f"{i}.txt")
+                                and not row["outcome"] and row["policy"] == "resume" and row["verify"]
+                                and bool(row.get("stage_id")) == staged and bool(row.get("started")) == staged
+                                for i, row in enumerate(pending)), message)
+            del pending
 
     def test_queued_verification_can_protect_originals_without_server_checksums(self):
         for name in ("normal", "strict", "normal2"):

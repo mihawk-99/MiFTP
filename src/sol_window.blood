@@ -277,7 +277,7 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
 priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sys.Fs } {
     // Keep window events and Ctrl+Q live. Discard input directed at
     // the loading screen before it can reach the restored queue.
-    if s.restoring_queue && ev.kind >= 0x300 {
+    if !s.queue_notice.is_empty() && ev.kind >= 0x300 {
         if ev.kind == 0x300 || ev.kind == 0x301 { d.modifiers = (ev.c & 65535).to_u16() }
         if ev.kind == 0x300 && ev.b == 'q' && (ev.c & 0xc0) != 0 { s.quit = true }
         return
@@ -437,10 +437,10 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs,
         }
     }
     let ev: SdlEvent = std.Default.default()
-    let wait_ms = if s.restoring_queue || d.outgoing is .Some(_) { 10i32 } else if animate || s.drag is .Some(_) || s.measuring { 33i32 } else if s.busy is .Idle { 300i32 } else { 50i32 }
+    let wait_ms = if !s.queue_notice.is_empty() || d.outgoing is .Some(_) { 10i32 } else if animate || s.drag is .Some(_) || s.measuring { 33i32 } else if s.busy is .Idle { 300i32 } else { 50i32 }
     // SDL's native wait holds the only scheduler slot on a single CPU.
     // Lend it to pending work, then poll without blocking the scheduler.
-    let received = if (s.restoring_queue || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
+    let received = if (!s.queue_notice.is_empty() || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
         let _ = try std.tasks.sleep(std.time.millis(if animate { 33 } else { 8 }))
         Sol.poll(mut ev)
     } else { Sol.wait(mut ev, wait_ms) }
@@ -455,38 +455,99 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs,
     }
 }
 
-// Only the worker owns the state being restored. The window can redraw
-// and close, but cannot dispatch work or checkpoint an incomplete queue.
-priv fn restore_desktop_queue(mut d: Desktop, mut s: SolState)
+// These steps can each take hundreds of milliseconds for a large queue.
+// Give the worker exclusive ownership. During that time the window can
+// still draw, resize and close, without dispatching or saving partial data.
+priv enum QueueStep {
+    Load { path: str }
+    Connect { result: ConnectionResult, keyring: bool }
+    Begin { job: SolJob }
+    Stage { job: SolJob, id: u64 }
+}
+
+priv struct PendingQueue {
+    state: SolState
+    step: Option<QueueStep>
+    batch: Option<PreparedBatch> = .None
+}
+
+priv const BACKGROUND_ROWS: u64 = 32768
+
+priv fn large_job(job: SolJob) -> bool {
+    job.paths.len() >= BACKGROUND_ROWS ||
+        (job.resume_tree is .Some(tree) && tree.files.len() >= BACKGROUND_ROWS)
+}
+
+priv fn large_offline_queue(rows: Vec<TransferRow>) -> bool {
+    let count = rows.len()
+    if count >= BACKGROUND_ROWS { return true }
+    for row in rows {
+        count += row.children.len()
+        if count >= BACKGROUND_ROWS { return true }
+    }
+    false
+}
+
+priv fn apply_queue_step(mut item: PendingQueue) needs { std.sys.Fs } {
+    let .Some(step) = std.mem.replace(mut item.step, .None) else { return }
+    match move step {
+        .Load { path } => load_queue(mut item.state, path),
+        .Connect { result, keyring } => finish_desktop_job(mut item.state, move result, keyring),
+        .Begin { job } => begin_job(mut item.state, move job),
+        .Stage { job, id } => item.batch = .Some(prepare_batch(mut item.state, move job, id)),
+    }
+}
+
+priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep) -> Option<PreparedBatch>
     needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
-    if s.queue_path.is_empty() { return }
-    let path = std.mem.replace(mut s.queue_path, "")
+    let reading = step is .Load { .. }
+    let label = match step {
+        .Load { .. } => "Restoring the transfer queue…",
+        .Connect { .. } => "Matching saved transfers…",
+        .Begin { .. } => "Preparing transfers…",
+        .Stage { .. } => "Saving the transfer queue…",
+    }
     let loading = SolState {
-        restoring_queue: true, prefs: s.prefs, still: true,
-        cfg: ServerConfig { host: "", user: "", pass: "" }, port: "",
+        queue_notice: tr(s, label), prefs: s.prefs, still: true,
+        cfg: ServerConfig { host: s.cfg.host.clone(), user: s.cfg.user.clone(), pass: "" }, port: s.port.clone(),
         local: Browser { path: s.local.path.clone() }, remote: Browser { path: s.remote.path.clone() },
     }
-    let pending = std.sync.Mutex.new(std.mem.replace(mut s, move loading))
+    let pending = std.sync.Mutex.new(PendingQueue {
+        state: std.mem.replace(mut s, move loading), step: .Some(move step),
+    })
     let ready = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move ready)
     scope {
         let task = fork {
-            pending.with { mut state => load_queue(mut state, path) }
+            pending.with { mut item => apply_queue_step(mut item) }
             ready.notify_all()
         }
-        // Skip the loading screen when the journal opens within 8 ms.
+        // Avoid a flash when a small queue opens within one frame.
         let _ = ready.wait_timeout(8000000)
+        d.dirty = true
         while !ready.is_set() && !s.quit { paint_and_wait(mut d, mut s) }
-        if s.quit { std.tasks.Task.cancel(move task) }
+        // The initial read is disposable. Once the queue is open, always
+        // finish the handoff so normal shutdown can save the complete state.
+        if s.quit && reading { std.tasks.Task.cancel(move task) }
         else { std.tasks.Task.join_ok(move task) }
     }
     let restored = std.sync.Mutex.into_inner(move pending)
-    if !s.quit {
-        s = move restored
-        sync_rows(mut s, d.layout)
-        d.dirty = true
-    }
+    let closing = s.quit
+    s = move restored.state
+    if closing { s.quit = true; return .None }
+    // The placeholder does not own tabs or a drag. Use the current window
+    // size and discard any pointer grab whose release arrived while busy.
+    s.drag = .None
+    s.hover = .None
+    d.dragging = .None
+    d.column = .None
+    d.divider = .None
+    d.pressed_row = ""
+    d.layout = scaled_layout(d.width, d.height, s.prefs, s.tabs.len() > 1, d.display)
+    sync_rows(mut s, d.layout)
+    d.dirty = true
+    move restored.batch
 }
 
 priv fn finish_desktop_job(mut s: SolState, move result: ConnectionResult, keyring: bool) {
@@ -542,7 +603,10 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
             pump(mut d, mut s)
         }
         if ready.load(.Acquire) {
-            finish_desktop_job(mut s, std.tasks.Task.join_ok(move task), keyring)
+            let result = std.tasks.Task.join_ok(move task)
+            if job.op is .Connect && result.reply.error.is_empty() && large_offline_queue(s.offline) && !s.quit {
+                let _ = desktop_queue_step(mut d, mut s, .Connect { result: move result, keyring })
+            } else { finish_desktop_job(mut s, move result, keyring) }
         } else {
             std.tasks.Task.cancel(move task)
             if job.op is .CompareTree { s.repeats.active = .None }
@@ -662,7 +726,10 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     d.saved_prefs = s.prefs
     if std.sys.Env.var("MIFTP_REDUCED_MOTION") == .Some("1") { s.still = true }
     if !resize(mut d, mut s) { destroy_layers(d); return desktop_failure() }
-    restore_desktop_queue(mut d, mut s)
+    if !s.queue_path.is_empty() {
+        let path = std.mem.replace(mut s.queue_path, "")
+        let _ = desktop_queue_step(mut d, mut s, .Load { path: move path })
+    }
     if s.quit { destroy_layers(d); return 0 }
     load_rules(mut s, config_file("sync.json"))
     expire_drops(drop_root(s), std.time.wall_ns())
@@ -700,7 +767,9 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
             if next_ready(mut s) is .Some(next) {
                 apply_connection_limits(mut next.cfg, s.prefs)
                 next.opts = dispatch_options(s.opts, next.opts)
-                begin_job(mut s, move next)
+                if large_job(next) {
+                    let _ = desktop_queue_step(mut d, mut s, .Begin { job: move next })
+                } else { begin_job(mut s, move next) }
                 d.dirty = true
             }
         } else if connect {
