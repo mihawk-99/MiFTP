@@ -102,7 +102,7 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
     fails { FtpError }
 {
-    if cfg.protocol != "ftp" && cfg.protocol != "ftps" && cfg.protocol != "sftp" {
+    if !valid_protocol(cfg.protocol) {
         fail FtpError { msg: "Unknown protocol ${cfg.protocol}" }
     }
     if !valid_encoding(cfg.protocol, cfg.encoding) { fail FtpError { msg: "Invalid filename encoding" } }
@@ -144,6 +144,12 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
         return move cli
     }
     let init_res = try {
+        // Implicit TLS is negotiated before reading even the first byte of
+        // the greeting. Both FTPS variants require encrypted data sockets.
+        if cfg.protocol == "ftps-implicit" {
+            cli.tls_ctx = tls_context(cfg)?
+            cli.control_tls = negotiate_tls(cli.ctrl_fd, cli.tls_ctx, cfg.host, 0, cfg.timeout)?
+        }
         let banner = cli.read_reply()?
         if banner.code != 220 {
             fail FtpError { msg: "Unexpected FTP greeting: ${banner.text}" }
@@ -168,7 +174,7 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
             fail FtpError { msg: "FTP USER rejected: ${u.text}" }
         }
 
-        if cfg.protocol == "ftps" {
+        if is_ftps(cfg.protocol) {
             let pbsz = cli.send_command("PBSZ 0")?
             let prot = cli.send_command("PROT P")?
             if !pbsz.ok() || !prot.ok() {

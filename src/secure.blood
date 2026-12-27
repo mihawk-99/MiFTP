@@ -72,6 +72,8 @@ priv shareable extern service SecureIO {
     fn configure(ctx: u64, op: i32, value: i64, ptr: u64) -> i64 = "SSL_CTX_ctrl"
     fn system_cas(ctx: u64) -> i32 = "SSL_CTX_set_default_verify_paths"
     fn custom_cas(ctx: u64, @ptr file: [u8], dir: u64) -> i32 = "SSL_CTX_load_verify_locations"
+    fn cert_info(tls: u64, @ptr mut dest: [u8], size: u64) -> i32 = "miftp_certificate_summary"
+    fn cert_reason(code: i64, @ptr mut dest: [u8], size: u64) -> i32 = "miftp_certificate_error"
     fn tls(ctx: u64) -> u64 = "SSL_new"
     fn fd(tls: u64, fd: i32) -> i32 = "SSL_set_fd"
     fn params(tls: u64) -> u64 = "SSL_get0_param"
@@ -101,6 +103,21 @@ priv fn await_socket(start: u64, timeout: u64)
     if (try std.tasks.sleep(std.time.millis(1))).is_err() {
         fail FtpError { msg: "Cancelled" }
     }
+}
+
+priv fn certificate_summary(tls: u64) -> str needs { SecureIO } {
+    if tls == 0 { return "" }
+    let buf = std.bytes.Bytes.zeroed(512)
+    let n = SecureIO.cert_info(tls, mut buf.slice_mut(0, 512), 512)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.view_range(0, n.to_u64())) ?? ""
+}
+
+priv fn certificate_error(code: i64) -> str needs { SecureIO } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let n = SecureIO.cert_reason(code, mut buf.slice_mut(0, 256), 256)
+    if n <= 0 { return "code $code" }
+    std.text.from_utf8_slice(buf.view_range(0, n.to_u64())) ?? "code $code"
 }
 
 priv fn tls_context(cfg: ServerConfig) -> u64 needs { SecureIO } fails { FtpError } {
@@ -155,7 +172,7 @@ priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64, timeout:
         if err != 2 && err != 3 {
             let reason = SecureIO.result(tls)
             if reason != 0 {
-                fail FtpError { msg: "TLS certificate verification failed for $host (code $reason)" }
+                fail FtpError { msg: "TLS certificate verification failed for $host (${certificate_error(reason)}). Check the hostname and trusted CA." }
             }
             fail FtpError { msg: "TLS handshake failed for $host (code $err)" }
         }

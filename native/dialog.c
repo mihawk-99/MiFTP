@@ -11,6 +11,10 @@ static const SDL_DialogFileFilter filters[] = {
     { "Site profiles", "json;xml" }, { "All files", "*" }
 };
 
+static const SDL_DialogFileFilter certificates[] = {
+    { "CA certificates", "pem;crt;cer" }, { "All files", "*" }
+};
+
 static void SDLCALL selected_file(void *userdata, const char *const *paths, int filter)
 {
     (void)userdata;
@@ -33,6 +37,15 @@ void miftp_dialog_start(SDL_Window *window, const char *path, bool loading)
     } else {
         SDL_ShowSaveFileDialog(selected_file, NULL, window, filters, 2, initial);
     }
+}
+
+void miftp_dialog_key(SDL_Window *window, const char *path, bool certificate)
+{
+    SDL_strlcpy(initial, path, sizeof initial);
+    SDL_SetAtomicInt(&status, 0);
+    SDL_ShowOpenFileDialog(selected_file, NULL, window,
+                           certificate ? certificates : NULL,
+                           certificate ? 2 : 0, initial, false);
 }
 
 int miftp_dialog_result(char *out, size_t capacity)

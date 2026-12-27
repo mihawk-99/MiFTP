@@ -5,7 +5,7 @@ namespace miftp
 
 priv fn print_usage() needs { std.sys.Stdio } {
     let msg = """
-    MiFTP v1.0.0 — FTP, explicit FTPS and SFTP client written in Blood
+    MiFTP v1.0.0 — FTP, FTPS and SFTP client written in Blood
 
     Usage:
       miftp                                 Open the Sol desktop on a graphical session
@@ -13,12 +13,13 @@ priv fn print_usage() needs { std.sys.Stdio } {
 
     Options:
       -H, --host <host>     Hostname, IPv4 or IPv6 address (default: 127.0.0.1)
-      -P, --port <port>     Port (FTP and explicit FTPS 21, SFTP 22)
+      -P, --port <port>     Port (FTP/FTPS 21, implicit FTPS 990, SFTP 22)
       --proxy URL           socks5://host:port or http://host:port (CONNECT)
       --proxy-user USER     Proxy login (password via MIFTP_PROXY_PASSWORD)
       --active              Active FTP/FTPS data connections (PORT or EPRT)
       --encoding NAME       FTP filename encoding (default UTF-8)
-      --ftps                Require TLS on control and data sockets
+      --ftps                Explicit TLS on control and data sockets
+      --ftps-implicit       Start TLS before the FTP greeting (port 990)
       --ca-file <path>      FTPS CA certificate bundle (default: system)
       --sftp                Use SSH file transfer
       --known-hosts <path>  OpenSSH host keys (default: ~/.ssh/known_hosts)
@@ -175,12 +176,13 @@ priv struct Launch {
 }
 
 priv fn protocol_port(protocol: str) -> u16 {
-    if protocol == "sftp" { 22 } else { 21 }
+    if protocol == "sftp" { 22 } else if protocol == "ftps-implicit" { 990 } else { 21 }
 }
 
 priv fn connection_mode(cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions) -> str {
     if cfg.protocol == "sftp" { return "SFTP" }
     if cfg.protocol == "ftps" { return "FTPS" }
+    if cfg.protocol == "ftps-implicit" { return "Implicit FTPS" }
     if feat.turbo && opts.prefer_turbo { "TURBO PSTOR/PRETR" } else { "STANDARD FTP" }
 }
 
@@ -193,6 +195,8 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     let filters = TransferFilters {}
     let requested_ssh = false
     let requested_tls = false
+    let explicit_tls = false
+    let implicit_tls = false
     let port_given = false
     let pass_given = false
     let host_given = false
@@ -243,8 +247,12 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             cfg.agent = true
             requested_ssh = true
             login_given = true
-        } else if a == "--ftps" || a == "--sftp" {
-            if a == "--sftp" { requested_ssh = true } else { requested_tls = true }
+        } else if a == "--ftps" || a == "--ftps-implicit" || a == "--sftp" {
+            if a == "--sftp" { requested_ssh = true }
+            else {
+                requested_tls = true
+                if a == "--ftps-implicit" { implicit_tls = true } else { explicit_tls = true }
+            }
             login_given = true
         } else if (a == "--ca-file" || a == "--known-hosts" || a == "--identity") && i + 1 < args.len() {
             i += 1
@@ -340,7 +348,8 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     if cfg.active && requested_ssh { option_error = "Active mode requires FTP or FTPS." }
     if requested_ssh && cfg.encoding != "UTF-8" { option_error = "SFTP requires UTF-8 filename encoding." }
     if requested_ssh { cfg.protocol = "sftp" }
-    if requested_tls { cfg.protocol = "ftps" }
+    if explicit_tls && implicit_tls { option_error = "Choose either explicit or implicit FTPS." }
+    if requested_tls { cfg.protocol = if implicit_tls { "ftps-implicit" } else { "ftps" } }
     if !pass_given && (requested_ssh || cfg.user != "anonymous") { cfg.pass = "" }
     let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { option_error }
     if !port_given { cfg.port = protocol_port(cfg.protocol) }
@@ -355,6 +364,7 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
         let first = scan_connection(cfg, ServerFeatures {}, opts.max_retries)?
         let feat = first.feat
         let mode_lbl = connection_mode(cfg, feat, opts)
+        if cfg.verbose && first.control_tls != 0 { println_out("TLS certificate (protocol, cipher, expiry)   ${certificate_summary(first.control_tls)}") }
         println_out("Connected to ${endpoint(cfg.host, cfg.port)} [$mode_lbl, workers=${opts.max_workers}, streams=${opts.streams_per_file}]")
 
         if cmd == "ls" {

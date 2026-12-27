@@ -4,11 +4,11 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Transport { Ftp, Ftps, Sftp }
+priv enum Transport { Ftp, Ftps, Implicit, Sftp }
 @derive(Copy, Eq)
 priv enum SiteField { Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity, FilePath, ProxyHost, ProxyPort, ProxyUser, ProxySecret }
 @derive(Copy, Eq)
-priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Encoding, Charset(u64), Direct, Http, Socks, Import, Export, Browse, AllSites, SingleSite, MiFTP, FileZilla, Apply, Previous, Next }
+priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Encoding, Charset(u64), SelectFile(SiteField), Direct, Http, Socks, Import, Export, Browse, AllSites, SingleSite, MiFTP, FileZilla, Apply, Previous, Next }
 
 priv const SITE_ROWS: u64 = 8
 
@@ -25,15 +25,12 @@ priv struct Manager {
     removing: bool = false
     network: bool = false
     charset: Option<u64> = .None
+    picking: Option<SiteField> = .None
     proxy_secret: str = ""
 }
 
-priv fn valid_protocol(value: str) -> bool {
-    value == "ftp" || value == "ftps" || value == "sftp"
-}
-
 priv fn protocol_name(kind: Transport) -> str {
-    match kind { .Ftp => "ftp", .Ftps => "ftps", .Sftp => "sftp" }
+    match kind { .Ftp => "ftp", .Ftps => "ftps", .Implicit => "ftps-implicit", .Sftp => "sftp" }
 }
 
 priv fn site_value(m: Manager, key: SiteField) -> str {
@@ -87,7 +84,7 @@ priv fn site_config(site: Site, secret: str, known_hosts: str, verbose: bool) ->
     ServerConfig {
         agent: site.agent, proxy: site.proxy.clone(), protocol: site.protocol.clone(), encoding: site.encoding.clone(), host: host_name(site.host), user: site.user.clone(),
         port: port.to_u16(), pass: secret.clone(), verbose, active: site.active && site.protocol != "sftp",
-        ca_file: if site.protocol == "ftps" { site.ca_file.clone() } else { "" },
+        ca_file: if is_ftps(site.protocol) { site.ca_file.clone() } else { "" },
         identity: if site.protocol == "sftp" { site.identity.clone() } else { "" },
         known_hosts: if site.known_hosts.is_empty() { known_hosts.clone() } else { site.known_hosts.clone() },
     }
@@ -214,7 +211,7 @@ priv fn save_profile(mut s: SolState, connect: bool) {
         return
     }
     if site.protocol != "sftp" { site.known_hosts = ""; site.identity = "" }
-    if site.protocol != "ftps" { site.ca_file = "" }
+    if !is_ftps(site.protocol) { site.ca_file = "" }
     let secret = s.manager.secret.clone()
     let proxy_secret = s.manager.proxy_secret.clone()
     if s.manager.index is .Some(index) && index < s.sites.len() { s.sites[index] = site.clone() }
@@ -234,6 +231,7 @@ priv fn save_profile(mut s: SolState, connect: bool) {
 }
 
 priv fn manager_action(mut s: SolState, action: Action) {
+    if s.manager.files.waiting { return }
     if !(s.manager.files.mode is .Closed) { exchange_action(mut s, action); return }
     if action is .Cancel { close_manager(mut s); return }
     if action is .Edit(field) { edit(mut s, field); return }
@@ -280,6 +278,13 @@ priv fn manager_action(mut s: SolState, action: Action) {
             s.manager.secret = ""
             s.manager.draft.identity = ""
             s.manager.note = ""
+        },
+        .SelectFile(field) => {
+            if field is .Ca | .Identity | .Hosts {
+                s.manager.picking = .Some(field)
+                s.manager.files.work = .Browse
+                s.manager.note = ""
+            }
         },
         .Encoding => {
             if s.manager.draft.protocol == "sftp" { return }
@@ -352,7 +357,7 @@ priv fn manager_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: b
         if !s.manager.draft.agent { fields.push(.Secret) }
         fields.push(.Local)
         fields.push(.Remote)
-        if s.manager.draft.protocol == "ftps" { fields.push(.Ca) }
+        if is_ftps(s.manager.draft.protocol) { fields.push(.Ca) }
         if s.manager.draft.protocol == "sftp" {
             if !s.manager.draft.agent { fields.push(.Identity) }
             fields.push(.Hosts)
@@ -447,13 +452,15 @@ priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, t
     let p = palette(s)
     let y = top
     let proto = s.manager.draft.protocol
-    manager_field(c, s, mut hits, x, y, 303.0, .Name, "Site name")
-    ui_text(c, "Protocol", box(x + 317.0, y, 254.0, 20.0), p.text, .Left)
-    let bx = x + 317.0
-    for kind in [Transport.Ftp, Transport.Ftps, Transport.Sftp] {
+    manager_field(c, s, mut hits, x, y, 220.0, .Name, "Site name")
+    ui_text(c, "Protocol", box(x + 234.0, y, 343.0, 20.0), p.text, .Left)
+    let bx = x + 234.0
+    for kind in [Transport.Ftp, Transport.Ftps, Transport.Implicit, Transport.Sftp] {
         let value = protocol_name(kind)
-        button(c, s, mut hits, box(bx, y + 22.0, 84.0, 31.0), to_upper_ascii(value), .Protocol(kind), proto == value)
-        bx += 88.0
+        let width = if kind is .Implicit { 129.0 } else if kind is .Ftp { 58.0 } else { 72.0 }
+        let caption = if kind is .Implicit { "Implicit FTPS" } else { to_upper_ascii(value) }
+        button(c, s, mut hits, box(bx, y + 22.0, width, 31.0), caption, .Protocol(kind), proto == value)
+        bx += width + 4.0
     }
     y += 62.0
     manager_field(c, s, mut hits, x, y, 452.0, .Host, "Host")
@@ -470,16 +477,19 @@ priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, t
     manager_field(c, s, mut hits, x, y, 282.0, .Local, "Default local folder")
     manager_field(c, s, mut hits, x + 296.0, y, 281.0, .Remote, "Default remote folder")
     y += 62.0
-    if proto == "ftps" {
-        manager_field(c, s, mut hits, x, y, 577.0, .Ca, "CA certificate bundle   ·   Leave blank for system trust")
+    if is_ftps(proto) {
+        manager_field(c, s, mut hits, x, y, 475.0, .Ca, "CA certificate bundle   ·   Leave blank for system trust")
+        button(c, s, mut hits, box(x + 483.0, y + 22.0, 94.0, 31.0), "Browse…", .Manage(.SelectFile(.Ca)), false)
     } else if proto == "sftp" {
         if s.manager.draft.agent {
             ui_text(c, "Key source", box(x, y, 282.0, 20.0), p.text, .Left)
             ui_text(c, "SSH_AUTH_SOCK", box(x, y + 22.0, 282.0, 31.0), p.muted, .Left)
         } else {
-            manager_field(c, s, mut hits, x, y, 282.0, .Identity, "Private key file   ·   Optional")
+            manager_field(c, s, mut hits, x, y, 240.0, .Identity, "Private key file   ·   Optional")
+            button(c, s, mut hits, box(x + 246.0, y + 22.0, 36.0, 31.0), "…", .Manage(.SelectFile(.Identity)), false)
         }
-        manager_field(c, s, mut hits, x + 296.0, y, 281.0, .Hosts, "Host keys   ·   ~/.ssh/known_hosts")
+        manager_field(c, s, mut hits, x + 296.0, y, 239.0, .Hosts, "Host keys   ·   known_hosts")
+        button(c, s, mut hits, box(x + 541.0, y + 22.0, 36.0, 31.0), "…", .Manage(.SelectFile(.Hosts)), false)
     } else {
         fill(c.cr, box(x, y + 7.0, 577.0, 44.0), 4.0, p.body, 1.0)
         ui_text(c, "FTP sends credentials and files in clear text.", box(x + 12.0, y + 7.0, 548.0, 44.0), p.muted, .Left)
@@ -506,6 +516,7 @@ priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, t
     }
     let note = if !s.manager.note.is_empty() { s.manager.note.clone() }
                else if proto == "sftp" { "SFTP requires a verified host key. Use absolute paths for custom key files." }
+               else if proto == "ftps-implicit" { "Implicit FTPS starts TLS before the server greeting." }
                else if proto == "ftps" { "Explicit TLS protects both the connection and the file data." }
                else { "Passwords are never written to the profile file." }
     label(c, note, box(x, y + 86.0, 576.0, 40.0), 13.3, false,
