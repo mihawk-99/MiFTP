@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
-"""Compare desktop FTP engines with a private network, filesystem, D-Bus and X11.
+"""Compare desktop FTP engines or time MiFTP commands in isolation.
 
 Run with --help for available workloads. See docs/benchmarks.md for methodology.
 """
@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 # Number of files, bytes each, delay for each control command, per-connection bytes/s.
 CASES = {"small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
+         "epsv": (16, 8192, .04, 0), "private": (16, 8192, .04, 0),
          "limited": (1, 9 * MIB, 0, 4 * MIB), "smoke": (8, 4096, 0, 0)}
 
 
@@ -47,7 +48,7 @@ def wait(child, predicate, timeout=20):
 
 
 @contextmanager
-def endpoint(remote, stats, delay, rate):
+def endpoint(remote, stats, delay, rate, reject_epsv=False):
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import FTPHandler, ThrottledDTPHandler
     from pyftpdlib.ioloop import IOLoop
@@ -69,6 +70,13 @@ def endpoint(remote, stats, delay, rate):
             with lock:
                 return super().ftp_CWD(path)
 
+        def ftp_EPSV(self, line):
+            if reject_epsv:
+                # Advertise EPSV in FEAT, then reject it on every session.
+                self.respond("502 Extended passive mode unsupported.")
+            else:
+                super().ftp_EPSV(line)
+
         def pre_process_command(self, line, cmd, arg):
             with lock:
                 stats["commands"][cmd] += 1
@@ -80,6 +88,14 @@ def endpoint(remote, stats, delay, rate):
             if delay:
                 time.sleep(delay)
             super().pre_process_command(line, cmd, arg)
+
+        def log_cmd(self, cmd, arg, respcode, respstr):
+            if cmd in ("MFMT", "RNTO") and 200 <= respcode < 300:
+                # Include the last file's timestamp and publication, even
+                # when one client stages uploads and the other writes directly.
+                with lock:
+                    stats["published"] = time.perf_counter()
+            super().log_cmd(cmd, arg, respcode, respstr)
 
         def done(self, filename):
             with lock:
@@ -129,18 +145,22 @@ def start_folder(child, stats, upload):
     run("xdotool", "mousemove", "180" if upload else "765", "525", "click", "1", "key", "End", "Return")
 
 
-def miftp(client, home, local, port, workers, upload):
+def miftp(client, home, local, port, workers, upload, cli):
+    args = [f"/clients/{client}", "-H", "127.0.0.1", "-P", str(port), "-u", "bench", "-p", "temporary",
+            "-j", str(workers), "--fixed-workers", "--no-turbo", "--retries", "0"]
+    if cli:
+        return args + ["-q"] + (["upload", str(local / "payload"), "/"] if upload else
+                               ["download", "/payload", str(local)])
     config = home / ".config/miftp"
     config.mkdir(parents=True)
     row = dict(host="127.0.0.1", port=port, protocol="ftp", user="bench", local=str(local / "payload"),
                remote="/payload", upload=upload, size=0, priority=2, started=False, outcome=0,
                paused=False, verify=False, policy="overwrite")
     (config / "queue.json").write_text(json.dumps(dict(version=1, paused=False, rows=[row])))
-    return [f"/clients/{client}", "-H", "127.0.0.1", "-P", str(port), "-u", "bench", "-p", "temporary",
-            "-j", str(workers), "--fixed-workers", "--no-turbo", "--retries", "0", "gui", "/"]
+    return args + ["gui", "/"]
 
 
-def trial(root, client, case, workers, upload):
+def trial(root, client, case, workers, upload, cli):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -150,15 +170,23 @@ def trial(root, client, case, workers, upload):
     count, size, delay, rate = CASES[case]
     source, target = (local, remote) if upload else (remote, local)
     (source / "payload").mkdir()
+    if case == "private":
+        (target / "payload").mkdir()
     for i in range(count):
         filename = source / f"payload/{i:06d}.bin"
         filename.write_bytes(hashlib.shake_256(str(i).encode()).digest(size))
         os.utime(filename, (1600000000 + i, 1600000000 + i))
+        if case == "private":
+            existing = target / "payload" / filename.name
+            existing.write_bytes(b"old")
+            existing.chmod(0o600)
     stats = dict(commands=Counter(), finished=0, connections=set())
-    with endpoint(remote, stats, delay, rate) as port:
+    timing = {}
+    with endpoint(remote, stats, delay, rate, case == "epsv") as port:
         fz = client == "FileZilla"
-        cmd = filezilla(home, local, port, workers) if fz else miftp(client, home, local, port, workers, upload)
-        child = subprocess.Popen(cmd, env=env, cwd=local)
+        cmd = filezilla(home, local, port, workers) if fz else miftp(client, home, local, port, workers, upload, cli)
+        started = time.perf_counter()
+        child = subprocess.Popen(cmd, env=env, cwd=local, stdout=subprocess.PIPE if cli else None)
 
         def complete():
             for i in range(count):
@@ -171,21 +199,34 @@ def trial(root, client, case, workers, upload):
             return True
 
         try:
-            if fz:
-                start_folder(child, stats, upload)
-            wait(child, lambda: stats["finished"] >= count, 30)
-            wait(child, complete, 5)
-            if not fz:
+            if cli:
+                output, _ = child.communicate(timeout=45)
+                finished = time.perf_counter()
+                if child.returncode or not complete() or stats["finished"] != count:
+                    raise AssertionError(f"CLI exit {child.returncode}, incomplete transfer: {output[-1000:]!r}")
+                timing["wall_s"] = round(finished - started, 6)
+            else:
+                if fz:
+                    start_folder(child, stats, upload)
+                wait(child, lambda: stats["finished"] >= count, 30)
+                wait(child, complete, 5)
+            if not cli and not fz:
                 def outcome():
                     queue = json.loads((home / ".config/miftp/queue.json").read_bytes())
                     return queue["rows"][0]["outcome"] if queue["rows"] else None
                 result = wait(child, outcome)
                 if result != 1:
                     raise AssertionError(f"MiFTP desktop outcome {result}")
-            time.sleep(.15)
+                finished = time.perf_counter()
+                timing["queue_s"] = round(finished - started, 6)
+            if not fz:
+                timing["before_data_s"] = round(stats["first"] - started, 6)
+                timing["after_data_s"] = round(finished - stats["last"], 6)
+            if not cli:
+                time.sleep(.15)
         except Exception:
             print(client, case, stats, file=sys.stderr)
-            if shutil.which("magick"):
+            if not cli and shutil.which("magick"):
                 run("magick", "import", "-window", "root", "/out/failure.png", check=False)
             raise
         finally:
@@ -206,16 +247,24 @@ def trial(root, client, case, workers, upload):
     for name in expected:
         if (source / name).read_bytes() != (target / name).read_bytes():
             raise AssertionError(f"Content mismatch: {name}")
+        if case == "private" and (target / name).stat().st_mode & 0o777 != 0o600:
+            raise AssertionError(f"Private permissions lost: {name}")
     seconds = stats["last"] - stats["first"]
+    if upload:
+        if stats.get("published", 0) < stats["last"]:
+            raise AssertionError(f"Missing final upload metadata or publication: {stats}")
+        timing["publish_s"] = round(stats["published"] - stats["first"], 6)
     return dict(client=client, case=case, direction="upload" if upload else "download",
                 files=count, bytes=count * size, seconds=round(seconds, 6), files_s=round(count / seconds, 2),
                 mib_s=round(count * size / MIB / seconds, 2), workers=workers,
-                sessions=len(stats["connections"]), commands=stats["commands"])
+                sessions=len(stats["connections"]), commands=stats["commands"], **timing)
 
 
 def inside(opts):
     if socket.if_nameindex() != [(1, "lo")] or not Path("/bench/.private").exists():
         raise RuntimeError("Requires an isolated network namespace and temporary filesystem")
+    # Make the server's creation mode deterministic for replacement tests.
+    os.umask(0o022)
     from pyftpdlib.log import config_logging
     config_logging(level=logging.ERROR)
     results = []
@@ -226,15 +275,17 @@ def inside(opts):
                 offset = n % len(clients)
                 for client in clients[offset:] + clients[:offset]:
                     with tempfile.TemporaryDirectory(dir="/bench") as tmp:
-                        record = trial(Path(tmp), client, case, opts["workers"], direction == "upload")
+                        record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"])
                         results.append(record)
                         print(json.dumps(record), flush=True)
     for client in opts["clients"]:
         for case in opts["case"]:
             for direction in opts["direction"]:
-                times = [r["seconds"] for r in results if (r["client"], r["case"], r["direction"]) ==
-                         (client, case, direction)]
-                print(f"{client:20} {case:10} {direction:10} median {statistics.median(times):.6f} s")
+                samples = [r for r in results if (r["client"], r["case"], r["direction"]) ==
+                           (client, case, direction)]
+                medians = [f"{key}={statistics.median(r[key] for r in samples):.6f}"
+                           for key in ("seconds", "publish_s", "wall_s", "queue_s") if key in samples[0]]
+                print(f"{client:20} {case:10} {direction:10} median", *medians)
 
 
 def main():
@@ -245,24 +296,29 @@ def main():
     args.add_argument("--case", choices=CASES, action="append")
     args.add_argument("--direction", choices=("download", "upload"), action="append")
     args.add_argument("--no-filezilla", action="store_true")
+    args.add_argument("--cli", action="store_true", help="Measure MiFTP command launch through exit (no desktop clients)")
     opts = args.parse_args()
+    if not opts.cli and "private" in (opts.case or []):
+        args.error("Private replacement trials require --cli to avoid desktop conflict prompts")
     import pyftpdlib
-    tools = ["bwrap", "xvfb-run", "Xvfb", "xauth", "dbus-run-session"]
-    if not opts.no_filezilla:
+    tools = ["bwrap"]
+    if not opts.cli:
+        tools.extend(["xvfb-run", "Xvfb", "xauth", "dbus-run-session"])
+    if not opts.no_filezilla and not opts.cli:
         tools.extend(["filezilla", "xdotool"])
     for tool in tools:
         if not shutil.which(tool):
-            args.error(f"Missing desktop benchmark dependency: {tool}")
+            args.error(f"Missing benchmark dependency: {tool}")
     output = ROOT / "build/measure"
     output.mkdir(parents=True, exist_ok=True)
-    clients = [] if opts.no_filezilla else ["FileZilla"]
+    clients = [] if opts.no_filezilla or opts.cli else ["FileZilla"]
     binds = []
     for path in opts.binaries:
-        if path.name in clients or not path.is_file() or not os.access(path, os.X_OK):
+        if path.name == "FileZilla" or path.name in clients or not path.is_file() or not os.access(path, os.X_OK):
             args.error("Provide executable paths with unique basenames")
         clients.append(path.name)
         binds += ["--ro-bind", path.resolve(), "/clients/" + path.name]
-    data = dict(clients=clients, workers=opts.workers, runs=opts.runs,
+    data = dict(clients=clients, workers=opts.workers, runs=opts.runs, cli=opts.cli,
                 case=opts.case or ["small", "delay", "limited"], direction=opts.direction or ["download", "upload"])
     # Do not inherit any sockets, processes, saved sites, credentials, home or
     # desktop from the host. The tested binaries have only loopback networking.
@@ -270,7 +326,6 @@ def main():
         root = Path(tmp)
         (root / ".private").touch()
         (root / "runtime").mkdir(mode=0o700)
-        x11 = Path(shutil.which("Xvfb")).resolve().parent.parent
         modules = Path(pyftpdlib.__file__).resolve().parents[1]
         env = dict(PATH="/x11/bin:/usr/bin", LD_LIBRARY_PATH="/x11/lib", LANG="C.UTF-8",
                    HOME="/bench", XDG_RUNTIME_DIR="/bench/runtime", XDG_SESSION_TYPE="x11", NO_AT_BRIDGE="1",
@@ -282,13 +337,15 @@ def main():
                    "--tmpfs", "/tmp", "--dir", "/tmp/.X11-unix", "--dir", "/var/lib/xkb",
                    "--bind", root, "/bench", "--chdir", "/bench",
                    "--ro-bind", Path(__file__).resolve(), "/scripts/performance_test.py",
-                   "--ro-bind", ROOT / "assets", "/clients/assets", "--ro-bind", x11, "/x11",
+                   "--ro-bind", ROOT / "assets", "/clients/assets",
                    "--ro-bind", modules, "/deps", "--bind", output, "/out", *binds]
         for key, value in env.items():
             command += ["--setenv", key, value]
-        command += ["xvfb-run", "-e", "/out/xvfb.log", "-a", "-s",
-                    "-screen 0 1280x960x24 -extension GLX -nolisten tcp",
-                    "dbus-run-session", "--", "python3", "-c",
+        if not opts.cli:
+            x11 = Path(shutil.which("Xvfb")).resolve().parent.parent
+            command += ["--ro-bind", x11, "/x11", "xvfb-run", "-e", "/out/xvfb.log", "-a", "-s",
+                        "-screen 0 1280x960x24 -extension GLX -nolisten tcp", "dbus-run-session", "--"]
+        command += ["python3", "-c",
                     "import performance_test as p,sys,json; p.inside(json.loads(sys.argv[1]))",
                     json.dumps(data)]
         subprocess.run(command, check=True)

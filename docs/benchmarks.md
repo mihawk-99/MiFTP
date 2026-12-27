@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99> -->
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 
-# Desktop FTP measurements
+# FTP transfer measurements
 
 ## Reproduce the comparison
 
@@ -15,25 +15,87 @@ blood build --opt 2 -o build/candidate
 python tests/performance_test.py build/candidate --case smoke --runs 1
 python tests/performance_test.py build/candidate --runs 3 --workers 2
 python tests/performance_test.py build/candidate --case delay --runs 3 --workers 8
+python tests/performance_test.py build/candidate --case epsv --runs 3
+python tests/performance_test.py build/candidate --cli --case delay --case epsv --case private --runs 3
+python tests/performance_test.py build/candidate --cli --case small --runs 10
 ```
 
 Add an earlier MiFTP executable before the candidate to compare both with FileZilla. Give each binary a unique filename. Use `--direction download` or `--direction upload` for a single direction. Each trial prints one JSON record with file counts, bytes, elapsed seconds, rates, transfer sessions and FTP commands. Median times follow the individual records.
 
-## What the timer measures
+Use `--cli` to time whole MiFTP commands with the same private filesystem and loopback server. This mode needs Bubblewrap and Python with pyftpdlib. It skips X11, D-Bus and FileZilla. Use `--no-filezilla` for a MiFTP-only desktop run.
 
-The server starts its clock on the first RETR or STOR and stops it when the last file finishes on the data channel. This includes control commands between files. It excludes setup, initial directory scans, the final metadata and rename commands, queue persistence and GUI startup. Results describe that specific transfer interval. A faster interval cannot establish faster end-to-end operation or better responsiveness.
+## What the timers measure
 
-For each trial, MiFTP restores one folder job and FileZilla starts one folder from its file pane. The order rotates across runs. All clients use standard passive FTP, binary files, equal worker limits, a fresh destination and timestamp preservation. MiFTP uses fixed workers with Turbo and retries off. The harness checks one transfer per file, the complete set of destination filenames, exact bytes, modification times to the second and the MiFTP queue outcome. All data is generated locally. No production credentials or files are involved.
+| JSON field | Interval |
+| --- | --- |
+| `seconds` | First RETR or STOR through the last completed data channel. Includes commands between files. The rates use this interval. |
+| `publish_s` | First STOR through the last successful MFMT or RNTO response. Includes final timestamp and rename work. |
+| `wall_s` | MiFTP CLI launch through process exit, including login, scanning, all transfers and publication. |
+| `queue_s` | MiFTP desktop launch until the harness observes the destination sizes, timestamps and saved successful queue outcome. Polling runs about every 20 ms. |
+| `before_data_s` and `after_data_s` | Portions of the MiFTP CLI or desktop interval before the first RETR or STOR and after the last completed data channel. |
+
+Only the first two timers apply to both desktop clients. FileZilla starts a transfer from the file pane after login. MiFTP restores a folder job on launch. Comparing startup or queue completion across those workflows would include the test driver's interaction delay.
+
+Client order rotates across runs. All clients use passive FTP, binary files, equal worker limits and timestamp preservation. MiFTP uses fixed workers with Turbo and retries off. The harness checks one transfer per file, the complete set of destination filenames, exact bytes, modification times to the second and the MiFTP exit status or desktop queue outcome. Destinations start empty except in the private replacement case. All data is generated locally.
 
 | Workload | Files per direction | Server conditions |
 | --- | ---: | --- |
 | Small files | 300 × 8 KiB | Local loopback |
 | Control delay | 16 × 8 KiB | Each FTP command waits 40 ms in its own session thread |
+| EPSV refusal (`epsv`) | 16 × 8 KiB | Same delay, with EPSV advertised in FEAT and refused with 502 |
+| Private replacement (`private`, CLI only) | 16 × 8 KiB | Same delay, replacing existing files and checking each retains mode 0600 |
 | Bandwidth limit | 1 × 9 MiB | pyftpdlib throttles the single data channel at 4 MiB/s |
 
 The delay models command overhead only. It does not model packet loss, congestion or a particular WAN. The bandwidth limiter allows bursts, so a short sample may exceed the nominal cap.
 
-## Results on December 26, 2026
+## Connection reuse and integrity checks
+
+Tests on December 26, 2026 used CachyOS Linux 7.3.8, a Ryzen 7 5700X3D, tmpfs and pyftpdlib 2.2.0. Values are median seconds across three runs with two workers unless indicated. The build IDs below are SHA-256 prefixes for optimized executables.
+
+### Whole MiFTP commands
+
+| Workload | Direction | Before mode checks | Mode checks | Dual listings | Connection reuse |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Control delay | Download | 1.388 | 1.506 | 1.624 | 1.425 |
+| Control delay | Upload | 2.560 | 2.752 | 2.840 | 2.649 |
+| EPSV refusal | Download | 1.744 | 1.863 | 2.109 | 1.504 |
+| EPSV refusal | Upload | 2.896 | 3.113 | 3.271 | 2.746 |
+| Private replacement | Download | — | 1.505 | 1.625 | 1.424 |
+| Private replacement | Upload | — | 3.865 | 3.975 | 3.777 |
+
+The first three builds were `73ba7c063a3e`, `5fa0d5562f99` and `7e5ca50edf1f`. The last column uses `18ccd20d02c8` for fresh destinations and `4a49336cf25d` for private replacements. The latter adds desktop session reuse. The private workload starts with builds that support remote mode checks. Earlier milestones include other changes, so the command counts matter when interpreting these times.
+
+- Mode negotiation added one OPTS per connection. A fresh folder upload also read a shared directory inventory. Checking both MLSD and LIST exposed links hidden by one view. With both checks, the 16-file download used two MLSD and two LIST commands for the parent and payload together.
+- Reusing the initial login removed one USER, PASS, TYPE and two OPTS commands. The two file workers kept independent sessions. On a server that rejected EPSV, remembering permanent refusals per session reduced failed commands from 20 to 3 on downloads and 18 to 3 on uploads. In a separate paired test, that fix alone (`bb2f737dcc37`) cut whole-command times from 2.110 to 1.706 seconds down and 3.244 to 2.917 seconds up.
+- Every private upload batch issued 48 MLST and 16 SITE CHMOD commands. MiFTP inspected each destination and temporary file, applied the original access bits and verified the change before renaming. All 288 private replacements across both directions retained mode 0600.
+- For 300 files with no added delay, the first three-run sample was noisy. Ten alternating trials of the dual-listing and desktop-reuse builds gave 0.094 and 0.093 seconds down, 0.193 and 0.194 seconds up. These differences do not establish a loopback speedup.
+
+### Desktop uploads
+
+Forwarding the authenticated preflight connection to the scanner removed a separate login. In paired trials of `18ccd20d02c8` and `4a49336cf25d`, each batch used five logins instead of six. The scanner still read fresh directory contents and each transfer worker kept its own connection.
+
+| Workload | Launch to first STOR before | After | Launch to saved outcome before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Control delay | 1.945 | 1.734 | 4.263 | 3.957 |
+| EPSV refusal | 2.120 | 1.866 | 4.509 | 3.996 |
+| Small files | 0.530 | 0.584 | 0.808 | 0.807 |
+
+The delayed trials saved about 0.21–0.25 seconds before the first STOR. Queue timing also varies with refresh and persistence. The first STOR through final publication interval stayed near 1.90 seconds in both delayed cases.
+
+### Comparison with FileZilla 3.72.1
+
+The following separate runs used the same Xvfb display settings and server for FileZilla and MiFTP `4a49336cf25d`. The download column measures RETR through the last data channel. The upload column includes publication through the last MFMT or RNTO. Both exclude login, the initial scan and GUI startup.
+
+| Workload | Worker limit | MiFTP download | FileZilla download | MiFTP upload | FileZilla upload |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Small files | 2 | 0.085 | 0.183 | 0.196 | 0.206 |
+| Control delay | 2 | 0.608 | 0.619 | 1.908 | 0.972 |
+| Control delay | 8 | 0.126 | 0.128 | 0.448 | 0.565 |
+| Bandwidth limit | 2 | 2.013 | 2.013 | 2.019 | 2.014 |
+
+All 48 trials passed, covering 3,996 files. MiFTP finished the small-file download interval sooner. Small-file upload times varied between runs. FileZilla was faster on delayed uploads with two workers. MiFTP was faster with eight, even counting the last rename. The server saw eight transfer sessions for both clients in those trials. Each MiFTP upload retained the SIZE check and temporary-file rename. The result depends on worker limits, server behavior and batch size. The shared timers do not establish which desktop finishes an entire user action first.
+
+## Earlier data-channel comparison on December 26, 2026
 
 This run used a Ryzen 7 5700X3D with 16 logical CPUs, CachyOS Linux 7.3.8, tmpfs, software rendering, pyftpdlib 2.2.0 and FileZilla 3.72.1. All values are medians in seconds over three trials. Lower is faster. The two MiFTP builds were the saved baseline (`1dadab9241ab`) and the optimized listing milestone (`26d9130af985`). These identifiers are the first 12 digits of each executable's SHA-256.
 
