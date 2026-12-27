@@ -196,8 +196,10 @@ pub fn scan_local_upload(
     mut jobs: Vec<FileJob>,
     mut dirs: Vec<str>,
 ) needs { std.sys.Fs } fails { FtpError } {
+    if !listing_name(basename_of(local_path)) { fail FtpError { msg: "Invalid transfer name: $local_path" } }
+    walk_local_folder(parent_remote_dir(local_path), false)?
     let st = try {
-        std.sys.Fs.stat(local_path)?
+        std.sys.Fs.lstat(std.path.normalize(local_path))?
     } catch {
         e => fail FtpError { msg: "Cannot stat $local_path: $e" }
     }
@@ -221,12 +223,14 @@ pub fn scan_local_upload(
     let base_remote = join_remote_path(remote_dir, root_leaf)
     if !dirs.contains(base_remote) { dirs.push(base_remote.clone()) }
 
-    let stack_local: Vec<str> = [local_path.clone()]
+    let root = std.path.normalize(local_path)
+    let stack_local: Vec<str> = [root.clone()]
     let stack_remote: Vec<str> = [base_remote]
 
     while !stack_local.is_empty() {
         let ldir = (try stack_local.pop()).ok() ?? ""
         let rdir = (try stack_remote.pop()).ok() ?? ""
+        check_tree_path(root, ldir)?
         let entries = try {
             std.sys.Fs.list(ldir)?
         } catch {
@@ -241,28 +245,43 @@ pub fn scan_local_upload(
                 stack_remote.push(rchild)
             } else if ent.kind is .File {
                 let cst = try {
-                    std.sys.Fs.stat(lchild)?
+                    std.sys.Fs.lstat(lchild)?
                 } catch {
                     e => fail FtpError { msg: "Cannot stat $lchild: $e" }
                 }
+                if !(cst.kind is .File) { fail FtpError { msg: "Source changed: $lchild" } }
                 jobs.push(FileJob {
                     local_path: lchild,
                     remote_path: rchild,
                     size: cst.len,
                 })
-            }
+            } else { fail FtpError { msg: "Cannot transfer link or special file: $lchild" } }
         }
     }
 }
 
 priv fn ensure_download_dir(path: str) needs { std.sys.Fs } fails { FtpError } {
+    walk_local_folder(path, true)?
+}
+
+// Check parents before creating anything. lstat on just the last component
+// would already have traversed a substituted parent directory.
+priv fn walk_local_folder(path: str, create: bool) needs { std.sys.Fs } fails { FtpError } {
+    let step = if path.starts_with("/") { "/" } else { "." }
     try {
-        std.sys.Fs.make_dir_all(path)?
-        if !(std.sys.Fs.lstat(path)?.kind is .Dir) {
-            fail FtpError { msg: "Not a regular directory: $path" }
+        for part in path.split("/") {
+            if part.is_empty() || part == "." { continue }
+            step = std.path.join(step, part)
+            let st = try std.sys.Fs.lstat(step)
+            if st is .Ok(info) && info.kind is .Dir { continue }
+            if create && st is .Err(err) && err.kind is .NotFound {
+                std.sys.Fs.make_dir_all(step)?
+                if std.sys.Fs.lstat(step)?.kind is .Dir { continue }
+            }
+            fail FtpError { msg: "Not a regular directory: $step" }
         }
     } catch {
-        std.sys.IoError { kind, .. } => fail FtpError { msg: "Cannot create $path ($kind)" },
+        std.sys.IoError { kind, .. } => fail FtpError { msg: "Cannot access $path ($kind)" },
         FtpError { msg } => fail FtpError { msg },
     }
 }
@@ -274,20 +293,20 @@ pub fn scan_remote_download(
     local_dir: str,
     mut jobs: Vec<FileJob>,
 ) needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
-    // Check if remote_path is a directory via CWD (many FTP servers return 213 on SIZE for dirs)
-    let prev_cwd = (try ctrl.pwd()).ok() ?? "/"
-    let is_dir = (try ctrl.cwd(remote_path)).is_ok()
-    if is_dir {
-        if (try ctrl.cwd(prev_cwd)).is_err() {}
-    } else {
-        let sz = ctrl.file_size(remote_path)?
+    let probe = scan_request(mut ctrl, .Inspect, remote_path)?
+    if probe[0].is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $remote_path" } }
+    if remote_path != "/" && !listing_name(basename_of(remote_path)) {
+        fail FtpError { msg: "Invalid transfer name: $remote_path" }
+    }
+    ensure_download_dir(local_dir)?
+    if !probe[0].is_dir {
         let leaf = basename_of(remote_path)
         let lpath = std.path.join(local_dir, leaf)
         jobs.push(FileJob {
             local_path: lpath,
             remote_path: remote_path.clone(),
-            remote_ns: download_stamp(mut ctrl, remote_path, .None)?,
-            size: sz,
+            remote_ns: download_stamp(mut ctrl, remote_path, .Some(probe[0].modify.clone()))?,
+            size: probe[0].size,
         })
         return
     }
@@ -304,7 +323,7 @@ pub fn scan_remote_download(
         let ldir = (try stack_local.pop()).ok() ?? ""
         let entries = ctrl.list_dir(rdir)?
         for ent in entries {
-            if ent.is_symlink { continue }
+            if ent.is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: ${ent.name}" } }
             let rchild = join_remote_path(rdir, ent.name)
             let lchild = std.path.join(ldir, ent.name)
             if ent.is_dir {

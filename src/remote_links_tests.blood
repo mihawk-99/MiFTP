@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Desktop link actions never edit, move or finish a cut through a link" {
+    // Reordered views must agree by exact name, not by row number.
+    let entries: Vec<RemoteEntry> = [RemoteEntry { name: "notes", size: 3 }, RemoteEntry { name: "alias", is_dir: true }]
+    let legacy: Vec<RemoteEntry> = [RemoteEntry { name: "alias", is_symlink: true }, RemoteEntry { name: "notes", size: 3 }]
+    assert (try reconcile_listing("/", mut entries, legacy)).is_ok()
+    assert entries[1].is_symlink && !entries[1].is_dir && !entries[0].is_symlink
+    legacy[1].size = 7
+    assert (try reconcile_listing("/", mut entries, legacy)).is_err()
+    legacy[1].name = "other"
+    assert (try reconcile_listing("/", mut entries, legacy)).is_err()
+
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_LINKS_ROOT") else { return }
+        let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_LINKS_PORT") ?? "")).ok() ?? 0).to_u16()
+        assert port > 0 && root.starts_with("/tmp/miftp-audit-")
+        let cfg = ServerConfig { port, user: "tester", pass: "loopback", timeout: 3 }
+        let job = new_job(SolState { cfg, connected: true }, .Move)
+        job.side = .Remote
+        job.remote = "/"
+        job.paths = ["/report"]
+        job.destination = "/alias"
+        job.approved = true
+        let reply = SolReply {}
+        assert (try move_selection(job, mut reply)).is_err() && reply.moved == 0
+        job.op = .LaunchEditor
+        job.paths = ["/shortcut"]
+        job.destination = "$root/work"
+        assert (try download_edit(job, transfer_slots(1), TransferMeter {})).is_err()
+        job.op = .Permissions
+        job.change.mode = "700"
+        assert (try change_files(job, mut reply)).is_ok() && reply.skipped_links == 1 && reply.changed == 0
+        job.remote = "/alias"
+        job.paths = ["/alias/notes"]
+        assert (try change_files(job, mut reply)).is_err() && reply.changed == 0
+        job.op = .Delete
+        job.cut = true
+        job.receipt = [CutItem { local: "$root/local/notes", remote: "/alias/notes" }]
+        assert (try change_files(job, mut reply)).is_err() && reply.changed == 0
+    }
+}

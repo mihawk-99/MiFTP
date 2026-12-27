@@ -114,10 +114,9 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         }
     }
     if job.side is .Local {
+        walk_local_folder(source, false)?
+        walk_local_folder(job.destination, false)?
         try {
-            if !(std.sys.Fs.lstat(job.destination)?.kind is .Dir) {
-                fail FtpError { msg: "The destination is no longer a folder." }
-            }
             let existing = std.Set.new<str>()
             if duplicate {
                 for item in std.sys.Fs.list(source)? { let _ = existing.insert(item.name.clone()) }
@@ -149,8 +148,37 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
     } else {
         let cli = FtpClient.connect(job.cfg, job.feat)?
         defer FtpClient.close(move cli)
+        require_remote_folder(mut cli, source)?
+        if !duplicate { require_remote_folder(mut cli, job.destination)? }
         let existing = std.Set.new<str>()
-        for item in cli.list_dir(job.destination)? { let _ = existing.insert(item.name.clone()) }
+        let selected = std.Set.new<str>()
+        for path in job.paths { let _ = selected.insert(basename_of(path)) }
+        let copying = job.op is .CopyItems
+        let relay = std.Map.new<str, RemoteEntry>()
+        let pending: Vec<FileNode> = []
+        for item in move cli.list_dir(source)? {
+            if duplicate { let _ = existing.insert(item.name.clone()) }
+            if !selected.remove(item.name) { continue }
+            if copying {
+                if item.is_symlink { fail FtpError { msg: "Cannot copy a symbolic link: ${item.name}" } }
+                if !cli.feat.site_copy {
+                    let name = item.name.clone()
+                    relay.insert(move name, move item)
+                } else if item.is_dir {
+                    pending.push(FileNode { path: join_remote_path(source, item.name), dir: true })
+                }
+            }
+        }
+        if !selected.is_empty() { fail FtpError { msg: "The selection changed. Refresh and try again." } }
+        if !duplicate {
+            for item in cli.list_dir(job.destination)? { let _ = existing.insert(item.name.clone()) }
+        }
+        if !pending.is_empty() {
+            expand_remote_changes(mut cli, mut pending)?
+            for node in pending {
+                if node.link { fail FtpError { msg: "Cannot copy a symbolic link: ${node.path}" } }
+            }
+        }
         for path in job.paths {
             let name = basename_of(path)
             if duplicate { names.insert_str_view(path, copy_name(mut existing, name)); continue }
@@ -160,7 +188,10 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
             let target = join_remote_path(job.destination, names.get_cloned_str(path) ?? basename_of(path))
             if job.op is .CopyItems {
                 if cli.feat.site_copy { copy_remote(mut cli, path, target)? }
-                else { relay_copy(mut cli, path, target, job.opts)? }
+                else {
+                    let .Some(entry) = relay.get_cloned_str(basename_of(path)) else { fail FtpError { msg: "Missing source: $path" } }
+                    relay_copy(mut cli, path, target, entry, job.opts)?
+                }
             } else { move_remote(mut cli, path, target)? }
             reply.moved += 1
         }

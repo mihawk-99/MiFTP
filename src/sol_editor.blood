@@ -13,6 +13,7 @@ priv struct GList {
 }
 
 priv fn launch_editor(path: str) needs { LocalFiles, std.sys.Fs } fails { FtpError } {
+    walk_local_folder(parent_remote_dir(path), false)?
     let .Ok(st) = try std.sys.Fs.lstat(path) else { fail FtpError { msg: "Cannot open $path" } }
     if !(st.kind is .File) { fail FtpError { msg: "Only regular files can be edited." } }
     let app = LocalFiles.editor(c"text/plain", 0)
@@ -140,17 +141,20 @@ priv fn download_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -
         fail FtpError { msg: "Choose a remote file and a local cache folder." }
     }
     let path = job.paths[0]
+    let cli = FtpClient.connect(job.cfg, job.feat)?
+    defer FtpClient.close(move cli)
+    require_remote_folder(mut cli, parent_remote_dir(path))?
+    let .Some(entry) = remote_child(mut cli, path, false)? else { fail FtpError { msg: "Cannot inspect $path" } }
+    if entry.is_symlink || entry.is_dir { fail FtpError { msg: "Only regular files can be edited." } }
+    let size = entry.size
     let (pid, nonce) = std.sys.Fs.temp_seed(path)
     let dir = std.path.join(job.destination, "edit-$pid-$nonce")
+    ensure_download_dir(job.destination)?
     try {
-        std.sys.Fs.make_dir_all(job.destination)?
         std.sys.Fs.create_dir_mode(dir, 0o700)?
     } catch { e => fail FtpError { msg: "Cannot create a private editing folder: $e" } }
     errdefer { let _ = try std.sys.Fs.remove(dir) }
     let local = std.path.join(dir, basename_of(path))
-    let cli = FtpClient.connect(job.cfg, job.feat)?
-    defer FtpClient.close(move cli)
-    let size = cli.file_size(path)?
     let file = FileJob { local_path: local.clone(), remote_path: path.clone(), size }
     let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
     let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, false, opts)?
@@ -170,14 +174,21 @@ priv fn check_edit_target(mut cli: FtpClient, path: str, base: str, stage: str)
     let existed = false
     let mode = ""
     let staged = ""
-    for e in cli.list_dir(parent_remote_dir(path))? {
+    let regular = false
+    let parent = parent_remote_dir(path)
+    require_remote_folder(mut cli, parent)?
+    for e in cli.list_dir(parent)? {
         if e.name == basename_of(path) {
             existed = !e.is_symlink && !e.is_dir
             mode = entry_mode(e.mode)
         }
-        if e.name == basename_of(stage) { staged = entry_mode(e.mode) }
+        if e.name == basename_of(stage) {
+            regular = !e.is_symlink && !e.is_dir
+            staged = entry_mode(e.mode)
+        }
     }
     if !existed { fail FtpError { msg: "The original remote file was moved or removed. Your local copy is safe." } }
+    if !regular { fail FtpError { msg: "Cannot confirm the temporary upload. Your local copy is safe." } }
     if !mode.is_empty() && mode != staged {
         if cli.sftp != 0 {
             let attrs = SftpAttrs { flags: 4, permissions: (parse_mode(mode) ?? 0u32).to_u64() }
@@ -198,15 +209,17 @@ priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
 {
     let .Some(saved) = job.edit else { fail FtpError { msg: "No edited file selected" } }
     if !editor_matches(saved, job.cfg) { fail FtpError { msg: "Reconnect to the original site to upload this edit." } }
+    walk_local_folder(parent_remote_dir(saved.local), false)?
     let .Ok(st) = try std.sys.Fs.lstat(saved.local) else { fail FtpError { msg: "Cannot read the working copy." } }
     if !(st.kind is .File) { fail FtpError { msg: "Working copy is no longer a regular file." } }
     let digest = compute_local_sha256(saved.local)?
     let cli = FtpClient.connect(job.cfg, job.feat)?
     defer FtpClient.close(move cli)
+    let parent = parent_remote_dir(saved.remote)
+    require_remote_folder(mut cli, parent)?
     if !job.target_name.is_empty() {
         // A collision after this listing still fails at publication. Never
         // convert a failed recovery save into an overwrite on retry.
-        let parent = parent_remote_dir(saved.remote)
         let names = std.Set.new<str>()
         for e in move cli.list_dir(parent)? { let _ = names.insert(move e.name) }
         let name = copy_name(mut names, basename_of(saved.remote))
@@ -220,11 +233,12 @@ priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
         return EditedFile { saved_copy: target, stamp: st.modified.ns, size: st.len,
                             automatic: false, changed: digest != saved.base, notified: true, since: 0, ..saved.clone() }
     }
+    let .Some(entry) = remote_child(mut cli, saved.remote, false)? else {
+        fail FtpError { msg: "The original remote file was moved or removed. Your local copy is safe." }
+    }
+    if entry.is_symlink || entry.is_dir { fail FtpError { msg: "Only regular files can be edited." } }
     if saved.base == digest {
-        let .Some(entry) = sync_remote_entry(mut cli, saved.remote)? else {
-            fail FtpError { msg: "The original remote file was moved or removed. Your local copy is safe." }
-        }
-        if entry.is_symlink || entry.is_dir || cli.remote_sha256(saved.remote)? != digest {
+        if cli.remote_sha256(saved.remote)? != digest {
             fail FtpError { msg: "The remote file changed. Your local copy was kept. Neither version was overwritten." }
         }
     } else {

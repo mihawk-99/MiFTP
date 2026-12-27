@@ -97,6 +97,17 @@ class FTP(socketserver.StreamRequestHandler):
                                 conn.sendall(b"type=dir; times\r\n")
                             elif s.files:
                                 conn.sendall(b"type=dir; tree\r\n")
+                        elif s.fault in ("scan", "scan-reset"):
+                            # The upload producer checks for existing destination
+                            # links before queuing files. Only MKDP /tree/slow
+                            # is faulted here, not the inventory itself.
+                            assert arg in ("/tree", "/tree/slow")
+                            files = s.files.copy()
+                            if arg == "/tree" and "/tree/slow/last" in files:
+                                conn.sendall(b"type=dir; slow\r\n")
+                            for name, content in files.items():
+                                if str(Path(name).parent) == arg:
+                                    conn.sendall(f"type=file;size={len(content)}; {Path(name).name}\r\n".encode())
                         elif s.fault == "times":
                             assert arg == "/times"
                             for name, content in s.files.copy().items():
@@ -217,6 +228,7 @@ def check_streaming(server, root):
     (tree / "first").write_bytes(b"first")
     (tree / "slow/last").write_bytes(b"last")
     server.files = {}
+    server.listings = []
     server.fault = "scan"
     server.overlapped = False
     server.first = threading.Event()
@@ -253,6 +265,7 @@ def check_streaming(server, root):
     assert list((dest / "tree").iterdir()) == [dest / "tree/first"]
     (tree / "foo.TMP").write_bytes(b"excluded")
     server.files = {}
+    server.fault = "scan"
     subprocess.run(cmd[:-3] + ["--exclude-dirs", "SLOW", "--exclude", "*.tmp;file", *cmd[-3:]],
                    capture_output=True, text=True, timeout=12, check=True)
     assert server.files == {"/tree/first": b"first"}, server.files

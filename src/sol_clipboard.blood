@@ -169,35 +169,41 @@ priv fn copy_local_tree(source: str, target: str) needs { std.sys.Fs, std.tasks.
     }
 }
 
+priv struct RelayItem {
+    source: str
+    target: str
+    dir: bool
+    size: u64
+}
+
 // A server without server-side copying can still paste a directory.
 // Relay a single file at a time so scratch storage stays bounded.
-priv fn relay_copy(mut cli: FtpClient, source: str, target: str, opts: EngineOptions)
+priv fn relay_copy(mut cli: FtpClient, source: str, target: str, first: RemoteEntry, opts: EngineOptions)
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    let stack: Vec<ScanDir> = [ScanDir { local: source.clone(), remote: target.clone() }]
+    let stack: Vec<RelayItem> = [RelayItem { source: source.clone(), target: target.clone(), dir: first.is_dir, size: first.size }]
     let slots = transfer_slots(1)
     update_limits(slots, opts)
     while (try stack.pop()).ok() is .Some(item) {
-        let old = cli.pwd()?
-        if (try cli.cwd(item.local)).is_ok() {
-            cli.cwd(old)?
-            cli.make_dir(item.remote)?
-            for entry in cli.list_dir(item.local)? {
+        if item.dir {
+            let children = cli.list_dir(item.source)?
+            for entry in children {
                 if entry.is_symlink { fail FtpError { msg: "Cannot copy a symbolic link: ${entry.name}" } }
-                stack.push(ScanDir {
-                    local: join_remote_path(item.local, entry.name), remote: join_remote_path(item.remote, entry.name),
+                stack.push(RelayItem {
+                    source: join_remote_path(item.source, entry.name), target: join_remote_path(item.target, entry.name),
+                    dir: entry.is_dir, size: entry.size,
                 })
             }
+            cli.make_dir(item.target)?
         } else {
-            let size = cli.file_size(item.local)?
             let tmp = std.path.join("/tmp", scratch_leaf("relay"))
             defer { let _ = try std.sys.Fs.remove(tmp) }
             let slot = FileMeter {}
             let counter = std.sync.Atomic.new<u64>(0)
-            let file = FileJob { local_path: tmp.clone(), remote_path: move item.local, size }
+            let file = FileJob { local_path: tmp.clone(), remote_path: move item.source, size: item.size }
             let options = EngineOptions { conflict: .Overwrite, ..opts }
             let _ = standard_file(mut cli, file, slot, slots, counter, false, options)?
-            file.remote_path = move item.remote
+            file.remote_path = move item.target
             let _ = standard_file(mut cli, file, slot, slots, counter, true, options)?
         }
     }

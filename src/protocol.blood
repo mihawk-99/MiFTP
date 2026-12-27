@@ -14,6 +14,7 @@ pub linear struct FtpClient {
     priv ctrl_fd: std.os.Fd
     priv ssh: u64 = 0
     priv sftp: u64 = 0
+    priv list_unsupported: bool = false
     priv tls_ctx: u64 = 0
     priv control_tls: u64 = 0
     priv rx_buf: std.bytes.Bytes
@@ -428,39 +429,7 @@ pub fn FtpClient.mkdir_recursive(mut cli: FtpClient, path: str)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
-    if path.is_empty() || path == "/" { return }
-    if cli.feat.mkdp {
-        let r = cli.send_command("MKDP $path")?
-        if r.ok() { return }
-    }
-    // Standard RFC fallback: walk path components
-    let bs: [u8] = path
-    let cur = std.bytes.Bytes.with_capacity(path.len())
-    let i: u64 = 0
-    if bs.len() > 0 && bs[0] == '/' {
-        cur.push_byte('/')
-        i = 1
-    }
-    while i < bs.len() {
-        let start = i
-        while i < bs.len() && bs[i] != '/' { i += 1 }
-        if i > start {
-            if cur.len() > 1 {
-                let cb = cur.view_of()
-                if cb[cur.len() - 1] != '/' { cur.push_byte('/') }
-            }
-            cur.push_bytes(bs[start..i])
-            let step = cur.to_str() ?? ""
-            if (try cli.make_dir(step)).is_err() {
-                // An existing directory is fine. A failed MKD for any
-                // other reason must not claim that creation succeeded.
-                let prev = cli.pwd()?
-                cli.cwd(step)?
-                cli.cwd(prev)?
-            }
-        }
-        i += 1
-    }
+    walk_remote_folder(mut cli, path, true)?
 }
 
 pub fn FtpClient.remove_file(mut cli: FtpClient, path: str)
@@ -500,6 +469,7 @@ pub fn FtpClient.remove_recursive(mut cli: FtpClient, requested: str)
     let parent = parent_remote_dir(path)
     let leaf = basename_of(path)
     let pending: Vec<FileNode> = []
+    require_remote_folder(mut cli, parent)?
     for e in cli.list_dir(parent)? {
         if e.name == leaf {
             pending.push(FileNode { path: path.clone(), dir: e.is_dir && !e.is_symlink, link: e.is_symlink })
@@ -679,10 +649,28 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
-    if cli.sftp != 0 { return sftp_list(cli, path, mut folder_mode)? }
+    if cli.sftp != 0 {
+        if !path.is_empty() && !sftp_dir(sftp_info(cli.sftp, cli.cfg.timeout, path)?) {
+            fail FtpError { msg: "Not a regular directory: $path" }
+        }
+        return sftp_list(cli, path, mut folder_mode)?
+    }
+    let .Some(entries) = move ftp_views(mut cli, path, false, mut folder_mode)? else {
+        fail FtpError { msg: "Directory listing unsupported: $path" }
+    }
+    move entries
+}
+
+// An explicit refusal of a command is distinct from a successful empty
+// listing. Transport, completion, decoding and parser errors always fail.
+priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, allow_denied: bool, mut folder_mode: str)
+    -> Option<Vec<RemoteEntry>>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+    fails { FtpError }
+{
+    if !use_mlsd && cli.list_unsupported { return .None }
     let pending = cli.open_data_socket()?
     prepare_receiver(cli, pending)
-    let use_mlsd: bool = cli.feat.mlsd
     let cmd: str = if use_mlsd {
         if path.is_empty() { "MLSD" } else { "MLSD $path" }
     } else {
@@ -700,10 +688,11 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
 
     if r.code != 150 && r.code != 125 {
         std.sys.Net.close_quiet(move pending)
-        if use_mlsd {
-            cli.feat.mlsd = false
-            return list_with_mode(mut cli, path, mut folder_mode)?
+        if r.code == 500 || r.code == 502 || r.code == 504 {
+            if use_mlsd { cli.feat.mlsd = false } else { cli.list_unsupported = true }
+            return .None
         }
+        if allow_denied && r.code == 550 { return .None }
         fail FtpError { msg: "$cmd failed: ${r.text}" }
     }
 
@@ -743,7 +732,19 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
     }
 
     let text = decode_ftp(raw, cli.cfg.encoding, "directory listing")?
-    let entries = parse_directory_listing(text, use_mlsd, mut folder_mode)?
+    // Some servers return the same machine-readable records for both
+    // commands. In that case require every LIST row to use that format.
+    if !use_mlsd && cli.feat.mlsd && (try text.find("\n")).ok() is .Some(end) &&
+        mlsd_row(text[0..end]) is .Some(_) {
+        return .Some(parse_directory_listing(text, true, mut folder_mode)?)
+    }
+    .Some(parse_directory_listing(text, use_mlsd, mut folder_mode)?)
+}
+
+priv fn sized_listing(mut cli: FtpClient, path: str, move entries: Vec<RemoteEntry>) -> Vec<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+    fails { FtpError }
+{
     // A missing fact or a rounded size (e.g. 1.5K) cannot determine
     // how many bytes to read. Never publish it as a zero-byte file.
     for i in 0..entries.len() {

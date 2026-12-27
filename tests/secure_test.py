@@ -80,8 +80,17 @@ async def roundtrip(port, args, root):
     for f in source.rglob("*"):
         if f.is_file():
             assert f.read_bytes() == (target / source.name / f.relative_to(source)).read_bytes()
+    outside = root / "server" / "kept"
+    outside.mkdir()
+    (outside / "notes").write_bytes(b"untouched")
+    (remote.parent / "link").symlink_to("../kept", target_is_directory=True)
+    await client(port, args, "rm", "/dir/link/notes", failure="Unsafe remote folder")
+    await client(port, args, "upload", source / "empty", "/dir/link", failure="Unsafe remote folder")
+    await client(port, args, "download", "/dir/link/notes", target, failure="Unsafe remote folder")
+    assert not (target / "notes").exists() and not (outside / "empty").exists()
     await client(port, args, "rm", "/dir")
     assert not (root / "server" / "dir").exists()
+    assert (outside / "notes").read_bytes() == b"untouched"
     print(f"PASS {args[0]} encrypted listings, nested uploads, verification, replacement, resume and removal")
 
 

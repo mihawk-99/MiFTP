@@ -389,8 +389,13 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply)
 
 priv fn change_name(job: SolJob) needs { LocalFiles, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
     let name = basename_of(job.destination)
-    if !listing_name(name) { fail FtpError { msg: "Invalid name" } }
+    let folder = if job.side is .Local { job.local.clone() } else { job.remote.clone() }
+    if !listing_name(name) || parent_remote_dir(job.destination) != folder ||
+        (job.op is .Rename && (job.paths.len() != 1 || parent_remote_dir(job.paths[0]) != folder)) {
+        fail FtpError { msg: "Invalid name" }
+    }
     if job.side is .Local {
+        walk_local_folder(folder, false)?
         if (try std.sys.Fs.exists(job.destination)).ok() == .Some(true) {
             fail FtpError { msg: "Already exists: $name" }
         }
@@ -401,7 +406,8 @@ priv fn change_name(job: SolJob) needs { LocalFiles, std.sys.Net, std.tasks.Task
     } else {
         let cli = FtpClient.connect(job.cfg, job.feat)?
         defer FtpClient.close(move cli)
-        for e in cli.list_dir(job.remote)? {
+        require_remote_folder(mut cli, folder)?
+        for e in cli.list_dir(folder)? {
             if e.name == name { fail FtpError { msg: "Already exists: $name" } }
         }
         if job.op is .Create {

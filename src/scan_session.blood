@@ -45,39 +45,37 @@ priv fn scan_checked(cfg: ServerConfig, feat: ServerFeatures, retries: u64, mut 
 }
 
 @derive(Copy)
-priv enum ScanRequest { List, Create, Inspect }
+priv enum ScanRequest { List, Create, CreateChild, Inspect, CheckUpload }
 
 priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if kind is .List { return cli.list_dir(path)? }
-    if kind is .Create {
-        cli.mkdir_recursive(path)?
+    if kind is .Create | .CreateChild {
+        if kind is .Create { cli.mkdir_recursive(path)? }
+        else { remote_folder_step(mut cli, path, true)? }
         return []
     }
-    if cli.sftp != 0 {
-        let attrs = sftp_info(cli.sftp, cli.cfg.timeout, path)?
-        let kind = attrs.permissions & 0o170000
-        if (attrs.flags & 4) == 0 || (kind != 0o040000 && kind != 0o120000 &&
-           (kind != 0o100000 || (attrs.flags & 1) == 0)) {
-            fail FtpError { msg: "Cannot verify the type and size of $path" }
+    if kind is .CheckUpload {
+        // A write-only account can publish one explicitly named file.
+        // Never cache unavailable metadata as an empty directory.
+        let parent = parent_remote_dir(path)
+        let name = basename_of(path)
+        let mode = ""
+        if move ftp_views(mut cli, parent, true, mut mode)? is .Some(entries) {
+            for entry in entries {
+                if entry.name == name && entry.is_symlink { fail FtpError { msg: "Destination is a link: $path" } }
+            }
         }
-        return [RemoteEntry { name: basename_of(path), size: attrs.filesize, modify: sftp_time(attrs),
-            is_dir: sftp_dir(attrs), is_symlink: kind == 0o120000 }]
+        return []
     }
-    if !cli.feat.mlsd && path.starts_with("/") && path != "/" {
-        let leaf = basename_of(path)
-        for entry in cli.list_dir(parent_remote_dir(path))? {
-            if entry.name == leaf { return [entry.clone()] }
-        }
-        fail FtpError { msg: "Cannot confirm remote source: $path" }
+    let absolute = server_path(mut cli, path)?
+    if absolute == "/" { return [RemoteEntry { name: "", is_dir: true }] }
+    require_remote_folder(mut cli, parent_remote_dir(absolute))?
+    if move remote_child(mut cli, absolute, true)? is .Some(item) {
+        return [move item]
     }
-    let old = (try cli.pwd()).ok() ?? "/"
-    if (try cli.cwd(path)).is_ok() {
-        cli.cwd(old)?
-        return [RemoteEntry { name: basename_of(path), is_dir: true }]
-    }
-    [RemoteEntry { name: basename_of(path), size: cli.file_size(path)? }]
+    fail FtpError { msg: "Cannot confirm remote source: $path" }
 }
 
 priv fn scan_directory(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64, slots: TransferSlots) -> Vec<RemoteEntry>

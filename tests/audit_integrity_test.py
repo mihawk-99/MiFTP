@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise tree boundaries with disposable loopback files."""
+
+import logging
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from integrity_test import FTPHandler, LATE, MIDDLE, config_logging, server, write
+
+
+class IntegrityTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="miftp-audit-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.local, self.remote = self.root / "local", self.root / "remote"
+        self.local.mkdir()
+        self.remote.mkdir()
+        self.client = self.local / "report"
+        self.target = self.remote / "report"
+        self.compiler_env = os.environ.copy()
+        home = patch.dict(os.environ, HOME=str(self.root))
+        home.start()
+        self.addCleanup(home.stop)
+
+    def test_download_parent_cannot_escape(self):
+        (self.remote / "reports").mkdir()
+        write(self.target, b"server", MIDDLE)
+        sibling = self.root / "report"
+        write(sibling, b"outside", LATE)
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            result = run("download", "/reports/..", self.local)
+        self.assertEqual(sibling.read_bytes(), b"outside", result)
+        self.assertFalse((self.root / "reports").exists(), result)
+
+    def test_upload_parent_cannot_escape(self):
+        # Keep the entire parent being uploaded within the disposable local tree.
+        (self.local / "reports").mkdir()
+        (self.remote / "selected").mkdir()
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"outside", LATE)
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", self.local / "reports" / "..", "/selected")
+        self.assertEqual(self.target.read_bytes(), b"outside", result)
+        self.assertFalse((self.remote / "reports").exists(), result)
+
+    def check_link(self, requested):
+        real = self.remote / "real"
+        real.mkdir()
+        outside = real / "report"
+        outside.write_bytes(b"outside")
+        alias = self.remote / "link"
+        alias.symlink_to(real.name, target_is_directory=True)
+        removed = []
+
+        class Handler(FTPHandler):
+            def ftp_MLSD(self, path):
+                if Path(path) == real.parent:
+                    # Some servers dereference links for MLSD but show them
+                    # as links in LIST. Never recurse into the link target.
+                    return self.push_dtp_data(b"type=dir; real\r\ntype=dir; link\r\n", cmd="MLSD")
+                return super().ftp_MLSD(path)
+
+            def ftp_DELE(self, path):
+                removed.append(Path(path))
+                return super().ftp_DELE(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("rm", requested)
+        self.assertTrue(outside.is_file(), (result, removed))
+        self.assertEqual(outside.read_bytes(), b"outside", result)
+        self.assertFalse(any(path != alias for path in removed), removed)
+        if requested != "/link" or result.returncode:
+            self.assertTrue(alias.is_symlink(), result)
+            self.assertEqual(result.returncode, 1, result)
+        else:
+            self.assertFalse(alias.is_symlink(), result)
+
+    def test_delete_link(self):
+        self.check_link("/link")
+
+    def test_delete_through_link(self):
+        self.check_link("/link/report")
+
+    def test_recursive_directory_link(self):
+        real = self.remote / "real"
+        real.mkdir()
+        outside = real / "report"
+        outside.write_bytes(b"outside")
+        tree = self.remote / "tree"
+        tree.mkdir()
+        (tree / "link").symlink_to("../real", target_is_directory=True)
+        (tree / "normal").write_bytes(b"ok")
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            download = run("download", "/tree", self.local)
+            deletion = run("rm", "/tree")
+        self.assertTrue(outside.is_file(), deletion)
+        self.assertEqual(outside.read_bytes(), b"outside", deletion)
+        self.assertFalse((self.local / "tree/link").exists(), download)
+        self.assertIn("skipped=1", download.stdout, download)
+        self.assertEqual((self.local / "tree/normal").read_bytes(), b"ok")
+
+    def test_download_links(self):
+        self.target.write_bytes(b"server")
+        (self.remote / "shortcut").symlink_to("report")
+        (self.remote / "alias").symlink_to(".", target_is_directory=True)
+        reads = []
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                reads.append(path)
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            for path in ("/shortcut", "/alias/report", "alias/report"):
+                with self.subTest(source=path):
+                    result = run("download", path, self.local)
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertFalse(reads, result)
+                    self.assertFalse(list(self.local.iterdir()), result)
+
+    def test_listing_marks_link(self):
+        self.target.write_bytes(b"server")
+        (self.remote / "shortcut").symlink_to("report")
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            result = run("ls", "/")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertTrue(any(row.startswith("LNK ") and row.endswith("  shortcut")
+                            for row in result.stdout.splitlines()), result)
+
+    def test_download_linked_parent(self):
+        self.target.write_bytes(b"server")
+        other = self.root / "other"
+        other.mkdir()
+        (self.local / "alias").symlink_to(other, target_is_directory=True)
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            result = run("download", "/report", self.local / "alias" / "new")
+        self.assertFalse(list(other.iterdir()), result)
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_upload_link_with_trailing_slash(self):
+        folder = self.local / "folder"
+        folder.mkdir()
+        (folder / "kept").write_bytes(b"server")
+        alias = self.local / "alias"
+        alias.symlink_to(folder, target_is_directory=True)
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", str(alias) + "/", "/")
+        self.assertFalse(list(self.remote.iterdir()), result)
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_upload_directory_with_trailing_slash(self):
+        folder = self.local / "tree"
+        (folder / "nested").mkdir(parents=True)
+        (folder / "nested" / "report").write_bytes(b"client")
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", str(folder) + "/", "/")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual((self.remote / "tree/nested/report").read_bytes(), b"client")
+
+    def test_upload_into_directory_link(self):
+        real = self.remote / "real"
+        real.mkdir()
+        (self.remote / "link").symlink_to("real", target_is_directory=True)
+        self.client.write_bytes(b"client")
+        outside = real / "report"
+        outside.write_bytes(b"outside")
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", self.client, "/link")
+        self.assertEqual(outside.read_bytes(), b"outside", result)
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_upload_below_link(self):
+        real = self.remote / "real"
+        real.mkdir()
+        (self.remote / "link").symlink_to("real", target_is_directory=True)
+        self.client.write_bytes(b"client")
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", self.client, "/link/new")
+        self.assertFalse(list(real.iterdir()), result)
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_upload_does_not_replace_a_link(self):
+        self.client.write_bytes(b"client")
+        kept = self.remote / "kept"
+        kept.write_bytes(b"outside")
+        self.target.symlink_to("kept")
+        folder = self.local / "nested"
+        folder.mkdir()
+        (folder / "report").write_bytes(b"client")
+        remote = self.remote / folder.name
+        remote.mkdir()
+        (remote / "report").symlink_to("../kept")
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            for source, target in ((self.client, self.target), (folder, remote / "report")):
+                with self.subTest(source=source):
+                    result = run("upload", source, "/")
+                    self.assertTrue(target.is_symlink(), result)
+                    self.assertEqual(kept.read_bytes(), b"outside", result)
+                    self.assertEqual(result.returncode, 1, result)
+
+    def test_different_views_block_delete(self):
+        tree = self.remote / "tree"
+        tree.mkdir()
+        (tree / "report").write_bytes(b"server")
+        (tree / "other").write_bytes(b"other")
+        attempted = []
+
+        class Handler(FTPHandler):
+            def ftp_MLSD(self, path):
+                if Path(path) == tree:
+                    return self.push_dtp_data(b"type=file;size=6; report\r\n", cmd="MLSD")
+                return super().ftp_MLSD(path)
+
+            def ftp_DELE(self, path):
+                attempted.append(path)
+                return super().ftp_DELE(path)
+
+        with server(self.remote, Handler) as run:
+            download = run("download", "/tree", self.local)
+            result = run("rm", "/tree")
+        self.assertEqual(download.returncode, 1, download)
+        self.assertFalse((self.local / "tree/report").exists(), download)
+        self.assertFalse(attempted, result)
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_list_denied_is_not_unsupported(self):
+        self.target.write_bytes(b"server")
+
+        class Handler(FTPHandler):
+            def ftp_LIST(self, path):
+                self.respond("550 Permission denied.")
+
+        with server(self.remote, Handler) as run:
+            result = run("rm", "/report")
+        self.assertTrue(self.target.exists(), result)
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_desktop_link_actions(self):
+        real = self.remote / "real"
+        real.mkdir()
+        (real / "notes").write_bytes(b"original")
+        (self.local / "notes").write_bytes(b"original")
+        (self.remote / "alias").symlink_to(real.name, target_is_directory=True)
+        (self.remote / "shortcut").symlink_to("real/notes")
+        self.target.write_bytes(b"outside")
+        edits = []
+
+        class Handler(FTPHandler):
+            def ftp_SITE_CHMOD(self, path, mode):
+                edits.append((path, mode))
+                return super().ftp_SITE_CHMOD(path, mode)
+
+        with server(self.remote, Handler) as run:
+            start = run("ls", "/")
+            self.assertEqual(start.returncode, 0, start)
+            port = start.args[start.args.index("-P") + 1]
+            # Blood resolves the package lock from its installed toolchain.
+            env = dict(self.compiler_env, MIFTP_LINKS_ROOT=str(self.root),
+                       MIFTP_LINKS_PORT=port, BLOOD_NO_VERDICT_CACHE="1")
+            worker = subprocess.run(["blood", "test", "--slot", "links", "-k", "Desktop link actions"],
+                                    cwd=Path(__file__).resolve().parents[1], env=env,
+                                    capture_output=True, text=True, timeout=180)
+        self.assertFalse(edits)
+        self.assertEqual((real / "notes").read_bytes(), b"original")
+        self.assertEqual(self.target.read_bytes(), b"outside")
+        self.assertEqual(worker.returncode, 0, (worker.stdout, worker.stderr[-1800:]))
+
+    def test_mlsd_only(self):
+        tree = self.remote / "tree"
+        tree.mkdir()
+        (tree / "report").write_bytes(b"server")
+
+        class Handler(FTPHandler):
+            def ftp_LIST(self, path):
+                self.respond("502 Unsupported command.")
+
+        with server(self.remote, Handler) as run:
+            download = run("download", "/tree", self.local)
+            deletion = run("rm", "/tree")
+        self.assertEqual(download.returncode, 0, download)
+        self.assertEqual((self.local / "tree/report").read_bytes(), b"server")
+        self.assertEqual(deletion.returncode, 0, deletion)
+        self.assertFalse(tree.exists())
+
+    def test_root_download_stays_inside(self):
+        self.target.write_bytes(b"server")
+
+        class Handler(FTPHandler):
+            pass
+
+        with server(self.remote, Handler) as run:
+            result = run("download", "/", self.local)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(self.client.read_bytes(), b"server")
+
+
+if __name__ == "__main__":
+    config_logging(level=logging.ERROR)
+    unittest.main(verbosity=2)

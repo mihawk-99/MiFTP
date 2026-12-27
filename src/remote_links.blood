@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Some FTP servers report the target in MLSD and the link itself in
+// LIST. Keep machine-readable dates and sizes, but never follow a link
+// identified by either view. Each parser has already rejected duplicates.
+priv fn reconcile_listing(path: str, mut entries: Vec<RemoteEntry>, legacy: Vec<RemoteEntry>)
+    fails { FtpError }
+{
+    let error = "MLSD and LIST disagree about the directory listing for $path"
+    if entries.len() != legacy.len() { fail FtpError { msg: error } }
+    let index = std.Map.new<str, u64>()
+    for i in 0..entries.len() {
+        let j = i
+        if entries[i].name != legacy[i].name {
+            if index.is_empty() {
+                for k in 0..legacy.len() { index.insert_str_view(legacy[k].name, k) }
+            }
+            let .Some(found) = index.get_cloned_str(entries[i].name) else { fail FtpError { msg: error } }
+            j = found
+        }
+        let listed: view RemoteEntry = legacy[j]
+        if listed.is_symlink || entries[i].is_symlink {
+            entries[i].is_symlink = true
+            entries[i].is_dir = false
+            if listed.is_symlink { entries[i].mode = listed.mode.clone(); entries[i].size = listed.size }
+            continue
+        }
+        if entries[i].is_dir != listed.is_dir || (!listed.is_dir && entries[i].size_known && listed.size_known &&
+            entries[i].size != listed.size) { fail FtpError { msg: error } }
+        if !entries[i].size_known && listed.size_known { entries[i].size_known = true; entries[i].size = listed.size }
+        if entries[i].mode.is_empty() { entries[i].mode = listed.mode.clone() }
+    }
+}
+
+// Only an explicitly requested file may fall back to SIZE when listings
+// are unavailable. A directory scan must have at least one complete view.
+priv fn ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str) -> Option<Vec<RemoteEntry>>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.feat.mlsd {
+        if move ftp_listing(mut cli, folder, true, direct, mut mode)? is .Some(entries) {
+            let legacy_mode = ""
+            if move ftp_listing(mut cli, folder, false, false, mut legacy_mode)? is .Some(legacy) {
+                reconcile_listing(folder, mut entries, legacy)?
+                if mode.is_empty() { mode = move legacy_mode }
+            }
+            return .Some(sized_listing(mut cli, folder, move entries)?)
+        }
+    }
+    if move ftp_listing(mut cli, folder, false, direct, mut mode)? is .Some(entries) {
+        return .Some(sized_listing(mut cli, folder, move entries)?)
+    }
+    .None
+}
+
+priv fn server_path(mut cli: FtpClient, path: str) -> str
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if path.starts_with("/") { return absolute_directory(path)? }
+    absolute_directory(join_remote_path(cli.pwd()?, path))?
+}
+
+// Callers have checked the parent already. SFTP LSTAT and ftpsrv's
+// lstat-backed MLST avoid enumerating unrelated siblings on those servers.
+priv fn remote_child(mut cli: FtpClient, path: str, direct: bool) -> Option<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.sftp != 0 {
+        let attrs = sftp_info(cli.sftp, cli.cfg.timeout, path)?
+        let kind = attrs.permissions & 0o170000
+        if (attrs.flags & 4) == 0 || (kind != 0o040000 && kind != 0o120000 &&
+           (kind != 0o100000 || (attrs.flags & 1) == 0)) {
+            fail FtpError { msg: "Cannot verify the type and size of $path" }
+        }
+        return .Some(RemoteEntry { name: basename_of(path), size: attrs.filesize, modify: sftp_time(attrs),
+            mode: sftp_mode(attrs), is_dir: sftp_dir(attrs), is_symlink: kind == 0o120000 })
+    }
+    if cli.feat.turbo && cli.feat.mlst && cli.cfg.encoding == "UTF-8" {
+        return sync_remote_entry(mut cli, path)?
+    }
+    let parent = parent_remote_dir(path)
+    let name = basename_of(path)
+    let mode = ""
+    let .Some(items) = move ftp_views(mut cli, parent, direct && parent == "/", mut mode)? else {
+        if direct && parent == "/" { return .Some(RemoteEntry { name, size: cli.file_size(path)? }) }
+        fail FtpError { msg: "Cannot verify directory listing: $parent" }
+    }
+    for item in move items {
+        if item.name == name { return .Some(move item) }
+    }
+    .None
+}
+
+priv fn remote_folder_step(mut cli: FtpClient, path: str, create: bool)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    // A successful single-component MKD creates a new directory. CWD and
+    // MKDP also accept existing links and cannot prove the type on failure.
+    if create && (!cli.feat.mkdp || cli.feat.turbo) && (try cli.make_dir(path)).is_ok() { return }
+    let found = remote_child(mut cli, path, false)?
+    if found is .Some(e) && (e.is_symlink || !e.is_dir) { fail FtpError { msg: "Unsafe remote folder: $path" } }
+    if create && cli.feat.mkdp {
+        let reply = cli.send_command("MKDP $path")?
+        if reply.ok() { return }
+        if found is .None { cli.make_dir(path)?; return }
+    }
+    if found is .None { fail FtpError { msg: "Missing remote folder: $path" } }
+}
+
+priv fn walk_remote_folder(mut cli: FtpClient, path: str, create: bool)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let folder = server_path(mut cli, path)?
+    let step = "/"
+    for name in folder.split("/") {
+        if name.is_empty() { continue }
+        step = join_remote_path(step, name)
+        remote_folder_step(mut cli, step, create)?
+    }
+}
+
+priv fn require_remote_folder(mut cli: FtpClient, path: str)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    walk_remote_folder(mut cli, path, false)?
+}
