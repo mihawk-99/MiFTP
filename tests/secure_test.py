@@ -365,6 +365,46 @@ async def short_sftp_reads(port, args, root):
     print("PASS SFTP recovers short replies within the retry limit and preserves originals on refusal")
 
 
+async def changed_sftp_downloads(port, args, root):
+    folder = root / "server" / "retry-edits"
+    folder.mkdir()
+    target = root / "retry-edits"
+    target.mkdir()
+    data = os.urandom(196613)
+    for name, reason in (("content", "Remote contents changed"),
+                         ("timestamp", "Remote modification time changed"),
+                         ("no-time", "Remote file changed")):
+        source = folder / name
+        source.write_bytes(data)
+        os.utime(source, (1612325106,) * 2)
+        if name == "no-time":
+            (target / name).write_bytes(b"original")
+        verify = ["--verify"] if name == "content" else []
+        await client(port, args, "--retries", "1", *verify, "download", f"/retry-edits/{name}", target,
+                     failure=reason)
+        if name == "no-time":
+            assert (target / name).read_bytes() == b"original"
+        else:
+            assert not (target / name).exists()
+    assert not list(target.glob(".miftp-*.part"))
+    print("PASS SFTP retries retain the first full download and recheck source metadata before publication")
+
+
+async def untimed_sftp_uploads(port, args, root):
+    folder = root / "server" / "untimed"
+    folder.mkdir()
+    for name, flag, reason in (("during-stage", "--verify", "Remote contents changed"),
+                               ("during-check", "--verify-existing", "Cannot verify the original")):
+        remote = folder / name
+        source = root / name
+        remote.write_bytes(b"original")
+        source.write_bytes(os.urandom(196613))
+        await client(port, args, "--retries", "1", flag, "upload", source, "/untimed", failure=reason)
+        assert remote.read_bytes() == b"modified"
+    assert not list(folder.glob(".miftp-*.part"))
+    print("PASS SFTP keeps an edited destination when its modification time is unavailable")
+
+
 async def ssh(root):
     server_root = root / "server"
     server_root.mkdir(parents=True)
@@ -377,6 +417,7 @@ async def ssh(root):
     plain_key = asyncssh.read_public_key(str(plain) + ".pub")
     auth_attempts = []
     lookups = []
+    attempts = {}
 
     class Files(asyncssh.SFTPServer):
         async def scandir(self, path):
@@ -394,9 +435,34 @@ async def ssh(root):
 
         def lstat(self, path):
             lookups.append(path)
-            return super().lstat(path)
+            attrs = super().lstat(path)
+            if path in (b"/retry-edits/no-time", b"/untimed/during-stage", b"/untimed/during-check"):
+                attrs = asyncssh.SFTPAttrs.from_local(attrs)
+                attrs.atime = attrs.mtime = None
+            return attrs
 
         def read(self, file_obj, offset, size):
+            path = Path(os.fsdecode(file_obj.name))
+            if path.parent.name == "retry-edits":
+                if offset == 0:
+                    attempts[path] = attempts.get(path, 0) + 1
+                if path.name == "content":
+                    # Change the bytes without changing size or time, then
+                    # interrupt verification after one complete download.
+                    if attempts[path] == 2 and offset == 0:
+                        path.write_bytes(b"X" * path.stat().st_size)
+                        os.utime(path, (1612325106,) * 2)
+                        raise asyncssh.SFTPFailure("Interrupted verification")
+                elif attempts[path] == 1:
+                    raise asyncssh.SFTPFailure("Retry this read")
+                elif attempts[path] == 3 and offset == 0 and path.name == "timestamp":
+                    os.utime(path, (1612328706,) * 2)
+            if path.parent.name == "untimed" and offset == 0:
+                target = path.parent / ("during-stage" if path.suffix == ".part" else path.name)
+                if target.name == "during-check" or path.suffix == ".part":
+                    if target.read_bytes() == b"original":
+                        target.write_bytes(b"modified")
+                        raise asyncssh.SFTPFailure("File edited concurrently")
             if b"/short-reads/" in os.fsencode(file_obj.name):
                 if os.fsencode(file_obj.name).endswith(b"/refused"):
                     raise asyncssh.SFTPPermissionDenied("Read refused")
@@ -405,7 +471,12 @@ async def ssh(root):
 
         def close(self, file_obj):
             interrupt = not file_obj.writable() and b"/interrupted/" in os.fsencode(file_obj.name)
+            path = Path(os.fsdecode(file_obj.name))
             super().close(file_obj)
+            if path.name == "no-time" and attempts.get(path) == 3:
+                # The second full stream ended. The file then grew before publication.
+                with path.open("ab") as out:
+                    out.write(b"more")
             if interrupt:
                 raise asyncssh.SFTPFailure("Read close interrupted")
 
@@ -475,6 +546,8 @@ async def ssh(root):
         await mixed_sftp_entries(port, args, root, lookups)
         await failed_sftp_close(port, args, root)
         await short_sftp_reads(port, args, root)
+        await changed_sftp_downloads(port, args, root)
+        await untimed_sftp_uploads(port, args, root)
 
 
 async def main():

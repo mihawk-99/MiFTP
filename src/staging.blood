@@ -220,6 +220,7 @@ priv fn remove_local_partial(path: str) needs { std.sys.Fs } {
 priv struct AttemptGuard {
     local: Option<Option<std.sys.Stat>> = .None
     remote: str = ""
+    unconfirmed_target: bool = false
 }
 
 priv fn attempt_local_guard(job: FileJob, upload: bool, slots: TransferSlots, mut first: AttemptGuard)
@@ -262,16 +263,22 @@ priv fn batch_file(
         let result = try { revalidate_file(mut cli, fresh, slot, slots, mut ready, saved, upload, true, opts)? }
                      catch { FtpError { msg } => fail FtpError { msg: "Recovery failed: $msg" } }
         if result == FILE_SKIPPED { credit_existing(slot, job.size); return true }
-        return transfer_checked_batch(mut cli, ready, slot, slots, current, upload, opts, fresh, before, mut first.remote)?
+        return transfer_checked_batch(mut cli, ready, slot, slots, current, upload, opts, fresh, before, mut first)?
     }
-    transfer_checked_batch(mut cli, job, slot, slots, current, upload, opts, queue, before, mut first.remote)?
+    transfer_checked_batch(mut cli, job, slot, slots, current, upload, opts, queue, before, mut first)?
 }
 
 priv fn transfer_checked_batch(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool,
-    opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, before: Option<std.sys.Stat>, mut first_remote: str,
+    opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, before: Option<std.sys.Stat>, mut first: AttemptGuard,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let guard = if upload { remote_guard(job) } else { download_guard(job, before is .Some(_), opts.conflict) }
+    // On a small-read retry, compare the live source again after
+    // readback, even for a new download or a server without timestamps.
+    if !upload && cli.small_sftp_reads {
+        guard.size = .Some(job.size)
+        guard.stamp = job.source_ns
+    }
     if (opts.conflict is .Newer || job.revalidate) &&
        !source_is_newer(mut cli, job, upload, queue, before, mut guard, slots, slot)? {
         if job.revalidate { fail FtpError { msg: "Destination changed during recovery. Original kept." } }
@@ -284,18 +291,24 @@ priv fn transfer_checked_batch(
     }
     // A Newer skip should cost no hash. Keep the first observed bytes
     // across every retry, including a full restart after a damaged prefix.
-    if !guard.digest.is_empty() || !first_remote.is_empty() ||
+    // Size and mode cannot identify edits on SFTP servers without
+    // timestamps. A verified replacement needs the original bytes.
+    let untimed = cli.sftp != 0 && upload && opts.verify_sha256 && job.comparison.is_empty() &&
+                  !guard.missing && guard.size is .Some(_) && guard.stamp is .None
+    if untimed || !guard.digest.is_empty() || !first.remote.is_empty() ||
        verify_replacement(cli.feat, job, before is .Some(_), upload, opts) {
+        first.unconfirmed_target = untimed && first.remote.is_empty()
         let digest = if !guard.digest.is_empty() { guard.digest.clone() }
                      else { replacement_digest(mut cli, job, upload, slots, slot)? }
-        if !first_remote.is_empty() && first_remote != digest {
+        first.unconfirmed_target = false
+        if !first.remote.is_empty() && first.remote != digest {
             fail FtpError { msg: "Remote contents changed during transfer: ${job.remote_path}" }
         }
-        if first_remote.is_empty() { first_remote = digest.clone() }
+        if first.remote.is_empty() { first.remote = digest.clone() }
         if upload { guard.digest = move digest }
         else { guard.source_digest = move digest }
     }
-    checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first_remote)?
+    checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first.remote)?
 }
 
 priv fn standard_file(
@@ -428,7 +441,9 @@ priv fn checked_file(
         publish_upload(mut cli, stage, job, before, guard, pending, slots, slot)?
     } else {
         if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
-        else if guard.stamp is .Some(_) { check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)? }
+        else if guard.size is .Some(_) || guard.stamp is .Some(_) {
+            check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)?
+        }
         publish_download(stage, job, opts.preserve_mtime, before)?
     }
     false
