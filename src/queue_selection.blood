@@ -27,10 +27,26 @@ priv struct HistoryMarks {
     last: u64 = 0
 }
 
+// When the entire waiting list consists of live or offline rows, remember
+// an empty or single selection only until the next queue change. The
+// selected flag remains authoritative if a reorder moved the original row.
+priv struct WaitingMark {
+    revision: u64
+    rows: u64
+    row: Option<u64> = .None
+}
+
+priv fn current_mark(s: SolState, mark: WaitingMark) -> bool {
+    if mark.revision != s.queue_revision || !s.queue.is_empty() || mark.rows != waiting_count(s) { return false }
+    if mark.row is .Some(i) { return queue_selected(s, i) }
+    true
+}
+
 priv fn queue_marked(s: SolState) -> u64 {
     if !(s.chosen_tab is .Waiting) && s.history_marks.tab == s.chosen_tab { return s.history_marks.count }
     let count = 0u64
     if s.chosen_tab is .Waiting {
+        if s.waiting_mark is .Some(mark) && current_mark(s, mark) { return if mark.row is .Some(_) { 1 } else { 0 } }
         for index in s.pending_rows { if s.running[index].selected { count += 1 } }
         for i in 0..s.queue.len() {
             if s.queue.get(i) is .Some(job) { count += job.picks.len() }
@@ -135,6 +151,29 @@ priv fn mark_job(mut job: SolJob, search: QueueSearch, range: QueueRange, base: 
     }
 }
 
+priv fn set_waiting_mark(mut s: SolState, i: u64, selected: bool) {
+    if i < s.pending_rows.len() { s.running[s.pending_rows[i]].selected = selected }
+    else { s.offline[i-s.pending_rows.len()].selected = selected }
+}
+
+// Arrows, clicks and typing usually replace at most one mark. Fall back
+// to a complete walk for ranges, toggles and expanded line accounting.
+priv fn replace_waiting_mark(mut s: SolState, range: QueueRange, before: u64) -> bool {
+    let previous = std.mem.replace(mut s.waiting_mark, .None)
+    if !s.queue.is_empty() || range.keep || range.toggle || (before > 0 && s.queue_expanded) ||
+       range.end > range.start+1 || range.end > waiting_count(s) { return false }
+    let next = WaitingMark { revision: s.queue_revision, rows: waiting_count(s) }
+    if in_selection(s.queue_search, range, false, range.start) { next.row = .Some(range.start) }
+    let fast = false
+    if previous is .Some(old) && current_mark(s, old) {
+        if old.row is .Some(i) { set_waiting_mark(mut s, i, false) }
+        if next.row is .Some(i) { set_waiting_mark(mut s, i, true) }
+        fast = true
+    }
+    s.waiting_mark = .Some(move next)
+    fast
+}
+
 priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 {
     if !(s.chosen_tab is .Waiting) {
         let above = if s.queue_expanded { before } else { 0u64 }
@@ -145,6 +184,7 @@ priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 
         include_endpoint(mut s.anchor_row, s.queue_anchor, range)
         include_endpoint(mut s.caret_row, s.queue_caret, range)
     }
+    if replace_waiting_mark(mut s, range, before) { return 0 }
     let extra = 0u64
     for i in 0..s.pending_rows.len() {
         let row = s.pending_rows[i]

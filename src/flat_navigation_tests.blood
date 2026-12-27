@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Flat waiting navigation follows reorders and switches between live and offline rows" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/src/a.txt", "/src/b.txt", "/src/c.txt"], "/dest")
+    s.offline.push(transfer_row(queue_test_job(s, .Upload, "/src/d.txt", "/dest", 2), 0))
+    apply_query(mut s, "*.txt", .All)
+    queue_key(mut s, KEY_END, false, false, false)
+    assert queue_marked(s) == 1 && s.offline[0].selected
+    queue_key(mut s, KEY_UP, false, false, false)
+    assert queue_marked(s) == 1 && s.running[2].selected && !s.offline[0].selected
+    // A pending rank can be applied after a selection.
+    s.queue_sorted = true
+    s.running[2].rank = 1
+    sync_queue_rows(mut s)
+    queue_key(mut s, KEY_DOWN, false, false, false)
+    assert queue_marked(s) == 1 && s.running[0].selected && !s.running[2].selected
+    queue_key(mut s, KEY_END, false, true, false)
+    assert queue_marked(s) == 3 && s.offline[0].selected
+    queue_key(mut s, KEY_HOME, false, false, false)
+    assert queue_marked(s) == 1 && !s.offline[0].selected
+    s.running[2].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [2u64] })
+    queue_key(mut s, 127, false, false, false)
+    assert !s.running[0].cancelled && !s.running[1].cancelled && s.offline.len() == 1
+    assert queue_marked(s) == 0
+}
+
+test "Flat waiting navigation drops a stale mark when status alone changes membership" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/src/a", "/src/b", "/src/c"], "/dest")
+    s.running[1].status = "issue"
+    apply_query(mut s, "issue", .All)
+    queue_key(mut s, KEY_END, false, false, false)
+    assert queue_marked(s) == 1 && s.running[1].selected
+    s.running[1].status = ""
+    s.running[2].status = "issue"
+    s.queue_search.dirty = true
+    queue_key(mut s, 127, false, false, false)
+    assert !s.running[1].cancelled && !s.running[2].cancelled
+    assert queue_marked(s) == 0
+    queue_key(mut s, KEY_HOME, false, false, false)
+    assert queue_marked(s) == 1 && s.running[2].selected
+    apply_query(mut s, "", .All)
+    assert queue_marked(s) == 0 && !s.running[2].selected
+}
