@@ -52,6 +52,9 @@ priv fn menu_label(s: SolState, item: MenuEntry, index: u64) -> str {
 
 priv fn button_label(s: SolState, action: Action, caption: str) -> str {
     // Supply context where a button shows only a sign or switch state.
+    if action is .ApplyTo(to) && s.held is .Some(job) {
+        return "$caption, ${tr(s, if job.change.apply_to == to { "On" } else { "Off" })}"
+    }
     if action is .Manage(.Encoding) { return tr(s, "Filename encoding") }
     let label = match action {
         .Tune(.WorkersDec) | .Tune(.WorkersInc) => "Maximum simultaneous transfers",
@@ -108,6 +111,18 @@ priv fn panel_focus(s: SolState) -> str {
         if s.page is .SshHost && wants_text(s) && ssh_match(s) {
             return "$title. ${tr(s, "Match. MiFTP will remember this key for this server and port.")}"
         }
+        if s.page is .Permissions && s.held is .Some(job) {
+            if s.dialog_focus is .ToggleRecursion {
+                let state = if job.change.apply_to is .Selected { "Off" } else { "On" }
+                return "$title. ${tr(s, "Recurse into subdirectories")}, ${tr(s, state)}"
+            }
+            if s.dialog_focus is .Confirm || wants_text(s) {
+                let root = job.change.current && job.side is .Remote && job.remote == "/"
+                let note = permission_scope_note(s, job.change, root)
+                if wants_text(s) { return "$title. ${field_label(s)}. $note" }
+                return "$title. $note"
+            }
+        }
         if wants_text(s) { return "$title. ${field_label(s)}" }
         if s.dialog_focus is .None && s.page is .Delete && s.held is .Some(job) {
             let warning = if job.change.permanent { tr(s, "This action cannot be undone.") }
@@ -127,9 +142,10 @@ priv fn panel_focus(s: SolState) -> str {
         if s.dialog_focus is .PermissionBit(bit) {
             let who = tr(s, if bit >= 64 { "Owner" } else if bit >= 8 { "Group" } else { "Others" })
             let what = tr(s, if (bit & 0o444) != 0 { "Read" } else if (bit & 0o222) != 0 { "Write" } else { "Execute" })
-            return "$title. $who, $what"
+            let state = if parse_mode(s.input) is .Some(mode) { if (mode & bit) == 0 { "Off" } else { "On" } }
+                        else { "Mixed or unknown. Enter a mode." }
+            return "$title. $who, $what, ${tr(s, state)}"
         }
-        if s.dialog_focus is .ApplyTo(.Selected) { return "$title. ${tr(s, "Recurse into subdirectories")}" }
         return title
     }
     if s.menu is .Some(menu) {

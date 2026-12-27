@@ -63,9 +63,12 @@ priv fn file_dialog_action(mut s: SolState, action: Action) {
         s.all_selected = true
         return
     }
-    if s.page is .Permissions && action is .ApplyTo(to) {
+    if s.page is .Permissions && action is .ToggleRecursion | .ApplyTo(_) {
         if std.mem.replace(mut s.held, .None) is .Some(job) {
-            if !job.change.folders.is_empty() { job.change.apply_to = to }
+            if !job.change.folders.is_empty() {
+                if action is .ApplyTo(to) { job.change.apply_to = to }
+                else { job.change.apply_to = if job.change.apply_to is .Selected { .All } else { .Selected } }
+            }
             s.held = .Some(move job)
         }
         return
@@ -106,6 +109,16 @@ priv fn permission_check(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect,
         segment(c.cr, x + 7.0, y + 12.0, x + 13.0, y + 4.0, ink, 2.0)
     } else if mixed { segment(c.cr, x + 4.0, y + 8.0, x + 12.0, y + 8.0, p.muted, 2.0) }
     target(mut hits, r, a)
+}
+
+priv fn permission_scope_note(s: SolState, change: FileChange, root: bool) -> str {
+    let to = change.apply_to
+    if root && !(to is .Selected) { tr(s, "This will affect the entire remote directory tree.") }
+    else if to is .Selected && change.current { tr(s, "Only the current folder will change.") }
+    else if to is .Selected { tr(s, "Only selected items will change. Symbolic links are skipped.") }
+    else if to is .Files { tr(s, "Change files throughout the tree. Folders keep their permissions.") }
+    else if to is .Folders { tr(s, "Change the selected folders and all subfolders. Files stay unchanged.") }
+    else { tr(s, "Change the selection and its contents. Skip symbolic links.") }
 }
 
 priv fn draw_file_dialog(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect, job: SolJob) needs { Sol } {
@@ -167,7 +180,8 @@ priv fn draw_file_dialog(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect,
     let to = job.change.apply_to
     if dirs > 0 {
         let recursive = !(to is .Selected)
-        let action = Action.ApplyTo(if recursive { .Selected } else { .All })
+        // The checkbox keeps its own keyboard focus when the scope buttons appear.
+        let action = Action.ToggleRecursion
         let check = box(x, y + 256.0, 22.0, 31.0)
         permission_check(c, s, mut hits, check, action, recursive, false)
         ui_text(c, tr(s, "Recurse into subdirectories"), box(x + 31.0, check.y, 452.0, check.h), p.text, .Left)
@@ -185,12 +199,7 @@ priv fn draw_file_dialog(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect,
         }
     }
     let root = job.change.current && folder == "/"
-    let note = if root && !(to is .Selected) { tr(s, "This will affect the entire remote directory tree.") }
-               else if to is .Selected && job.change.current { tr(s, "Only the current folder will change.") }
-               else if to is .Selected { tr(s, "Only selected items will change. Symbolic links are skipped.") }
-               else if to is .Files { tr(s, "Change files throughout the tree. Folders keep their permissions.") }
-               else if to is .Folders { tr(s, "Change the selected folders and all subfolders. Files stay unchanged.") }
-               else { tr(s, "Change the selection and its contents. Skip symbolic links.") }
+    let note = permission_scope_note(s, job.change, root)
     ui_text(c, note, box(x, bottom - 36.0, 526.0, 27.0), if root { p.error } else { p.muted }, .Left)
     if parsed is .Some(_) { button(c, s, mut hits, submit, tr(s, "Apply"), .Confirm, true) }
     else { fill(c.cr, submit, 4.0, p.header, 1.0); ui_text(c, tr(s, "Apply"), submit, p.muted, .Center) }
