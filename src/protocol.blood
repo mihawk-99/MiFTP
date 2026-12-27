@@ -993,6 +993,12 @@ pub fn compute_local_sha256(local_path: str) -> str
 priv fn hash_local(local_path: str, slot: FileMeter) -> str
     needs { std.sys.Fs } fails { FtpError }
 {
+    hash_local_bytes(local_path, slot, .None)?
+}
+
+priv fn hash_local_bytes(local_path: str, slot: FileMeter, limit: Option<u64>) -> str
+    needs { std.sys.Fs } fails { FtpError }
+{
     let fd = try {
         std.sys.Fs.open(local_path, .ReadNonBlockNoFollow)?
     } catch {
@@ -1006,12 +1012,17 @@ priv fn hash_local(local_path: str, slot: FileMeter) -> str
     loop {
         if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
         buf.clear()
+        let want = if limit is .Some(n) { std.num.min(n-off, DATA_CHUNK_BYTES) } else { DATA_CHUNK_BYTES }
+        if want == 0 { break }
         let got = try {
-            std.sys.Fs.read_at(fd, off, DATA_CHUNK_BYTES, mut buf)?
+            std.sys.Fs.read_at(fd, off, want, mut buf)?
         } catch {
             e => fail FtpError { msg: "SHA-256 read failed: $e" }
         }
-        if got == 0 { break }
+        if got == 0 {
+            if limit is .Some(_) { fail FtpError { msg: "Local file changed while confirming the upload" } }
+            break
+        }
         hasher.update(buf.view_of())
         off += got
     }

@@ -67,6 +67,78 @@ def check(tmp, case):
         assert set(remote.iterdir()) == {target} and set(local.iterdir()) == {src}, result
 
 
+def failed_metadata(tmp, step, replacement):
+    """Do not reuse a name that changed while finishing a successful STOR."""
+    local = tmp / step / ("new" if replacement else "same")
+    remote = local / "remote"
+    remote.mkdir(parents=True)
+    src, target = local / "report", remote / "report"
+    write(src, b"client", MIDDLE)
+    write(target, b"server", LATE)
+    target.chmod(0o600)
+    names, changed, reads = [], [], []
+
+    class Handler(FTPHandler):
+        def on_file_received(self, path):
+            names.append(Path(path))
+            Path(path).chmod(0o644)
+
+        def refuse(self):
+            changed.append(names[0])
+            if replacement and step != "during-check":
+                copy = remote / "editor"
+                write(copy, b"edited", MIDDLE)
+                copy.replace(names[0])
+            self.respond("451 Unable to finish metadata.")
+
+        def ftp_MFMT(self, path, timeval):
+            if step in ("MFMT", "during-check") and not changed:
+                return self.refuse()
+            return super().ftp_MFMT(path, timeval)
+
+        def ftp_SITE_CHMOD(self, path, mode):
+            if step == "CHMOD" and not changed:
+                return self.refuse()
+            return super().ftp_SITE_CHMOD(path, mode)
+
+        def ftp_RETR(self, path):
+            reads.append(Path(path))
+            if step == "during-check" and replacement:
+                # The download can finish from the old descriptor even
+                # though a replacement already owns its former name.
+                current = Path(path)
+                data = current.read_bytes()
+                copy = remote / "editor"
+                write(copy, b"edited", int(current.stat().st_mtime))
+                copy.chmod(current.stat().st_mode & 0o777)
+                copy.replace(current)
+                return self.push_dtp_data(data, isproducer=False, cmd="RETR")
+            return super().ftp_RETR(path)
+
+        def ftp_RNTO(self, path):
+            if step == "RNTO" and not changed:
+                self._rnfr = None
+                return self.refuse()
+            return super().ftp_RNTO(path)
+
+    with server(remote, Handler) as run:
+        result = run("--retries", "1", "upload", src, "/")
+    assert changed and changed == names[:1], (step, result)
+    if replacement:
+        assert result.returncode and len(names) == 1, (step, result)
+        if step == "during-check":
+            assert reads == changed
+        assert target.read_bytes() == b"server" and target.stat().st_mtime == LATE, result
+        assert changed[0].read_bytes() == b"edited", result
+        assert set(remote.iterdir()) == {target, changed[0]}
+    else:
+        assert result.returncode == 0 and len(names) == 2, (step, result)
+        assert target.read_bytes() == b"client" and target.stat().st_mtime == MIDDLE, result
+        assert set(remote.iterdir()) == {target}
+    assert target.stat().st_mode & 0o777 == 0o600
+    print("PASS", step, "preserves replacement" if replacement else "retries unchanged upload")
+
+
 if __name__ == "__main__":
     config_logging(level=logging.ERROR)
     errors = []
@@ -78,4 +150,11 @@ if __name__ == "__main__":
             except AssertionError as exc:
                 errors.append(case)
                 print("FAIL", case, exc)
+        for step in ("MFMT", "CHMOD", "RNTO", "during-check"):
+            for replacement in (False, True):
+                try:
+                    failed_metadata(Path(tmp), step, replacement)
+                except AssertionError as exc:
+                    errors.append((step, replacement))
+                    print("FAIL", step, replacement, exc)
     assert not errors, errors

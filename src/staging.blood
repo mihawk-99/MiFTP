@@ -102,6 +102,60 @@ priv fn prepare_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
     verify_staged_upload(mut cli, stage, job, before, guard, verify, expected_time)?
 }
 
+// On an error even MLST can be the operation that failed. A complete
+// directory listing can still identify the scratch file for cleanup.
+// This path never approves a publication, a skip or a resume.
+priv fn failed_upload_snapshot(mut cli: FtpClient, path: str) -> Option<UploadSnapshot>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if (try upload_snapshot(mut cli, path)) is .Ok(saved) { return saved }
+    if cli.sftp != 0 || !cli.feat.mlst { return .None }
+    let .Some(entry) = remote_child(mut cli, path, false)? else { return .None }
+    if entry.is_dir || entry.is_symlink || !entry.size_known { return .None }
+    .Some(UploadSnapshot { entry, unique: "" })
+}
+
+// If the server fails while setting metadata or renaming a completed
+// upload, another writer can already own the name. Check the bytes on
+// this error path only. Bound unexpected readback to a single I/O buffer.
+priv fn discard_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
+                            slots: TransferSlots, slot: FileMeter) -> bool
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    let .Some(saved) = failed_upload_snapshot(mut cli, stage.remote_path)? else { return false }
+    let size = saved.entry.size
+    if size > DATA_CHUNK_BYTES || size > stage.size || (size == 0 && stage.size != 0) { return false }
+    check_local_guard(stage.local_path, before)?
+    let remote = hash_remote_size(mut cli, stage.remote_path, .Some(size), slots, slot)?
+    if hash_local_bytes(stage.local_path, slot, .Some(size))? != remote { return false }
+    check_local_guard(stage.local_path, before)?
+    if failed_upload_snapshot(mut cli, stage.remote_path)? != .Some(saved) { return false }
+    cli.remove_file(stage.remote_path)?
+    true
+}
+
+priv fn upload_finish_error(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
+                            slots: TransferSlots, slot: FileMeter, mut owned: bool, msg: str) -> FtpError
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+{
+    if !owned { return FtpError { msg: msg.clone() } }
+    // Never attempt a second cleanup by name after this check.
+    owned = false
+    if !file_stopped(slot) && (try discard_unpublished(mut cli, stage, before, slots, slot)).ok() == .Some(true) {
+        return FtpError { msg: msg.clone() }
+    }
+    FtpError { msg: "Partial upload changed or could not be verified. Check ${stage.remote_path} before retrying. $msg" }
+}
+
+priv fn finish_upload_metadata(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
+                               guard: RemoteGuard, preserve: bool, verify: bool, slots: TransferSlots, slot: FileMeter,
+                               mut owned: bool) -> UploadCheck
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    try { prepare_upload(mut cli, stage, job, before, guard, preserve, verify)? }
+    catch { FtpError { msg } => fail upload_finish_error(mut cli, stage, before, slots, slot, mut owned, msg) }
+}
+
 priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
                        guard: RemoteGuard, proof: UploadCheck, slots: TransferSlots, slot: FileMeter, mut owned: bool)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio, std.sys.Fs } fails { FtpError }
@@ -124,8 +178,16 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
         check_remote_facts(mut cli, job.remote_path, guard, pending)?
     }
     check_local_guard(job.local_path, before)?
-    if cli.sftp != 0 { sftp_move(cli.sftp, cli.cfg.timeout, stage.remote_path, job.remote_path, !job.must_create)? }
-    else { move_remote(mut cli, stage.remote_path, job.remote_path)? }
+    let renamed = try {
+        if cli.sftp != 0 { sftp_move(cli.sftp, cli.cfg.timeout, stage.remote_path, job.remote_path, !job.must_create)? }
+        else { move_remote(mut cli, stage.remote_path, job.remote_path)? }
+    }
+    if renamed is .Err(FtpError { msg }) {
+        if proof is .Ready | .Listed(_) {
+            fail upload_finish_error(mut cli, stage, before, slots, slot, mut owned, msg)
+        }
+        fail FtpError { msg }
+    }
 }
 
 // Some servers (including the PS5 server) run CPTO in the background.
@@ -530,7 +592,7 @@ priv fn checked_file(
     let verify = opts.verify_sha256 || offset > 0 || !job.expected_hash.is_empty() || !guard.source_digest.is_empty()
     if upload {
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-        pending = prepare_upload(mut cli, stage, job, before, guard, opts.preserve_mtime, verify)?
+        pending = finish_upload_metadata(mut cli, stage, job, before, guard, opts.preserve_mtime, verify, slots, slot, mut writing)?
         checked_upload = verify || !guard.digest.is_empty()
     }
     if verify {
@@ -600,7 +662,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
         let verify = opts.verify_sha256 || !job.expected_hash.is_empty()
-        let pending = prepare_upload(mut cli, stage, job, before, guard, opts.preserve_mtime, verify)?
+        let pending = finish_upload_metadata(mut cli, stage, job, before, guard, opts.preserve_mtime, verify, slots, slot, mut created)?
         let observed = ""
         errdefer {
             if created && (verify || !guard.digest.is_empty()) {
