@@ -101,3 +101,14 @@ The release directory contains `update.json`, `update.json.sig` and `MiFTP-<vers
 The [Linux workflow](../.github/workflows/linux.yml) builds on Debian 13 with a checksum-pinned compiler. It checks the lockfile, runs Blood tests and lint, exercises the installer, desktop recovery and loopback FTP, FTPS and SFTP servers, and checks the AppImage. The FileZilla replay runs only when the optional source archive is present. Run the Flatpak checks on a host with the runtime and user namespaces available.
 
 The workflow publishes nothing. Before distribution, review the bundled library inventory and license notices, provide corresponding sources where required, check desktop interactions and real transfers on clean target systems, sign the release and verify the published checksums. Rebuild bundles when included libraries receive security fixes.
+
+## Windows and macOS readiness
+
+After the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It compiles every generated LLVM module for both target triples and checks the resulting object headers. Linking the native adapters, installing and running on those systems remain unverified. Linux is the only supported desktop target.
+
+| Target | Verified on the Linux build host | Remaining work |
+|---|---|---|
+| Windows x86-64 | Blood code generation and AMD64 COFF objects | Windows SDK and MSVC libraries, native file replacement and volume checks, Winsock handles, platform paths, shell integration, signing and installer |
+| macOS Apple silicon | Blood code generation and arm64 Mach-O objects | Apple SDK and linker, native file replacement and volume checks, socket settings, Finder integration, app bundle, signing and notarization |
+
+The package currently declares a Linux link configuration. Both ports need the native libraries, SDL file dialogs, secure storage, notifications and drag adapters for the target desktop. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
