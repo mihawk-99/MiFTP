@@ -148,13 +148,19 @@ priv fn remember_target(mut job: FileJob, entry: Option<RemoteEntry>, expected: 
     }
 }
 
+priv fn bind_local_target(mut job: FileJob, target: Replacement) {
+    job.target_size = .Some(target.size)
+    job.target_ns = target.modified
+    job.target_changed = target.changed
+    job.target_mode = target.mode
+    job.target_local_id = target.local_id
+}
+
 // A waiting download can be dispatched long after discovery. Remember
 // absence too, so a new local file cannot supply a resume prefix.
 priv fn remember_local_target(mut job: FileJob) needs { std.sys.Fs } fails { FtpError } {
     let .Some(st) = local_snapshot(job.local_path)? else { job.must_create = true; return }
-    job.target_size = .Some(st.len)
-    job.target_ns = .Some(st.modified.ns)
-    job.target_changed = .Some(st.changed.ns)
+    bind_local_target(mut job, download_target(st))
 }
 
 priv fn inspect_upload(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, mut job: FileJob, direct: bool,
@@ -280,12 +286,39 @@ priv fn enter_upload_folder(mut cli: FtpClient, folder: str, required: bool, tar
     let _ = scan_directory(mut cli, kind, folder, retries, slots)?
 }
 
+// A selected directory grants replacement rights for its children only
+// if it is still the same directory. Never adopt a newly occupied name.
+priv fn enter_download_folder(root: ScanDir, path: str, mut entered: Option<std.sys.Stat>)
+    needs { std.sys.Fs, SecureIO } fails { FtpError }
+{
+    if entered is .Some(before) {
+        // Our own children can change the directory timestamps.
+        if (try std.sys.Fs.lstat(root.local)) is .Ok(st) && same_node(before, st) && before.mode == st.mode {
+            ensure_download_dir(path)?
+            return
+        }
+    } else {
+        let _ = transfer_parent(root.local, .None)?
+        if root.must_create {
+            try { std.sys.Fs.create_dir(root.local)? }
+            catch { e => fail FtpError { msg: "Cannot create ${root.local} ($e)" } }
+        }
+        if (try std.sys.Fs.lstat(root.local)) is .Ok(st) && st.kind is .Dir &&
+           (root.must_create || root.target == .Some(download_target(st))) {
+            entered = .Some(st)
+            return
+        }
+    }
+    fail FtpError { msg: "Destination changed since confirmation: ${root.local}" }
+}
+
 priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
                   upload: bool, row: u64, root: ScanDir, job: SolJob, slots: TransferSlots,
                   notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let retries = job.opts.max_retries
+    let entered: Option<std.sys.Stat> = .None
     let stack: Vec<str> = []
     let first = 0u64
     let slot = row_meter(meter, row)
@@ -342,7 +375,8 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
                 page.files.push(ChildFile { name, size: st.len, modified: .Some(st.modified.ns) })
             }
         } else {
-            ensure_download_dir(dir.local)?
+            let selected = root.must_create || root.target is .Some(_)
+            if !selected { ensure_download_dir(dir.local)? }
             for ent in scan_directory(mut cli, .List, dir.remote, retries, slots)? {
                 if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
                 if !local_transfer_name(ent.name) { fail FtpError { msg: "Unsupported filename in ${dir.remote}" } }
@@ -356,6 +390,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
                     name, size: ent.size, modified: download_stamp(mut cli, path, .Some(ent.modify.clone()))?,
                 })
             }
+            if selected { enter_download_folder(root, dir.local, mut entered)? }
         }
         if report.capacity is .Some(_) {
             let bytes = 0u64
@@ -589,9 +624,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
                 fail FtpError { msg: "Destination changed since confirmation: $name" }
             }
         } else if !upload && approved is .Some(target) {
-            item.target_size = .Some(target.size)
-            item.target_ns = target.modified
-            item.target_changed = target.changed
+            bind_local_target(mut item, target)
         } else if !upload && !job.recovering && !item.must_create && job.guards.is_empty() {
             remember_local_target(mut item)?
         }

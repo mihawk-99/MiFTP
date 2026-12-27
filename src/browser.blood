@@ -295,11 +295,17 @@ priv fn copying(op: Operation) -> bool { op is .Upload | .Download }
 @derive(Eq)
 priv struct Replacement {
     identity: str = ""
+    local_id: Option<std.sys.FileId> = .None
     folder: bool
     size: u64
     modified: Option<i64> = .None
     changed: Option<i64> = .None
     mode: Option<u32> = .None
+}
+
+priv fn download_target(st: std.sys.Stat) -> Replacement {
+    Replacement { folder: st.kind is .Dir, size: st.len, local_id: st.file_id(),
+                  modified: .Some(st.modified.ns), changed: .Some(st.changed.ns), mode: .Some(st.mode.to_u32()) }
 }
 
 priv struct SolJob {
@@ -483,16 +489,18 @@ priv fn inspect_checked_destinations(job: SolJob, listing: Vec<RemoteEntry>, che
                 modified: remote_time_ns(entry.modify), mode: access_bits(entry.mode) })
         } else if job.op is .Download {
             let dest = std.path.join(job.destination, name)
-            if (try std.sys.Fs.lstat(dest)).ok() is .Some(info) {
+            let result = try std.sys.Fs.lstat(dest)
+            if result is .Ok(info) {
                 if info.kind is .Symlink { fail FtpError { msg: "Destination is a link: $name" } }
-                found = .Some(Replacement { folder: info.kind is .Dir, size: info.len,
-                    modified: .Some(info.modified.ns), changed: .Some(info.changed.ns) })
+                found = .Some(download_target(info))
+            } else if result is .Err(e) && !(e.kind is .NotFound) {
+                fail FtpError { msg: "Cannot inspect $dest ($e)" }
             }
         }
         if move found is .Some(target) && !job.recovering {
             let prompt = !job.approved && job.opts.conflict is .Overwrite
-            // An automatic upload still has to recheck this observation.
-            if prompt || job.op is .Upload { reply.replacements.insert_str_view(name, move target) }
+            // Automatic policies must recheck the same observation too.
+            reply.replacements.insert_str_view(name, move target)
             if prompt { reply.conflicts.push(name) }
         }
     }
@@ -599,7 +607,7 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
                 job.remote.starts_with("/") && job.feat.probed }
             // Keep the completed preflight separate from any earlier
             // confirmation. An empty map proves absence at that time.
-            let observed: Option<std.Map<str, Replacement>> = if job.op is .Upload && !job.recovering && job.guards.is_empty() {
+            let observed: Option<std.Map<str, Replacement>> = if !job.recovering && job.guards.is_empty() {
                 .Some(std.mem.replace(mut reply.replacements, std.Map.new<str, Replacement>()))
             } else { .None }
             reply.summary = .Some(stream_batch(job, slots, meter, notices, move initial, refresh, move observed))

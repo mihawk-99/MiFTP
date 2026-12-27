@@ -1210,6 +1210,114 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual(row["children"][0]["outcome"], 2)
         self.assertEqual(row["outcome"], 2)
 
+    def check_download_preflight(self, folder):
+        changes = ("appeared", "replaced", "removed", "mode", "timestamp", "link")
+        names = (*changes, "stable", "new")
+
+        def file(path):
+            return path / "child" if folder else path
+
+        def create(path, data, modified=1_600_000_000):
+            if folder:
+                path.mkdir()
+            self.put(file(path), data, modified)
+
+        for name in names:
+            create(self.remote / name, b"server", 1_750_000_000)
+            if name not in ("appeared", "new"):
+                create(self.local / name, b"before")
+        if folder:
+            create(self.remote / "new/sub", b"nested", 1_750_000_000)
+        scans = []
+
+        def before_mlsd(path):
+            if path != self.remote:
+                return
+            scans.append(path)
+            # The browser listed the root once. The queue has checked
+            # local names and now lists the remote selection.
+            if len(scans) != 2:
+                return
+            create(self.local / "appeared", b"edited")
+            target = self.local / "replaced"
+            stamp = target.stat().st_mtime_ns
+            target.rename(self.local / "original")
+            create(target, b"edited")
+            os.utime(target, ns=(stamp, stamp))
+            (self.local / "removed").rename(self.local / "aside")
+            mode = self.local / "mode"
+            mode.chmod((mode.stat().st_mode & 0o777) ^ 0o040)
+            os.utime(self.local / "timestamp", (1_500_000_000, 1_500_000_000))
+            (self.local / "link").rename(self.local / "outside")
+            (self.local / "link").symlink_to("outside", target_is_directory=folder)
+
+        self.before_mlsd = before_mlsd
+        self.save(*(self.item(name, policy="newer") for name in names))
+        self.finish()
+        self.assertGreaterEqual(len(scans), 2)
+        rows = self.saved()
+        for name in names:
+            self.assertEqual(rows[name]["outcome"], 4 if name in changes else 1, name)
+            target = self.local / name
+            if name == "removed":
+                self.assertFalse(target.exists())
+                continue
+            expected = b"before" if name in changes else b"server"
+            if name in ("appeared", "replaced"):
+                expected = b"edited"
+            self.assertEqual(file(target).read_bytes(), expected, name)
+        self.assertTrue((self.local / "link").is_symlink())
+        reads = {file(self.remote / name) for name in ("stable", "new")}
+        if folder:
+            self.assertEqual((self.local / "new/sub/child").read_bytes(), b"nested")
+            reads.add(self.remote / "new/sub/child")
+        self.assertEqual(set(self.reads), reads)
+
+    def test_download_preflight_preserves_local_files_during_discovery(self):
+        self.check_download_preflight(False)
+
+    def test_download_preflight_preserves_local_folders_during_discovery(self):
+        self.check_download_preflight(True)
+
+    def test_download_preflight_checks_the_root_during_nested_discovery(self):
+        source, target = self.remote / "tree", self.local / "tree"
+        for folder in (source, target):
+            (folder / "sub").mkdir(parents=True)
+        self.put(source / "sub/notes", b"server", 1_750_000_000)
+        original = self.local / "original"
+
+        def before_mlsd(path):
+            if path == source / "sub" and not original.exists():
+                target.rename(original)
+                (target / "sub").mkdir(parents=True)
+                self.put(target / "sub/notes", b"edited")
+
+        self.before_mlsd = before_mlsd
+        self.save(self.item("tree", policy="newer"))
+        self.finish()
+        self.assertEqual((target / "sub/notes").read_bytes(), b"edited")
+        self.assertEqual(self.saved()["tree"]["outcome"], 4)
+        self.assertEqual(self.reads, [])
+
+    def test_download_preflight_keeps_the_original_resume_prefix(self):
+        source = self.remote / "docs"
+        source.mkdir()
+        self.put(source / "notes", b"server", 1_750_000_000)
+        target = self.local / "notes"
+        self.put(target, b"old")
+
+        def before_mlsd(path):
+            if path == source and target.read_bytes() == b"old":
+                target.rename(self.local / "original")
+                self.put(target, b"ser")
+
+        self.before_mlsd = before_mlsd
+        self.save(self.item("docs/notes", local=str(target)))
+        self.finish()
+        self.assertEqual(target.read_bytes(), b"ser")
+        self.assertEqual(self.saved()["docs/notes"]["outcome"], 4)
+        self.assertEqual(self.reads, [])
+
     def test_waiting_downloads_keep_local_edits(self):
         self.workers = 1
         names = ("first", "second", "third")

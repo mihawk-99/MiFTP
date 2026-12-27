@@ -444,3 +444,23 @@ test "Turbo failure cleanup requires every received range in the right place" {
         }).is_ok()
     }
 }
+
+test "Download approval rejects mismatched device, inode and mode with matching clocks" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-local-id") { root =>
+            let path = "$root/notes"
+            assert (try std.sys.Fs.write_atomic(path, "original")).is_ok()
+            let .Ok(st) = try std.sys.Fs.lstat(path) else { assert false; return }
+            let item = FileJob { local_path: path, remote_path: "/notes", size: 8 }
+            bind_local_target(mut item, download_target(st))
+            assert (try local_guard(item, false)).is_ok()
+            for other in [std.sys.Stat { dev: st.dev ^ 1, ..st },
+                          std.sys.Stat { inode: st.inode ^ 2, ..st },
+                          std.sys.Stat { inode_hi: st.inode_hi ^ 1, ..st },
+                          std.sys.Stat { mode: st.mode ^ 0o040, ..st }] {
+                bind_local_target(mut item, download_target(other))
+                assert (try local_guard(item, false)).is_err()
+            }
+        }).is_ok()
+    }
+}
