@@ -56,7 +56,6 @@ priv fn check_sync_file(mut cli: FtpClient, job: FileJob, upload: bool, publishi
     // A queued job can outlive its chosen root. Check every ancestor
     // again, including the root and any folder leading to it.
     check_tree_path("/", parent_remote_dir(job.local_path))?
-    require_remote_folder(mut cli, parent_remote_dir(job.remote_path))?
     let current = local_snapshot(job.local_path)?
     if pair.local is .Some(expected) && current is .Some(st) {
         // In-place saves can keep the inode, length and mtime. Older
@@ -71,6 +70,8 @@ priv fn check_sync_file(mut cli: FtpClient, job: FileJob, upload: bool, publishi
             fail FtpError { msg: error }
         }
     } else if !(pair.local is .None && current is .None) { fail FtpError { msg: error } }
+    let parent = parent_remote_dir(job.remote_path)
+    require_remote_folder(mut cli, parent)?
     if pair.remote is .Some(expected) {
         let observed = remote_child(mut cli, job.remote_path, false)?
         // A mode first reported after dispatch was never applied to the
@@ -79,9 +80,15 @@ priv fn check_sync_file(mut cli: FtpClient, job: FileJob, upload: bool, publishi
            (upload && expected.mode is .None && observed is .Some(e) && access_bits(e.mode) is .Some(_)) {
             fail FtpError { msg: error }
         }
-        if publishing && !expected.digest.is_empty() &&
-           hash_remote_size(mut cli, job.remote_path, .Some(expected.size), slots, slot)? != expected.digest {
-            fail FtpError { msg: error }
+        if publishing && !expected.digest.is_empty() {
+            if hash_remote_size(mut cli, job.remote_path, .Some(expected.size), slots, slot)? != expected.digest {
+                fail FtpError { msg: error }
+            }
+            // A long readback can finish on an inode no longer at this
+            // name. Verify the current parent and file after it closes.
+            require_remote_folder(mut cli, parent)?
+            if remote_child(mut cli, job.remote_path, false)? != observed { fail FtpError { msg: error } }
         }
     } else if publishing { require_remote_absent(mut cli, job.remote_path)? }
+    if publishing { check_tree_path("/", parent_remote_dir(job.local_path))? }
 }

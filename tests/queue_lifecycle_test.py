@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Run the desktop with generated queues and a disposable loopback site."""
 
+import hashlib
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ class DesktopQueue(unittest.TestCase):
         self.reads = []
         self.replace_source = None
         self.on_first_read = None
+        self.after_open = None
         self.legacy_modes = False
         self.no_list = False
         self.late_mode = False
@@ -67,6 +69,11 @@ class DesktopQueue(unittest.TestCase):
                 fixture.reads.append(Path(path))
                 if len(fixture.reads) == 1 and fixture.on_first_read:
                     fixture.on_first_read(Path(path).name)
+                if fixture.after_open and len(fixture.reads) == fixture.after_open[0]:
+                    # A RETR already in progress can outlive the file name.
+                    original = Path(path).read_bytes()
+                    fixture.after_open[1](Path(path))
+                    return self.push_dtp_data(original, isproducer=False, cmd="RETR")
                 if Path(path) == fixture.replace_source:
                     fixture.put(Path(path), b"changed", 1_700_000_000)
                     fixture.replace_source = None
@@ -166,6 +173,55 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"away")
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
         self.assertFalse(self.reads)
+
+    def checked_sync(self, upload, change):
+        local, remote = self.local / "folder", self.remote / "folder"
+        local.mkdir()
+        remote.mkdir()
+        self.put(local / "notes", b"home", 1_577_836_800)
+        self.put(remote / "notes", b"away", 1_420_070_400)
+        (remote / "notes").chmod(0o600)
+        source = dict(path="notes", size=4, dir=False, modified="20200101000000",
+                      digest=hashlib.sha256(b"home").hexdigest())
+        target = dict(source, modified="20150101000000", mode=0o600, digest=hashlib.sha256(b"away").hexdigest())
+        plan = dict(path="notes", local_root=str(local), remote_root="/folder", folders_only=False,
+                    local=source, remote=target)
+        changed = []
+
+        def replace(path):
+            changed.append(path)
+            if change == "file":
+                revision = remote / "revision"
+                revision.write_bytes(b"server revision")
+                revision.chmod(0o600)
+                revision.replace(path)
+            else:
+                folder = local if change == "local" else remote
+                moved = folder.with_name("moved")
+                folder.rename(moved)
+                folder.symlink_to(moved.name, target_is_directory=True)
+
+        # The stage is verified first. Downloads also read the source for
+        # transfer before the two checksum checks.
+        self.after_open = (2 if upload else 3, replace)
+        self.save(self.item("folder/notes", upload=upload, size=4, policy="overwrite", plan=plan))
+        self.finish()
+        self.assertEqual(changed, [remote / "notes"])
+        self.assertEqual((remote / "notes").read_bytes(), b"server revision" if change == "file" else b"away")
+        self.assertEqual((local / "notes").read_bytes(), b"home")
+        self.assertEqual(self.saved()["folder/notes"]["outcome"], 4)
+
+    def test_sync_edited_during_final_upload_check(self):
+        self.checked_sync(True, "file")
+
+    def test_sync_edited_during_final_download_check(self):
+        self.checked_sync(False, "file")
+
+    def test_sync_remote_folder_changes_during_final_check(self):
+        self.checked_sync(True, "remote")
+
+    def test_sync_local_folder_changes_during_final_check(self):
+        self.checked_sync(False, "local")
 
     def quit_on_frame(self, message, count):
         root = self.local.parent
