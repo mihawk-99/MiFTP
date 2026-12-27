@@ -99,7 +99,22 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
        cfg.user.contains("\0") || cfg.pass.contains("\0") {
         fail FtpError { msg: "Invalid connection settings" }
     }
-    let Dialed { peer, fd } = move dial_server(cfg.host, cfg.port, cfg.timeout)?
+    let proxy = cfg.proxy.kind != "direct"
+    if !valid_proxy(cfg.proxy) || (proxy && !valid_network_name(cfg.host)) {
+        fail FtpError { msg: "Invalid proxy or target address" }
+    }
+    if proxy && cfg.active { fail FtpError { msg: "Proxy connections require passive FTP" } }
+    if cfg.proxy.kind == "socks5" && (cfg.proxy_pass.len() > 255 ||
+            (!cfg.proxy.user.is_empty() && cfg.proxy_pass.is_empty())) {
+        fail FtpError { msg: "Enter a SOCKS5 proxy password of 1–255 bytes in Site Manager or MIFTP_PROXY_PASSWORD" }
+    }
+    let route = if proxy { cfg.proxy.host.clone() } else { cfg.host.clone() }
+    let port = if proxy { proxy_port(cfg.proxy) } else { cfg.port }
+    let Dialed { peer, fd } = move dial_server(route, port, cfg.timeout)?
+    if proxy {
+        errdefer std.sys.Net.close_quiet(move fd)
+        tunnel(fd, cfg, cfg.port)?
+    }
     let cli = FtpClient {
         cfg: cfg.clone(),
         feat: feat_hint,
@@ -275,19 +290,32 @@ pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
     cli.read_reply()?
 }
 
+priv fn passive_data(cli: FtpClient, port: u16) -> std.os.Fd
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO } fails { FtpError }
+{
+    if port == 0 { fail FtpError { msg: "Invalid passive FTP port" } }
+    if cli.cfg.proxy.kind == "direct" { return dial_tcp(cli.peer.with_port(port), cli.cfg.timeout)? }
+    let data = dial_tcp(cli.peer, cli.cfg.timeout)?
+    errdefer std.sys.Net.close_quiet(move data)
+    tunnel(data, cli.cfg, port)?
+    move data
+}
+
 pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
     if cli.cfg.active { return open_listener(mut cli)? }
-    if cli.feat.epsv || cli.peer.is_v6() {
+    let proxy = cli.cfg.proxy.kind != "direct"
+    let ipv6 = if proxy { (try std.sys.Ipv6Addr.parse(cli.cfg.host)).is_ok() } else { cli.peer.is_v6() }
+    if cli.feat.epsv || ipv6 || proxy {
         let r = cli.send_command("EPSV")?
         if r.code == 229 {
             if parse_epsv_port(r.text) is .Some(port) {
-                return dial_tcp(cli.peer.with_port(port), cli.cfg.timeout)?
+                return passive_data(cli, port)?
             }
         }
-        if cli.peer.is_v6() { fail FtpError { msg: "IPv6 requires EPSV: ${r.text}" } }
+        if ipv6 { fail FtpError { msg: "IPv6 requires EPSV: ${r.text}" } }
     }
     let pr = cli.send_command("PASV")?
     if pr.code != 227 {
@@ -296,7 +324,7 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
     let .Some(port) = parse_pasv_port(pr.text) else {
         fail FtpError { msg: "Invalid PASV reply: ${pr.text}" }
     }
-    dial_tcp(cli.peer.with_port(port), cli.cfg.timeout)?
+    passive_data(cli, port)?
 }
 
 // Send REST immediately before the transfer command. An intervening PORT or

@@ -23,7 +23,9 @@ Open [Site Manager](docs/manager.png) with **Ctrl+S** to create, duplicate, edit
 
 Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/known_hosts`. Nonstandard ports use an entry for `[host]:port`. Unknown or changed keys and invalid TLS certificates stop the connection. MiFTP never retries an encrypted connection over plain FTP.
 
-**Remember in desktop keyring** uses the Secret Service through `/usr/bin/secret-tool`. If the keyring is unavailable, enter the password again. Anonymous FTP and SSH keys without a passphrase work without a keyring. MiFTP keeps passwords and key passphrases out of the settings and queue files.
+Under [Proxy settings](docs/proxy.png) in Site Manager, choose Direct, SOCKS5 or HTTP CONNECT. The proxy resolves server names and carries FTP control and data, explicit FTPS or SFTP. Proxied FTP uses passive mode. If a proxy fails, the connection stops. Use a trusted network to reach the proxy since the proxy login itself is unencrypted. The CLI accepts `--proxy socks5://host:1080` or `--proxy http://host:8080`, plus `--proxy-user USER` and the `MIFTP_PROXY_PASSWORD` environment variable for authentication.
+
+**Remember in desktop keyring** covers the server and proxy logins separately. It uses the Secret Service through `/usr/bin/secret-tool`. If the keyring is unavailable, enter the password again. Anonymous FTP and SSH keys without a passphrase work without a keyring. MiFTP keeps passwords and key passphrases out of the settings and queue files.
 
 ## Work with files
 
@@ -178,7 +180,10 @@ python3 tests/e2e_test.py --desktop
 python3 tests/terminal_test.py
 python3 tests/recovery_test.py
 python3 tests/restart_test.py
+python3 tests/network_test.py --slow-greeting
+python3 tests/proxy_test.py
 python3 tests/secure_test.py
+python3 tests/volume_move_test.py
 python3 tests/desktop_services_test.py
 python3 tests/scale_test.py --files 5000 --workers 16
 

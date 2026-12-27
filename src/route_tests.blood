@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Site proxy controls isolate endpoints, mask secrets and persist only the selected route" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.cfg.host = "::1"
+        s.cfg.user = "tester"
+        open_manager(mut s, true)
+        manager_action(mut s, .Manage(.Active))
+        assert s.manager.draft.active
+        manager_action(mut s, .Manage(.Network))
+        manager_action(mut s, .Manage(.Socks))
+        assert !s.manager.draft.active && s.manager.draft.proxy.port == "1080"
+        insert_text(mut s, "loopback.test")
+        manager_action(mut s, .Edit(.Site(.ProxyUser)))
+        insert_text(mut s, "lab")
+        manager_action(mut s, .Edit(.Site(.ProxySecret)))
+        insert_text(mut s, "proxy-only")
+        manager_action(mut s, .Manage(.Remember))
+        assert s.manager.proxy_secret == "proxy-only"
+        let art = load_art()
+        defer drop_art(art)
+        let _ = sample_frame(art, 920, 580, s, "proxy")
+        manager_action(mut s, .Edit(.Site(.ProxyHost)))
+        insert_text(mut s, "[::1]")
+        manager_action(mut s, .Edit(.Site(.ProxySecret)))
+        assert s.manager.proxy_secret.is_empty()
+        insert_text(mut s, "proxy-only")
+        manager_action(mut s, .Manage(.Network))
+        manager_action(mut s, .Edit(.Site(.Secret)))
+        insert_text(mut s, "server-only")
+        manager_action(mut s, .Manage(.Connect))
+        assert s.sites.len() == 1 && s.cfg.proxy.host == "::1"
+        assert s.pending is .Some(job) && job.cfg.proxy_pass == "proxy-only" && job.cfg.pass == "server-only"
+        let data = settings_text(s)
+        assert !data.contains("proxy-only") && !data.contains("server-only")
+        let t = fixture()
+        assert restore_settings(mut t, data) && t.sites[0].proxy == s.cfg.proxy
+        let login = proxy_login(s.cfg)
+        assert login.protocol == "proxy.socks5" && login.user == "lab" && login.pass == "proxy-only"
+        assert login.port == 1080 && login.host == "::1"
+        assert keyring_command(login, true).args != keyring_command(s.cfg, true).args
+    }
+}
+
+test "Invalid proxies never fall back to direct transfers" {
+    assert parse_proxy("socks5://[::1]:1080") is .Some(p) && p.host == "::1"
+    for uri in ["", "https://srv:80", "http://user:secret@srv:80", "socks5://a:0",
+                "http://bad/name:20", "http://bad\r\nHost:1", "http://a:65536"] {
+        assert parse_proxy(uri) is .None
+        assert !parse_options(["--proxy", uri.clone(), "ls"]).error.is_empty()
+    }
+    assert !parse_options(["--proxy-user", "a", "ls"]).error.is_empty()
+    assert !parse_options(["--proxy", "http://a:80", "--active", "ls"]).error.is_empty()
+}

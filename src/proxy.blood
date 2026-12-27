@@ -1,0 +1,157 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Only these public routing details can enter desktop.json or Quickconnect.
+// The password lives in ServerConfig and, by request, Secret Service.
+@derive(Eq, std.Json)
+pub struct ProxySettings {
+    pub kind: str = "direct"
+    pub host: str = ""
+    pub port: str = ""
+    pub user: str = ""
+}
+
+priv fn valid_network_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    if (try std.sys.IpAddr.parse(name)).is_ok() { return true }
+    let bytes: [u8] = name
+    for c in bytes {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+             c == '.' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn proxy_port(p: ProxySettings) -> u16 {
+    let n = (try std.num.parse_u64(p.port)).ok() ?? 0
+    if n > 65535 { return 0 }
+    n.to_u16()
+}
+
+priv fn valid_proxy(p: ProxySettings) -> bool {
+    if p.kind == "direct" { return p.host.is_empty() && p.user.is_empty() && p.port.is_empty() }
+    (p.kind == "socks5" || p.kind == "http") && valid_network_name(p.host) && proxy_port(p) != 0 &&
+        valid_setting(p.user) && p.user.len() <= 255 && !(p.kind == "http" && p.user.contains(":"))
+}
+
+priv fn parse_proxy(value: str) -> Option<ProxySettings> {
+    let kind = if value.starts_with("http://") { "http" } else if value.starts_with("socks5://") { "socks5" }
+               else { return .None }
+    let start = kind.len() + 3
+    let .Ok(end) = try std.text.rfind(value, ":") else { return .None }
+    if end <= start { return .None }
+    let parsed = ProxySettings { kind, host: host_name(value[start..end]), port: value[(end+1)..].clone() }
+    if valid_proxy(parsed) { .Some(move parsed) } else { .None }
+}
+
+// Consume only the exact proxy response. An FTP greeting can arrive in
+// the same TCP segment as the final part of the tunnel handshake.
+priv fn tunnel_read(fd: std.os.Fd, count: u64, start: u64, timeout: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let result = std.bytes.Bytes.with_capacity(count)
+    while result.len() < count {
+        let n = count - result.len()
+        if std.perf.now_ns() - start >= timeout * 1000000000 { fail FtpError { msg: "Proxy timed out" } }
+        if wire_recv(fd, 0, mut result, n, timeout)? == 0 { fail FtpError { msg: "Proxy closed the tunnel" } }
+    }
+    result
+}
+
+priv fn socks_tunnel(fd: std.os.Fd, cfg: ServerConfig, port: u16)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let start = std.perf.now_ns()
+    let user = cfg.proxy.user
+    let method = if user.is_empty() { 0u8 } else { 2u8 }
+    let buf = std.bytes.Bytes.with_capacity(520)
+    buf.push_bytes([5u8, 1u8, method])
+    wire_send(fd, 0, buf, cfg.timeout)?
+    let hello = tunnel_read(fd, 2, start, cfg.timeout)?
+    if hello.view_of()[0] != 5 || hello.view_of()[1] != method {
+        fail FtpError { msg: "SOCKS5 proxy refused the authentication method" }
+    }
+    if method == 2 {
+        buf.clear()
+        buf.push_byte(1)
+        buf.push_byte(user.len().to_u8())
+        buf.push_str(user)
+        buf.push_byte(cfg.proxy_pass.len().to_u8())
+        buf.push_str(cfg.proxy_pass)
+        wire_send(fd, 0, buf, cfg.timeout)?
+        let auth = tunnel_read(fd, 2, start, cfg.timeout)?
+        if auth.view_of()[0] != 1 || auth.view_of()[1] != 0 {
+            fail FtpError { msg: "SOCKS5 proxy authentication failed" }
+        }
+    }
+    buf.clear()
+    buf.push_bytes([5u8, 1u8, 0u8])
+    if (try std.sys.IpAddr.parse(cfg.host)).ok() is .Some(ip) {
+        match ip {
+            .V4(a) => { buf.push_byte(1); buf.push_bytes(a.octets()) },
+            .V6(a) => { buf.push_byte(4); buf.push_bytes(a.octets()) },
+        }
+    } else {
+        buf.push_byte(3)
+        buf.push_byte(cfg.host.len().to_u8())
+        buf.push_str(cfg.host)
+    }
+    buf.push_byte((port / 256).to_u8())
+    buf.push_byte((port % 256).to_u8())
+    wire_send(fd, 0, buf, cfg.timeout)?
+    let reply = tunnel_read(fd, 4, start, cfg.timeout)?
+    let h = reply.view_of()
+    if h[0] != 5 || h[2] != 0 { fail FtpError { msg: "Invalid SOCKS5 response" } }
+    if h[1] != 0 { fail FtpError { msg: "SOCKS5 proxy refused the tunnel (code ${h[1]})" } }
+    let count = match h[3] {
+        1 => 4u64,
+        4 => 16u64,
+        3 => {
+            let len = tunnel_read(fd, 1, start, cfg.timeout)?
+            len.view_of()[0].to_u64()
+        },
+        _ => fail FtpError { msg: "Invalid SOCKS5 address type" },
+    }
+    let _ = tunnel_read(fd, count + 2, start, cfg.timeout)?
+}
+
+priv fn http_tunnel(fd: std.os.Fd, cfg: ServerConfig, port: u16)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let start = std.perf.now_ns()
+    let dest = endpoint(cfg.host, port)
+    let request = std.bytes.Bytes.with_capacity(512)
+    request.push_str("CONNECT $dest HTTP/1.1\r\nHost: $dest\r\n")
+    if !cfg.proxy.user.is_empty() {
+        let basic = "${cfg.proxy.user}:${cfg.proxy_pass}"
+        let token = std.enc.base64_str(basic, .Standard)
+        request.push_str("Proxy-Authorization: Basic $token\r\n")
+    }
+    request.push_str("\r\n")
+    wire_send(fd, 0, request, cfg.timeout)?
+    let header = std.bytes.Bytes.with_capacity(1024)
+    while header.len() < 16384 {
+        if std.perf.now_ns() - start >= cfg.timeout * 1000000000 { fail FtpError { msg: "HTTP proxy timed out" } }
+        if wire_recv(fd, 0, mut header, 1, cfg.timeout)? == 0 { fail FtpError { msg: "HTTP proxy closed the tunnel" } }
+        let b = header.view_of()
+        let n = b.len()
+        if n < 4 || b[n-4] != 13 || b[n-3] != 10 || b[n-2] != 13 || b[n-1] != 10 { continue }
+        if n < 16 || b[8] != ' ' || (b[12] != ' ' && b[12] != 13) { break }
+        if !std.bytes.starts_with(b, "HTTP/1.1 ") && !std.bytes.starts_with(b, "HTTP/1.0 ") { break }
+        if b[10] < '0' || b[10] > '9' || b[11] < '0' || b[11] > '9' { break }
+        if b[9] == '2' { return }
+        if b[9] == '4' && b[10] == '0' && b[11] == '7' { fail FtpError { msg: "HTTP proxy authentication failed" } }
+        fail FtpError { msg: "HTTP proxy refused the tunnel" }
+    }
+    fail FtpError { msg: "Invalid HTTP proxy response" }
+}
+
+priv fn tunnel(fd: std.os.Fd, cfg: ServerConfig, port: u16)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    if cfg.proxy.kind == "socks5" { socks_tunnel(fd, cfg, port)? }
+    else if cfg.proxy.kind == "http" { http_tunnel(fd, cfg, port)? }
+    else { fail FtpError { msg: "Unknown proxy protocol" } }
+}

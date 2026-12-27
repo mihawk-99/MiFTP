@@ -14,6 +14,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     Options:
       -H, --host <host>     Hostname, IPv4 or IPv6 address (default: 127.0.0.1)
       -P, --port <port>     Port (FTP 2121, explicit FTPS 21, SFTP 22)
+      --proxy URL           socks5://host:port or http://host:port (CONNECT)
+      --proxy-user USER     Proxy login (password via MIFTP_PROXY_PASSWORD)
       --active              Active FTP/FTPS data connections (PORT or EPRT)
       --ftps                Require TLS on control and data sockets
       --ca-file <path>      FTPS CA certificate bundle (default: system)
@@ -206,6 +208,19 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             i += 1
             cfg.host = host_name(args[i])
             host_given = true
+        } else if a == "--proxy" || a == "--proxy-user" {
+            i += 1
+            if i >= args.len() { option_error = "Missing $a value"; break }
+            if a == "--proxy-user" { cfg.proxy.user = args[i].clone() }
+            else {
+                let .Some(proxy) = parse_proxy(args[i]) else {
+                    option_error = "Use --proxy socks5://host:port or http://host:port without credentials"
+                    break
+                }
+                proxy.user = cfg.proxy.user.clone()
+                cfg.proxy = move proxy
+            }
+            login_given = true
         } else if a == "--active" {
             cfg.active = true
             login_given = true
@@ -293,6 +308,8 @@ priv fn parse_options(args: Vec<str>) -> Launch {
         i += 1
     }
 
+    if !valid_proxy(cfg.proxy) { option_error = "Check the proxy address and username." }
+    if cfg.active && cfg.proxy.kind != "direct" { option_error = "Proxy connections require passive FTP." }
     if cfg.active && requested_ssh { option_error = "Active mode requires FTP or FTPS." }
     if requested_ssh { cfg.protocol = "sftp" }
     if requested_tls { cfg.protocol = "ftps" }
@@ -419,6 +436,9 @@ pub fn main() -> u8 {
         let launch = parse_options(args)
         if launch.help { print_usage(); return 0 }
         if !launch.error.is_empty() { std.sys.Stdio.eprintln(launch.error); return 1 }
+        if !launch.cfg.proxy.user.is_empty() {
+            launch.cfg.proxy_pass = std.sys.Env.var("MIFTP_PROXY_PASSWORD") ?? ""
+        }
         // OpenSSL writes directly to sockets. A reset must fail the job,
         // never terminate MiFTP through SIGPIPE.
         std.sys.Process.ignore_sigpipe()

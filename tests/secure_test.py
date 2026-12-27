@@ -20,6 +20,8 @@ from pyftpdlib.handlers import TLS_FTPHandler
 from pyftpdlib.log import config_logging
 from pyftpdlib.servers import FTPServer
 
+from proxy_test import SECRET as PROXY_SECRET, USER as PROXY_USER, proxy
+
 BINARY = Path(__file__).resolve().parents[1] / "miftp"
 HOST = "127.0.0.1"
 USER = "test"
@@ -92,6 +94,8 @@ async def desktop(port, args, root):
                XDG_RUNTIME_DIR=str(root / "runtime"), SDL_VIDEO_DRIVER="dummy",
                SDL_RENDER_DRIVER="software", MIFTP_REDUCED_MOTION="1",
                DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-session-bus")
+    if "--proxy-user" in args:
+        env["MIFTP_PROXY_PASSWORD"] = PROXY_SECRET
     local = root / "local"
     server = root / "server"
     (local / "desktop-up.txt").write_bytes(os.urandom(131072))
@@ -131,10 +135,13 @@ async def desktop(port, args, root):
     assert child.returncode == 0, (child.returncode, output)
     assert PASSWORD.encode() not in b"".join(output)
     for file in config.glob("*.json"):
-        assert PASSWORD not in file.read_text(), file.name
+        assert PASSWORD not in file.read_text() and PROXY_SECRET not in file.read_text(), file.name
     quick = json.loads((config / "quickconnect.json").read_text())
     assert quick["protocol"] == protocol and quick["host"] == HOST and quick["port"] == port
     assert quick["user"] == USER and not quick["keyring"]
+    if "--proxy-user" in args:
+        assert quick["proxy"]["user"] == PROXY_USER and quick["proxy"]["kind"] == "socks5"
+        assert PROXY_SECRET.encode() not in b"".join(output)
     if protocol == "ftps":
         assert quick["ca_file"] == str(args[2]) and quick["active"]
     else:
@@ -181,6 +188,10 @@ async def explicit_tls(root):
         await client(port, args, "ls", "/", host="localhost", failure="certificate verification failed")
         assert not logins
         print("PASS FTPS rejects unknown CA and hostname mismatch before login")
+        with proxy("http", auth=False, expected=HOST) as (url, seen):
+            await client(port, [*args, "--proxy", url], "ls", "/")
+            assert port in seen and any(p != port for p in seen)
+        print("PASS HTTP CONNECT tunnels encrypted FTPS control and directory data")
         await roundtrip(port, args, root)
         await desktop(port, [*args, "--active"], root)
         assert logins
@@ -253,8 +264,14 @@ async def ssh(root):
         await client(port, [*args, "--identity", key], "ls", "/")
         await client(port, [*args, "--identity", plain], "ls", "/", password=False)
         print("PASS SSH key authentication with and without a passphrase")
+        with proxy("socks5", auth=False, expected=HOST, ports=[port]) as (url, seen):
+            await client(port, [*args, "--proxy", url], "ls", "/")
+            assert port in seen
+        print("PASS SOCKS5 tunnels SFTP and checks the original target host key")
         await roundtrip(port, args, root)
-        await desktop(port, [*args, "--identity", key], root)
+        with proxy("socks5", expected=HOST, ports=[port]) as (url, seen):
+            await desktop(port, [*args, "--identity", key, "--proxy", url, "--proxy-user", PROXY_USER], root)
+            assert len(seen) >= 3
         assert auth_attempts
 
 

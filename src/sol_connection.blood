@@ -7,6 +7,7 @@ namespace miftp
 // separately so a later exit from an older window cannot overwrite it.
 @derive(std.Json)
 priv struct LastConnection {
+    proxy: ProxySettings = ProxySettings {}
     active: bool = false
     protocol: str = "ftp"
     ca_file: str = ""
@@ -24,12 +25,14 @@ priv struct LastConnection {
 priv struct ConnectionResult {
     reply: SolReply
     last: Option<LastConnection> = .None
+    proxy_secret: str = ""
     secret: str = ""
     warning: str = ""
 }
 
 priv fn valid_connection(last: LastConnection) -> bool {
-    valid_protocol(last.protocol) && last.maximum <= 128 && valid_setting(last.ca_file) &&
+    valid_proxy(last.proxy) && !(last.active && last.proxy.kind != "direct") &&
+        valid_protocol(last.protocol) && last.maximum <= 128 && valid_setting(last.ca_file) &&
         valid_setting(last.identity) && valid_setting(last.known_hosts) &&
         !last.host.is_empty() && !last.host.contains("@") && !last.host.contains("/") &&
         last.port > 0 && !last.user.is_empty() && last.remote.starts_with("/") &&
@@ -43,6 +46,8 @@ priv fn load_connection(mut s: SolState, path: str, explicit_folder: bool) needs
     let .Some(last) = (try std.json.decode<LastConnection>(text)).ok() else { return }
     if !valid_connection(last) { return }
     blur(mut s)
+    s.cfg.proxy = last.proxy.clone()
+    s.cfg.proxy_pass = ""
     s.cfg.protocol = last.protocol.clone()
     s.cfg.active = last.active && last.protocol != "sftp"
     s.cfg.identity = last.identity.clone()
@@ -68,7 +73,7 @@ priv fn save_connection(path: str, last: LastConnection) -> bool needs { std.sys
 
 priv fn use_keyring(last: Option<LastConnection>, cfg: ServerConfig) -> bool {
     if last is .Some(c) {
-        return c.keyring && c.protocol == cfg.protocol && c.identity == cfg.identity &&
+        return c.keyring && c.proxy == cfg.proxy && c.protocol == cfg.protocol && c.identity == cfg.identity &&
                cfg.pass.is_empty() && c.host == cfg.host && c.port == cfg.port && c.user == cfg.user
     }
     false
@@ -115,6 +120,21 @@ priv fn lookup_secret(cfg: ServerConfig) -> Option<str> needs { std.sys.Process 
     .Some(move output.stdout)
 }
 
+// Keep proxy credentials separate even when both endpoints share the
+// same host, port and user. Only an opted-in site can ask for this login.
+priv fn proxy_login(cfg: ServerConfig) -> ServerConfig {
+    ServerConfig {
+        protocol: "proxy.${cfg.proxy.kind}", host: cfg.proxy.host.clone(), port: proxy_port(cfg.proxy),
+        user: cfg.proxy.user.clone(), pass: cfg.proxy_pass.clone(),
+    }
+}
+
+priv fn store_profile_secrets(cfg: ServerConfig) -> bool needs { std.sys.Process } {
+    let server = cfg.pass.is_empty() || store_secret(cfg)
+    let proxy = cfg.proxy_pass.is_empty() || store_secret(proxy_login(cfg))
+    server && proxy
+}
+
 // A profile can request the keyring before a secret has ever been saved.
 // Only anonymous FTP and a user-selected SSH key have a passwordless path.
 priv fn passwordless_login(mut cfg: ServerConfig) -> bool {
@@ -129,6 +149,13 @@ priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResu
     needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process }
 {
     let request = job.clone()
+    let proxy_retrieved = false
+    if job.save_secret && !job.cfg.proxy.user.is_empty() && job.cfg.proxy_pass.is_empty() {
+        if lookup_secret(proxy_login(job.cfg)) is .Some(password) {
+            request.cfg.proxy_pass = move password
+            proxy_retrieved = true
+        }
+    }
     let retrieved = false
     if keyring {
         if lookup_secret(job.cfg) is .Some(secret) {
@@ -149,7 +176,7 @@ priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResu
     let last = LastConnection {
         protocol: cfg.protocol.clone(), ca_file: cfg.ca_file.clone(), identity: cfg.identity.clone(),
         known_hosts: if cfg.protocol == "sftp" { cfg.known_hosts.clone() } else { "" },
-        active: cfg.active, maximum: job.quota.maximum, remember: job.save_secret,
+        proxy: cfg.proxy.clone(), active: cfg.active, maximum: job.quota.maximum, remember: job.save_secret,
         host: cfg.host.clone(), user: cfg.user.clone(), port: cfg.port, remote: request.remote.clone(), keyring: retrieved,
     }
     let warning = ""
@@ -163,7 +190,10 @@ priv fn open_connection(job: SolJob, path: str, keyring: bool) -> ConnectionResu
             last.keyring = store_secret(cfg)
             if !last.keyring { warning = "Keyring unavailable. Quickconnect will need your password next time." }
         }
+        if job.save_secret && !proxy_retrieved && !cfg.proxy_pass.is_empty() && !store_secret(proxy_login(cfg)) {
+            warning = "Keyring unavailable. Enter your proxy password in Site Manager next time."
+        }
         if !save_connection(path, last) { warning = "Could not save the last Quickconnect site." }
     }
-    ConnectionResult { reply: move reply, last: .Some(move last), secret: cfg.pass.clone(), warning }
+    ConnectionResult { reply: move reply, last: .Some(move last), secret: cfg.pass.clone(), proxy_secret: cfg.proxy_pass.clone(), warning }
 }

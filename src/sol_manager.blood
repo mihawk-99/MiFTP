@@ -6,9 +6,9 @@ namespace miftp
 @derive(Copy, Eq)
 priv enum Transport { Ftp, Ftps, Sftp }
 @derive(Copy, Eq)
-priv enum SiteField { Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity }
+priv enum SiteField { Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity, ProxyHost, ProxyPort, ProxyUser, ProxySecret }
 @derive(Copy, Eq)
-priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Previous, Next }
+priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Network, Direct, Http, Socks, Previous, Next }
 
 priv const SITE_ROWS: u64 = 8
 
@@ -22,6 +22,8 @@ priv struct Manager {
     limit: str = ""
     note: str = ""
     removing: bool = false
+    network: bool = false
+    proxy_secret: str = ""
 }
 
 priv fn valid_protocol(value: str) -> bool {
@@ -38,6 +40,8 @@ priv fn protocol_folder(protocol: str, path: str) -> str {
 
 priv fn site_value(m: Manager, key: SiteField) -> str {
     match key {
+        .ProxyHost => m.draft.proxy.host.clone(), .ProxyPort => m.draft.proxy.port.clone(),
+        .ProxyUser => m.draft.proxy.user.clone(), .ProxySecret => m.proxy_secret.clone(),
         .Name => m.draft.name.clone(), .Host => m.draft.host.clone(), .Port => m.draft.port.clone(),
         .User => m.draft.user.clone(), .Secret => m.secret.clone(), .Limit => m.limit.clone(),
         .Local => m.draft.local.clone(), .Remote => m.draft.remote.clone(), .Ca => m.draft.ca_file.clone(),
@@ -47,6 +51,20 @@ priv fn site_value(m: Manager, key: SiteField) -> str {
 
 priv fn change_site_value(mut m: Manager, key: SiteField, value: str) {
     match key {
+        .ProxyHost => {
+            let host = host_name(value)
+            if host != m.draft.proxy.host { m.proxy_secret = "" }
+            m.draft.proxy.host = host
+        },
+        .ProxyPort => {
+            if value != m.draft.proxy.port { m.proxy_secret = "" }
+            m.draft.proxy.port = value.trim()
+        },
+        .ProxyUser => {
+            if value != m.draft.proxy.user { m.proxy_secret = "" }
+            m.draft.proxy.user = value.trim()
+        },
+        .ProxySecret => m.proxy_secret = value.clone(),
         .Name => m.draft.name = value.trim(), .Host => m.draft.host = host_name(value),
         .Port => m.draft.port = value.trim(), .User => m.draft.user = value.trim(),
         .Secret => m.secret = value.clone(), .Limit => m.limit = value.trim(),
@@ -60,7 +78,7 @@ priv fn change_site_value(mut m: Manager, key: SiteField, value: str) {
 priv fn site_config(site: Site, secret: str, known_hosts: str, verbose: bool) -> ServerConfig {
     let port = (try std.num.parse_u64(site.port)).ok() ?? 0
     ServerConfig {
-        protocol: site.protocol.clone(), host: host_name(site.host), user: site.user.clone(),
+        proxy: site.proxy.clone(), protocol: site.protocol.clone(), host: host_name(site.host), user: site.user.clone(),
         port: port.to_u16(), pass: secret.clone(), verbose, active: site.active && site.protocol != "sftp",
         ca_file: if site.protocol == "ftps" { site.ca_file.clone() } else { "" },
         identity: if site.protocol == "sftp" { site.identity.clone() } else { "" },
@@ -77,16 +95,17 @@ priv fn current_site(s: SolState) -> Site {
         local: s.local.path.clone(), remote: protocol_folder(protocol, s.remote.path),
         ca_file: s.cfg.ca_file.clone(), identity: s.cfg.identity.clone(),
         known_hosts: if protocol == "sftp" && s.cfg.known_hosts != s.default_hosts { s.cfg.known_hosts.clone() } else { "" },
-        maximum: s.quota.maximum, active: s.cfg.active,
+        proxy: s.cfg.proxy.clone(), maximum: s.quota.maximum, active: s.cfg.active,
         keyring: use_keyring(s.last_connection, ServerConfig { pass: "", ..s.cfg.clone() }),
     }
 }
 
-priv fn use_site(mut s: SolState, site: Site, secret: str, connect: bool) {
+priv fn use_site(mut s: SolState, site: Site, secret: str, proxy_secret: str, connect: bool) {
     if s.pending is .Some(_) { return }
     if s.connected { new_tab(mut s) }
     blur(mut s)
     s.cfg = site_config(site, secret, s.default_hosts, s.cfg.verbose)
+    s.cfg.proxy_pass = proxy_secret.clone()
     s.port = site.port.clone()
     s.remote = Browser { path: site.remote.clone() }
     s.site_local = site.local.clone()
@@ -95,7 +114,7 @@ priv fn use_site(mut s: SolState, site: Site, secret: str, connect: bool) {
     s.quota = SiteQuota { maximum: site.maximum }
     s.last_connection = .Some(LastConnection {
         host: host_name(site.host), user: site.user.clone(), port: s.cfg.port, remote: site.remote.clone(),
-        protocol: site.protocol.clone(), active: s.cfg.active, keyring: site.keyring, identity: site.identity.clone(),
+        proxy: site.proxy.clone(), protocol: site.protocol.clone(), active: s.cfg.active, keyring: site.keyring, identity: site.identity.clone(),
     })
     s.prefs.quick = true
     if connect { connect_server(mut s) } else { edit(mut s, .Password) }
@@ -177,20 +196,31 @@ priv fn save_profile(mut s: SolState, connect: bool) {
     if site.local.is_empty() { site.local = s.local.path.clone() }
     if site.remote.is_empty() { site.remote = protocol_folder(site.protocol, "") }
     site.maximum = (try std.num.parse_u64(s.manager.limit)).ok() ?? 0
+    if !valid_proxy(site.proxy) || (!s.manager.proxy_secret.is_empty() && site.proxy.user.is_empty()) {
+        s.manager.network = true
+        s.manager.note = "Check proxy host, port and username. A password requires a username."
+        return
+    }
     if site.host.is_empty() || site.user.is_empty() || !valid_site(site) {
+        s.manager.network = false
         s.manager.note = "Check the host, username, port, absolute folders and transfer limit (0–128)."
         return
     }
     if site.protocol != "sftp" { site.known_hosts = ""; site.identity = "" }
     if site.protocol != "ftps" { site.ca_file = "" }
     let secret = s.manager.secret.clone()
+    let proxy_secret = s.manager.proxy_secret.clone()
     if s.manager.index is .Some(index) && index < s.sites.len() { s.sites[index] = site.clone() }
     else { s.sites.push(site.clone()) }
     s.sites_changed = true
     close_manager(mut s)
-    if connect { use_site(mut s, site, secret, true) }
+    if connect { use_site(mut s, site, secret, proxy_secret, true) }
     else {
-        if site.keyring && !secret.is_empty() { s.secret_pending = .Some(site_config(site, secret, s.default_hosts, false)) }
+        if site.keyring && (!secret.is_empty() || !proxy_secret.is_empty()) {
+            let cfg = site_config(site, secret, s.default_hosts, false)
+            cfg.proxy_pass = proxy_secret
+            s.secret_pending = .Some(move cfg)
+        }
         s.status = "Site saved  ·  ${site.name}"
         log_line(mut s, false, s.status.clone())
     }
@@ -212,6 +242,8 @@ priv fn manager_action(mut s: SolState, action: Action) {
             s.manager.index = .None
             s.manager.draft.name.push(" copy")
             s.manager.secret = ""
+            s.manager.proxy_secret = ""
+            s.manager.network = false
             s.manager.draft.keyring = false
             s.manager.removing = false
             edit(mut s, .Site(.Name))
@@ -232,8 +264,24 @@ priv fn manager_action(mut s: SolState, action: Action) {
         .Connect => save_profile(mut s, true),
         .Previous => scroll_sites(mut s, -SITE_ROWS.to_f64()),
         .Next => scroll_sites(mut s, SITE_ROWS.to_f64()),
+        .Network => { s.manager.network = !s.manager.network; s.manager.note = "" },
+        .Direct | .Socks | .Http => {
+            let kind = if command is .Direct { "direct" } else if command is .Socks { "socks5" } else { "http" }
+            if kind == s.manager.draft.proxy.kind { return }
+            s.manager.proxy_secret = ""
+            s.manager.draft.proxy = ProxySettings {}
+            if kind != "direct" {
+                s.manager.draft.proxy.kind = kind
+                s.manager.draft.proxy.port = if command is .Socks { "1080" } else { "8080" }
+                s.manager.draft.active = false
+                edit(mut s, .Site(.ProxyHost))
+            }
+            s.manager.note = ""
+        },
         .Active => {
-            if s.manager.draft.protocol != "sftp" { s.manager.draft.active = !s.manager.draft.active }
+            if s.manager.draft.protocol != "sftp" && s.manager.draft.proxy.kind == "direct" {
+                s.manager.draft.active = !s.manager.draft.active
+            }
         },
         .Remember => s.manager.draft.keyring = !s.manager.draft.keyring,
     }
@@ -248,6 +296,10 @@ priv fn manager_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: b
         if s.manager.draft.protocol == "ftps" { fields.push(.Ca) }
         if s.manager.draft.protocol == "sftp" { fields.push(.Identity); fields.push(.Hosts) }
         fields.push(.Limit)
+        if s.manager.network {
+            if s.manager.draft.proxy.kind == "direct" { return }
+            fields = [.ProxyHost, .ProxyPort, .ProxyUser, .ProxySecret]
+        }
         let index = if shift { fields.len() - 1 } else { 0u64 }
         for i in 0..fields.len() {
             if s.field == .Site(fields[i]) { index = (i + if shift { fields.len() - 1 } else { 1u64 })%fields.len(); break }
@@ -272,7 +324,6 @@ priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
     let top = r.y + 57.0
     let x = left + 263.0
     let y = top
-    let proto = s.manager.draft.protocol
     let list = box(left, top + 37.0, 243.0, 361.0)
     fill(c.cr, list, 3.0, p.body, 1.0)
     outline(c.cr, list, 3.0, p.border, 1.0)
@@ -302,6 +353,23 @@ priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
         button(c, s, mut hits, box(left + 176.0, list.y + list.h + 9.0, 31.0, 30.0), "↑", .Manage(.Previous), false)
         button(c, s, mut hits, box(left + 211.0, list.y + list.h + 9.0, 31.0, 30.0), "↓", .Manage(.Next), false)
     }
+    if s.manager.network { draw_site_route(c, s, mut hits, x, top) }
+    else { draw_site_login(c, s, mut hits, x, top) }
+    y = r.y + r.h - 51.0
+    segment(c.cr, left, y - 9.0, r.x + r.w - 18.0, y - 9.0, p.border, 1.0)
+    let route = s.manager.draft.proxy.kind
+    let caption = if s.manager.network { "‹   Site details" } else if route == "direct" { "Proxy settings…" }
+                  else { "Proxy   ·   ${to_upper_ascii(route)}" }
+    button(c, s, mut hits, box(x, y, 175.0, 33.0), caption, .Manage(.Network), s.manager.network)
+    button(c, s, mut hits, box(x + 257.0, y, 92.0, 33.0), "Cancel", .Cancel, false)
+    button(c, s, mut hits, box(x + 357.0, y, 92.0, 33.0), "Save", .Manage(.Save), false)
+    button(c, s, mut hits, box(x + 457.0, y, 120.0, 33.0), "Connect", .Manage(.Connect), true)
+}
+
+priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, top: f64) needs { Sol } {
+    let p = palette(s)
+    let y = top
+    let proto = s.manager.draft.protocol
     manager_field(c, s, mut hits, x, y, 303.0, .Name, "Site name")
     ui_text(c, "Protocol", box(x + 317.0, y, 254.0, 20.0), p.text, .Left)
     let bx = x + 317.0
@@ -335,7 +403,9 @@ priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
            if s.manager.draft.keyring { "✓  Remember in desktop keyring" } else { "Remember in desktop keyring" },
            .Manage(.Remember), s.manager.draft.keyring)
     ui_text(c, "0 uses the global transfer limit.", box(x, y + 57.0, 410.0, 25.0), p.muted, .Left)
-    if proto != "sftp" {
+    if proto != "sftp" && s.manager.draft.proxy.kind != "direct" {
+        ui_text(c, "Passive data via proxy", box(x + 257.0, y + 60.0, 320.0, 28.0), p.muted, .Center)
+    } else if proto != "sftp" {
         button(c, s, mut hits, box(x + 257.0, y + 60.0, 320.0, 28.0),
                if s.manager.draft.active { "Data mode   ·   Active" } else { "Data mode   ·   Passive" },
                .Manage(.Active), s.manager.draft.active)
@@ -346,9 +416,32 @@ priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
                else { "Passwords are never written to the profile file." }
     label(c, note, box(x, y + 86.0, 576.0, 40.0), 13.3, false,
           if s.manager.note.is_empty() { p.muted } else { p.accent }, .Left)
-    y = r.y + r.h - 51.0
-    segment(c.cr, left, y - 9.0, r.x + r.w - 18.0, y - 9.0, p.border, 1.0)
-    button(c, s, mut hits, box(x + 257.0, y, 92.0, 33.0), "Cancel", .Cancel, false)
-    button(c, s, mut hits, box(x + 357.0, y, 92.0, 33.0), "Save", .Manage(.Save), false)
-    button(c, s, mut hits, box(x + 457.0, y, 120.0, 33.0), "Connect", .Manage(.Connect), true)
+}
+
+priv fn draw_site_route(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64) needs { Sol } {
+    let p = palette(s)
+    let route = s.manager.draft.proxy.kind
+    let host = s.manager.draft.host
+    let title = if host.is_empty() { "Proxy settings" } else { "Proxy for $host" }
+    label(c, title, box(x, y, 577.0, 28.0), 15.2, true, p.text, .Left)
+    button(c, s, mut hits, box(x, y + 37.0, 183.0, 32.0), "Direct", .Manage(.Direct), route == "direct")
+    button(c, s, mut hits, box(x + 193.0, y + 37.0, 183.0, 32.0), "SOCKS5", .Manage(.Socks), route == "socks5")
+    button(c, s, mut hits, box(x + 386.0, y + 37.0, 191.0, 32.0), "HTTP CONNECT", .Manage(.Http), route == "http")
+    if route == "direct" {
+        ui_text(c, "This site connects directly to the server.", box(x, y + 90.0, 577.0, 31.0), p.muted, .Left)
+        return
+    }
+    manager_field(c, s, mut hits, x, y + 91.0, 452.0, .ProxyHost, "Proxy host")
+    manager_field(c, s, mut hits, x + 466.0, y + 91.0, 111.0, .ProxyPort, "Port")
+    manager_field(c, s, mut hits, x, y + 158.0, 282.0, .ProxyUser, "Proxy username   ·   Optional")
+    manager_field(c, s, mut hits, x + 296.0, y + 158.0, 281.0, .ProxySecret, "Proxy password")
+    button(c, s, mut hits, box(x, y + 233.0, 310.0, 32.0),
+           if s.manager.draft.keyring { "✓  Remember in desktop keyring" } else { "Remember in desktop keyring" },
+           .Manage(.Remember), s.manager.draft.keyring)
+    ui_text(c, "The keyring setting applies to both logins.", box(x, y + 270.0, 576.0, 25.0), p.muted, .Left)
+    fill(c.cr, box(x, y + 301.0, 577.0, 87.0), 4.0, p.body, 1.0)
+    ui_text(c, "The proxy resolves the server name and carries all traffic.", box(x + 12.0, y + 308.0, 548.0, 24.0), p.text, .Left)
+    ui_text(c, "FTP and FTPS use passive mode. A failed tunnel stops the connection.", box(x + 12.0, y + 332.0, 548.0, 24.0), p.muted, .Left)
+    ui_text(c, "Use a trusted proxy. Its own login is sent without encryption.", box(x + 12.0, y + 356.0, 548.0, 24.0), p.muted, .Left)
+    label(c, s.manager.note, box(x, y + 398.0, 577.0, 40.0), 13.3, false, p.accent, .Left)
 }
