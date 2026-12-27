@@ -44,3 +44,32 @@ test "SSH pin storage never overwrites an existing trust decision" {
         }).is_ok()
     }
 }
+
+test "Saved and imported sites keep relative key paths editable but never use the next launch folder" {
+    provide { Sol } {
+        let sites: Vec<Site> = [
+            Site { protocol: "ftps", host: "example.test", ca_file: "cert.pem" },
+            Site { protocol: "ftps-implicit", host: "example.test", ca_file: "./roots.pem" },
+            Site { protocol: "sftp", host: "example.test", known_hosts: "known_hosts" },
+            Site { protocol: "sftp", host: "example.test", identity: "id_ed25519" },
+        ]
+        let .Ok(review) = try prepare_profiles(site_bundle(sites, false), "/", []) else { assert false; return }
+        assert review.sites.len() == sites.len()
+        let s = SolState { sites: move review.sites }
+        for i in 0..sites.len() {
+            let t = fixture()
+            assert restore_settings(mut t, settings_text(s))
+            use_site(mut t, t.sites[i].clone(), "", "", true)
+            assert t.pending is .None && t.error && t.status.contains("absolute")
+            open_manager(mut t, false)
+            choose_site(mut t, i)
+            manager_action(mut t, .Manage(.Save))
+            assert t.page is .Manager && t.manager.note.contains("absolute")
+            if !sites[i].identity.is_empty() { t.manager.draft.identity = "/keys/key" }
+            if !sites[i].known_hosts.is_empty() { t.manager.draft.known_hosts = "/keys/known_hosts" }
+            if !sites[i].ca_file.is_empty() { t.manager.draft.ca_file = "/keys/ca.pem" }
+            manager_action(mut t, .Manage(.Connect))
+            assert t.pending is .Some(job) && job.cfg.protocol == sites[i].protocol
+        }
+    }
+}

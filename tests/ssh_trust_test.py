@@ -152,11 +152,28 @@ async def test(root, env, listener):
             assert not attempts, "MiFTP pin overrode a changed OpenSSH key"
         hosts.unlink()
 
+    # Queue recovery must not log in or write a byte after the key changes.
+    source = root / "queued.bin"
+    source.write_bytes(os.urandom(2048))
+    target = root / "downloads" / source.name
+    target.parent.mkdir()
+    queue = config / "queue.json"
+    row = dict(protocol="sftp", host=HOST, port=port, user="bench", upload=False,
+               local=str(target), remote="/" + source.name, size=0, priority=2,
+               paused=False, started=True, outcome=0, verify=True)
+    queue.write_text(json.dumps(dict(version=1, paused=False, rows=[row])))
+
     async with await listen(other):
         async with desktop():
             enter(other.get_fingerprint("sha256"))
             await asyncio.sleep(.3)
             assert not attempts and records[0].read_bytes() == stored
+    assert not list(target.parent.iterdir()) and json.loads(queue.read_text())["rows"][0]["outcome"] == 0
+    async with await listen(key):
+        async with desktop():
+            await wait(lambda: json.loads(queue.read_text())["rows"][0]["outcome"] == 1)
+    assert target.read_bytes() == source.read_bytes()
+    print("PASS Queued SFTP waits for the originally verified server key")
     print("PASS SSH first contact, cancellation, wrong fingerprint, reuse, CLI isolation and changed keys")
 
 

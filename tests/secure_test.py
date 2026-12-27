@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -127,9 +128,14 @@ async def desktop(port, args, root, *, sock=None):
     rows = [row(True, upload_name), row(False, "desktop-down.txt"),
             row(False, "wrong-user", account="other"), row(True, "wrong-protocol", transport="ftp")]
     journal.write_text(json.dumps(dict(version=1, paused=False, rows=rows)))
+    # Start in the folder containing the key material. A desktop shortcut
+    # can later reopen Quickconnect with a completely different working dir.
+    # Keep the identity absolute to exercise a mixture of both kinds of path.
+    initial = [arg.relative_to(root) if i == 2 and isinstance(arg, Path) and arg.is_relative_to(root) else arg
+               for i, arg in enumerate(args)]
     child = await asyncio.create_subprocess_exec(
         BINARY, "-H", HOST, "-P", str(port), "-u", USER, *([] if sock else ["-p", PASSWORD]), "-j", "3",
-        *args, "gui", "/", env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        *initial, "gui", "/", env=env, cwd=root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         for _ in range(250):
             assert child.returncode is None, child.returncode
@@ -172,17 +178,34 @@ async def desktop(port, args, root, *, sock=None):
     print("PASS", protocol, "desktop transfers, account isolation and password-free Quickconnect")
 
 
-async def explicit_tls(root):
-    config_logging(level=logging.ERROR)
-    cert = root / "cert.pem"
-    key = root / "key.pem"
-    server_root = root / "server"
-    server_root.mkdir(parents=True)
+def tls_pair(root, name):
+    cert, key = root / f"{name}.pem", root / f"{name}.key"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
         "-keyout", key, "-out", cert, "-subj", "/CN=loopback",
         "-days", "1", "-addext", "subjectAltName=IP:127.0.0.1",
     ], capture_output=True, check=True)
+    return cert, key
+
+
+async def rotate_tls(root, handler, port, args, logins):
+    # Keep the listener and hostname, replace the self-signed identity.
+    cert, key = tls_pair(root, "replacement")
+    handler.certfile, handler.keyfile, handler.ssl_context = str(cert), str(key), None
+    before = len(logins)
+    await client(port, args, "ls", "/", failure="certificate verification failed")
+    assert len(logins) == before
+    details = await client(port, [args[0], "--ca-file", cert], "ls", "/")
+    digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest().upper()
+    assert len(logins) == before + 1 and digest in details
+    print(f"PASS {args[0]} rejects a changed certificate before login and verifies the updated trust file")
+
+
+async def explicit_tls(root):
+    config_logging(level=logging.ERROR)
+    server_root = root / "server"
+    server_root.mkdir(parents=True)
+    cert, key = tls_pair(root, "cert")
     auth = DummyAuthorizer()
     auth.add_user(USER, PASSWORD, str(server_root), perm="elradfmwMT")
     logins = []
@@ -221,6 +244,7 @@ async def explicit_tls(root):
         await roundtrip(port, args, root)
         await desktop(port, [*args, "--active"], root)
         assert logins
+        await rotate_tls(root, Handler, port, args, logins)
     finally:
         server.close_all()
         thread.join(2)

@@ -8,7 +8,6 @@ import ssl
 import logging
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 import threading
 
@@ -21,14 +20,9 @@ secure.BINARY = Path(os.environ.get("MIFTP_BIN", secure.BINARY)).resolve()
 
 
 async def test_tls(root):
-    cert, key = root / "authority.pem", root / "private.pem"
+    cert, key = secure.tls_pair(root, "authority")
     shared = root / "server"
     shared.mkdir()
-    subprocess.run([
-        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-        "-keyout", key, "-out", cert, "-subj", "/CN=loopback",
-        "-days", "1", "-addext", "subjectAltName=IP:127.0.0.1",
-    ], capture_output=True, check=True)
     auth = DummyAuthorizer()
     auth.add_user(USER, PASSWORD, str(shared), perm="elradfmwMT")
     logins, upgrades = [], []
@@ -67,6 +61,7 @@ async def test_tls(root):
         digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest().upper()
         assert digest in details and "UTC" in details and "TLSv" in details, details
         await roundtrip(port, args, root)
+        await secure.rotate_tls(root, Implicit, port, args, logins)
         assert logins and not upgrades, upgrades
         print("PASS Implicit FTPS rejects invalid trust before login and protects active and passive data")
     finally:
