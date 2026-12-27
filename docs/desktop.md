@@ -62,7 +62,7 @@ The FileZilla-style layout puts the message log above the local and remote file 
 | Go up one folder, edit a path or switch panes | Backspace, Ctrl+L, Tab |
 | Move between Quickconnect, file lists and the queue | F6, Shift+F6 |
 | Open the menu bar or the focused list’s context menu | F10, Shift+F10 |
-| Choose a Quickconnect protocol or a queue filter | Alt+Down |
+| Open folder history while editing a path, choose a Quickconnect protocol or filter the queue | Alt+Down |
 | Create a folder or rename an item | Ctrl+Shift+N, F2 |
 | Trash local items or permanently delete | Delete, Shift+Delete |
 | View or edit a file | Ctrl+E |

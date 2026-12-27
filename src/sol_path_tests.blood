@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Empty folder history edits the requested path and only a successful listing commits it" {
+    provide { Sol } {
+        for side in [ActivePane.Local, .Remote] {
+            let s = SolState { connected: true, local: Browser { path: "/local" }, remote: Browser { path: "/server" } }
+            let menu = if side is .Local { Menu.LocalPath } else { Menu.RemotePath }
+            let entries = menu_entries(s, menu)
+            assert entries.len() == 1
+            activate(mut s, entries[0].action, false)
+            assert s.active == side
+            assert s.field == (if side is .Local { Field.LocalPath } else { Field.RemotePath })
+            insert_text(mut s, "études")
+            handle_key(mut s, 13, 0, false)
+            assert s.local.path == "/local" && s.remote.path == "/server"
+            if side is .Local { assert s.pending is .Some(job) && job.op is .Local && job.local == "/local/études" }
+            else { assert s.pending is .Some(job) && job.op is .Remote && job.remote == "/server/études" }
+        }
+        let offline = SolState {}
+        let entries = menu_entries(offline, .RemotePath)
+        assert entries.len() == 1 && entries[0].action == .Edit(.Directory)
+    }
+}
+
+test "Hidden Quickconnect cannot capture typing from the file pane or validation" {
+    provide { Sol } {
+        let s = fixture()
+        s.prefs.quick = false
+        s.cfg.host = ""
+        handle_key(mut s, KEY_RIGHT, 0, false)
+        assert !s.prefs.quick && s.field is .Directory
+        handle_key(mut s, 27, 0, false)
+        handle_key(mut s, 'l', 0x40, false)
+        assert !s.prefs.quick && s.field is .Directory
+        handle_key(mut s, 13, 0, false)
+        assert s.error && s.prefs.quick && s.field is .Host && s.pending is .None
+    }
+}
+
+test "Compact path history exposes all 25 folders to pointer and keyboard" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 920, 560)
+        defer Sol.drop_surface(surface)
+        let s = SolState { connected: true }
+        let v = layout_for(920, 560)
+        let c = canvas(surface, art, v.scale)
+        defer drop_canvas(c)
+        let hits: Vec<Target> = []
+        for i in 0..25 { s.local_tree.history.push("/projects/local-$i") }
+        s.menu = .Some(Popup { menu: .LocalPath, x: 15.0, y: 260.0 })
+        draw_dashboard(c, v, s, mut hits)
+        let oldest = fit_target(hits, .History(0))
+        assert oldest.y + oldest.h <= v.h
+        assert hit(hits, oldest.x+5.0, oldest.y+oldest.h*0.5).action == .History(0)
+        handle_key(mut s, 27, 0, false)
+        for i in 0..25 { s.remote_tree.history.push("/projects/remote-$i") }
+        s.active = .Remote
+        handle_key(mut s, 'l', 0x40, false)
+        draw_dashboard(c, v, s, mut hits)
+        assert keyboard_menu(mut s, hits, KEY_DOWN, 0x100, false)
+        assert s.menu is .Some(menu) && menu.menu is .RemotePath && s.hover == .History(24)
+        assert keyboard_menu(mut s, hits, KEY_END, 0, false)
+        handle_key(mut s, 13, 0, false)
+        assert s.pending is .Some(job) && job.op is .Remote && job.remote == "/projects/remote-0"
+    }
+}
+
+test "Quickconnect validation exposes invalid fields without losing the supplied values" {
+    let s = SolState { cfg: ServerConfig { host: "test.invalid", protocol: "sftp", user: "" }, port: "70000" }
+    s.prefs.quick = false
+    connect_server(mut s)
+    assert s.prefs.quick && s.field is .User && s.error && s.pending is .None
+    insert_text(mut s, "alice")
+    blur(mut s)
+    s.prefs.quick = false
+    connect_server(mut s)
+    assert s.prefs.quick && s.field is .Port && s.input == "70000" && s.cfg.user == "alice"
+}
+
+test "Closing the keyboard path history keeps a partially edited local folder" {
+    provide { Sol } {
+        let s = SolState {}
+        s.local_tree.history = ["/projects"]
+        let hits: Vec<Target> = []
+        target(mut hits, box(405.0, 160.0, 28.0, 33.0), .MenuBar(.LocalPath))
+        target(mut hits, box(795.0, 70.0, 88.0, 32.0), .MenuBar(.Transport))
+        edit(mut s, .LocalPath)
+        insert_text(mut s, "/projects/future")
+        assert keyboard_menu(mut s, hits, KEY_DOWN, 0x100, false)
+        assert s.menu is .Some(menu) && menu.menu is .LocalPath
+        assert keyboard_menu(mut s, hits, 27, 0, false)
+        assert s.menu is .None && s.field is .LocalPath && s.input == "/projects/future"
+        assert s.pending is .None
+    }
+}

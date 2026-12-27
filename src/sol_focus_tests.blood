@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn focus_row(c: Canvas, s: SolState, r: Rect, queue: bool) needs { Sol } {
+    let hits: Vec<Target> = []
+    tint(c.cr, palette(s).body, 1.0)
+    Sol.paint(c.cr)
+    if queue {
+        let cols = queue_columns(r.w, s.prefs.transfer_cols)
+        queue_row(c, s, mut hits, s.succeeded[0], QueueHit { index: 0 }, r.y, cols)
+    } else {
+        file_list_row(c, s, .Local, s.local, 1, r, columns(r, true, s.prefs), mut hits)
+    }
+}
+
+priv fn equal_focus_frames(a: u64, b: u64) -> bool needs { Sol, SolTest } {
+    Sol.flush(a)
+    Sol.flush(b)
+    SolTest.compare(Sol.pixels(a), Sol.pixels(b), Sol.stride(a).to_u64()*Sol.image_height(a).to_u64()) == 0
+}
+
+priv fn check_focus_row(queue: bool) needs { Sol, SolTest, std.sys.Fs } {
+    let art = load_art()
+    defer drop_art(art)
+    let r = box(0.0, 5.25, if queue { 960.0 } else { 313.0 }, LINE_H)
+    let a = Sol.surface(0, 1930, 72)
+    let b = Sol.surface(0, 1930, 72)
+    defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+    for scale in [0.88f64, 1.0, 1.25, 2.0] {
+        let baseline = canvas(a, art, scale)
+        let current = canvas(b, art, scale)
+        defer { drop_canvas(baseline); drop_canvas(current) }
+        for light in [false, true] {
+            let s = fixture()
+            s.prefs.light = light
+            clear_marks(mut s.local)
+            if queue {
+                s.succeeded.push(TransferRow { op: .Upload, local: "/from", remote: "/to", host: "example", port: 21 })
+                activate(mut s, .QueueTab(.Successful), false)
+            }
+            focus_row(baseline, s, r, queue)
+            if queue {
+                handle_key(mut s, KEY_DOWN, 0, false)
+                handle_key(mut s, 32, 0x40, false)
+                assert s.queue_caret == .Some(0) && queue_marked(s) == 0
+            } else {
+                handle_key(mut s, KEY_DOWN, 0x40, false)
+                assert s.local.selected == 1 && s.local.marked.is_empty()
+            }
+            focus_row(current, s, r, queue)
+            assert !equal_focus_frames(a, b)
+            // The compact row's border stays inside its device pixels.
+            let y = std.f64.floor(r.y*scale)
+            for surface in [a, b] {
+                let cr = Sol.context(surface)
+                fill(cr, box(0.0, y, std.f64.ceil(r.w*scale), std.f64.ceil((r.y+r.h)*scale)-y), 0.0, WHITE, 1.0)
+                Sol.drop_context(cr)
+            }
+            assert equal_focus_frames(a, b)
+            let other = s.clone()
+            other.queue_caret = .None
+            other.local.selected = 0
+            focus_row(baseline, other, r, queue)
+            s.queue_focus = !queue
+            focus_row(current, s, r, queue)
+            assert equal_focus_frames(a, b)
+            s.queue_focus = queue
+            s.field = if queue { .QueueSearch } else { .LocalPath }
+            focus_row(current, s, r, queue)
+            assert equal_focus_frames(a, b)
+            s.field = .None
+            s.page = .Settings
+            focus_row(current, s, r, queue)
+            assert equal_focus_frames(a, b)
+            s.page = .None
+            s.menu = .Some(Popup { x: 1.0, y: 1.0 })
+            focus_row(current, s, r, queue)
+            assert equal_focus_frames(a, b)
+            s.menu = .None
+            s.queue_notice = "Loading"
+            focus_row(current, s, r, queue)
+            assert equal_focus_frames(a, b)
+            s.queue_notice = ""
+            if !queue {
+                s.active = .Remote
+                focus_row(current, s, r, queue)
+                assert equal_focus_frames(a, b)
+            }
+            assert s.local.marked.is_empty() && queue_marked(s) == 0
+        }
+    }
+}
+
+test "A Ctrl arrow shows keyboard focus in an unmarked file pane" {
+    provide { Sol, SolTest, std.sys.Host } { check_focus_row(false) }
+}
+
+test "Ctrl Space retains keyboard focus on an unmarked transfer" {
+    provide { Sol, SolTest, std.sys.Host } { check_focus_row(true) }
+}

@@ -67,10 +67,13 @@ priv fn desktop_menus() -> [Menu; 7] {
 priv fn open_keyboard_menu(mut s: SolState, hits: Vec<Target>, menu: Menu) {
     for h in hits {
         if h.action != .MenuBar(menu) { continue }
-        blur(mut s)
+        // Escape from folder history returns to the in-progress path.
+        let path = menu is .LocalPath | .RemotePath
+        if !path { blur(mut s) }
         let entries = menu_entries(s, menu)
         if entries.is_empty() { return }
-        s.menu = .Some(Popup { menu, x: h.bounds.x, y: h.bounds.y + h.bounds.h })
+        let x = if path { h.bounds.x + h.bounds.w - 415.0 } else { h.bounds.x }
+        s.menu = .Some(Popup { menu, x, y: h.bounds.y + h.bounds.h })
         s.hover = entries[0].action
         if menu is .Transport {
             for entry in entries {
@@ -126,8 +129,13 @@ priv fn keyboard_menu(mut s: SolState, hits: Vec<Target>, key: u32, mods: u32, r
         s.hover = .None
         return true
     }
-    if key == KEY_DOWN && alt && (mods & 0xcc0) == 0 && s.menu is .None && (s.queue_focus || (!s.connected && s.prefs.quick)) {
-        if !repeated { open_keyboard_menu(mut s, hits, if s.queue_focus { .QueueFilter } else { .Transport }) }
+    if key == KEY_DOWN && alt && (mods & 0xcc0) == 0 && s.menu is .None {
+        let menu = if s.field is .LocalPath { Menu.LocalPath }
+                   else if s.field is .RemotePath { Menu.RemotePath }
+                   else if s.queue_focus { Menu.QueueFilter }
+                   else if !s.connected && s.prefs.quick { Menu.Transport }
+                   else { return false }
+        if !repeated { open_keyboard_menu(mut s, hits, menu) }
         return true
     }
     let .Some(popup) = s.menu else { return false }

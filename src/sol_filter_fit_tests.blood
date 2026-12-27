@@ -1,0 +1,46 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Long queue filters keep the caret visible beside the clear button" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1920, 120)
+        defer Sol.drop_surface(surface)
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for compact in [false, true] {
+                let s = SolState {}
+                s.prefs.french = compact
+                edit(mut s, .QueueSearch)
+                insert_text(mut s, "/client/transferts/dossiers/novembre/factures/rapport-été.txt")
+                let hits: Vec<Target> = []
+                queue_search_bar(c, s, mut hits, 1.0, if compact { 750.0 } else { 400.0 }, 960.0)
+                let input = fit_target(hits, .Edit(.QueueSearch))
+                let clear = fit_target(hits, .ClearSearch)
+                let (_, _, caret) = editor_layout(c, s, field_bounds(input))
+                assert caret + 1.0 < clear.x
+                assert hit(hits, caret, 12.0).action == .Edit(.QueueSearch)
+                place_cursor(c, mut s, field_bounds(input), caret)
+                assert s.cursor == s.input.len()
+                assert hit(hits, clear.x+clear.w*0.5, 12.0).action is .ClearSearch
+            }
+        }
+    }
+}
+
+test "Clearing a queue filter returns keyboard commands to the transfer list" {
+    provide { Sol } {
+        let s = fixture()
+        apply_query(mut s, "report", .Uploads)
+        select_row(mut s.local, 4, s.local_rows)
+        assert !s.queue_focus && s.local.marked.len() == 1
+        activate(mut s, .ClearSearch, false)
+        handle_key(mut s, 127, 0, false)
+        assert s.page is .None && s.queue_focus && s.local.marked.len() == 1
+        assert !filtering(s.queue_search)
+    }
+}
