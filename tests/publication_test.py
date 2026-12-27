@@ -309,6 +309,95 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"server", result)
         self.assertEqual(result.returncode, 1, result)
 
+    def test_verification_read_budget(self):
+        target = self.target
+        reads = []
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                reads.append(Path(path))
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            for direction, flags, previous, old_reads, stage_reads in (
+                ("upload", ["--verify"], b"server", 0, 1),
+                ("upload", ["--verify-existing"], b"server", 2, 1),
+                ("upload", ["--verify-existing"], None, 0, 1),
+                ("upload", ["--verify-existing", "--newer"], b"server", 0, 0),
+                ("upload", ["--verify-existing", "--skip"], b"client", 1, 0),
+                ("upload", ["--verify-existing", "--resume"], b"server", 2, 1),
+                ("download", ["--verify"], b"server", 2, 0),
+                ("download", ["--verify-existing"], b"server", 2, 0),
+                ("download", ["--verify-existing", "--newer"], b"server", 0, 0),
+                ("download", ["--verify-existing", "--skip"], b"client", 1, 0),
+            ):
+                with self.subTest(direction=direction, flags=flags, previous=previous):
+                    reads.clear()
+                    write(self.client, b"client", MIDDLE)
+                    if previous:
+                        write(target, previous, LATE if direction == "upload" else EARLY)
+                    else:
+                        target.unlink(missing_ok=True)
+                    args = [self.client, "/"] if direction == "upload" else ["/report", self.local]
+                    result = run(*flags, direction, *args)
+                    self.assertEqual(result.returncode, 0, result)
+                    if direction == "upload" and "--verify-existing" in flags:
+                        self.assertIn("twice", result.stderr)
+                    self.assertEqual(reads.count(target), old_reads, result)
+                    self.assertEqual(len(reads), old_reads + stage_reads, result)
+                    if "--newer" in flags:
+                        self.assertEqual(target.read_bytes(), previous)
+                        self.assertEqual(self.client.read_bytes(), b"client")
+                    else:
+                        self.assertEqual(target.read_bytes(), self.client.read_bytes())
+
+    def test_verified_replacements_keep_the_first_remote_version(self):
+        target = self.target
+        for case in ("upload", "retry", "download", "checksum", "bad-checksum", "checksummed-download"):
+            with self.subTest(case=case):
+                upload = not case.endswith("download")
+                hashes = "checksum" in case
+                stamp = EARLY if upload else LATE
+                write(self.client, b"client", MIDDLE)
+                write(target, b"server", stamp)
+                reads, stores, checked = [], [], []
+
+                class Handler(ChecksumHandler if hashes else FTPHandler):
+                    def ftp_XSHA256(self, path):
+                        checked.append(path)
+                        if Path(path) == target and case == "bad-checksum":
+                            return self.respond("213 No digest")
+                        return super().ftp_XSHA256(path)
+
+                    def ftp_RETR(self, path):
+                        if Path(path) == target:
+                            reads.append(path)
+                            if not upload and len(reads) == (1 if hashes else 2):
+                                write(target, b"edited", stamp)
+                        return super().ftp_RETR(path)
+
+                    def ftp_STOR(self, path, mode="w"):
+                        stores.append(path)
+                        if len(stores) == 1:
+                            write(target, b"edited", stamp)
+                            if case == "retry":
+                                return self.respond("451 Please retry.")
+                        return super().ftp_STOR(path, mode)
+
+                args = ["upload", self.client, "/"] if upload else ["download", "/report", self.local]
+                with server(self.remote, Handler) as run:
+                    verify = "--verify-existing" if upload and not hashes else "--verify"
+                    result = run(verify, "--retries", "1", *args)
+                if hashes:
+                    self.assertTrue(checked, result)
+                if case == "bad-checksum":
+                    self.assertFalse(stores, result)
+                self.assertEqual(target.read_bytes(), b"server" if case == "bad-checksum" else b"edited", result)
+                self.assertEqual(self.client.read_bytes(), b"client", result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(list(self.remote.iterdir()), [target])
+                self.assertEqual(list(self.local.iterdir()), [self.client])
+
     def test_newer_download_source_replaced(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"server", LATE)

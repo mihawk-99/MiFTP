@@ -44,7 +44,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
       --no-turbo            Disable parallel FTP ranges (PSTOR/PRETR)
       --bytes               Print exact byte counts for ls
       --no-preserve-time    Skip modification time updates
-      --verify              Verify SHA-256 checksum after transfer (XSHA256 or readback)
+      --verify              Check transferred bytes with SHA-256 (XSHA256 or readback)
+      --verify-existing     Include --verify and guard existing files on upload/download.
+                            Without XSHA256 this can read the old upload target twice.
       --skip                Skip existing files with matching size
       --resume              Reuse partial files when possible and check SHA-256
       --newer               Replace only when the source is newer
@@ -322,8 +324,9 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             exact_sizes = true
         } else if a == "--no-preserve-time" {
             opts.preserve_mtime = false
-        } else if a == "--verify" {
+        } else if a == "--verify" || a == "--verify-existing" {
             opts.verify_sha256 = true
+            if a == "--verify-existing" { opts.verify_existing = true }
         } else if a == "--skip" {
             opts.conflict = .SkipSameSize
         } else if a == "--newer" {
@@ -340,6 +343,9 @@ priv fn parse_options(args: Vec<str>) -> Launch {
         i += 1
     }
 
+    if opts.verify_existing && (pos.is_empty() || (pos[0] != "upload" && pos[0] != "download")) {
+        option_error = "Use --verify-existing with the upload or download command."
+    }
     if !valid_proxy(cfg.proxy) { option_error = "Check the proxy address and username." }
     if cfg.active && cfg.proxy.kind != "direct" { option_error = "Proxy connections require passive FTP." }
     if cfg.agent && (!cfg.identity.is_empty() || pass_given) {
@@ -427,6 +433,9 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
                 FtpClient.close(move first)
                 fail FtpError { msg: if upload { "Usage: miftp upload <local_path> <remote_dir>" }
                     else { "Usage: miftp download <remote_path> <local_dir>" } }
+            }
+            if opts.verify_existing && upload && !feat.xsha256 {
+                std.sys.Stdio.eprintln("No XSHA256. Checking replacements can download the old destination twice per attempt.")
             }
             let job = SolJob {
                 filters: filters.clone(), op: if upload { .Upload } else { .Download }, cfg: cfg.clone(), feat, opts,

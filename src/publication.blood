@@ -50,6 +50,34 @@ priv struct RemoteGuard {
     size: Option<u64> = .None
     stamp: Option<i64> = .None
     digest: str = ""
+    source_digest: str = ""
+}
+
+// Ask for server checksums when available. A full readback before the
+// transfer requires opting in because it can be costly and delay progress.
+priv fn verify_replacement(feat: ServerFeatures, job: FileJob, replacing_local: bool, upload: bool, opts: EngineOptions) -> bool {
+    if !opts.verify_sha256 || !job.comparison.is_empty() || (!feat.xsha256 && !opts.verify_existing) { return false }
+    if !upload { return replacing_local }
+    !job.must_create && (job.target_size is .Some(_) || opts.verify_existing)
+}
+
+priv fn replacement_digest(mut cli: FtpClient, job: FileJob, upload: bool, slots: TransferSlots, slot: FileMeter) -> str
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if upload && job.target_size is .None { fail FtpError { msg: "Cannot verify existing size: ${job.remote_path}" } }
+    let size: Option<u64> = if upload { job.target_size } else { .Some(job.size) }
+    hash_remote_size(mut cli, job.remote_path, size, slots, slot)?
+}
+
+test "strict replacement verification is explicit and limited to CLI transfers" {
+    for command in ["upload", "download"] {
+        let launch = parse_options(["--verify-existing", command.clone()])
+        assert launch.error.is_empty() && launch.opts.verify_existing && launch.opts.verify_sha256
+        assert !parse_options(["--verify", command.clone()]).opts.verify_existing
+    }
+    for command in ["gui", "tui", "ls", "bench"] {
+        assert !parse_options(["--verify-existing", command.clone()]).error.is_empty()
+    }
 }
 
 priv fn remote_guard(job: FileJob) -> RemoteGuard {
