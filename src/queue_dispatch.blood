@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// When the preferred batch is blocked, a later drop can use free slots.
+// Preserve the order of dependent transfers, including a download that
+// reads the result of a queued upload or writes into its source folder.
+priv struct QueueClaims {
+    reads: PathIndex = PathIndex {}
+    writes: PathIndex = PathIndex {}
+}
+
+priv fn claim_paths(mut claims: QueueClaims, local: str, remote: str, upload: bool) {
+    if upload {
+        index_path(mut claims.reads, local)
+        index_path(mut claims.writes, remote)
+    } else {
+        index_path(mut claims.reads, remote)
+        index_path(mut claims.writes, local)
+    }
+}
+
+priv fn touches_claim(claims: QueueClaims, local: str, remote: str, upload: bool) -> bool {
+    intersects(claims.writes, local) || intersects(claims.writes, remote) ||
+    intersects(claims.reads, if upload { remote } else { local })
+}
+
+priv fn live_claims(rows: Vec<TransferRow>) -> QueueClaims {
+    let claims = QueueClaims {}
+    for row in rows {
+        if row.archived { continue }
+        let site = "/remote/${account_key(row.protocol, row.host, row.port, row.user)}\0"
+        claim_paths(mut claims, "/local${row.local}", "$site${row.remote}", row.op is .Upload)
+    }
+    move claims
+}
+
+priv fn can_pass(mut claims: QueueClaims, job: SolJob, available: bool) -> bool {
+    let site = "/remote/${endpoint_key(job.cfg)}\0"
+    let upload = job.op is .Upload
+    // Check the whole group before claiming any path. Two read-only
+    // operations on one source can run together.
+    for check in [true, false] {
+        if check && !available { continue }
+        let clear = true
+        for source in job.paths {
+            let target = std.path.join(job.destination, transfer_name(job, source))
+            let local = if upload { "/local$source" } else { "/local$target" }
+            let remote = if upload { "$site$target" } else { "$site$source" }
+            if !check { claim_paths(mut claims, local, remote, upload) }
+            else if touches_claim(claims, local, remote, upload) { clear = false; break }
+        }
+        if check && clear { return true }
+    }
+    false
+}
+
+// This is a scheduling hint. Workers still reserve each slot atomically.
+priv fn batch_capacity(job: SolJob, profiles: Vec<TransferProfile>, live: Vec<LiveBatch>, slots: TransferSlots) -> bool {
+    let upload = job.op is .Upload
+    let direction = direction_budget(slots, upload)
+    if sampled_bytes(direction.active) >= sampled_bytes(direction.limit) { return false }
+    let key = endpoint_key(job.cfg)
+    for i in 0..live.len() {
+        if live[i].endpoint != key { continue }
+        let quota = job.quota
+        quota.index = live[i].quota.index
+        if quota.maximum != 0 && sampled_bytes(site_counter(slots, quota.index)) >= quota.maximum { return false }
+        if profile_index(profiles, job.cfg, upload) is .Some(p) { quota.direction = profiles[p].files }
+        return sampled_bytes(lane(slots, quota, upload).active) < flow_limit(slots, quota, upload)
+    }
+    true
+}
+
+priv fn parallel_index(s: SolState, live: Vec<LiveBatch>, slots: TransferSlots) -> Option<u64> {
+    let .Some(first) = ready_job(s) else { return .None }
+    let .Some(preferred) = s.queue.get(first) else { return .None }
+    if batch_capacity(preferred, s.profiles, live, slots) && !collides(s.running, preferred) { return .Some(first) }
+    if s.queue.len() == 1 { return .None }
+    // Build one index for all candidates only on the blocked path.
+    let claims = live_claims(s.running)
+    for priority in [3u8, 2u8, 1u8] {
+        if priority > preferred.priority { continue }
+        for i in 0..s.queue.len() {
+            let .Some(job) = s.queue.get(i) else { break }
+            if job.paused || job.priority != priority { continue }
+            let available = i != first && batch_capacity(job, s.profiles, live, slots)
+            if can_pass(mut claims, job, available) { return .Some(i) }
+        }
+    }
+    .None
+}

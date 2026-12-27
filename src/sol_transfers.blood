@@ -158,12 +158,17 @@ priv fn path_collision(rows: Vec<TransferRow>, job: SolJob, remote: bool) -> boo
 
 priv fn collides(rows: Vec<TransferRow>, job: SolJob) -> bool {
     if rows.len() == 1 || job.paths.len() == 1 {
-        for i in 0..job.paths.len() {
-            let next = transfer_row(job, i)
+        // A restored folder can contain a six-figure child inventory.
+        // The collision check only needs the two root paths.
+        let upload = job.op is .Upload
+        for source in job.paths {
+            let target = std.path.join(job.destination, transfer_name(job, source))
             for row in rows {
                 if row.archived { continue }
-                if same_server(row, job.cfg) && (next.op is .Upload || row.op is .Upload) && overlapping_path(row.remote, next.remote) { return true }
-                if (next.op is .Download || row.op is .Download) && overlapping_path(row.local, next.local) { return true }
+                if (upload || row.op is .Upload) && same_server(row, job.cfg) &&
+                   overlapping_path(row.remote, if upload { target } else { source }) { return true }
+                if (!upload || row.op is .Download) &&
+                   overlapping_path(row.local, if upload { source } else { target }) { return true }
             }
         }
         return false
@@ -305,6 +310,16 @@ priv fn browse_while_copying(mut d: Desktop, mut s: SolState)
     d.dirty = true
 }
 
+priv fn needs_batch_slot(row: TransferRow) -> bool {
+    if row.archived || row.paused { return false }
+    if !row.scanned || !row.remaining_dirs.is_empty() || row.children.is_empty() { return true }
+    // Pausing the last unfinished child should free the batch slot too.
+    for file in row.children {
+        if file.outcome == 0 && !file.paused { return true }
+    }
+    false
+}
+
 // A suspended selection may stay live until Resume. It must not block an
 // independent drop when the user has limited concurrent transfers to one.
 priv fn room_for_batch(s: SolState, live: Vec<LiveBatch>) -> bool {
@@ -313,7 +328,7 @@ priv fn room_for_batch(s: SolState, live: Vec<LiveBatch>) -> bool {
     let busy = 0u64
     for i in 0..live.len() {
         for j in live[i].first..live[i].first + live[i].count {
-            if !s.running[j].archived && !s.running[j].paused {
+            if needs_batch_slot(s.running[j]) {
                 busy += 1
                 break
             }
@@ -343,7 +358,8 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     let finished = TransferTotals {}
     let last = start
     let hold = false
-    let blocked = false
+    let check_after = 0u64
+    let blocked_jobs = 0u64
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         let first = fork { run_batch(inbox, replies, slots, notices) }
@@ -355,25 +371,27 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
             while replies.try_recv() is .Ok(result) {
                 collect_notices(mut s, mut live, notices)
                 if complete_batch(mut s, mut live, mut finished, move result) { hold = true }
-                blocked = false
+                check_after = 0
                 last = 0
                 d.dirty = true
             }
             if live.is_empty() { break }
-            if !s.paused && !hold && !blocked && !s.queue.is_empty() &&
-                slots.active.load(.Acquire) < s.opts.max_workers && room_for_batch(s, live) {
-                if next_ready(mut s) is .Some(job) {
-                    if collides(s.running, job) {
-                        s.queue.push_front(move job)
-                        blocked = true
-                    } else {
-                        apply_connection_limits(mut job.cfg, s.prefs)
-                        job.opts = dispatch_options(s.opts, job.opts)
-                        submit_batch(mut s, mut live, inbox, move job, tasks.len(), slots)
-                        let task = fork { run_batch(inbox, replies, slots, notices) }
-                        tasks.push_linear(move task)
-                        d.dirty = true
-                    }
+            if !s.paused && !hold && !s.queue.is_empty() &&
+               (s.queue.len() != blocked_jobs || std.perf.now_ns() >= check_after) &&
+               slots.active.load(.Acquire) < s.opts.max_workers && room_for_batch(s, live) {
+                if parallel_index(s, live, slots) is .Some(index) && take_batch(mut s, index) is .Some(job) {
+                    check_after = 0
+                    apply_connection_limits(mut job.cfg, s.prefs)
+                    job.opts = dispatch_options(s.opts, job.opts)
+                    submit_batch(mut s, mut live, inbox, move job, tasks.len(), slots)
+                    let task = fork { run_batch(inbox, replies, slots, notices) }
+                    tasks.push_linear(move task)
+                    d.dirty = true
+                } else {
+                    // Retry a saturated direction or a newly released path
+                    // without walking a large queue on every mouse event.
+                    blocked_jobs = s.queue.len()
+                    check_after = std.perf.now_ns() + 250000000
                 }
             }
             let now = std.perf.now_ns()

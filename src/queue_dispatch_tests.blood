@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn queue_test_job(s: SolState, op: Operation, path: str, destination: str, priority: u8) -> SolJob {
+    let job = new_job(s, op)
+    job.paths = [path.clone()]
+    job.destination = destination.clone()
+    job.priority = priority
+    job
+}
+
+test "Free slots skip blocked paths without overtaking dependent transfers" {
+    let s = fixture()
+    let slots = transfer_slots(3)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    let first = queue_test_job(s, .Upload, "/source/first", "/busy", 2)
+    begin_job(mut s, move first)
+    let download = queue_test_job(s, .Download, "/busy/first/part", "/tmp", 3)
+    let follow = queue_test_job(s, .Upload, "/tmp/part", "/next", 2)
+    let last = queue_test_job(s, .Download, "/next/part", "/out", 2)
+    let free = queue_test_job(s, .Upload, "/source/first", "/backup", 1)
+    s.queue.push_back(move download)
+    s.queue.push_back(move follow)
+    s.queue.push_back(move last)
+    assert parallel_index(s, live, slots) is .None
+    s.queue.push_back(move free)
+    assert parallel_index(s, live, slots) == .Some(3)
+    let .Some(chosen) = take_batch(mut s, 3) else { assert false; return }
+    assert chosen.destination == "/backup" && s.queue.len() == 3
+    let other = queue_test_job(s, .Download, "/busy/first/part", "/separate", 1)
+    other.cfg.user = "other"
+    s.queue.push_back(move other)
+    assert parallel_index(s, live, slots) == .Some(3)
+    s.running[0].archived = true
+    assert parallel_index(s, live, slots) == .Some(0)
+    for batch in move live { release_monitor(move batch) }
+}
+
+test "A saturated direction or site leaves unrelated transfers eligible" {
+    let s = fixture()
+    s.quota.maximum = 2
+    let slots = transfer_slots(4)
+    update_limits(slots, EngineOptions { max_workers: 4, upload_workers: 1 })
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch {
+        id: 0, first: 0, count: 1, quota: s.quota, endpoint: endpoint_key(s.cfg),
+        meter: std.sync.Shared.new(TransferMeter {}),
+    })
+    let first = queue_test_job(s, .Upload, "/home/a", "/incoming", 2)
+    begin_job(mut s, move first)
+    let upload = queue_test_job(s, .Upload, "/home/b", "/incoming", 3)
+    let download = queue_test_job(s, .Download, "/server/video", "/home", 2)
+    let another = queue_test_job(s, .Download, "/server/movie", "/home", 1)
+    another.cfg.host = "other.example"
+    s.queue.push_back(move upload)
+    s.queue.push_back(move download)
+    s.queue.push_back(move another)
+    assert take_transfer(slots, s.quota, true)
+    assert parallel_index(s, live, slots) == .Some(1)
+    assert take_transfer(slots, s.quota, false)
+    assert parallel_index(s, live, slots) == .Some(2)
+    release_transfer(slots, s.quota, false)
+    update_limits(slots, EngineOptions { max_workers: 4 })
+    s.connected = true
+    save_transfer_profile(mut s, true, 1, 0, false)
+    assert parallel_index(s, live, slots) == .Some(1)
+    release_transfer(slots, s.quota, true)
+    assert parallel_index(s, live, slots) == .Some(0)
+    for batch in move live { release_monitor(move batch) }
+}
+
+test "Restored offline queue paths stay protected through a disconnected local move" {
+    let s = fixture()
+    let upload = queue_test_job(s, .Upload, "/home/mihawk/Desktop/sub/file", "/data", 2)
+    s.offline = transfer_rows(upload)
+    request_move(mut s, .Local, "/home")
+    assert s.pending is .None && s.error && s.status.contains("queued transfer")
+    let change = new_job(s, .Delete)
+    change.side = .Remote
+    change.paths = ["/data"]
+    assert paths_in_use(s, change)
+    change.cfg.host = "elsewhere.example"
+    assert !paths_in_use(s, change)
+    s.offline.clear()
+    request_move(mut s, .Local, "/home")
+    assert s.pending is .Some(_) && !s.error
+}
+
+test "Pausing the final unfinished child frees a slot for a separate drop at a limit of one" {
+    let s = fixture()
+    s.opts.max_workers = 1
+    let first = queue_test_job(s, .Download, "/tree", "/home", 2)
+    begin_job(mut s, move first)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count: 1, meter: std.sync.Shared.new(TransferMeter {}) })
+    assert !room_for_batch(s, live)
+    s.running[0].scanned = true
+    s.running[0].children = [ChildFile { name: "one", size: 123, outcome: FILE_OK },
+                             ChildFile { name: "two", size: 456 }]
+    assert !room_for_batch(s, live)
+    change_child(mut s, 0, 1, false)
+    assert room_for_batch(s, live)
+    s.running[0].remaining_dirs = ["later"]
+    assert !room_for_batch(s, live)
+    s.running[0].remaining_dirs.clear()
+    change_child(mut s, 0, 1, false)
+    assert !room_for_batch(s, live)
+    for batch in move live { release_monitor(move batch) }
+}

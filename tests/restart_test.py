@@ -89,9 +89,9 @@ def integration(root):
                SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
                MIFTP_REDUCED_MOTION="1", DBUS_SESSION_BUS_ADDRESS="disabled:")
 
-    def start(*args):
+    def start(*args, workers=3):
         return subprocess.Popen([BINARY, "-H", "127.0.0.1", "-P", str(port),
-                                 "-j", "3", "--no-turbo", *args, "gui", "/"], env=env)
+                                 "-j", str(workers), "--no-turbo", *args, "gui", "/"], env=env)
 
     def saved():
         return json.loads(queue.read_text())["rows"]
@@ -148,6 +148,49 @@ def integration(root):
                 assert (local / name).read_bytes() == (remote / name).read_bytes()
             print("PASS", "damaged prefixes detected and replaced" if corrupt else
                   "resumed both directions from persisted offsets", lengths)
+        # An upload owns its final path until publication. A dependent
+        # download must wait, but not an independent drop behind it.
+        (local / "copy").mkdir()
+        (local / "long").write_bytes(os.urandom(SIZE))
+        (remote / "independent").write_bytes(b"free worker")
+        writer = row(True, "long")
+        reader = dict(row(False, "long"), local=str(local / "copy/long"))
+        free = dict(row(False, "independent"), size=len(b"free worker"))
+        queue.write_text(json.dumps(dict(version=1, rows=[writer, reader, free])))
+        child = start("--upload-limit", "1536")
+        try:
+            wait_for(child, lambda: (local / "independent").is_file(), "an independent download")
+            assert (local / "independent").read_bytes() == b"free worker"
+            assert not (remote / "long").exists() and not (local / "copy/long").exists()
+            wait_for(child, lambda: len(saved()) == 3 and all(r["outcome"] == 1 for r in saved()),
+                     "the upload and its dependent download")
+            assert (local / "copy/long").read_bytes() == (local / "long").read_bytes()
+        finally:
+            stop(child)
+        print("PASS independent transfer uses a free slot before a blocked download")
+
+        # Resuming a folder whose remaining child is paused must leave
+        # the single available file slot usable by an unrelated transfer.
+        (remote / "paused-tree").mkdir()
+        (local / "paused-tree").mkdir()
+        (remote / "paused-tree/held").write_bytes(b"hold")
+        (remote / "ready").write_bytes(b"now")
+        paused = dict(row(False, "paused-tree"), scanned=True, size=4, children=[
+            dict(name="held", size=4, paused=True, outcome=0),
+        ])
+        ready = dict(row(False, "ready"), size=3)
+        queue.write_text(json.dumps(dict(version=1, rows=[paused, ready])))
+        child = start(workers=1)
+        try:
+            wait_for(child, lambda: any(r["remote"] == "/ready" and r["outcome"] == 1 for r in saved()),
+                     "the only available slot")
+            assert (local / "ready").read_bytes() == b"now"
+            assert not (local / "paused-tree/held").exists()
+        finally:
+            stop(child)
+        active = [r for r in saved() if not r["outcome"]]
+        assert len(active) == 1 and active[0]["children"][0]["paused"]
+        print("PASS suspended child releases the only slot and remains paused")
         source = remote / "tree"
         (source / "nested").mkdir(parents=True)
         for n in range(32):
