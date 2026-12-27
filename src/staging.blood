@@ -294,11 +294,15 @@ priv fn transfer_checked_batch(
     }
     // A Newer skip should cost no hash. Keep the first observed bytes
     // across every retry, including a full restart after a damaged prefix.
+    // An equal-length resume already reads the remote source to test
+    // equality. Reuse that digest if the local file must be replaced.
+    let resume_source = !upload && opts.conflict is .Resume && job.comparison.is_empty() &&
+                        before is .Some(st) && st.len == job.size
     // Size and mode cannot identify edits on SFTP servers without
     // timestamps. A verified replacement needs the original bytes.
-    let untimed = cli.sftp != 0 && upload && opts.verify_sha256 && job.comparison.is_empty() &&
-                  !guard.missing && guard.size is .Some(_) && guard.stamp is .None
-    if untimed || !guard.digest.is_empty() || !first.remote.is_empty() ||
+    let untimed = cli.sftp != 0 && upload && (opts.verify_sha256 || opts.conflict is .Resume) &&
+                  job.comparison.is_empty() && !guard.missing && guard.size is .Some(_) && guard.stamp is .None
+    if resume_source || untimed || !guard.digest.is_empty() || !first.remote.is_empty() ||
        verify_replacement(cli.feat, job, before is .Some(_), upload, opts) {
         first.unconfirmed_target = untimed && first.remote.is_empty()
         let digest = if !guard.digest.is_empty() { guard.digest.clone() }
@@ -415,7 +419,7 @@ priv fn checked_file(
         cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, before is .Some(_), slot, slots, current, mut writing)?
     }
     errdefer { undo_bytes(slot, current, job.size - offset) }
-    let verify = opts.verify_sha256 || offset > 0 || !job.expected_hash.is_empty()
+    let verify = opts.verify_sha256 || offset > 0 || !job.expected_hash.is_empty() || !guard.source_digest.is_empty()
     let pending: Option<ListedStage> = .None
     if upload {
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }

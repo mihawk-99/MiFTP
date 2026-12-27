@@ -372,18 +372,23 @@ async def changed_sftp_downloads(port, args, root):
     target.mkdir()
     data = os.urandom(196613)
     for name, reason in (("content", "Remote contents changed"),
+                         ("resume", "Remote contents changed"),
+                         ("resume-live", "SHA-256 differs from the approved source"),
                          ("timestamp", "Remote modification time changed"),
                          ("no-time", "Remote file changed")):
         source = folder / name
         source.write_bytes(data)
         os.utime(source, (1612325106,) * 2)
-        if name == "no-time":
-            (target / name).write_bytes(b"original")
-        verify = ["--verify"] if name == "content" else []
-        await client(port, args, "--retries", "1", *verify, "download", f"/retry-edits/{name}", target,
+        resume = name.startswith("resume")
+        original = b"L" * len(data) if resume else b"original"
+        if resume or name == "no-time":
+            (target / name).write_bytes(original)
+        flags = ["--resume"] if resume else ["--verify"] if name == "content" else []
+        retries = "0" if name == "resume-live" else "1"
+        await client(port, args, "--retries", retries, *flags, "download", f"/retry-edits/{name}", target,
                      failure=reason)
-        if name == "no-time":
-            assert (target / name).read_bytes() == b"original"
+        if resume or name == "no-time":
+            assert (target / name).read_bytes() == original
         else:
             assert not (target / name).exists()
     assert not list(target.glob(".miftp-*.part"))
@@ -394,11 +399,12 @@ async def untimed_sftp_uploads(port, args, root):
     folder = root / "server" / "untimed"
     folder.mkdir()
     for name, flag, reason in (("during-stage", "--verify", "Remote contents changed"),
-                               ("during-check", "--verify-existing", "Cannot verify the original")):
+                               ("during-check", "--verify-existing", "Cannot verify the original"),
+                               ("resume-check", "--resume", "Cannot verify the original")):
         remote = folder / name
         source = root / name
         remote.write_bytes(b"original")
-        source.write_bytes(os.urandom(196613))
+        source.write_bytes(b"replaced" if flag == "--resume" else os.urandom(196613))
         await client(port, args, "--retries", "1", flag, "upload", source, "/untimed", failure=reason)
         assert remote.read_bytes() == b"modified"
     assert not list(folder.glob(".miftp-*.part"))
@@ -463,7 +469,7 @@ async def ssh(root):
         def lstat(self, path):
             lookups.append(path)
             attrs = super().lstat(path)
-            if path in (b"/retry-edits/no-time", b"/untimed/during-stage", b"/untimed/during-check"):
+            if path == b"/retry-edits/no-time" or (path.startswith(b"/untimed/") and not path.endswith(b".part")):
                 attrs = asyncssh.SFTPAttrs.from_local(attrs)
                 attrs.atime = attrs.mtime = None
             return attrs
@@ -483,20 +489,21 @@ async def ssh(root):
             if path.parent.name == "retry-edits":
                 if offset == 0:
                     attempts[path] = attempts.get(path, 0) + 1
-                if path.name == "content":
-                    # Change the bytes without changing size or time, then
-                    # interrupt verification after one complete download.
+                if path.name in ("content", "resume", "resume-live"):
+                    # Edit after a complete download or resume comparison,
+                    # keeping the original size and timestamp.
                     if attempts[path] == 2 and offset == 0:
                         path.write_bytes(b"X" * path.stat().st_size)
                         os.utime(path, (1612325106,) * 2)
-                        raise asyncssh.SFTPFailure("Interrupted verification")
+                        if path.name != "resume-live":
+                            raise asyncssh.SFTPFailure("Interrupted verification")
                 elif attempts[path] == 1:
                     raise asyncssh.SFTPFailure("Retry this read")
                 elif attempts[path] == 3 and offset == 0 and path.name == "timestamp":
                     os.utime(path, (1612328706,) * 2)
             if path.parent.name == "untimed" and offset == 0:
                 target = path.parent / ("during-stage" if path.suffix == ".part" else path.name)
-                if target.name == "during-check" or path.suffix == ".part":
+                if target.name in ("during-check", "resume-check") or path.suffix == ".part":
                     if target.read_bytes() == b"original":
                         target.write_bytes(b"modified")
                         raise asyncssh.SFTPFailure("File edited concurrently")
