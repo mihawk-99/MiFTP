@@ -52,7 +52,7 @@ With a file list focused, pressing **D** selects the first name starting with D 
 
 ### Move, copy and delete
 
-- Drag onto **`..`** in the same pane to move items up one level. Drop onto another folder in that pane or in its directory tree to move them there. Local moves require the same filesystem. Remote moves require server support for renaming.
+- Drag onto **`..`** in the same pane to move items up one level. Drop onto another folder in that pane or in its directory tree to move them there. Across local filesystems MiFTP stages a copy, verifies file data with SHA-256 and checks both trees before removing originals. It preserves ordinary permission bits, modification times, hidden files, symbolic links and hard links within the tree. An existing destination, unsupported file type or nested mount stops the move. Remote moves require server support for renaming.
 - Drag to the opposite pane to upload or download. You can also drop local files from the desktop onto the remote pane. Right-click for transfer, rename, permission and delete actions.
 - Pasting a copy in the same folder gives it a numbered name. Cutting across panes first transfers and verifies the files. MiFTP requests separate confirmation before removing the originals. Failed, skipped or interrupted copies leave the sources in place. Skipped links count as skips. After confirmation MiFTP checks the folder contents and hashes both copies again. A changed file or a new source entry stops removal.
 - Local **Delete** uses the desktop Trash. **Shift+Delete** requests permanent deletion. Remote deletion is always permanent. Check the path before confirming. Deleting a folder includes its contents.

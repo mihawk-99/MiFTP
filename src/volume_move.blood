@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A cross-volume rename cannot be atomic. Publish a checked copy with a
+// no-replace rename on the new volume before touching any source entry.
+priv struct MoveEntry {
+    relative: str
+    before: std.sys.Stat
+    after: std.sys.Stat
+}
+
+priv fn move_path(root: str, relative: str) -> str {
+    if relative.is_empty() { root.clone() } else { std.path.join(root, relative) }
+}
+
+priv fn same_node(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn intact_node(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    same_node(a, b) && a.mode == b.mode && a.len == b.len && a.modified.ns == b.modified.ns
+}
+
+priv fn copy_checked_file(src: str, dst: str, before: std.sys.Stat)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, FtpError }
+{
+    let input = std.sys.Fs.open(src, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    if !intact_node(before, std.sys.Fs.stat_fd(input)?) { fail FtpError { msg: "Source changed: $src" } }
+    let hash = std.crypto.Sha256.new()
+    {
+        let output = std.sys.Fs.open(dst, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let off = 0u64
+        let buf = std.bytes.Bytes.with_capacity(std.num.min(before.len, DATA_CHUNK_BYTES))
+        scope {
+            while off < before.len {
+                if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+                buf.clear()
+                let n = std.sys.Fs.read_at(input, off, std.num.min(DATA_CHUNK_BYTES, before.len-off), mut buf)?
+                if n == 0 || std.sys.Fs.write_at(output, off, buf.view_of())? != n {
+                    fail FtpError { msg: "Incomplete copy: $src" }
+                }
+                hash.update(buf.view_of())
+                off += n
+            }
+        }
+        std.sys.Fs.sync(output, .Stable)?
+    }
+    if compute_local_sha256(dst)? != hex_of_digest(hash.finish()) {
+        fail FtpError { msg: "SHA-256 verification failed: $src" }
+    }
+}
+
+priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
+    needs { LocalFiles, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, FtpError }
+{
+    let dev = std.sys.Fs.lstat(source)?.dev
+    let pending: Vec<str> = [""]
+    let entries: Vec<MoveEntry> = []
+    let hardlinks = std.Map.new<str, str>()
+    let space = local_capacity(parent_remote_dir(stage))
+    let total = 0u64
+    scope {
+        while (try pending.pop()).ok() is .Some(relative) {
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+            let src = move_path(source, relative)
+            let dst = move_path(stage, relative)
+            let st = std.sys.Fs.lstat(src)?
+            if st.dev != dev { fail FtpError { msg: "Cannot move a nested mount: $src" } }
+            if st.kind is .Dir {
+                std.sys.Fs.create_dir_mode(dst, 0o700)?
+                for item in std.sys.Fs.list(src)? {
+                    if !listing_name(item.name) { fail FtpError { msg: "Unsupported name in $src" } }
+                    pending.push(std.path.join(relative, item.name))
+                }
+            } else if st.kind is .Symlink {
+                let link = std.sys.Fs.read_link(src)?
+                std.sys.Fs.symlink(link, dst)?
+                if std.sys.Fs.read_link(dst)? != link { fail FtpError { msg: "Cannot preserve link: $src" } }
+            } else if st.kind is .File {
+                let key = "${st.inode_hi}/${st.inode}"
+                if st.nlink > 1 && hardlinks.get_cloned_str(key) is .Some(first) {
+                    std.sys.Fs.link_os(std.path.OsPath.from_str(first), std.path.OsPath.from_str(dst))?
+                } else {
+                    total = add_size(total, st.len)
+                    require_space(space, total, false)?
+                    copy_checked_file(src, dst, st)?
+                    if st.nlink > 1 { hardlinks.insert(key, dst.clone()) }
+                }
+            } else { fail FtpError { msg: "Cannot move a special file between drives: $src" } }
+            entries.push(MoveEntry { relative, before: st, after: std.sys.Fs.lstat(dst)? })
+        }
+        // Apply directory times and permissions after populating them.
+        for n in 0..entries.len() {
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+            let i = entries.len() - n - 1
+            let dst = move_path(stage, entries[i].relative)
+            let st = entries[i].before
+            std.sys.Fs.set_times_nofollow(dst, .Omit, .At { value: st.modified })?
+            if !(st.kind is .Symlink) {
+                let mode = st.mode.to_u32() & 0o777
+                if (try LocalFiles.permissions(std.os.AT_FDCWD, terminated(dst), mode, std.os.AT_SYMLINK_NOFOLLOW)) is .Err(err) {
+                    fail FtpError { msg: "Cannot preserve permissions on $dst (${err.message()})" }
+                }
+            }
+            entries[i].after = std.sys.Fs.lstat(dst)?
+        }
+    }
+    move entries
+}
+
+priv fn check_move(source: str, target: str, entries: Vec<MoveEntry>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError, std.sys.IoError }
+{
+    scope {
+        for entry in entries {
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+            let src = move_path(source, entry.relative)
+            let dst = move_path(target, entry.relative)
+            let current = std.sys.Fs.lstat(src)?
+            if !intact_node(entry.before, current) || current.changed.ns != entry.before.changed.ns {
+                fail FtpError { msg: "An entry changed during the move: $src. Originals kept." }
+            }
+            let result = std.sys.Fs.lstat(dst)?
+            if !intact_node(entry.after, result) {
+                fail FtpError { msg: "Destination changed during the move: $dst. Originals kept." }
+            }
+        }
+    }
+}
+
+priv fn remove_copied_sources(source: str, target: str, entries: Vec<MoveEntry>)
+    needs { std.sys.Fs } fails { FtpError, std.sys.IoError }
+{
+    // Remove only inventoried entries. A new file makes rmdir fail safely.
+    for n in 0..entries.len() {
+        let entry: view MoveEntry = entries[entries.len()-1-n]
+        let src = move_path(source, entry.relative)
+        let dst = move_path(target, entry.relative)
+        let current = std.sys.Fs.lstat(src)?
+        if !same_node(entry.before, current) || (!(current.kind is .Dir) && !intact_node(entry.before, current)) ||
+           (entry.before.nlink == 1 && !(current.kind is .Dir) && current.changed.ns != entry.before.changed.ns) ||
+           !intact_node(entry.after, std.sys.Fs.lstat(dst)?) {
+            fail FtpError { msg: "File changed after copying. Kept $src" }
+        }
+        std.sys.Fs.remove(src)?
+    }
+}
+
+priv fn move_between_volumes(source: str, target: str)
+    needs { LocalFiles, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    let parent = parent_remote_dir(target)
+    let (pid, seed) = std.sys.Fs.temp_seed(target)
+    let tmp = std.path.join(parent, ".miftp-move-$pid-$seed")
+    let stage = std.path.join(tmp, "copy")
+    let published = false
+    try {
+        std.sys.Fs.create_dir_mode(tmp, 0o700)?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let entries = copy_for_move(source, stage)?
+        check_move(source, stage, entries)?
+        if (try LocalFiles.rename(std.os.AT_FDCWD, terminated(stage), std.os.AT_FDCWD, terminated(target), std.os.RENAME_NOREPLACE)) is .Err(err) {
+            fail FtpError { msg: "Cannot publish $target (${err.message()}). Originals kept." }
+        }
+        published = true
+        // F2FS updates the directory mtime when renaming it across parents.
+        // Verify identity before reapplying the original timestamp.
+        if entries[0].before.kind is .Dir && same_node(entries[0].after, std.sys.Fs.lstat(target)?) {
+            std.sys.Fs.set_times_nofollow(target, .Omit, .At { value: entries[0].before.modified })?
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        check_move(source, target, entries)?
+        remove_copied_sources(source, target, entries)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let state = if published { "Copy published. Check the remaining source files." } else { "Originals kept." }
+            fail FtpError { msg: "Cannot move $path ($kind). $state" }
+        },
+        FtpError { msg } => fail FtpError { msg },
+    }
+}

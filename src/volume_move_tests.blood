@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Local moves between filesystems preserve trees and fail safely on an incomplete copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        let .Some(src) = std.sys.Env.var("MIFTP_MOVE_SRC") else { return }
+        let .Some(dst) = std.sys.Env.var("MIFTP_MOVE_DST") else { return }
+        assert (try std.sys.Fs.lstat(src)).ok() is .Some(a) && (try std.sys.Fs.lstat(dst)).ok() is .Some(b) && a.dev != b.dev
+        assert (try move_local("$src/single", "$dst/single")).is_ok()
+        assert (try move_local("$src/collision", "$dst/collision")).is_err()
+        assert (try move_local("$src/unsupported", "$dst/unsupported")).is_err()
+        let tree = "$src/photos"
+        let preview = "$dst/checked"
+        let result: Option<Vec<MoveEntry>> = try copy_for_move(tree, preview)
+        let .Some(inventory) = result else { assert false; return }
+        let initial: Option<()> = try check_move(tree, preview, inventory)
+        assert initial is .Some(_)
+        assert (try std.sys.Fs.write_atomic("$tree/extra", "new")).is_ok()
+        let changed: Option<()> = try check_move(tree, preview, inventory)
+        assert changed is .None
+        if (try move_local(tree, "$dst/photos")) is .Err(FtpError { msg }) { std.sys.Stdio.eprintln(msg); assert false }
+        if (try move_local("$dst/photos", "$src/returned")) is .Err(FtpError { msg }) { std.sys.Stdio.eprintln(msg); assert false }
+    }
+}
