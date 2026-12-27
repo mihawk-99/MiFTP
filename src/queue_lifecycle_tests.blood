@@ -97,3 +97,81 @@ test "Queue completion keeps the active account open after an inactive tab's las
         assert s.connected && s.tab_id != other.tab_id && s.chosen_tab is .Successful
     }
 }
+
+test "Queue recovery accepts completed checks that race with a child cancellation" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/tree"], "/tmp")
+    s.running[0].scanned = true
+    s.running[0].recovering = true
+    s.running[0].children = [ChildFile { name: "published", size: 20 }, ChildFile { name: "later", size: 24 }]
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch {
+        id: 0, first: 0, count: 1, children: [ChildSlot {}], meter: std.sync.Shared.new(TransferMeter {}),
+    })
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    // Recovery already verified the published file. Cancel arrives before
+    // the next desktop update consumes that result.
+    post_notice(notices, ChildNotice {
+        batch: 0, row: 0, worker: 0, index: 0, revalidated: true, outcome: FILE_SKIPPED,
+    })
+    change_child(mut s, 0, 0, true)
+    collect_notices(mut s, mut live, notices)
+    let _ = std.sync.Mutex.into_inner(move notices)
+    for batch in move live { release_monitor(move batch) }
+    let restored = fixture()
+    assert restore_queue(mut restored, queue_text(s))
+    assert restored.offline.len() == 1 && restored.offline[0].children.len() == 2
+    assert restored.offline[0].children[0].outcome == FILE_SKIPPED && !restored.offline[0].children[0].cancelled
+    assert restored.offline[0].children[1].outcome == 0
+}
+
+priv fn interrupted_retry(dirs: Vec<str>) -> SolState {
+    let s = fixture()
+    s.connected = true
+    let job = queue_test_job(s, .Upload, "/source/tree", "/target", 3)
+    job.recovering = true
+    job.resume_tree = .Some(FolderResume {
+        dirs: dirs.clone(), files: [
+            ChildFile { name: "done", size: 1, outcome: FILE_OK },
+            ChildFile { name: "failed", size: 2, outcome: FILE_FAILED },
+            ChildFile { name: "next", size: 3 },
+            ChildFile { name: "held", size: 4, paused: true },
+        ],
+    })
+    begin_job(mut s, move job)
+    s.pending = .None
+    // A failed connection prevents the producer from checking the saved
+    // inventory or tagging the scan as incomplete.
+    finish_job(mut s, SolReply { error: "Connection lost" })
+    assert s.failed.len() == 1
+    move s
+}
+
+test "Retry after a failed reconnect keeps all unfinished children and their pauses" {
+    let s = interrupted_retry([])
+    let t = fixture()
+    assert restore_queue(mut t, queue_text(s))
+    retry_failed(mut t, false)
+    assert t.offline.len() == 3
+    assert t.offline[0].local == "/source/tree/failed" && !t.offline[0].paused
+    assert t.offline[1].local == "/source/tree/next" && !t.offline[1].paused
+    assert t.offline[2].local == "/source/tree/held" && t.offline[2].paused
+    assert !t.offline[0].recovering && t.offline[1].recovering && t.offline[2].recovering
+    t.connected = true
+    restore_connected_queue(mut t)
+    assert waiting_count(t) == 3 && t.queue.len() == 3
+    assert t.queue.get(1) is .Some(next) && next.recovering && next.destination == "/target/tree"
+    assert t.queue.get(2) is .Some(held) && held.paused && held.recovering
+}
+
+test "Retry after a failed reconnect includes folders still awaiting discovery" {
+    let s = interrupted_retry(["unscanned"])
+    let t = fixture()
+    assert restore_queue(mut t, queue_text(s))
+    retry_failed(mut t, false)
+    assert t.offline.len() == 1 && t.offline[0].local == "/source/tree"
+    s.paused = true
+    retry_row(mut s, 0)
+    assert s.queue.len() == 1 && s.queue.get(0) is .Some(job) && job.paths == ["/source/tree"]
+}
