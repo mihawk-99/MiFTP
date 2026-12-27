@@ -1147,7 +1147,7 @@ class PublicationTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result)
 
     def test_verified_download_keeps_a_stage_edited_during_readback(self):
-        for change in ("replace", "edit", "open"):
+        for change in ("replace", "edit", "edit-and-interrupt", "open"):
             with self.subTest(change=change):
                 write(self.client, b"original", EARLY)
                 write(self.target, b"server", MIDDLE)
@@ -1162,13 +1162,15 @@ class PublicationTest(unittest.TestCase):
                             # is open or after the local checksum has finished.
                             stage, = local.glob(".miftp-*.part")
                             stamp = stage.stat().st_mtime_ns
-                            if change != "edit":
+                            if change in ("replace", "open"):
                                 replacement = local / "next"
                                 replacement.write_bytes(b"edited")
                                 replacement.replace(stage)
                             else:
                                 stage.write_bytes(b"edited")
                             os.utime(stage, ns=(stamp, stamp))
+                            if change == "edit-and-interrupt":
+                                return self.respond("451 Verification interrupted.")
                         return super().ftp_RETR(path)
 
                 with server(self.remote, Handler) as run:

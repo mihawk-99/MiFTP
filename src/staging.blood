@@ -623,6 +623,11 @@ priv fn check_verified_source(mut cli: FtpClient, job: FileJob, slots: TransferS
     check_remote_guard(mut cli, job.remote_path, source, .None, slots, slot)?
 }
 
+priv fn matches_download(path: str, digest: str, slot: FileMeter) -> bool
+    needs { std.sys.Fs } {
+    (try hash_local(path, slot)) is .Ok(current) && current == digest
+}
+
 priv fn checked_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
     upload: bool, opts: EngineOptions, before: Option<std.sys.Stat>, guard: RemoteGuard, mut first: AttemptGuard,
@@ -641,6 +646,7 @@ priv fn checked_file(
     let checked_upload = false
     let sending = false
     let sent = false
+    let received = ""
     let observed = ""
     errdefer {
         let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
@@ -672,7 +678,9 @@ priv fn checked_file(
         }
         // A recovered job reuses this exact name on retry. Preserving
         // the replacement on cleanup alone would let the retry erase it.
-        if writing && downloaded is .Some(_) && (try std.sys.Fs.lstat(stage.local_path)).ok() != downloaded {
+        if writing && downloaded is .Some(_) &&
+           ((try std.sys.Fs.lstat(stage.local_path)).ok() != downloaded ||
+            (!received.is_empty() && !keep && !matches_download(stage.local_path, received, slot))) {
             first.partial_error = "Partial download changed or could not be verified. Left unchanged: ${stage.local_path}"
             writing = false
         }
@@ -750,6 +758,7 @@ priv fn checked_file(
         let _ = current.fetch_sub(offset, .Relaxed)
         let _ = slot.existing.fetch_sub(offset, .Relaxed)
     }
+    let verify = opts.verify_sha256 || offset > 0 || !job.expected_hash.is_empty() || !guard.source_digest.is_empty()
     if offset == job.size && offset > 0 {
         // The previous process may have stopped between verification and publication.
         if !upload && downloaded is .None { downloaded = local_snapshot(stage.local_path)? }
@@ -762,10 +771,9 @@ priv fn checked_file(
         sent = offset == 0 && job.previous_hash.is_empty() && job.comparison.is_empty()
     } else {
         cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, before is .Some(_),
-                                   slot, slots, current, mut writing, mut downloaded)?
+                                   slot, slots, current, mut writing, mut downloaded, verify, mut received)?
     }
     errdefer { undo_bytes(slot, current, job.size - offset) }
-    let verify = opts.verify_sha256 || offset > 0 || !job.expected_hash.is_empty() || !guard.source_digest.is_empty()
     if upload {
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         pending = finish_upload_metadata(mut cli, stage, job, before, guard, opts.preserve_mtime, verify, slots, slot, mut writing)?
@@ -775,7 +783,10 @@ priv fn checked_file(
         if !upload && (downloaded is .None || local_snapshot(stage.local_path)? != downloaded) {
             fail FtpError { msg: "Partial download changed during transfer. Left unchanged: ${stage.local_path}" }
         }
-        let digest = hash_local(stage.local_path, slot)?
+        // A fresh download was hashed as it arrived. A resumed file
+        // also has an existing prefix that needs to be read locally.
+        let digest = if received.is_empty() { hash_local(stage.local_path, slot)? } else { received.clone() }
+        if !upload && received.is_empty() { received = digest.clone() }
         if (!job.expected_hash.is_empty() && digest != job.expected_hash) ||
            (!guard.source_digest.is_empty() && digest != guard.source_digest) {
             fail FtpError { msg: "SHA-256 differs from the approved source: ${job.remote_path}" }
@@ -803,6 +814,14 @@ priv fn checked_file(
         } else if verify { check_verified_source(mut cli, job, slots, slot)? }
         if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
         let _ = transfer_parent(job.local_path, first.local_parent)?
+        // Coarse timestamps can hide a same-size edit during readback.
+        // Compare the actual file with the received bytes after all
+        // network calls and keep any changed copy for the user.
+        if !received.is_empty() && !matches_download(stage.local_path, received, slot) {
+            if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+            writing = false
+            fail FtpError { msg: "Partial download changed during verification. Left unchanged: ${stage.local_path}" }
+        }
         publish_download(stage, job, opts.preserve_mtime, before, mut downloaded)?
     }
     false

@@ -826,7 +826,6 @@ priv fn sized_listing(mut cli: FtpClient, path: str, move entries: Vec<RemoteEnt
 
 // FTP, protected FTP, SFTP and Turbo all use the same accounting and
 // rate limiter. Only the wire operations and the requested range differ.
-@derive(Copy)
 priv struct Payload {
     upload: bool
     offset: u64
@@ -836,6 +835,8 @@ priv struct Payload {
     // Keep the descriptor state after our most recent sequential write,
     // before waiting for more data, a final FTP reply or an SFTP close.
     written: Option<std.sys.Stat> = .None
+    verify: bool = false
+    digest: str = ""
 }
 
 priv fn pump_payload(
@@ -859,6 +860,7 @@ priv fn pump_payload(
         return
     }
     let at = p.offset
+    let hash = std.crypto.Sha256.new()
     loop {
         let space = DATA_CHUNK_BYTES - buf.len()
         let cap = if p.ranged { std.num.min(space, p.length - progress) } else { space }
@@ -884,12 +886,14 @@ priv fn pump_payload(
                 let .Ok(st) = try std.sys.Fs.stat_fd(local) else { fail FtpError { msg: "Cannot inspect the temporary download" } }
                 p.written = .Some(st)
             }
+            if p.verify { hash.update(buf.view_of()) }
             at += written
             buf.clear()
         }
         if done { break }
     }
     if progress != p.length { fail FtpError { msg: "Incomplete download ($progress new bytes)" } }
+    if p.verify { p.digest = hex_of_digest(hash.finish()) }
 }
 
 priv fn transfer_payload(
@@ -964,6 +968,7 @@ priv fn finish_download(move fd: std.os.Fd, mut saved: Option<std.sys.Stat>, mut
 pub fn FtpClient.download_file_standard(
     mut cli: FtpClient, remote_path: str, local_path: str, start_off: u64, expected: u64, private_copy: bool,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool, mut saved: Option<std.sys.Stat>,
+    verify: bool, mut received: str,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(local_path), how, if private_copy { 0o600 } else { 0o644 })? }
@@ -976,9 +981,11 @@ pub fn FtpClient.download_file_standard(
         fail FtpError { msg: "Partial download changed before opening. Left unchanged: $local_path" }
     }
     created = true
-    let p = Payload { offset: start_off, length: expected - start_off, upload: false, small_sftp_reads: cli.small_sftp_reads, written: opened }
+    let p = Payload { offset: start_off, length: expected - start_off, upload: false, small_sftp_reads: cli.small_sftp_reads,
+                      written: opened, verify: verify && start_off == 0 }
     let result = try transfer_payload(mut cli, fd, remote_path, mut p, slot, slots, current, mut created)
     saved = p.written
+    received = move p.digest
     let closed = try finish_download(move fd, mut saved, mut created)
     if result is .Err(FtpError { msg }) { fail FtpError { msg } }
     if closed is .Err(FtpError { msg }) {
