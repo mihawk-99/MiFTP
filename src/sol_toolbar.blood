@@ -3,10 +3,10 @@
 
 namespace miftp
 
-priv fn menu_caption(menu: Menu) -> str {
+priv fn menu_caption(s: SolState, menu: Menu) -> str {
     match menu {
-        .File => "File", .Edit => "Edit", .View => "View", .Transfer => "Transfer",
-        .Server => "Server", .Bookmarks => "Bookmarks", .Help => "Help", _ => "",
+        .File => tr(s, "File"), .Edit => tr(s, "Edit"), .View => tr(s, "View"), .Transfer => tr(s, "Transfer"),
+        .Server => tr(s, "Server"), .Bookmarks => tr(s, "Bookmarks"), .Help => tr(s, "Help"), _ => "",
     }
 }
 
@@ -15,11 +15,8 @@ priv fn menu_strip(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) nee
     fill(c.cr, box(0.0, 0.0, v.w, 26.0), 0.0, if s.prefs.light { 0xdfe1e3 } else { 0x061333 }, 1.0)
     let x = 0.0
     for menu in [Menu.File, Menu.Edit, Menu.View, Menu.Transfer, Menu.Server, Menu.Bookmarks, Menu.Help] {
-        let name = menu_caption(menu)
-        let w = match menu {
-            .File => 38.0, .Edit => 42.0, .View => 49.0, .Transfer => 72.0, .Server => 62.0, .Bookmarks => 94.0,
-            _ => 44.0,
-        }
+        let name = menu_caption(s, menu)
+        let w = ui_width(c, name) + 16.0
         let a = Action.MenuBar(menu)
         let r = box(x, 0.0, w, 26.0)
         let open = s.menu is .Some(m) && m.menu == menu
@@ -153,16 +150,17 @@ priv fn quick_field(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f6
 
 priv fn quickconnect(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
     let y = v.quick.y + 6.0
-    quick_field(c, s, mut hits, 0.0, y, 131.0, "Host:", 42.0, .Host)
-    quick_field(c, s, mut hits, 185.0, y, 102.0, "Username:", 80.0, .User)
-    quick_field(c, s, mut hits, 379.0, y, 102.0, "Password:", 74.0, .Password)
-    quick_field(c, s, mut hits, 567.0, y, 57.0, "Port:", 40.0, .Port)
+    let extra = if s.prefs.french { 30.0 } else { 0.0 }
+    quick_field(c, s, mut hits, 0.0, y, 127.0, tr(s, "Host:"), 46.0, .Host)
+    quick_field(c, s, mut hits, 185.0, y, 98.0, tr(s, "Username:"), 84.0, .User)
+    quick_field(c, s, mut hits, 379.0, y, 102.0, tr(s, "Password:"), 74.0 + extra, .Password)
+    quick_field(c, s, mut hits, 567.0 + extra, y, 57.0, tr(s, "Port:"), 43.0, .Port)
     let op = if s.busy is .Connect { Action.Cancel } else if s.connected { Action.Disconnect } else { Action.Connect }
-    let name = if s.busy is .Connect { "Cancel" } else if s.connected { "Disconnect" } else { "Quickconnect" }
-    button(c, s, mut hits, box(677.0, y, 109.0, 33.0), name, op, true)
-    button(c, s, mut hits, box(786.0, y, 28.0, 33.0), "▾", .MenuBar(.Sites), false)
+    let name = if s.busy is .Connect { tr(s, "Cancel") } else if s.connected { tr(s, "Disconnect") } else if s.prefs.french { tr(s, "Connect") } else { tr(s, "Quickconnect") }
+    button(c, s, mut hits, box(677.0 + extra, y, 109.0, 33.0), name, op, true)
+    button(c, s, mut hits, box(786.0 + extra, y, 28.0, 33.0), "▾", .MenuBar(.Sites), false)
     let name = if s.cfg.protocol == "ftps-implicit" { "FTPS·I" } else { to_upper_ascii(s.cfg.protocol) }
-    let protocol = box(826.0, y, 90.0, 33.0)
+    let protocol = box(826.0 + extra, y, 90.0, 33.0)
     if s.connected { ui_text(c, name, protocol, palette(s).accent, .Center) }
     else { button(c, s, mut hits, protocol, "$name  ▾", .MenuBar(.Transport), false) }
     let bottom = v.quick.y + v.quick.h - 0.5
@@ -192,47 +190,47 @@ priv fn message_log(c: Canvas, v: Layout, s: SolState) needs { Sol } {
         let msg = s.log[i]
         let y = r.y + 2.0 + (i - first).to_f64()*height
         let color = if msg.error { p.error } else { p.text }
-        ui_text(c, if msg.error { "Error:" } else { "Status:" }, box(5.0, y, 89.0, height), if msg.error { color } else { p.accent }, .Left)
+        ui_text(c, if msg.error { tr(s, "Error:") } else { tr(s, "Status:") }, box(5.0, y, 89.0, height), if msg.error { color } else { p.accent }, .Left)
         ui_text(c, msg.text, box(94.0, y, r.w - if s.prefs.light { 110.0 } else { 371.0 }, height), color, .Left)
     }
 }
 
-priv fn action_hint(a: Action) -> str {
+priv fn action_hint(s: SolState, a: Action) -> str {
     match a {
-        .Page(.Manager) => "Site Manager (Ctrl+S)",
-        .MenuBar(.Sites) => "Saved sites",
-        .MenuBar(.QueueFilter) => "Filter transfers by direction or status",
-        .Edit(.QueueSearch) => "Find paths or accounts in this tab (Ctrl+F with the queue focused)",
-        .ClearSearch => "Clear the queue search and direction or status filter",
-        .MenuBar(.Transport) => "Connection protocol",
-        .Edit(.Port) => "Leave blank for the default protocol port",
-        .Edit(.User) => "Leave blank for anonymous FTP",
-        .Edit(.Directory) => "Leave blank for the login folder, or enter / for the server root",
-        .Toggle(.Log) => "Show or hide the message log",
-        .Toggle(.LocalTree) => "Show or hide the local directory tree",
-        .Toggle(.RemoteTree) => "Show or hide the remote directory tree",
-        .Toggle(.Queue) => "Show or hide the transfer queue",
-        .Pause => "Start or pause processing queued transfers",
-        .RefreshAll => "Refresh the file and folder lists (F5)",
-        .Compare => "Highlight different names and file sizes",
-        .Sync => "Follow matching subdirectories on both sides",
-        .Page(.Settings) => "Transfer settings",
-        .Page(.Search) => "Find a file in the active folder (Ctrl+F)",
-        .Page(.Delete) => "Review the selection before permanently deleting it.",
-        .Page(.Permissions) => "Change permissions for selected files and folders.",
-        .CurrentPermissions => "Change permissions for the current folder and optionally its contents.",
-        .Connect => "Connect to the server",
-        .Disconnect => "Disconnect from the server",
-        .Cancel => "Cancel (Esc)",
-        .Parent(_) => "Go up one folder. Drop selected items here to move them up.",
-        .Hidden => "Show or hide local dotfiles (Ctrl+H)",
-        .Unqueue(_) => "Remove this waiting transfer",
-        .ChildControl { cancel, .. } => if cancel { "Cancel only this file" } else { "Pause or resume only this file" },
-        .Retry(_) => "Retry this transfer",
-        .RetryAll => "Requeue all failures. Disconnected accounts wait for you to reconnect.",
-        .Split(_) => "Drag to resize",
-        .ResizeColumn(_) => "Drag to resize the column. Double-click to reset.",
-        .Row { .. } => "Double-click to open or transfer. Use Ctrl or Shift to select multiple items.",
+        .Page(.Manager) => tr(s, "Site Manager (Ctrl+S)"),
+        .MenuBar(.Sites) => tr(s, "Saved sites"),
+        .MenuBar(.QueueFilter) => tr(s, "Filter transfers by direction or status"),
+        .Edit(.QueueSearch) => tr(s, "Find paths or accounts in this tab (Ctrl+F with the queue focused)"),
+        .ClearSearch => tr(s, "Clear the queue search and direction or status filter"),
+        .MenuBar(.Transport) => tr(s, "Connection protocol"),
+        .Edit(.Port) => tr(s, "Leave blank for the default protocol port"),
+        .Edit(.User) => tr(s, "Leave blank for anonymous FTP"),
+        .Edit(.Directory) => tr(s, "Leave blank for the login folder, or enter / for the server root"),
+        .Toggle(.Log) => tr(s, "Show or hide the message log"),
+        .Toggle(.LocalTree) => tr(s, "Show or hide the local directory tree"),
+        .Toggle(.RemoteTree) => tr(s, "Show or hide the remote directory tree"),
+        .Toggle(.Queue) => tr(s, "Show or hide the transfer queue"),
+        .Pause => tr(s, "Start or pause processing queued transfers"),
+        .RefreshAll => tr(s, "Refresh the file and folder lists (F5)"),
+        .Compare => tr(s, "Highlight different names and file sizes"),
+        .Sync => tr(s, "Follow matching subdirectories on both sides"),
+        .Page(.Settings) => tr(s, "Transfer settings"),
+        .Page(.Search) => tr(s, "Find a file in the active folder (Ctrl+F)"),
+        .Page(.Delete) => tr(s, "Review the selection before permanently deleting it."),
+        .Page(.Permissions) => tr(s, "Change permissions for selected files and folders."),
+        .CurrentPermissions => tr(s, "Change permissions for the current folder and optionally its contents."),
+        .Connect => tr(s, "Connect to the server"),
+        .Disconnect => tr(s, "Disconnect from the server"),
+        .Cancel => tr(s, "Cancel (Esc)"),
+        .Parent(_) => tr(s, "Go up one folder. Drop selected items here to move them up."),
+        .Hidden => tr(s, "Show or hide local dotfiles (Ctrl+H)"),
+        .Unqueue(_) => tr(s, "Remove this waiting transfer"),
+        .ChildControl { cancel, .. } => if cancel { tr(s, "Cancel only this file") } else { tr(s, "Pause or resume only this file") },
+        .Retry(_) => tr(s, "Retry this transfer"),
+        .RetryAll => tr(s, "Requeue all failures. Disconnected accounts wait for you to reconnect."),
+        .Split(_) => tr(s, "Drag to resize"),
+        .ResizeColumn(_) => tr(s, "Drag to resize the column. Double-click to reset."),
+        .Row { .. } => tr(s, "Double-click to open or transfer. Use Ctrl or Shift to select multiple items."),
         _ => "",
     }
 }

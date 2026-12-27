@@ -18,7 +18,7 @@ BINARY = Path(os.environ.get("MIFTP_BIN", ROOT / "miftp")).resolve()
 OUTPUT = os.environ.get("MIFTP_SCREENSHOTS")
 
 
-class AccessibilityTest(unittest.TestCase):
+class DesktopTest(unittest.TestCase):
     def tool(self, *args):
         result = subprocess.run(["xdotool", *args], env=self.env, text=True, timeout=5,
                                 capture_output=True)
@@ -57,6 +57,9 @@ class AccessibilityTest(unittest.TestCase):
             self.assertIsNone(server.poll())
             if self.tool("search", "--name", "^$"):
                 break
+        return self.launch()
+
+    def launch(self):
         self.app = subprocess.Popen([BINARY, "gui"], cwd=ROOT, env=self.env)
         self.addCleanup(self.stop, self.app)
         for _ in range(100):
@@ -92,6 +95,8 @@ class AccessibilityTest(unittest.TestCase):
             image.save(Path(OUTPUT) / f"{name}.png")
         return image
 
+
+class AccessibilityTest(DesktopTest):
     def test_small_display(self):
         w, h = self.start(1024, 640, 1)
         self.tool("key", "ctrl+s")

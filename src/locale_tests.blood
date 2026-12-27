@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Language switches in either direction and survives settings and layout reset" {
+    provide { Sol } {
+        let s = SolState {}
+        let old = settings_text(s).replace("\"french\":false,", "")
+        assert !old.contains("french") && restore_settings(mut s, old)
+        assert menu_caption(s, .View) == "View"
+        let entries = menu_entries(s, .View)
+        assert entries[0].caption == "Français"
+        activate(mut s, entries[0].action, false)
+        assert s.prefs.french && menu_caption(s, .View) == "Affichage"
+        assert action_hint(s, .Page(.Manager)) == "Gestionnaire de sites (Ctrl+S)"
+        assert tr(s, "Uncatalogued label") == "Uncatalogued label"
+        let t = SolState {}
+        assert restore_settings(mut t, settings_text(s))
+        view_action(mut t, .Reset)
+        assert t.prefs.french && menu_entries(t, .View)[0].caption == "English"
+        handle_key(mut t, 'l', 0xc3, true)
+        assert t.prefs.french
+        handle_key(mut t, 'l', 0xc3, false)
+        assert !t.prefs.french && tr(t, "Delete") == "Delete"
+    }
+}
+
+test "Language changes leave identically named sites, paths, server messages and user input intact" {
+    let s = SolState { input: "Close", status: "Failed" }
+    s.sites.push(Site { name: "Delete", host: "Help" })
+    s.remote_tree.history.push("Queued")
+    s.bookmarks.push(Site { local: "File" })
+    view_action(mut s, .Language)
+    assert tr(s, "Delete") == "Supprimer" && tr(s, "Queued") == "En attente"
+    assert menu_entries(s, .RemotePath)[0].caption == "Queued"
+    assert menu_entries(s, .Bookmarks)[1].caption == "File"
+    let found = false
+    for entry in menu_entries(s, .Sites) {
+        if entry.action is .History(_) { found = entry.caption == "Delete" }
+    }
+    assert found && s.input == "Close" && s.status == "Failed"
+}

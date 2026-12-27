@@ -15,9 +15,9 @@ priv struct QueueColumns {
 
 priv fn queue_columns(w: f64, stops: ColumnStops) -> QueueColumns {
     let local = std.f64.round(w*0.234)
-    let arrow = 72.0
+    let arrow = 84.0
     let size = std.f64.max(84.0, w*0.05)
-    let priority = 64.0
+    let priority = 76.0
     let status = std.f64.max(176.0, w*0.22)
     let remote = w - local - arrow - size - priority - status
     let widths = adjusted_columns(w, stops, [local, arrow, remote, size, priority, status],
@@ -27,7 +27,7 @@ priv fn queue_columns(w: f64, stops: ColumnStops) -> QueueColumns {
 
 priv fn queue_heading(c: Canvas, s: SolState, x: f64, y: f64, width: f64, caption: str) needs { Sol } {
     let p = palette(s)
-    cell(c, box(x, y, width, 32.0), caption, p.text, if caption == "Size" { .Right } else { .Left })
+    cell(c, box(x, y, width, 32.0), tr(s, caption), p.text, if caption == "Size" { .Right } else { .Left })
     segment(c.cr, x + width - 0.5, y, x + width - 0.5, y + 32.0, p.border, 1.0)
 }
 
@@ -78,15 +78,17 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     let size = if row.size == 0 { "" } else { fmt_bytes(row.size) }
     cell(c, box(x, y, cols.size, h), size, p.text, .Right)
     x += cols.size
-    cell(c, box(x, y, cols.priority, h), priority_name(row.priority), if row.priority == 3 { p.accent } else { p.text }, .Left)
+    cell(c, box(x, y, cols.priority, h), tr(s, priority_name(row.priority)), if row.priority == 3 { p.accent } else { p.text }, .Left)
     x += cols.priority
     let text = if active {
-        if !(s.confirm is .Idle) { "Waiting for confirmation" }
+        if !(s.confirm is .Idle) { tr(s, "Waiting for confirmation") }
         else { detailed_status(c, s, row, index, .None, cols.status-35.0) }
-    } else if offline { "Waiting for ${endpoint(row.host, row.port)}" } else if waiting {
+    } else if offline { if s.prefs.french { "En attente de ${endpoint(row.host, row.port)}" } else { "Waiting for ${endpoint(row.host, row.port)}" } } else if waiting {
         if !row.status.is_empty() { row.status.clone() }
-        else if s.paused || row.paused { "Paused" } else { "Queued" }
-    } else { row.status.clone() }
+        else if s.paused || row.paused { tr(s, "Paused") } else { tr(s, "Queued") }
+    } else if row.cancelled { tr(s, "Cancelled") }
+      else if s.chosen_tab is .Successful { if row.outcome == FILE_SKIPPED { tr(s, "Skipped") } else { tr(s, "Successful") } }
+      else { row.status.clone() }
     if active && row.started && row.outcome == 0 && row.size > 0 {
         let progress = box(x + 3.0, y + h - 4.0, (cols.status - 41.0)*row.progress, 3.0)
         fill(c.cr, progress, 0.0, p.focus, 1.0)
@@ -145,7 +147,7 @@ priv fn queue_view(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) nee
     let end = std.num.min(start + slots, count)
     let y = q.y + 32.0
     if filtering(s.queue_search) {
-        if count == 0 { ui_text(c, "No matching transfers", box(0.0, y, q.w, LINE_H), p.muted, .Center) }
+        if count == 0 { ui_text(c, tr(s, "No matching transfers"), box(0.0, y, q.w, LINE_H), p.muted, .Center) }
         for line in start..end {
             filtered_line(c, s, mut hits, s.queue_search.lines[line], y, cols)
             y += LINE_H
@@ -156,13 +158,13 @@ priv fn queue_view(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) nee
     let a = if waiting_count(s) > 0 { 147.0 } else { 105.0 }
     let b = if s.failed.is_empty() { 132.0 } else { 174.0 }
     let d = if s.succeeded.is_empty() { 165.0 } else { 213.0 }
-    queue_tab(c, s, mut hits, 0.0, tabs, a, "Queued files", .Waiting)
-    queue_tab(c, s, mut hits, a, tabs, b, "Failed transfers", .Failed)
-    queue_tab(c, s, mut hits, a + b, tabs, d, "Successful transfers", .Successful)
+    queue_tab(c, s, mut hits, 0.0, tabs, a, tr(s, "Queued files"), .Waiting)
+    queue_tab(c, s, mut hits, a, tabs, b, tr(s, "Failed transfers"), .Failed)
+    queue_tab(c, s, mut hits, a + b, tabs, d, tr(s, "Successful transfers"), .Successful)
     let left = a+b+d+10.0
     if s.chosen_tab is .Failed && !s.failed.is_empty() {
         left += 105.0
-        button(c, s, mut hits, box(a+b+d+9.0, tabs+1.0, 96.0, TAB_H-2.0), "Retry all", .RetryAll, false)
+        button(c, s, mut hits, box(a+b+d+9.0, tabs+1.0, 96.0, TAB_H-2.0), tr(s, "Retry all"), .RetryAll, false)
     }
     queue_search_bar(c, s, mut hits, tabs, left, q.w)
 }
@@ -171,23 +173,23 @@ priv fn status_bar(c: Canvas, v: Layout, s: SolState) needs { Sol } {
     let p = palette(s)
     let y = v.h - STATUS_H
     let count = waiting_count(s)
-    let queue = if s.queue_number == 1 { "Queue" } else { "Queue ${s.queue_number}" }
-    let text = if count == 0 { "$queue: empty" } else if s.paused { "$queue: $count paused" } else { "$queue: $count" }
+    let queue = if s.queue_number == 1 { tr(s, "Queue") } else { if s.prefs.french { "File ${s.queue_number}" } else { "Queue ${s.queue_number}" } }
+    let text = if count == 0 { if s.prefs.french { "$queue : vide" } else { "$queue: empty" } } else if s.paused { if s.prefs.french { "$queue : $count en pause" } else { "$queue: $count paused" } } else { "$queue: $count" }
     if !s.pending_rows.is_empty() && copying(s.busy) {
         text = "$queue: $count  ·  ${(s.progress*100.0).to_u64()}%"
         fill(c.cr, box(v.w - 246.0, y + STATUS_H - 3.0, 155.0*s.progress, 2.5), 0.0, p.focus, 1.0)
     }
-    let note = action_hint(s.hover)
+    let note = action_hint(s, s.hover)
     let selected = if s.queue_focus { queue_marked(s) } else { 0u64 }
     let status = if !note.is_empty() { note }
-                 else if selected > 0 && !s.error && s.busy is .Idle { "$selected selected  ·  Right-click for transfer actions" }
+                 else if selected > 0 && !s.error && s.busy is .Idle { if s.prefs.french { "Sélection : $selected  ·  Clic droit pour les actions" } else { "$selected selected  ·  Right-click for transfer actions" } }
                  else if s.error || !(s.busy is .Idle) || s.connected || s.status == s.last_result { s.status.clone() } else { "" }
     ui_text(c, status, box(5.0, y, v.w - 460.0, STATUS_H), if s.error { p.error } else { p.text }, .Left)
     let summary = if s.prefs.live_speed && copying(s.busy) {
-        if s.paused { "Paused" }
-        else if s.recent_rate.duration == 0 { "Live …" }
-        else { "Live ${rate_text(s.recent_rate.bytes, s.recent_rate.duration)}" }
-    } else if s.speed.is_empty() { "" } else { "Avg ${s.speed}" }
+        if s.paused { tr(s, "Paused") }
+        else if s.recent_rate.duration == 0 { tr(s, "Live …") }
+        else { if s.prefs.french { "Débit : ${rate_text(s.recent_rate.bytes, s.recent_rate.duration)}" } else { "Live ${rate_text(s.recent_rate.bytes, s.recent_rate.duration)}" } }
+    } else if s.speed.is_empty() { "" } else { if s.prefs.french { "Moy. : ${s.speed}" } else { "Avg ${s.speed}" } }
     ui_text(c, summary, box(v.w - 450.0, y, 150.0, STATUS_H), p.accent, .Right)
     icon(c.cr, .Pulse, v.w - 268.0, y + 13.5, 17.0, p.muted)
     ui_text(c, text, box(v.w - 246.0, y, 167.0, STATUS_H), p.text, .Left)
@@ -235,7 +237,7 @@ priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: Transf
     let w = cols.status - if actionable { 65.0 } else { 5.0 }
     let text = if !row.status.is_empty() { row.status.clone() }
                else if actionable { detailed_status(c, s, row, position, .Some(index), w) }
-               else { row_status(row) }
+               else { tr(s, row_status(row)) }
     if actionable && file.active && file.size != 0 {
         fill(c.cr, box(x+3.0, y+LINE_H-3.0, (w-4.0)*row.progress, 2.0), 0.0, p.focus, 1.0)
     }
