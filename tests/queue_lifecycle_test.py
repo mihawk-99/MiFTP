@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import warnings
 
@@ -39,6 +40,7 @@ class DesktopQueue(unittest.TestCase):
         self.reads = []
         self.replace_source = None
         self.on_first_read = None
+        self.on_range = None
         self.on_file_command = None
         self.after_open = None
         self.after_retr_started = None
@@ -52,6 +54,24 @@ class DesktopQueue(unittest.TestCase):
 
         class Handler(FTPHandler):
             authorizer = auth
+
+            def pre_process_command(self, line, cmd, arg):
+                if self.authenticated and fixture.on_range:
+                    if cmd == "ALLOC":
+                        size, path = arg.split(" ", 1)
+                        with self.fs.open(self.fs.ftp2fs(path), "wb") as out:
+                            out.truncate(int(size))
+                        return self.respond("200 Allocated.")
+                    if cmd in {"PRETR", "PSTOR"}:
+                        start, length, path = arg.split(" ", 2)
+                        data = fixture.on_range(int(start), int(length), path)
+                        if cmd == "PSTOR":
+                            self._restart_position = int(start)
+                            return self.ftp_STOR(self.fs.ftp2fs(path), mode="r+")
+                        if data is None:
+                            return self.respond("451 Slice interrupted.")
+                        return self.push_dtp_data(data, cmd="RETR")
+                return super().pre_process_command(line, cmd, arg)
 
             def process_command(self, cmd, *args, **kwargs):
                 if fixture.on_file_command and cmd in ("MLST", "SIZE", "STOR", "RETR", "DELE", "MDTM", "RNTO"):
@@ -342,6 +362,64 @@ class DesktopQueue(unittest.TestCase):
             self.assertEqual(self.reads.count(path), 2 if name == "strict" else 0)
             self.assertEqual(rows[name].get("verify_existing", False), name == "strict")
         self.assertEqual(len(self.reads), 5, self.reads)
+
+    def test_turbo_streams_release_before_final_checks(self):
+        mib = 1024 * 1024
+        data = b"A" * (2 * mib) + b"B" * mib
+        self.put(self.remote / "report", data, 1_577_836_800)
+        for mode in ("verify", "pause", "cancel", "fail", "upload"):
+            with self.subTest(mode=mode):
+                folder = self.local / mode
+                folder.mkdir()
+                upload = mode == "upload"
+                if upload:
+                    (self.remote / "report").unlink()
+                    self.put(folder / "report", data, 1_577_836_800)
+                else:
+                    self.put(folder / "report", b"previous", 1_420_070_400)
+                ranges = []
+                self.reads.clear()
+
+                def signal(start, finish):
+                    (folder / start).touch()
+                    deadline = time.monotonic() + 3
+                    while not (folder / finish).exists() and time.monotonic() < deadline:
+                        time.sleep(.002)
+
+                def send(offset, length, path):
+                    if mode in ("verify", "upload") and not ranges:
+                        signal("transferring", "begin")
+                    ranges.append((offset, length))
+                    if mode == "fail":
+                        return None
+                    return data[offset:offset + length]
+
+                self.on_range = send
+                self.on_first_read = (lambda name: signal("checking", "resume")) if mode in ("verify", "upload") else None
+                env = dict(os.environ, MIFTP_TURBO_PORT=str(self.port), MIFTP_TURBO_ROOT=str(folder),
+                           MIFTP_TURBO_MODE=mode, BLOOD_NO_VERDICT_CACHE="1")
+                subprocess.run(["blood", "test", "-k", "Turbo streams return"], check=True, env=env,
+                               cwd=Path(__file__).resolve().parents[1], timeout=120)
+                parts = list(folder.glob(".miftp-*.part"))
+                if mode == "fail":
+                    self.assertIn(len(ranges), (1, 2))
+                    self.assertEqual(parts, [])
+                    self.assertEqual((folder / "report").read_bytes(), b"previous")
+                    continue
+                self.assertEqual(sorted(ranges), [(0, 2*mib), (2*mib, mib)])
+                if upload:
+                    self.assertEqual(list(self.remote.glob(".miftp-*.part")), [])
+                    self.assertEqual((self.remote / "report").read_bytes(), data)
+                elif mode == "cancel":
+                    self.assertEqual((folder / "report").read_bytes(), b"previous")
+                    self.assertEqual(len(parts), 1)
+                    self.assertEqual(parts[0].read_bytes(), data)
+                else:
+                    self.assertEqual(parts, [])
+                    self.assertEqual((folder / "report").read_bytes(), data)
+                if mode in ("verify", "upload"):
+                    for marker in ("transferring", "begin", "checking", "resume"):
+                        self.assertTrue((folder / marker).exists())
 
     def test_paused_child_download_keeps_the_original_approval(self):
         for name in ("unchanged", "changed", "appeared", "download-cancel", "download-replaced", "download-edited",

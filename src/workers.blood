@@ -316,13 +316,14 @@ priv fn file_worker(
             // if any, still belongs to the suspended job.
             error = if file_cancelled(slot) { "Cancelled" } else { "Cannot verify the original file. Left unchanged." }
         } else if extra > 0 {
-            defer { let _ = slots.streams.fetch_sub(extra, .Release) }
+            // Also return the reservation on failures before the slices start.
+            defer { release_slices(slots, mut extra) }
             let streams = 1 + extra
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             let turbo = EngineOptions { streams_per_file: streams, max_workers: streams, ..opts }
             ok = try {
-                turbo_file(cfg, feat, job, slot, slots, current, pool.upload, turbo, mut first)?
+                turbo_file(cfg, feat, job, slot, slots, current, pool.upload, turbo, mut first, mut extra)?
                 true
             } catch {
                 FtpError { msg } => { observe_failure(slots, meter.quota, pool.upload, msg); error = msg; false }

@@ -982,8 +982,18 @@ priv fn checked_file(
     false
 }
 
+// A Turbo file reserves one primary slot and one extra for each
+// additional data stream. Only the primary slot is needed once all
+// slices have closed, including during a checksum or a failed cleanup.
+priv fn release_slices(slots: TransferSlots, mut extra: u64) {
+    if extra != 0 {
+        let _ = slots.streams.fetch_sub(extra, .Release)
+        extra = 0
+    }
+}
+
 priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-                   upload: bool, opts: EngineOptions, mut first: AttemptGuard)
+                   upload: bool, opts: EngineOptions, mut first: AttemptGuard, mut extra: u64)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     validate_ftp_path(cfg, job.remote_path)?
@@ -1014,7 +1024,10 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         errdefer {
             if created { let _ = discard_interrupted_upload(cfg, feat, stage, before, slots, slot, allocation) }
         }
-        upload_single_turbo(cfg, feat, opts, stage, before, slot, slots, current, mut created, mut allocation)?
+        {
+            defer { release_slices(slots, mut extra) }
+            upload_single_turbo(cfg, feat, opts, stage, before, slot, slots, current, mut created, mut allocation)?
+        }
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
@@ -1043,7 +1056,12 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
     } else {
         let downloaded: Option<std.sys.Stat> = .None
         errdefer { discard_owned_download(cfg, stage.local_path, downloaded) }
-        let received = download_single_turbo(cfg, before is .Some(_), mut downloaded, feat, opts, stage, slot, slots, current)?
+        let result = try download_single_turbo(cfg, before is .Some(_), mut downloaded, feat, opts, stage, slot, slots, current)
+        release_slices(slots, mut extra)
+        let received = match move result {
+            .Ok(parts) => move parts,
+            .Err(FtpError { msg }) => fail FtpError { msg },
+        }
         let finalized = try finish_turbo_download(cfg, feat, stage, job, slot, slots, opts, first, guard, before, mut downloaded, received)
         if finalized is .Err(FtpError { msg }) {
             if file_cancelled(slot) && downloaded is .None {

@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// The local verifier starts at offset zero. On pause its cleanup must
+// check the first range again before releasing the temporary file.
+priv layer Fs.ObserveTurboStreams(meter: TransferMeter, slots: TransferSlots, mode: str, seen: std.sync.Atomic<u64>,
+                                 cleanup: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if at == 0 && count != 0 && mode != "verify" {
+            let pass = seen.fetch_add(1, .AcqRel)
+            if pass == 0 { control_turbo_test(row_meter(meter, 0), mode) }
+            else if pass == 1 && deferred_file(row_meter(meter, 0)) {
+                cleanup.store(slots.streams.load(.Acquire), .Release)
+            }
+        }
+        count
+    }
+    ..
+}
+
+priv fn control_turbo_test(slot: FileMeter, mode: str) {
+    if mode == "cancel" { slot.cancelled.store(true, .Release) }
+    else { slot.paused.store(mode == "pause", .Release) }
+}
+
+priv fn observe_turbo_streams(root: str, port: u16, meter: TransferMeter, slots: TransferSlots, mode: str,
+                             seen: std.sync.Atomic<u64>, cleanup: std.sync.Atomic<u64>)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let cfg = ServerConfig { host: "127.0.0.1", port, user: "anonymous", pass: "loopback", timeout: 3 }
+    let upload = mode == "upload"
+    let feat = ServerFeatures { probed: true, size: true, pretr: true, mdtm: true, mlst: true, pstor: true, alloc: true }
+    let files: Vec<FileJob> = [
+        FileJob { local_path: "$root/report", remote_path: "/report", size: 3145728, must_create: upload, source_ns: .Some(1577836800000000000) },
+    ]
+    let opts = EngineOptions { show_progress: false, max_workers: 2, streams_per_file: 2, chunk_threshold: 2097152,
+                               max_retries: 0, verify_sha256: true, preserve_mtime: true }
+    scope {
+        let observer = fork {
+            let value = 0u64
+            let reserved = 0u64
+            let start = std.perf.now_ns()
+            if mode == "verify" || upload {
+                while (try std.sys.Fs.lstat("$root/transferring")).is_err() && std.perf.now_ns() - start < 4000000000 {
+                    let _ = try std.tasks.sleep(std.time.millis(4))
+                }
+                reserved = slots.streams.load(.Acquire)
+                let _ = try std.sys.Fs.write_atomic("$root/begin", "ok")
+                while (try std.sys.Fs.lstat("$root/checking")).is_err() && std.perf.now_ns() - start < 4000000000 {
+                    let _ = try std.tasks.sleep(std.time.millis(4))
+                }
+                value = slots.streams.load(.Acquire)
+                let _ = try std.sys.Fs.write_atomic("$root/resume", "ok")
+            } else if mode == "pause" {
+                while cleanup.load(.Acquire) == 0 && std.perf.now_ns() - start < 4000000000 {
+                    let _ = try std.tasks.sleep(std.time.millis(4))
+                }
+                value = cleanup.load(.Acquire)
+                let _ = try std.tasks.sleep(std.time.millis(100))
+                control_turbo_test(row_meter(meter, 0), "resume")
+                let _ = meter.reorder.fetch_add(1, .Release)
+            }
+            (reserved, value)
+        }
+        provide { Fs.ObserveTurboStreams(meter, slots, mode, seen, cleanup) } {
+            let sum = run_file_pool(slots, meter, cfg, feat, opts, move files, upload, std.perf.now_ns())
+            let (reserved, held) = std.tasks.Task.join_ok(move observer)
+            let reads = seen.load(.Acquire)
+            assert slots.active.load(.Acquire) == 0 && slots.streams.load(.Acquire) == 0
+            if mode == "fail" {
+                assert reads == 0 && sum.failed_files == 1 && sum.completed_files == 0
+            } else if mode == "cancel" {
+                assert reads == 1 && sum.failed_files == 1 && sum.completed_files == 0
+                assert sum.errors.len() == 1 && sum.errors[0].contains(".part")
+            } else {
+                assert sum.failed_files == 0 && sum.completed_files == 1
+                if mode == "verify" || upload { assert reserved == 2 }
+                assert held == 1
+            }
+        }
+    }
+}
+
+test "Turbo streams return to the queue before verification and cleanup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_TURBO_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_TURBO_PORT") ?? "")).ok() ?? 0).to_u16()
+            let mode = std.sys.Env.var("MIFTP_TURBO_MODE") ?? ""
+            assert port > 0 && root.starts_with("/tmp/miftp-lifecycle-")
+            assert mode == "verify" || mode == "pause" || mode == "cancel" || mode == "fail" || mode == "upload"
+            let job = new_job(fixture(), if mode == "upload" { .Upload } else { .Download })
+            job.paths = ["/report"]
+            let meter = TransferMeter { stage_id: "11-55" }
+            watch_rows(mut meter, transfer_rows(job), 0)
+            observe_turbo_streams(root, port, meter, transfer_slots(2), mode, std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0))
+        } else {
+            assert std.sys.Env.var("MIFTP_TURBO_PORT") is .None
+            std.test.skip("Requires tests/queue_lifecycle_test.py")
+        }
+    }
+}
