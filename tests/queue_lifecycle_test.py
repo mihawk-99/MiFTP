@@ -44,6 +44,8 @@ class DesktopQueue(unittest.TestCase):
         self.after_retr_started = None
         self.legacy_modes = False
         self.no_list = False
+        self.no_mlst = False
+        self.folder_list_only = False
         self.late_mode = False
         self.workers = 2
         fixture = self
@@ -58,6 +60,8 @@ class DesktopQueue(unittest.TestCase):
                 return super().process_command(cmd, *args, **kwargs)
 
             def ftp_FEAT(self, line):
+                if fixture.no_mlst:
+                    return self.respond("211-Features\r\n SIZE\r\n REST STREAM\r\n211 End")
                 if fixture.legacy_modes:
                     return self.respond("211-Features\r\n MLST type*;size*;modify*;\r\n SIZE\r\n211 End")
                 return super().ftp_FEAT(line)
@@ -71,6 +75,8 @@ class DesktopQueue(unittest.TestCase):
                     return self.push_dtp_data(b"01-01-15  12:00AM                    4 notes\r\n", cmd="LIST")
                 if fixture.no_list:
                     return self.respond("502 LIST unavailable")
+                if fixture.folder_list_only and not Path(path).is_dir():
+                    return self.respond("550 Only folders can be listed.")
                 return super().ftp_LIST(path)
 
             def ftp_RETR(self, path):
@@ -400,6 +406,63 @@ class DesktopQueue(unittest.TestCase):
         self.assertTrue((target / "conflict").is_dir())
         self.assertEqual((target / "independent").read_bytes(), b"source")
 
+
+    def restored_stage_link(self, dangling=False):
+        self.put(self.local / "report", b"source")
+        originals = self.remote / "draft"
+        if not dangling:
+            self.put(originals, b"sou")
+        row = self.item("report", upload=True, size=6, started=True, stage_id="123-456")
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        stage.symlink_to("draft")
+        commands = []
+
+        def track(cmd, path):
+            if path == stage:
+                commands.append(cmd)
+            return False
+
+        self.on_file_command = track
+        self.save(row)
+        self.finish()
+        if dangling:
+            self.assertFalse(originals.exists(), commands)
+        else:
+            self.assertEqual(originals.read_bytes(), b"sou", commands)
+        self.assertTrue(stage.is_symlink(), commands)
+        self.assertFalse((self.remote / "report").exists(), commands)
+        self.assertEqual(self.saved()["report"]["outcome"], 4)
+        self.assertNotIn("STOR", commands)
+        self.assertNotIn("DELE", commands)
+
+    def test_restored_upload_link_at_saved_partial_name(self):
+        self.restored_stage_link()
+
+    def test_restored_upload_dangling_link_at_saved_partial_name(self):
+        self.no_list = True
+        self.restored_stage_link(dangling=True)
+
+    def test_restored_upload_needs_type_at_saved_partial_name(self):
+        self.no_list = True
+        self.restored_stage_link()
+
+    def test_restored_upload_size_only_at_saved_partial_name(self):
+        self.no_mlst = True
+        self.restored_stage_link()
+
+    def test_restored_upload_checks_a_regular_saved_partial_name_with_folder_list(self):
+        self.folder_list_only = True
+        row = self.item("report", upload=True, size=6, started=True, stage_id="123-456")
+        self.put(self.local / "report", b"source")
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        self.put(stage, b"sou")
+        self.save(row)
+        self.finish()
+        self.assertEqual(self.saved()["report"]["outcome"], 1)
+        self.assertEqual((self.remote / "report").read_bytes(), b"source")
+        self.assertFalse(stage.exists())
 
     def check_interrupted_stage(self, upload):
         name = "report"

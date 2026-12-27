@@ -323,13 +323,47 @@ priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bo
     size
 }
 
+// MLST and SIZE can describe the target of a link. Before writing to or
+// discarding an existing FTP checkpoint, require a current LIST of its
+// own name. Directory-only servers can still confirm the entry. SFTP
+// already uses LSTAT. An unavailable LIST cannot prove the type.
+priv fn confirm_ftp_stage(mut cli: FtpClient, path: str, size: Option<u64>) -> bool
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.sftp != 0 { return true }
+    if cli.list_unsupported { return false }
+    let folder = parent_remote_dir(path)
+    // A recovering batch already inspected the folder. A session's first
+    // missing name checks that LIST is available even when MLST reports
+    // a dangling link as absent. Don't relist every missing sibling.
+    if size is .None && cli.checked_stage_dir == folder { return true }
+    let mode = ""
+    let rows = move ftp_listing(mut cli, path, false, true, mut mode)?
+    if cli.list_unsupported { return false }
+    if size is .None {
+        if rows is .Some(visible) {
+            if !visible.is_empty() { return false }
+        }
+        cli.checked_stage_dir = move folder
+        return true
+    }
+    if rows is .None { rows = move ftp_listing(mut cli, folder, false, false, mut mode)? }
+    let .Some(entries) = move rows else { return false }
+    let name = basename_of(path)
+    for e in entries {
+        if e.name == name { return !e.is_symlink && !e.is_dir && (!e.size_known || size == .Some(e.size)) }
+    }
+    false
+}
+
 // Destination checks and free-space probes can run after the first
 // observation. Keep that evidence across failures until the handoff.
 priv fn claim_prefix(mut cli: FtpClient, stage: FileJob, upload: bool, size: u64, mut first: AttemptGuard)
     needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if upload {
-        if (try upload_prefix_size(mut cli, stage.remote_path, mut first.partial)).ok() != .Some(.Some(size)) {
+        if (try upload_prefix_size(mut cli, stage.remote_path, mut first.partial)).ok() != .Some(.Some(size)) ||
+           (try confirm_ftp_stage(mut cli, stage.remote_path, .Some(size))).ok() != .Some(true) {
             fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
         }
         first.partial = .None
@@ -366,6 +400,9 @@ priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload:
     let size = 0u64
     if upload {
         let .Some(length) = upload_prefix_size(mut cli, stage.remote_path, mut first.partial)? else {
+            if !confirm_ftp_stage(mut cli, stage.remote_path, .None)? {
+                fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+            }
             first.claimed_stage = true
             return 0
         }
