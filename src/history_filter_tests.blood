@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Filtered history keeps its order after remove, retry and clear between frames" {
+    provide { Sol } {
+        let s = fixture()
+        let job = new_job(s, .Download)
+        job.paths = ["/data/a.bin", "/data/b.txt", "/data/c.bin", "/data/d.txt", "/data/e.bin"]
+        job.destination = "/tmp"
+        activate(mut s, .QueueTab(.Successful), false)
+        apply_query(mut s, "*.bin", .All)
+        for i in 0..3 {
+            archive_row(mut s, transfer_row(job, i), false, "")
+            refresh_matches(mut s)
+        }
+        assert s.queue_search.order == [0u64, 2u64]
+        queue_key(mut s, KEY_HOME, false, false, false)
+        queue_key(mut s, 127, false, false, false)
+        archive_row(mut s, transfer_row(job, 3), false, "")
+        refresh_matches(mut s)
+        assert s.queue_search.order == [1u64]
+        activate(mut s, .ClearHistory, false)
+        for i in 0..3 { archive_row(mut s, transfer_row(job, i), false, "") }
+        refresh_matches(mut s)
+        assert s.queue_search.order == [0u64, 2u64]
+        for i in 1..4 { archive_row(mut s, transfer_row(job, i), true, "Failed") }
+        activate(mut s, .QueueTab(.Failed), false)
+        assert s.queue_search.order == [1u64]
+        s.paused = true
+        retry_row(mut s, 1)
+        archive_row(mut s, transfer_row(job, 4), true, "Failed")
+        activate(mut s, .QueueTab(.Failed), false)
+        assert s.queue_search.order == [2u64]
+        assert s.failed[2].remote == "/data/e.bin"
+    }
+}
+
+test "Filtered history updates expanded children and keeps selection through appends" {
+    let s = fixture()
+    let job = new_job(s, .Download)
+    job.paths = ["/data/tree", "/data/second"]
+    job.destination = "/tmp"
+    s.chosen_tab = .Successful
+    let row = transfer_row(job, 0)
+    row.children = [ChildFile { name: "nested", size: 5, outcome: FILE_OK }]
+    archive_row(mut s, move row, false, "")
+    apply_query(mut s, "", .Downloads)
+    assert queue_lines(s) == 1
+    queue_key(mut s, KEY_HOME, false, false, false)
+    expand_transfer(mut s, 0)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(0)
+    archive_row(mut s, transfer_row(job, 1), false, "")
+    refresh_matches(mut s)
+    assert queue_lines(s) == 3 && s.queue_search.order == [0u64, 1u64]
+    assert queue_marked(s) == 1 && queue_selected(s, 0)
+    expand_transfer(mut s, 0)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2 && s.queue_search.lines[1].index == 1
+}
+
+priv fn timed_history_filter(count: u64) needs { std.sys.Stdio } {
+    let s = fixture()
+    s.connected = true
+    let paths: Vec<str> = []
+    for i in 0..count { paths.push("/tmp/image-$i.jpg") }
+    enqueue(mut s, .Upload, move paths, "/data")
+    let done = count*3/4
+    for i in 0..done { s.running[i].outcome = FILE_OK }
+    sync_queue_rows(mut s)
+    s.chosen_tab = .Successful
+    apply_query(mut s, "*.jpg", .All)
+    queue_key(mut s, KEY_END, false, false, false)
+    let start = std.perf.now_ns()
+    for i in done..done+20 {
+        s.running[i].outcome = FILE_OK
+        sync_queue_rows(mut s)
+        refresh_matches(mut s)
+        assert queue_lines(s) == i+1 && s.queue_search.order[i] == i
+    }
+    let finish = std.perf.now_ns()
+    assert queue_marked(s) == 1 && queue_selected(s, done-1)
+    if count > 10000 {
+        std.sys.Stdio.eprintln("Filtered history, $done of $count files, 20 completions ${(finish-start)/1000} us")
+    }
+}
+
+test "Filtered history includes each new result exactly once as a flat queue drains" {
+    provide { std.sys.Host } {
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1000u64 }
+        timed_history_filter(count)
+    }
+}

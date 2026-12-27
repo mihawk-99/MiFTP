@@ -61,6 +61,8 @@ priv struct QueueSearch {
     phrase: str = ""
     mode: QueueScope = .All
     dirty: bool = false
+    history: Option<TransferTab> = .None
+    examined: u64 = 0
     lines: Vec<QueueHit> = []
     order: Vec<u64> = []
     included: std.Set<u64> = std.Set.new<u64>()
@@ -167,17 +169,31 @@ priv fn match_waiting(mut out: QueueSearch, term: str, mut job: SolJob, j: u64, 
     }
 }
 
+// History is append-only between explicit edits. Keep the existing lines
+// and selection while later files finish, including on ticks with no hits.
+priv fn append_history(mut search: QueueSearch, mut rows: Vec<TransferRow>) {
+    search.dirty = false
+    if search.examined == rows.len() { return }
+    let term = std.text.lower(search.phrase.trim())
+    for i in search.examined..rows.len() { match_transfer(mut search, term, mut rows[i], i, false) }
+    search.examined = rows.len()
+}
+
+priv fn invalidate_history(mut search: QueueSearch) {
+    search.dirty = true
+    search.history = .None
+}
+
 priv fn queue_projection(mut s: SolState) -> QueueSearch {
     let out = QueueSearch { revision: s.queue_search.revision, phrase: s.queue_search.phrase.clone(), mode: s.queue_search.mode }
     if !filtering(out) { return move out }
-    let term = std.text.lower(out.phrase.trim())
     if !(s.chosen_tab is .Waiting) {
-        for i in 0..tab_count(s, s.chosen_tab) {
-            if s.chosen_tab is .Failed { match_transfer(mut out, term, mut s.failed[i], i, false) }
-            else { match_transfer(mut out, term, mut s.succeeded[i], i, false) }
-        }
+        out.history = .Some(s.chosen_tab)
+        if s.chosen_tab is .Failed { append_history(mut out, mut s.failed) }
+        else { append_history(mut out, mut s.succeeded) }
         return move out
     }
+    let term = std.text.lower(out.phrase.trim())
     let base = s.pending_rows.len()
     for i in 0..base {
         let row = s.pending_rows[i]
@@ -204,6 +220,11 @@ priv fn refresh_matches(mut s: SolState) {
     defer refresh_queue_cursor(mut s)
     if !queue_scope_available(s.chosen_tab, s.queue_search.mode) { s.queue_search.mode = .All }
     if !filtering(s.queue_search) && s.queue_search.lines.is_empty() { s.queue_search.dirty = false; return }
+    if s.queue_search.history == .Some(s.chosen_tab) && s.queue_search.examined <= tab_count(s, s.chosen_tab) {
+        if s.chosen_tab is .Failed { append_history(mut s.queue_search, mut s.failed) }
+        else { append_history(mut s.queue_search, mut s.succeeded) }
+        return
+    }
     let next = queue_projection(mut s)
     s.queue_search = move next
     // Do not let a status transition leave an invisible selection behind.
