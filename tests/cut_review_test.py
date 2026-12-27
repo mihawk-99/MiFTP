@@ -60,6 +60,12 @@ def run(root):
             folder.mkdir(parents=True)
             (folder / ".hidden").write_bytes(b"keep")
             (folder / ".hidden").chmod(0o640)
+    swapped = ("swapped-delete", "swapped-mode", "swapped-cli")
+    for name in swapped:
+        folder = remote / name / "tree"
+        folder.mkdir(parents=True)
+        (folder / "old").write_bytes(b"old")
+        os.utime(folder, (1600000000,) * 2)
     saved = ("late-delete", "late-mode", "late-cli")
     def saved_file(name):
         return remote / name / "tree" / (".work" if name == "late-mode" else "work")
@@ -153,6 +159,16 @@ def run(root):
             return super().ftp_MLST(path)
 
         def ftp_MLSD(self, path):
+            for name in swapped:
+                if Path(path) == remote / name / "tree" and name not in edited:
+                    # A complete, ordinary replacement subtree is present
+                    # when the server starts assembling its first listing.
+                    Path(path).rename(remote / name / "archive")
+                    Path(path).mkdir()
+                    child = Path(path) / ".new"
+                    child.write_bytes(b"keep")
+                    child.chmod(0o640)
+                    edited.add(name)
             if Path(path).name in machine_views:
                 stamp = "20200913122640.000;" if getattr(self, "checked", False) else "20200913122640;unix.mode=0640;"
                 self.checked = True
@@ -296,8 +312,13 @@ def run(root):
         result = subprocess.run(["blood", "test", "-k", "Cut review"], env=env,
                                 cwd=Path(__file__).resolve().parents[1], timeout=120)
         assert edited == {"local-edit", "remote-edit", "chain", "paste-copy", "paste-move",
-                          "last-check", "short-read", "remote-final", "redirect-leaf", "late-link", *redirected, *saved, *changed_sources}, edited
+                          "last-check", "short-read", "remote-final", "redirect-leaf", "late-link", *redirected, *saved, *changed_sources, *swapped}, edited
         damaged = []
+        for name in swapped:
+            file = remote / name / "tree/.new"
+            if not file.exists() or file.read_bytes() != b"keep" or file.stat().st_mode & 0o777 != 0o640:
+                damaged.append(file.relative_to(remote))
+            assert (remote / name / "archive/old").read_bytes() == b"old"
         for name in saved:
             file = saved_file(name)
             content = {"late-mode": b"edit", "late-cli": b"data"}.get(name, b"late save")
