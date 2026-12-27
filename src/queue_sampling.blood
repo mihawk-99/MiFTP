@@ -16,6 +16,8 @@ priv struct BatchSamples {
 priv struct RowChanges {
     finished: Vec<u64> = []
     started: bool = false
+    watch_active: bool = false
+    active: std.Set<u64> = std.Set.new<u64>()
 }
 
 priv fn sample_batch(mut rows: Vec<TransferRow>, mut batch: LiveBatch, mut changes: RowChanges, now: u64) -> FileReading {
@@ -34,6 +36,12 @@ priv fn sample_batch(mut rows: Vec<TransferRow>, mut batch: LiveBatch, mut chang
             let i = if k < previous { state.pending[k] } else { state.seen + (k-previous) }
             let index = batch.first + i
             let part = row_reading(meter, i)
+            if changes.watch_active {
+                // Active children can appear before their parent's first sample.
+                // Leave folders to the full projection after collecting notices.
+                if !rows[index].children.is_empty() { changes.watch_active = false }
+                else if part.started != 0 && part.outcome == 0 { let _ = changes.active.insert(index) }
+            }
             if !rows[index].started && part.started != 0 { changes.started = true }
             if rows[index].outcome == 0 && part.outcome != 0 { changes.finished.push(index) }
             include_reading(mut sum, mut rows[index], part, now, false)
@@ -58,7 +66,50 @@ priv fn sample_batch(mut rows: Vec<TransferRow>, mut batch: LiveBatch, mut chang
     reading
 }
 
+// For an unchanged Active filter on flat transfers, only running files
+// can match. Read their current positions from the compact index, including
+// user reorders. Completed files lose their selection as they enter history.
+priv fn refresh_active_rows(mut s: SolState, mut active: std.Set<u64>) {
+    let out = QueueSearch { revision: s.queue_search.revision, phrase: s.queue_search.phrase.clone(), mode: .Active }
+    let term = std.text.lower(out.phrase.trim())
+    for i in 0..s.pending_rows.len() {
+        if active.is_empty() { break }
+        let row = s.pending_rows[i]
+        if active.remove(row) { match_transfer(mut out, term, mut s.running[row], i, s.paused) }
+    }
+    s.queue_search = move out
+    refresh_queue_cursor(mut s)
+}
+
+// A static filter keeps its matches when the only structural change is
+// removal of live rows. Child, job and offline offsets stay with the hit.
+priv fn shift_matches(mut search: QueueSearch, removed: Vec<u64>) {
+    search.dirty = false
+    search.included.clear()
+    search.order.clear()
+    let skipped = 0u64
+    let keep = 0u64
+    for i in 0..search.lines.len() {
+        let hit = search.lines[i]
+        while skipped < removed.len() && removed[skipped] < hit.index { skipped += 1 }
+        if skipped < removed.len() && removed[skipped] == hit.index { continue }
+        hit.index -= skipped
+        if hit.child is .None {
+            let _ = search.included.insert(hit.index)
+            search.order.push(hit.index)
+        }
+        search.lines[keep] = hit
+        keep += 1
+    }
+    search.lines.truncate(keep)
+}
+
 priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
+    let shift = !s.queue_search.dirty && s.chosen_tab is .Waiting && filtering(s.queue_search) &&
+                !(s.queue_search.mode is .Active | .Queued)
+    let active = move changes.active
+    let refresh = changes.watch_active && !s.queue_search.dirty && !s.queue_order_dirty
+    defer { if refresh && s.queue_search.dirty { refresh_active_rows(mut s, mut active) } }
     // A folder can finish discovery after its last child was saved.
     // Checkpoint its result even while the children keep it in the queue.
     if changes.started || !changes.finished.is_empty() { queue_changed(mut s) }
@@ -81,11 +132,22 @@ priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
         n += 1
     }
     if n == 0 { return }
-    if s.queue_sorted {
+    if s.queue_sorted || shift {
         // Keep the user's order. Only inspect slots in the changed range.
         let first = finished[0]
         let last = finished[n-1]
-        s.pending_rows.retain { i => i < first || i > last || !s.running[i].archived }
+        let removed: Vec<u64> = []
+        let position = 0u64
+        s.pending_rows.retain { i =>
+            let keep = i < first || i > last || !s.running[i].archived
+            if shift && !keep { removed.push(position) }
+            position += 1
+            keep
+        }
+        if shift {
+            shift_matches(mut s.queue_search, removed)
+            refresh_queue_cursor(mut s)
+        }
         return
     }
     let j = 0u64

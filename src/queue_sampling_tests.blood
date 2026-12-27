@@ -265,3 +265,77 @@ test "Reordered queues keep filtered rows until membership or child activity cha
     assert s.succeeded.len() == 2 && s.succeeded[0].remote == "/data/a" && s.succeeded[1].remote == "/data/e"
     for batch in move live { release_monitor(move batch) }
 }
+
+test "Filtered active samples keep logical positions through reordered starts and completions" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/data/a.txt", "/data/b.txt", "/data/c.bin", "/data/d.txt", "/data/e.txt"], "/tmp")
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    for i in 0..5 { expect_file(meter.rows[i], 10) }
+    start_file(meter.rows[1], 1)
+    start_file(meter.rows[4], 1)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count: 5, meter: std.sync.Shared.new(move meter) })
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let slots = transfer_slots(2)
+    adjust_waiting(mut s, 4, .First)
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
+    apply_query(mut s, "*.txt", .Active)
+    assert s.pending_rows == [4u64, 0, 1, 2, 3] && s.queue_search.order == [0u64, 2]
+    select_queue(mut s, 2, false, false)
+    live[0].meter.with { m =>
+        finish_file(m.rows[4], true, false)
+        start_file(m.rows[2], 2)
+        start_file(m.rows[3], 2)
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 2000000000, notices)
+    assert !s.queue_search.dirty && s.queue_search.order == [1u64, 3]
+    assert s.queue_caret == .Some(1) && queue_marked(s) == 1 && queue_selected(s, 1)
+    live[0].meter.with { m => finish_file(m.rows[1], true, false) }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 3000000000, notices)
+    assert !s.queue_search.dirty && s.queue_search.order == [2u64]
+    assert s.queue_caret is .None && queue_marked(s) == 0
+    adjust_waiting(mut s, 2, .Pause)
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 4000000000, notices)
+    refresh_matches(mut s)
+    assert s.queue_search.order.is_empty()
+    for batch in move live { release_monitor(move batch) }
+}
+
+test "Text matches follow archived positions across live, waiting and offline rows" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/data/a.txt", "/data/b.bin", "/data/c.txt", "/data/d.bin", "/data/e.txt"], "/tmp")
+    enqueue(mut s, .Download, ["/data/next.txt", "/data/hidden.bin"], "/tmp")
+    s.offline = [TransferRow { op: .Upload, host: "other", port: 21, local: "/tmp/later.txt", remote: "/later.txt" }]
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    for i in 0..5 { expect_file(meter.rows[i], 10) }
+    s.running[2].children = [ChildFile { name: "literal", size: 10 }]
+    s.running[2].expanded = true
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count: 5, meter: std.sync.Shared.new(move meter) })
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let slots = transfer_slots(1)
+    adjust_waiting(mut s, 4, .First)
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
+    apply_query(mut s, "*.txt", .All)
+    assert s.queue_search.order == [0u64, 1, 3, 5, 7] && queue_lines(s) == 6
+    select_queue(mut s, 5, false, false)
+    live[0].meter.with { m =>
+        finish_file(m.rows[1], true, false)
+        finish_file(m.rows[4], true, false)
+        start_file(m.rows[2], 1)
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 2000000000, notices)
+    assert !s.queue_search.dirty && s.queue_search.order == [0u64, 1, 3, 5] && queue_lines(s) == 5
+    assert s.queue_search.lines[2].index == 1 && s.queue_search.lines[2].child == .Some(0)
+    assert s.queue_search.lines[3].index == 3 && s.queue_search.lines[3].job == .Some(0)
+    assert s.queue_search.lines[4].index == 5 && s.queue_search.lines[4].offline
+    assert s.queue_caret == .Some(3) && queue_marked(s) == 1 && queue_selected(s, 3)
+    assert !s.queue_search.included.contains(7) && s.queue_search.included.contains(5)
+    for batch in move live { release_monitor(move batch) }
+}

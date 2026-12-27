@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Measure filtered samples during discovery and with a full backlog" {
+    provide { Sol, std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 2048u64 }
+        let count = n/2
+        let s = fixture()
+        s.connected = true
+        let paths = Vec.with_capacity<str>(n)
+        for i in 0..n { paths.push("/tmp/report-$i.txt") }
+        enqueue(mut s, .Upload, move paths, "/data")
+        let meter = TransferMeter {}
+        watch_ordered_rows(mut meter, s.running, 0)
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        live.push_linear(LiveBatch { id: 0, first: 0, count: n, meter: std.sync.Shared.new(move meter) })
+        let slots = transfer_slots(16)
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        defer { let _ = std.sync.Mutex.into_inner(move notices) }
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 900)
+        defer Sol.drop_surface(surface)
+        let v = layout_custom(1280, 900, s.prefs)
+        sync_rows(mut s, v)
+        let c = canvas(surface, art, v.scale)
+        defer drop_canvas(c)
+        let hits: Vec<Target> = []
+        let before = 0u64
+        let tick = 0u64
+        let done = count
+        let samples = 6u64
+        for scan in [true, false] {
+            let scanned = if scan { std.num.min(n, count+4096) } else { n }
+            live[0].meter.with { m =>
+                m.batch.total.store(64*scanned, .Release)
+                m.exposed.store(scanned, .Release)
+                m.discovered.store(scanned, .Release)
+                m.scanning.store(scan, .Release)
+                for i in before..scanned {
+                    expect_file(m.rows[i], 64)
+                    if i < count {
+                        start_file(m.rows[i], 1)
+                        test_bytes(m.rows[i], 64)
+                        finish_file(m.rows[i], true, false)
+                    } else if i < count+16 {
+                        start_file(m.rows[i], 1)
+                        test_bytes(m.rows[i], 1)
+                    }
+                }
+                m.completed.store(done, .Release)
+            }
+            before = scanned
+            report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000+tick*125000000, notices)
+            refresh_matches(mut s)
+            assert s.succeeded.len() == done && s.active_rates.len() == 16
+            if scan { adjust_waiting(mut s, n-done-1, .First) }
+            else { adjust_waiting(mut s, 0, .Last) }
+            tick += 1
+            report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000+tick*125000000, notices)
+            refresh_matches(mut s)
+            assert s.pending_rows[if scan { 0u64 } else { n-done-1 }] == n-1
+            for (mode, term, tag) in [(QueueScope.All, "", "none"), (.Active, "", "active"), (.Active, "*.txt", "active-query"), (.All, "*.txt", "text")] {
+                apply_query(mut s, term, mode)
+                if mode is .Active { assert queue_lines(s) == 16 }
+                else { assert queue_lines(s) == n-done }
+                for change in [false, true] {
+                    let progress = 0u64
+                    let search = 0u64
+                    let paint = 0u64
+                    for k in 0..samples {
+                        tick += 1
+                        if change {
+                            live[0].meter.with { m =>
+                                test_bytes(m.rows[done], 63)
+                                finish_file(m.rows[done], true, false)
+                                start_file(m.rows[done+16], 1)
+                                test_bytes(m.rows[done+16], 1)
+                                m.completed.store(done+1, .Release)
+                            }
+                            done += 1
+                        }
+                        let start = std.perf.now_ns()
+                        report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000+tick*125000000, notices)
+                        let read = std.perf.now_ns()
+                        refresh_matches(mut s)
+                        let filtered = std.perf.now_ns()
+                        s.queue_top = if k%2 == 0 { 0 } else { queue_lines(s)-std.num.min(queue_lines(s), s.queue_visible) }
+                        hits.clear()
+                        queue_view(c, v, s, mut hits)
+                        let drawn = std.perf.now_ns()
+                        progress += read-start
+                        search += filtered-read
+                        paint += drawn-filtered
+                        assert s.succeeded.len() == done && s.active_rates.len() == 16
+                        if mode is .Active {
+                            assert queue_lines(s) == 16 && s.queue_search.order.len() == 16
+                            for i in 0..16 { assert s.pending_rows[s.queue_search.order[i]] == done+i }
+                        } else { assert queue_lines(s) == n-done }
+                        assert s.pending_rows[if scan { 0u64 } else { n-done-1 }] == n-1
+                    }
+                    std.sys.Stdio.eprintln("Rows $n scanning $scan $tag changes $change, $samples ticks us: sample=${progress/1000}, search=${search/1000}, paint=${paint/1000}")
+                }
+            }
+        }
+        for batch in move live { release_monitor(move batch) }
+    }
+}
