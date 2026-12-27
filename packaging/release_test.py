@@ -116,6 +116,22 @@ class ReleaseTest(unittest.TestCase):
         self.flatpak()
         self.check()
 
+    def test_flatpak_without_optional_build_tools(self):
+        runtime = self.work / "platform"
+        runtime.mkdir()
+        (runtime / "libsecret-1.so.0").touch()
+        with patch("build.shutil.which", return_value=None), patch("builtins.print"):
+            build.flatpak_keyring(self.prefix, runtime)
+        self.assertFalse((self.prefix / "libexec/miftp-keyring").exists())
+        self.flatpak()
+        self.check()
+
+    def test_require_flatpak_helper_source(self):
+        self.flatpak()
+        build.copy(self.image, self.prefix / "libexec/miftp-keyring", 0o755)
+        with self.assertRaisesRegex(RuntimeError, "keyring helper source"):
+            self.check()
+
     def test_require_flatpak_export(self):
         self.flatpak()
         (self.work / "extracted/export/share/applications" / self.entry.name).unlink()

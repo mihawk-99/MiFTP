@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -133,6 +134,25 @@ def appimage(work, binary, epoch, runtime):
     return image
 
 
+def flatpak_keyring(prefix, runtime):
+    # Use runtime libsecret. Do not bundle a host keyring client or grant
+    # access to the host Secret Service. Password prompts still work without it.
+    if (not (runtime / "libsecret-1.so.0").is_file() or not shutil.which("pkg-config")
+            or not shutil.which("cc")
+            or subprocess.run(["pkg-config", "--exists", "libsecret-1"]).returncode):
+        print("Flatpak will prompt for passwords (no libsecret build support)")
+        return
+    flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libsecret-1"], text=True)
+    helper = prefix / "libexec/miftp-keyring"
+    helper.parent.mkdir()
+    source = ROOT / "packaging/keyring.c"
+    subprocess.run(["cc", "-O2", "-fPIE", "-pie", source, "-o", helper, *shlex.split(flags)],
+                   check=True)
+    subprocess.run([runtime / "ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path",
+                    runtime, helper, "--help"], env=dict(os.environ, LD_BIND_NOW="1"), check=True)
+    copy(source, prefix / "share/licenses/miftp/keyring.c")
+
+
 def flatpak(work, binary, epoch):
     # Use a read-only installed runtime. Add only libraries absent from it,
     # then resolve all symbols under its loader before exporting anything.
@@ -155,6 +175,7 @@ def flatpak(work, binary, epoch):
                 needed[name] = host[name]
                 pending.append(host[name])
     include_libs(prefix, needed)
+    flatpak_keyring(prefix, runtime)
     help_text = subprocess.check_output(
         [runtime / "ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path",
          f"{prefix}/lib:{runtime}", prefix / "bin/miftp", "--help"],

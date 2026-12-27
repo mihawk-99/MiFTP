@@ -93,10 +93,17 @@ priv fn use_keyring(last: Option<LastConnection>, cfg: ServerConfig) -> bool {
     false
 }
 
-// secret-tool talks to the desktop Secret Service. Use a fixed executable
-// and an argument vector. The secret only travels through a private pipe.
-priv fn keyring_command(cfg: ServerConfig, store: bool) -> std.sys.Command {
-    let cmd = std.sys.command("/usr/bin/secret-tool")
+// Flatpak's private helper uses runtime libsecret and the Secret portal.
+// Native builds keep using the system helper. Never search PATH for either.
+priv fn keyring_command(cfg: ServerConfig, store: bool) -> std.sys.Command needs { std.sys.Fs } {
+    let portal = (try std.sys.Fs.exists("/.flatpak-info")).ok() == .Some(true) &&
+        (try std.sys.Fs.exists("/app/libexec/miftp-keyring")).ok() == .Some(true)
+    keyring_request(cfg, store, portal)
+}
+
+// Only the attribute vector crosses argv. The secret travels through a private pipe.
+priv fn keyring_request(cfg: ServerConfig, store: bool, portal: bool) -> std.sys.Command {
+    let cmd = std.sys.command(if portal { "/app/libexec/miftp-keyring" } else { "/usr/bin/secret-tool" })
     cmd.timeout_ns = 8000000000
     cmd.stderr = .Null
     if store { cmd.args = ["store", "--label=MiFTP Quickconnect (${endpoint(cfg.host, cfg.port)})"] }
@@ -115,7 +122,7 @@ priv fn keyring_command(cfg: ServerConfig, store: bool) -> std.sys.Command {
     cmd
 }
 
-priv fn store_secret(cfg: ServerConfig) -> bool needs { std.sys.Process } {
+priv fn store_secret(cfg: ServerConfig) -> bool needs { std.sys.Fs, std.sys.Process } {
     let cmd = keyring_command(cfg, true)
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
     let .Ok(child) = move (try std.sys.spawn_io(cmd, opts)) else { return false }
@@ -127,7 +134,7 @@ priv fn store_secret(cfg: ServerConfig) -> bool needs { std.sys.Process } {
     (try std.sys.IoChild.wait(move child)).ok() == .Some(.Code(0))
 }
 
-priv fn lookup_secret(cfg: ServerConfig) -> Option<str> needs { std.sys.Process } {
+priv fn lookup_secret(cfg: ServerConfig) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let cmd = keyring_command(cfg, false)
     let .Ok(output) = try std.sys.Process.run_status(cmd) else { return .None }
     if output.status != .Code(0) || output.stdout.is_empty() || !valid_setting(output.stdout) { return .None }
@@ -143,7 +150,7 @@ priv fn proxy_login(cfg: ServerConfig) -> ServerConfig {
     }
 }
 
-priv fn store_profile_secrets(cfg: ServerConfig) -> bool needs { std.sys.Process } {
+priv fn store_profile_secrets(cfg: ServerConfig) -> bool needs { std.sys.Fs, std.sys.Process } {
     let server = cfg.pass.is_empty() || store_secret(cfg)
     let proxy = cfg.proxy_pass.is_empty() || store_secret(proxy_login(cfg))
     server && proxy

@@ -64,8 +64,13 @@ def verify(package, work):
         app = work / "extracted"
         run("ostree", repo, "checkout", "--user-mode", f"app/{APP}/{ARCH}/stable", app)
         prefix = app / "files"
-        help_text = run("flatpak", "build", "--runtime", "--readonly", "--unshare=network",
-                        app, "/app/bin/miftp", "--help")
+        sandbox = ["flatpak", "build", "--runtime", "--readonly", "--unshare=network", app]
+        help_text = run(*sandbox, "/app/bin/miftp", "--help")
+        source = prefix / "share/licenses/miftp/keyring.c"
+        if source.exists() or (prefix / "libexec/miftp-keyring").exists():
+            if not source.is_file() or sha256(source) != sha256(ROOT / "packaging/keyring.c"):
+                raise RuntimeError("Missing or changed Flatpak keyring helper source")
+            run(*sandbox, "/app/libexec/miftp-keyring", "--help")
     else:
         raise ValueError(f"Unsupported package: {package}")
     check_help(help_text)
