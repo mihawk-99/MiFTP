@@ -3,6 +3,8 @@
 
 # FTP transfer measurements
 
+See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
+
 ## Reproduce the comparison
 
 The Linux harness runs real graphical clients on a private Xvfb display. Bubblewrap gives the server and clients a shared loopback-only network, private process IDs, a temporary home per trial and a separate D-Bus session. The host desktop, network and saved profiles are inaccessible. The harness exits if isolation fails.
