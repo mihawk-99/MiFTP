@@ -75,13 +75,13 @@ priv fn head_column(c: Canvas, s: SolState, mut hits: Vec<Target>, pane: Browser
             .Modified => tr(s, "Date"), .Mode => tr(s, "Mode"),
         }
     }
-    ui_text(c, name, room, p.text, align)
+    ui_text(c, name, room, if active { p.accent } else { p.text }, align)
     if active {
         let x = if col is .Name { room.x + std.f64.min(width, room.w) + 12.0 } else { r.x + r.w - 10.0 }
         let y = r.y + r.h*0.5
         let sign: f64 = if pane.reverse { -1.0 } else { 1.0 }
-        segment(c.cr, x - 5.0, y + sign*2.0, x, y - sign*2.0, p.muted, 2.0)
-        segment(c.cr, x, y - sign*2.0, x + 5.0, y + sign*2.0, p.muted, 2.0)
+        segment(c.cr, x - 5.0, y + sign*2.0, x, y - sign*2.0, p.accent, 2.0)
+        segment(c.cr, x, y - sign*2.0, x + 5.0, y + sign*2.0, p.accent, 2.0)
     }
     segment(c.cr, r.x + r.w - 0.5, r.y, r.x + r.w - 0.5, r.y + r.h, p.border, 1.0)
     if side is .Local || s.connected { target(mut hits, r, a) }
@@ -214,15 +214,14 @@ priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i
     let marked = pane.marked.contains_str(item.name)
     let a = Action.Row { pane: side, index: i }
     let current = !s.queue_focus && s.active == side && marked
-    let text = if current { p.highlight } else { p.text }
-    if marked || s.hover == a {
-        let col = if current { p.active } else if marked { p.selected } else { p.hovered }
-        fill(c.cr, row, 0.0, col, 1.0)
-        if current && !s.prefs.light { fill(c.cr, box(row.x, row.y, 3.0, row.h), 0.0, WHITE, 1.0) }
-    }
-    if !s.queue_focus && s.active == side && i == pane.selected && !marked && lists_have_keyboard_focus(s) {
+    let text = if current { WHITE } else { p.text }
+    let focused = !s.queue_focus && s.active == side && i == pane.selected && lists_have_keyboard_focus(s)
+    if marked { selected_row(c, p, row, focused, current, s.prefs.light) }
+    else if s.hover == a { fill(c.cr, row, 0.0, p.hovered, 1.0) }
+    if !marked && focused {
         outline(c.cr, inset(row, 0.75), 0.0, p.focus, 1.5)
     }
+    let secondary = if current || s.prefs.light { text } else { 0xbad2f3 }
     let y = row.y
     let h = row.h
     let ext = (try std.path.extension(item.name)).ok() ?? ""
@@ -233,9 +232,9 @@ priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i
                 else if file is .Picture { if s.prefs.light { 0x318b42 } else { 0x5eefd0 } }
                 else if file is .Archive { if s.prefs.light { 0xa86919 } else { 0xa9a4ff } }
                 else { p.accent }
-    icon(c.cr, file, row.x + 10.0, y + h*0.5, 16.7, color)
+    icon(c.cr, file, row.x + 15.0, y + h*0.5, 17.5, color)
     let fg = if !current && s.compare && s.connected && missing_peer(s, side, item) { p.accent } else { text }
-    filename_cell(c, box(row.x + 21.0, y, cols.name - 24.0, h), item.name, ext, fg)
+    filename_cell(c, box(row.x + 28.0, y, cols.name - 32.0, h), item.name, ext, fg)
     let x = row.x + cols.name
     if !item.is_dir && !item.is_symlink {
         // Some LIST formats provide only a rounded or block-based estimate.
@@ -255,7 +254,7 @@ priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i
         if !item.is_dir && !item.is_symlink && !ext.is_empty() && ui_width(c, kind) > cols.kind - 9.0 {
             kind = ext.clone()
         }
-        cell(c, box(x, y, cols.kind, h), kind, text, .Left)
+        cell(c, box(x, y, cols.kind, h), kind, secondary, .Left)
     }
     x += cols.kind
     if cols.date > 0.0 {
@@ -263,10 +262,10 @@ priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i
         let padding = if cols.mode == 0.0 && pane.items.len() > (if side is .Local { s.local_rows } else { s.remote_rows }) { 9.0 } else { 0.0 }
         let space = box(x + 4.0, y, cols.date - 9.0 - padding, h)
         let font = std.f64.clamp(space.w/9.8, 11.0, 14.3)
-        type_line(c, stamp, space, font, c.art.regular, text, .Left)
+        type_line(c, stamp, space, font, c.art.regular, secondary, .Left)
         x += cols.date
     }
-    if cols.mode > 0.0 { cell(c, box(x, y, cols.mode, h), item.mode, text, .Left) }
+    if cols.mode > 0.0 { cell(c, box(x, y, cols.mode, h), item.mode, secondary, .Left) }
     target(mut hits, row, a)
 }
 
@@ -298,6 +297,10 @@ priv fn has_peer(pane: Browser, item: RemoteEntry) -> bool {
     false
 }
 
+priv fn pane_bytes(bytes: u64) -> str {
+    if bytes == 1 { "1 byte" } else { "${grouped(bytes, false)} bytes" }
+}
+
 priv fn pane_summary(s: SolState, pane: Browser) -> str {
     let count = pane.marked.len()
     if count > 0 {
@@ -306,12 +309,12 @@ priv fn pane_summary(s: SolState, pane: Browser) -> str {
             let selected = if s.prefs.french { "Sélection : ${grouped(count, true)} $unit" } else { "$count $unit selected" }
             return "$selected · ${tr(s, "Size unknown")}"
         }
-        return if s.prefs.french { "Sélection : ${grouped(count, true)} $unit · ${grouped(pane.bytes, true)} o" } else { "$count $unit selected. Total size: ${grouped(pane.bytes, false)} bytes" }
+        return if s.prefs.french { "Sélection : ${grouped(count, true)} $unit · ${grouped(pane.bytes, true)} o" } else { "$count $unit selected. Total size: ${pane_bytes(pane.bytes)}" }
     }
     let files = if pane.file_count == 1 { tr(s, "1 file") } else { if s.prefs.french { "${grouped(pane.file_count, true)} fichiers" } else { "${pane.file_count} files" } }
     let dirs = if pane.dir_count == 1 { tr(s, "1 directory") } else { if s.prefs.french { "${grouped(pane.dir_count, true)} dossiers" } else { "${pane.dir_count} directories" } }
     if pane.total_unknown { return "$files, $dirs · ${tr(s, "Size unknown")}" }
-    if s.prefs.french { "$files et $dirs · ${grouped(pane.total_bytes, true)} o" } else { "$files and $dirs. Total size: ${grouped(pane.total_bytes, false)} bytes" }
+    if s.prefs.french { "$files et $dirs · ${grouped(pane.total_bytes, true)} o" } else { "$files and $dirs. Total size: ${pane_bytes(pane.total_bytes)}" }
 }
 
 priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane: Browser, side: ActivePane) needs { Sol } {
@@ -343,8 +346,8 @@ priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane
     } else {
         let parent = parent_row(r)
         if s.hover == .Parent(side) { fill(c.cr, parent, 0.0, p.hovered, 1.0) }
-        icon(c.cr, .Folder, r.x + 10.0, parent.y + 12.5, 16.7, p.folder)
-        ui_text(c, "..", box(r.x + 21.0, parent.y, 40.0, 25.0), p.text, .Left)
+        icon(c.cr, .Folder, r.x + 15.0, parent.y + 12.5, 17.5, p.folder)
+        ui_text(c, "..", box(r.x + 28.0, parent.y, 40.0, 25.0), p.text, .Left)
         target(mut hits, parent, .Parent(side))
         let end = std.num.min(pane.items.len(), pane.top + list_rows(r))
         for i in pane.top..end {
