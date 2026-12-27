@@ -53,9 +53,15 @@ The archive resolved several details that screenshots could never show.
 | `include/server.h` (11–22, 235–247) | Protocol 6 is plain FTP, 4 is explicit FTPS and 1 is SFTP. Importing protocol 0, which tries TLS, requires explicit FTPS in MiFTP. Protocol 3 is implicit FTPS and is skipped. |
 | `commonui/site_manager.cpp` (42–82), `engine/serverpath.cpp` (290–421) | Remote folders contain a type, prefix and length-prefixed segments. The [path reader](../src/filezilla_paths.blood) handles spaces and accepts both Unicode scalar and UTF-16 lengths, including names with emoji. |
 | `commonui/xml_file.cpp` (380–556), `commonui/xmlfunctions.cpp` (5–100) | The [importer](../src/filezilla_import.blood) handles both the older `PasvMode` field and the `data_mode_override` parameter. It ignores saved passwords, commands and unrelated settings. |
-| `interface/sitemanager.cpp` (618–673) | The [merge preview](../src/site_exchange.blood) flattens folder groups into profile names, drops exact duplicates and numbers other collisions. Import requires confirmation. |
+| `interface/sitemanager.cpp` (618–673) | The [merge preview](../src/site_exchange.blood) preserves nested folder groups, drops exact duplicates and numbers other collisions. [Site Manager](site-manager.md) also supports favorites and search. Import requires confirmation. |
 
 MiFTP exchanges common site fields using FileZilla XML for Unix remote paths. Use MiFTP JSON to retain MiFTP-specific proxy, SSH agent and trust settings. Both exports omit passwords. The importer rejects XML documents containing DTDs or entity declarations. The [format tests](../src/filezilla_tests.blood) cover malformed input and profile round trips.
+
+## Directory compatibility
+
+The [fixture runner](../tests/listing_test.py) replays all 88 examples in FileZilla’s `tests/dirparsertest.cpp` against an isolated FTP server. MiFTP can use 58 directly with UTF-8, 15 more if the server supplies the exact byte count, and one additional case with Shift JIS. It refuses the remaining 14. [The case breakdown](compatibility.md) identifies each unsupported or ambiguous input and explains what the comparison measures.
+
+An FTP directory can change while the client requests MLSD and LIST. A whole-folder operation checks both views for agreement across the entire inventory. A single-file lookup validates both responses and compares the requested name. A second upload can then create a temporary sibling without interrupting a download of a different file.
 
 ## Network and desktop integration
 

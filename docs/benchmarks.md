@@ -19,6 +19,8 @@ python tests/performance_test.py build/candidate --case epsv --runs 3
 python tests/performance_test.py build/candidate --case allo --direction upload --runs 3
 python tests/performance_test.py build/candidate --cli --case delay --case epsv --case private --runs 3
 python tests/performance_test.py build/candidate --cli --case small --runs 10
+python tests/performance_test.py build/candidate --cli --case delay --direction upload --policy resume --workers 2 --runs 3
+python tests/performance_test.py build/candidate --cli --case listonly --direction upload --workers 2 --runs 3
 ```
 
 Add an earlier MiFTP executable before the candidate to compare both with FileZilla. Give each binary a unique filename. Use `--direction download` or `--direction upload` for a single direction. Each trial prints one JSON record with file counts, bytes, elapsed seconds, rates, transfer sessions and FTP commands. Median times follow the individual records.
@@ -46,9 +48,47 @@ Client order rotates across runs. All clients use passive FTP, binary files, equ
 | EPSV refusal (`epsv`) | 16 × 8 KiB | Same delay, with EPSV advertised in FEAT and refused with 502 |
 | Unnecessary allocation (`allo`) | 16 × 8 KiB | Same delay, with ALLO advertised in FEAT and answered with 202 |
 | Private replacement (`private`, CLI only) | 16 × 8 KiB | Same delay, replacing existing files and checking each retains mode 0600 |
+| Legacy FTP (`listonly`, CLI uploads) | 16 × 8 KiB | Same delay, only MFMT advertised and SIZE refused with 502 |
 | Bandwidth limit | 1 × 9 MiB | pyftpdlib throttles the single data channel at 4 MiB/s |
 
 The delay models command overhead only. It does not model packet loss, congestion or a particular WAN. The bandwidth limiter allows bursts, so a short sample may exceed the nominal cap.
+
+## Desktop comparison after the replacement checks
+
+On December 27, 2026, the harness ran 60 trials covering 7,596 files. All passed the file list, byte, timestamp and session checks. Both clients used the same private display, loopback server (pyftpdlib 2.2.0), worker limits and workloads. The clients were MiFTP `99c7b9d` at `--opt 3` (binary SHA-256 prefix `8d14caaeec9b`) and FileZilla 3.72.1 (CachyOS package `3.72.1-3.1`). Each value is a median of three trials in seconds, with smaller values indicating less time.
+
+| Workload | Workers | MiFTP download | FileZilla download | MiFTP upload | FileZilla upload |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 300 small files | 2 | 0.076 | 0.145 | 0.227 | 0.192 |
+| 300 small files | 8 | 0.078 | 0.123 | 0.208 | 0.152 |
+| 16 files with 40 ms command delay | 2 | 0.608 | 0.618 | 2.249 | 0.977 |
+| 16 files with 40 ms command delay | 8 | 0.129 | 0.129 | 0.527 | 0.567 |
+| One file with a bandwidth cap | 2 | 2.014 | 2.013 | 2.016 | 2.020 |
+
+Downloads measure the first RETR through the last data channel. Uploads include the last timestamp or rename command. Both intervals exclude login, initial folder scanning and desktop startup. For perspective, with two workers the complete MiFTP launch through saved queue result took 0.645 s for the small-file download, 0.846 s for the upload and 4.521 s for the delayed upload. The harness lacks a matching end-to-end timer for FileZilla.
+
+MiFTP finished the small-file download interval sooner at both worker counts. FileZilla finished the small-file uploads sooner. The biggest difference was uploading over delayed connections with two workers. MiFTP writes a private file, checks its size, sets the timestamp, rechecks the destination name and renames the finished copy. The server log recorded 16 commands each for SIZE, MFMT, MLST, RNFR and RNTO on the 16-file upload. Eight workers overlapped enough of that work to close the gap in this test. Bandwidth-limited results were very close. These measurements cannot predict performance on every server.
+
+To reproduce both worker limits, build with `blood --frozen build --opt 3 -o build/candidate` and run the three-trial, two-worker command above plus `python tests/performance_test.py build/candidate --case delay --case small --runs 3 --workers 8`.
+
+### Reducing extra requests for new files
+
+These are paired **command-line** uploads to empty folders. The time includes login, discovery, publication and exit. Each row uses the median of three runs with two workers, 16 files of 8 KiB and a 40 ms delay on each control command. All files, timestamps and session counts were checked.
+
+| Test | Before | After | SIZE requests per batch |
+| --- | ---: | ---: | ---: |
+| Resume on an empty destination | 3.231 s | 2.910 s | 32 → 16 |
+| Skip equal sizes on an empty destination | 3.240 s | 2.919 s | 32 → 16 |
+| Default overwrite on the same server | 2.984 s | 2.984 s | 16 → 16 |
+| Default overwrite on a LIST-only server | 3.050 s | 2.769 s | 16 → 2 |
+
+For the first three rows, the executable changed from `70fa368bdff9` to `003386d27324` (SHA-256 prefixes). A fresh inventory already showed that the name was available. MiFTP kept the size check on the staged file and the destination check before renaming. A file appearing after the scan now stops the upload even if it happens to have the expected size. For the second row, pass `--policy skip` to the delay test.
+
+The fourth row compares `003386d27324` and `bfff3cb11616`. A worker remembers a definite SIZE refusal for its current connection. Each publication checks both names using one current directory listing, including the staged file's size. That still means **17 listings** for 16 new files on this legacy server. For unchanged files under **Overwrite if newer**, the [recovery test](../tests/recovery_test.py) checks that 40 matching entries share one inventory on a server without MDTM.
+
+### Cost of stricter verification
+
+The [publication tests](../tests/publication_test.py) count reads for both verification modes. With 4 MiB each for the existing file and its replacement, a verified upload read back 4 MiB on a server without XSHA256. Adding `--verify-existing` read 12 MiB, including the original twice. Both download modes read 8 MiB. With XSHA256 the uploads needed no data-channel readback and downloads read 4 MiB. Additional server hash operations still take time. These are separate CLI checks. The desktop comparison above uses ordinary transfers.
 
 ## Connection reuse and integrity checks
 
