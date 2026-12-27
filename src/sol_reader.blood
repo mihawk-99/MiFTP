@@ -76,12 +76,17 @@ priv fn button_label(s: SolState, action: Action, caption: str) -> str {
     "${tr(s, label)}, $caption"
 }
 
+priv fn visible_caret(s: SolState, pane: Browser, local: bool) -> bool {
+    let rows = if local { s.local_rows } else { s.remote_rows }
+    pane.selected < pane.items.len() && pane.selected >= pane.top && pane.selected - pane.top < rows
+}
+
 priv fn pane_label(s: SolState, pane: Browser, local: bool) -> str {
     let side = tr(s, if local { "Local site:" } else { "Remote site:" })
     if !local && s.busy is .Connect { return side }
     if !local && !s.connected { return "$side ${tr(s, "Disconnected")}" }
     let n = pane.items.len()
-    if pane.selected >= n { return "$side $n" }
+    if !visible_caret(s, pane, local) { return "$side $n" }
     let item = pane.items[pane.selected]
     let kind = if item.is_symlink { tr(s, "Link or unsupported file") } else if item.is_dir { tr(s, "Folder") } else { fmt_bytes(item.size) }
     let name = terminal.sanitize_visible(basename_of(item.name))
@@ -101,6 +106,10 @@ priv fn queue_item_label(s: SolState, row: TransferRow, index: u64) -> str {
                  else if s.prefs.french { "Non sélectionné" } else { "Not selected" }
     let rank = if filtering(s.queue_search) { filtered_position(s.queue_search, index, false) } else { index }
     "${rank+1}. $op, $name, $chosen"
+}
+
+priv fn reader_tab(tab: TransferTab) -> str {
+    match tab { .Waiting => "Queued files", .Failed => "Failed transfers", .Successful => "Successful transfers" }
 }
 
 priv fn panel_focus(s: SolState) -> str {
@@ -166,7 +175,7 @@ priv fn panel_focus(s: SolState) -> str {
     }
     if wants_text(s) { return field_label(s) }
     if s.queue_focus {
-        let tab = match s.chosen_tab { .Waiting => "Queued files", .Failed => "Failed transfers", .Successful => "Successful transfers" }
+        let tab = reader_tab(s.chosen_tab)
         let count = if filtering(s.queue_search) { s.queue_search.order.len() } else { tab_count(s, s.chosen_tab) }
         return "${tr(s, tab)}, $count"
     }
@@ -203,4 +212,86 @@ priv fn panel_summary(s: SolState) -> str {
     }
     if !state.is_empty() { return "$state. $focus" }
     focus
+}
+
+// Only public captions cross this boundary. Hidden controls are absent from
+// the new snapshot, which clears their accessible names and states together.
+priv fn reader_control(handle: u64, key: str, name: str, enabled: bool, active: bool, selected: bool) needs { Sol } {
+    Sol.atspi_control(handle, key, terminated(name), enabled, active, selected)
+}
+
+priv fn reader_quick(handle: u64, s: SolState) needs { Sol } {
+    let ready = interactive(s)
+    let edit = ready && !s.connected
+    let password = edit && !s.cfg.agent
+    let connect = if s.busy is .Connect { "Cancel" } else if s.connected { "Disconnect" }
+                  else if s.prefs.french { "Connect" } else { "Quickconnect" }
+    reader_control(handle, "quick", tr(s, "Quickconnect bar"), ready || s.busy is .Connect, false, false)
+    reader_control(handle, "host", tr(s, "Host"), edit, edit && s.field is .Host, false)
+    reader_control(handle, "user", tr(s, "Username"), edit, edit && s.field is .User, false)
+    reader_control(handle, "password", tr(s, "Password"), password, password && s.field is .Password, false)
+    reader_control(handle, "port", tr(s, "Port"), edit, edit && s.field is .Port, false)
+    reader_control(handle, "connect", tr(s, connect), ready || s.busy is .Connect, s.busy is .Connect, false)
+    reader_control(handle, "sites", tr(s, "Saved sites"), ready, false, false)
+    reader_control(handle, "protocol", tr(s, "Connection protocol"), edit, false, false)
+}
+
+priv fn reader_pane(handle: u64, s: SolState, pane: Browser, side: ActivePane) needs { Sol } {
+    let local = side is .Local
+    let ready = interactive(s)
+    let online = local || s.connected
+    let caption = tr(s, if local { "Local site:" } else { "Remote site:" })
+    let path = if local { "local_path" } else { "remote_path" }
+    let files = if local { "local_files" } else { "remote_files" }
+    let focus = online && !s.queue_focus && s.active == side && lists_have_keyboard_focus(s)
+    let row = focus && visible_caret(s, pane, local)
+    let list = if online { "$caption ${pane.items.len()}" } else { "$caption ${tr(s, "Disconnected")}" }
+    reader_control(handle, if local { "local" } else { "remote" }, caption, ready, false, false)
+    reader_control(handle, path, caption, ready, ready && s.field == path_field(side, s.connected), false)
+    reader_control(handle, files, list, ready && online, focus && !row, false)
+    if row {
+        let item = pane.items[pane.selected]
+        let name = terminal.sanitize_visible(basename_of(item.name))
+        reader_control(handle, if local { "local_item" } else { "remote_item" }, name, true, true, pane.marked.contains_str(item.name))
+    }
+}
+
+priv fn reader_queue(handle: u64, s: SolState, hits: Vec<Target>) needs { Sol } {
+    let ready = interactive(s)
+    let caption = tr(s, "Transfer queue")
+    reader_control(handle, "queue", caption, ready, false, false)
+    reader_control(handle, "queue_tabs", caption, ready, false, false)
+    // Only walk rendered targets, never a potentially huge transfer queue.
+    let tab_focus = s.queue_focus && lists_have_keyboard_focus(s)
+    for hit in hits {
+        if hit.action is .QueueItem(i) && s.queue_caret == .Some(i) { tab_focus = false }
+        if hit.action is .Edit(.QueueSearch) {
+            reader_control(handle, "queue_search", tr(s, "Search transfers"), ready, s.field is .QueueSearch, false)
+        }
+    }
+    for tab in [TransferTab.Waiting, .Failed, .Successful] {
+        let name = tr(s, reader_tab(tab))
+        let key = match tab { .Waiting => "waiting", .Failed => "failed", .Successful => "successful" }
+        let current = s.chosen_tab == tab
+        reader_control(handle, key, name, ready, current && tab_focus, current)
+        if current { reader_control(handle, "queue_files", name, ready, false, false) }
+    }
+}
+
+// Called only on a dirty, foreground frame with the optional bridge enabled.
+// Keep the dashboard inaccessible during overlays, including saved-site menus.
+priv fn reader_frame(handle: u64, s: SolState, v: Layout, hits: Vec<Target>) -> str needs { Sol } {
+    let summary = panel_summary(s)
+    if !s.queue_notice.is_empty() { return summary }
+    if modal_open(s) {
+        reader_control(handle, "dialog", dialog_title(s), true, true, false)
+    } else if s.menu is .Some(_) {
+        reader_control(handle, "menu", panel_focus(s), true, true, false)
+    } else {
+        if v.quick.h > 0.0 { reader_quick(handle, s) }
+        reader_pane(handle, s, s.local, .Local)
+        reader_pane(handle, s, s.remote, .Remote)
+        if v.queue.h > 0.0 { reader_queue(handle, s, hits) }
+    }
+    summary
 }

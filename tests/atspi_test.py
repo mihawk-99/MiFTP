@@ -3,9 +3,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Listen through libatspi on a disposable session bus and X display."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -52,9 +54,53 @@ class AnnouncementTest(DesktopTest):
         self.listener = Atspi.EventListener.new(lambda event, *args: self.events.append(event))
         self.assertTrue(self.listener.register("object:announcement"))
         self.addCleanup(self.listener.deregister, "object:announcement")
+        self.changes = []
+        watch = Atspi.EventListener.new(lambda event, *args: self.changes.append(event))
+        for kind in ("object:active-descendant-changed", "object:property-change", "object:state-changed"):
+            self.assertTrue(watch.register(kind))
+            self.addCleanup(watch.deregister, kind)
+        config = self.home / "cfg/miftp"
+        config.mkdir(parents=True, exist_ok=True)
+        row = dict(host="NeverReadThis.invalid", port=21, user="NeverReadThis", protocol="ftp",
+                   upload=False, local=str(self.home / "private"), remote="/NeverReadThis/report.txt",
+                   size=0, priority=2, paused=True, started=False, outcome=0, verify=True, policy="resume")
+        (config / "queue.json").write_text(json.dumps(dict(version=1, rows=[row])))
         (self.home / "AAA").mkdir()
         (self.home / "BBB").mkdir()
         return super().launch()
+
+    def check_private(self, text):
+        for forbidden in ("NeverReadThis", "127.0.0.1", str(self.home)):
+            self.assertNotIn(forbidden, text)
+
+    def collect(self, parent, nodes):
+        for index in range(parent.get_child_count()):
+            child = parent.get_child_at_index(index)
+            self.assertEqual(child.get_parent(), parent)
+            self.assertEqual(child.get_index_in_parent(), index)
+            self.assertEqual(child.get_application(), parent.get_application())
+            self.assertFalse(child.is_text() or child.is_editable_text() or child.is_action())
+            key = child.get_accessible_id()
+            self.assertTrue(key)
+            self.assertNotIn(key, nodes)
+            nodes[key] = child
+            self.assertLess(len(nodes), 50)
+            self.collect(child, nodes)
+
+    def active(self, key):
+        # Use the listener's cache before explicitly fetching fresh values.
+        node = self.nodes[key]
+        changes = [e for e in self.changes if e.type == "object:active-descendant-changed"]
+        self.assertTrue(changes, key)
+        self.assertEqual(changes[-1].source, self.panel)
+        self.assertEqual(changes[-1].any_data, node)
+        self.assertTrue(node.get_state_set().contains(self.spi.StateType.SHOWING))
+        for child in self.nodes.values():
+            self.check_private(child.get_name())
+            self.check_private(child.get_description())
+            self.assertFalse(child.get_state_set().contains(self.spi.StateType.FOCUSED))
+        self.changes.clear()
+        return node
 
     def expect(self, label):
         until = time.monotonic() + 5
@@ -62,8 +108,13 @@ class AnnouncementTest(DesktopTest):
             self.assertIsNone(self.app.poll())
             while self.context.iteration(False):
                 pass
+            for event in self.events + self.changes:
+                if isinstance(event.any_data, str):
+                    self.check_private(event.any_data)
             for event in self.events:
-                self.assertNotIn("NeverReadThis", event.any_data)
+                self.assertEqual(event.source.get_role(), self.spi.Role.PANEL)
+            for first, second in zip(self.events, self.events[1:]):
+                self.assertNotEqual(first.any_data, second.any_data, "Repeated announcement")
             for event in self.events:
                 if label in event.any_data:
                     self.assertEqual(event.detail1, 1)  # polite
@@ -71,6 +122,102 @@ class AnnouncementTest(DesktopTest):
                     return event.source
             time.sleep(.02)
         self.fail(f"No AT-SPI announcement for {label!r}: {[e.any_data for e in self.events]}")
+
+    def check_cache(self):
+        # Cross-check libatspi's live cache against GetItems (as a reader
+        # attaching now would see it) and GetChildren from the same snapshot.
+        from gi.repository import Gio, GLib
+        flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+        session = Gio.DBusConnection.new_for_address_sync(self.env["DBUS_SESSION_BUS_ADDRESS"], flags)
+        address, = session.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus",
+                                     "GetAddress", None, None, 0, 2000).unpack()
+        session.close_sync()
+        bus = Gio.DBusConnection.new_for_address_sync(address, flags)
+        try:
+            app = self.panel.app.bus_name
+            items, = bus.call_sync(app, "/org/a11y/atspi/cache", "org.a11y.atspi.Cache",
+                                   "GetItems", None, None, 0, 2000).unpack()
+            self.assertEqual(len(items), len(self.nodes) + 3)
+            by_ref = {item[0]: item for item in items}
+            for child in [self.panel, *self.nodes.values()]:
+                ref = (app, child.path)
+                _, _, parent, index, count, interfaces, name, role, description, states = by_ref[ref]
+                self.assertEqual(parent, (app, child.get_parent().path))
+                self.assertEqual(index, child.get_index_in_parent())
+                self.assertEqual(count, child.get_child_count())
+                self.assertEqual(interfaces, ["org.a11y.atspi.Accessible"])
+                self.assertEqual(name, child.get_name())
+                self.assertEqual(role, child.get_role())
+                self.assertEqual(description, child.get_description())
+                self.assertEqual(states, [sum(1 << i for i in child.get_state_set().get_states()), 0])
+                if count:
+                    children, = bus.call_sync(app, child.path, interfaces[0], "GetChildren",
+                                              None, None, 0, 2000).unpack()
+                    self.assertEqual(children, [(app, child.get_child_at_index(i).path) for i in range(count)])
+            null = ("", "/org/a11y/atspi/null")
+            for index in (-1, self.panel.get_child_count()):
+                child, = bus.call_sync(app, self.panel.path, "org.a11y.atspi.Accessible",
+                                       "GetChildAtIndex", GLib.Variant("(i)", (index,)), None, 0, 2000).unpack()
+                self.assertEqual(child, null)
+        finally:
+            bus.close_sync()
+
+    def check_connection(self):
+        from pyftpdlib.authorizers import DummyAuthorizer
+        from pyftpdlib.handlers import FTPHandler
+        from pyftpdlib.ioloop import IOLoop
+        from pyftpdlib.servers import FTPServer
+
+        class Handler(FTPHandler):
+            banner = "NeverReadThisGreeting"
+            authorizer = DummyAuthorizer()
+
+        remote = self.home / ".NeverReadThisRemote"
+        remote.mkdir()
+        (remote / "résumé.txt").touch()
+        Handler.authorizer.add_user("NeverReadThisUser", "NeverReadThisPass", str(remote))
+        server = FTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
+        thread = threading.Thread(target=server.serve_forever, args=(.025,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.close_all)
+        self.tool("key", "ctrl+shift+l")
+        self.expect("Local site")
+        # Hide Quickconnect via View, then Ctrl+N restores the bar and
+        # focuses Host without re-creating any accessible object.
+        self.tool("key", "F10", "Right", "Right", "Home", "Down", "Down")
+        self.expect("Quickconnect bar")
+        self.tool("key", "Return")
+        self.expect("Local site")
+        self.assertFalse(self.nodes["host"].get_name())
+        self.assertFalse(self.nodes["quick"].get_state_set().contains(self.spi.StateType.SHOWING))
+        self.tool("key", "ctrl+n")
+        self.expect("Host")
+        self.assertEqual(self.active("host").get_name(), "Host")
+        for value, next_field in (("127.0.0.1", "Username"), ("NeverReadThisUser", "Password"),
+                                  ("NeverReadThisPass", "Port")):
+            self.tool("type", value)
+            self.tool("key", "Tab")
+            self.expect(next_field)
+        self.tool("type", str(server.socket.getsockname()[1]))
+        self.tool("key", "Return")
+        self.expect("résumé.txt")
+        self.assertEqual(self.active("remote_item").get_name(), "résumé.txt")
+        state = self.spi.StateType
+        self.assertTrue(self.nodes["remote_files"].get_state_set().contains(state.ENABLED))
+        self.assertEqual(self.nodes["connect"].get_name(), "Disconnect")
+        for key in ("host", "user", "password", "port", "protocol"):
+            self.assertFalse(self.nodes[key].get_state_set().contains(state.ENABLED))
+        self.check_cache()
+        self.tool("key", "ctrl+l")
+        self.expect("Remote site:")
+        self.active("remote_path")
+        self.assertFalse(self.nodes["remote_item"].get_name())
+        self.tool("type", "NeverReadThisPath")
+        self.tool("key", "Escape", "ctrl+d")
+        self.expect("Host")
+        self.assertTrue(self.nodes["host"].get_state_set().contains(state.ENABLED))
+        self.assertFalse(self.nodes["remote_files"].get_state_set().contains(state.ENABLED))
 
     def test_focus(self):
         self.start(1600, 1000, 1)
@@ -85,15 +232,41 @@ class AnnouncementTest(DesktopTest):
         frame = app.get_child_at_index(0)
         self.assertEqual(frame.get_role(), self.spi.Role.FRAME)
         self.assertEqual(frame.get_child_at_index(0), source)
+        self.panel = source
+        self.nodes = {}
+        self.collect(source, self.nodes)
+        self.assertIn("host", self.nodes)
+        roles, state = self.spi.Role, self.spi.StateType
+        host = self.nodes["host"]
+        self.assertEqual(host.get_parent().get_role(), roles.TOOL_BAR)
+        self.assertEqual(host.get_role(), roles.ENTRY)
+        self.assertEqual(host.get_name(), "Host")
+        self.assertTrue(host.get_state_set().contains(state.ACTIVE))
+        self.assertEqual(self.nodes["password"].get_role(), roles.PASSWORD_TEXT)
+        self.assertEqual(self.nodes["port"].get_name(), "Port")
+        self.assertIn(self.nodes["connect"].get_role_name(), ("button", "push button"))
+        self.assertEqual(self.nodes["protocol"].get_name(), "Connection protocol")
+        self.assertEqual(self.nodes["local"].get_role(), roles.DIRECTORY_PANE)
+        self.assertEqual(self.nodes["remote"].get_role(), roles.DIRECTORY_PANE)
+        self.assertFalse(self.nodes["remote_files"].get_state_set().contains(state.ENABLED))
+        self.assertEqual(self.nodes["waiting"].get_role(), roles.PAGE_TAB)
+        self.assertEqual(self.nodes["waiting"].get_parent().get_role(), roles.PAGE_TAB_LIST)
+        self.assertEqual(self.nodes["queue_search"].get_name(), "Search transfers")
+        self.assertFalse(self.nodes["local_item"].get_name())
+        self.check_cache()
         self.tool("key", "Tab")
         self.expect("Username")
+        self.assertEqual(self.active("user").get_name(), "Username")
+        self.assertFalse(host.get_state_set().contains(state.ACTIVE))
         self.tool("type", "NeverReadThis")
         self.tool("key", "Tab")
         self.expect("Password")
+        self.active("password")
         self.tool("type", "NeverReadThis")
         time.sleep(.15)
         while self.context.iteration(False):
             pass
+        self.assertFalse(self.changes, "Typing must not republish the tree")
         self.assertFalse(self.events, "Editing must not echo keystrokes or replay the label")
         source.clear_cache()
         self.assertEqual(source.get_name(), "Password")
@@ -106,11 +279,23 @@ class AnnouncementTest(DesktopTest):
         self.expect("AAA")
         self.tool("key", "Down")
         self.expect("BBB")
+        item = self.active("local_item")
+        self.assertEqual(item.get_role(), roles.LIST_ITEM)
+        self.assertEqual(item.get_parent().get_role(), roles.LIST)
+        self.assertIn("BBB", item.get_name())
+        self.assertTrue(item.get_state_set().contains(state.SELECTED))
         # The caret can move to AAA without changing the selected folder.
         self.tool("key", "ctrl+Up")
         self.expect("AAA")
+        self.assertIn("AAA", self.active("local_item").get_name())
+        self.assertFalse(item.get_state_set().contains(state.SELECTED))
+        self.assertTrue(item.get_parent().get_state_set().contains(state.ACTIVE))
         self.tool("key", "shift+Delete")
         source = self.expect("Delete permanently?")
+        dialog = self.active("dialog")
+        self.assertEqual(dialog.get_role(), roles.DIALOG)
+        self.assertTrue(dialog.get_state_set().contains(state.MODAL))
+        self.assertFalse(item.get_name())
         source.clear_cache()
         summary = source.get_name()
         self.assertTrue(summary.startswith("Delete permanently?"), summary)
@@ -135,10 +320,32 @@ class AnnouncementTest(DesktopTest):
         self.expect("BBB")
         self.tool("key", "F6")
         self.expect("Queued files")
+        self.assertTrue(self.active("waiting").get_state_set().contains(state.SELECTED))
+        self.tool("key", "Down")
+        self.expect("report.txt, Selected")
+        row = self.active("queue_item")
+        self.assertTrue(row.get_state_set().contains(state.SELECTED))
+        self.assertTrue(row.get_parent().get_state_set().contains(state.ACTIVE))
+        self.check_cache()
+        self.tool("key", "ctrl+space")
+        self.expect("report.txt, Not selected")
+        self.assertFalse(row.get_state_set().contains(state.SELECTED))
         self.tool("key", "Right")
+        self.expect("Failed transfers")
+        self.assertTrue(self.active("failed").get_state_set().contains(state.SELECTED))
+        self.assertFalse(row.get_name())
+        self.assertFalse(row.get_parent().get_state_set().contains(state.ACTIVE))
+        self.assertTrue(self.nodes["queue_tabs"].get_state_set().contains(state.ACTIVE))
+        self.assertFalse(self.nodes["waiting"].get_state_set().contains(state.SELECTED))
+        self.tool("key", "ctrl+f")
+        self.expect("Search transfers")
+        self.active("queue_search")
+        self.tool("type", "NeverReadThisFilter")
+        self.tool("key", "Escape")
         self.expect("Failed transfers")
         self.tool("key", "F10")
         self.expect("Site Manager")
+        self.assertEqual(self.active("menu").get_role(), roles.MENU)
         self.tool("key", "Down")
         self.expect("New tab")
         self.tool("key", "Escape", "shift+F6", "ctrl+shift+n")
@@ -149,6 +356,12 @@ class AnnouncementTest(DesktopTest):
         self.expect("Create directory. Create")
         self.tool("key", "Escape", "ctrl+shift+l")
         self.expect("Site local")
+        self.assertEqual(host.get_name(), "Hôte")
+        self.assertEqual(self.nodes["password"].get_name(), "Mot de passe")
+        self.assertEqual(self.nodes["connect"].get_name(), "Connexion")
+        self.assertEqual(self.nodes["queue"].get_name(), "File d’attente")
+        self.assertEqual(self.nodes["failed"].get_name(), "Échecs")
+        self.check_cache()
         self.tool("windowunmap", self.window)
         for _ in range(50):
             time.sleep(.02)
@@ -160,6 +373,13 @@ class AnnouncementTest(DesktopTest):
         frame.clear_cache()
         self.assertFalse(source.get_state_set().contains(self.spi.StateType.SHOWING))
         self.assertFalse(frame.get_state_set().contains(self.spi.StateType.SHOWING))
+        while self.context.iteration(False):
+            pass
+        for child in self.nodes.values():
+            self.assertFalse(child.get_name())
+            for key in (state.SHOWING, state.ACTIVE, state.SELECTED):
+                self.assertFalse(child.get_state_set().contains(key))
+        self.check_cache()
         self.tool("windowmap", "--sync", self.window)
         # A mapped but unfocused window is visible without sharing its selection.
         for _ in range(50):
@@ -169,8 +389,12 @@ class AnnouncementTest(DesktopTest):
                 break
         self.assertTrue(source.get_state_set().contains(self.spi.StateType.SHOWING))
         self.assertEqual(source.get_name(), "")
+        for child in self.nodes.values():
+            child.clear_cache()
+            self.assertFalse(child.get_name())
         self.tool("windowfocus", "--sync", self.window)
         self.expect("Site local")
+        self.check_connection()
         self.tool("key", "ctrl+q")
         self.assertEqual(self.app.wait(5), 0)
 
