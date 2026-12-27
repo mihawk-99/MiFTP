@@ -405,6 +405,33 @@ async def untimed_sftp_uploads(port, args, root):
     print("PASS SFTP keeps an edited destination when its modification time is unavailable")
 
 
+async def sftp_upload_times(port, args, root):
+    source = root / "dated"
+    source.write_bytes(b"replacement")
+    # SFTP v3 carries whole seconds. Some filesystems round to an
+    # adjacent even second, in either direction.
+    os.utime(source, ns=(1612325107987654321,) * 2)
+    for name, expected in (("seconds", 1612325107), ("round-down", 1612325106), ("round-up", 1612325108)):
+        folder = root / "server" / name
+        folder.mkdir()
+        await client(port, args, "--retries", "0", "upload", source, f"/{name}")
+        assert int((folder / source.name).stat().st_mtime) == expected
+    folder = root / "server" / "ignored-time"
+    folder.mkdir()
+    remote = folder / source.name
+    for replace in (False, True):
+        if replace:
+            remote.write_bytes(b"original")
+            remote.chmod(0o600)
+        await client(port, args, "--retries", "0", "--verify", "upload", source, "/ignored-time",
+                     failure="did not retain the modification time")
+        assert (remote.read_bytes() == b"original") if replace else not remote.exists()
+        assert not list(folder.glob(".miftp-*.part"))
+    await client(port, args, "--no-preserve-time", "--verify", "upload", source, "/ignored-time")
+    assert remote.read_bytes() == source.read_bytes() and remote.stat().st_mode & 0o777 == 0o600
+    print("PASS SFTP checks reported upload times and accepts whole and two-second resolution")
+
+
 async def ssh(root):
     server_root = root / "server"
     server_root.mkdir(parents=True)
@@ -440,6 +467,16 @@ async def ssh(root):
                 attrs = asyncssh.SFTPAttrs.from_local(attrs)
                 attrs.atime = attrs.mtime = None
             return attrs
+
+        def setstat(self, path, attrs):
+            if attrs.mtime is not None:
+                if path.startswith(b"/ignored-time/"):
+                    return
+                if path.startswith(b"/round-down/"):
+                    attrs.mtime &= ~1
+                if path.startswith(b"/round-up/"):
+                    attrs.mtime = (attrs.mtime + 1) & ~1
+            return super().setstat(path, attrs)
 
         def read(self, file_obj, offset, size):
             path = Path(os.fsdecode(file_obj.name))
@@ -548,6 +585,7 @@ async def ssh(root):
         await short_sftp_reads(port, args, root)
         await changed_sftp_downloads(port, args, root)
         await untimed_sftp_uploads(port, args, root)
+        await sftp_upload_times(port, args, root)
 
 
 async def main():

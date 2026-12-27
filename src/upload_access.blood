@@ -37,13 +37,22 @@ priv fn access_bits(mode: str) -> Option<u32> {
 
 // A legacy editor may have learned the permissions from LIST even
 // when the server cannot supply UNIX.mode in a targeted MLST.
-priv fn staged_access(mut cli: FtpClient, stage: str, size: u64) -> u32
+priv fn staged_access(mut cli: FtpClient, stage: str, size: u64, expected_time: Option<i64>) -> u32
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let current = if cli.sftp != 0 || cli.feat.unix_mode { upload_info(mut cli, stage)? }
                   else { remote_child(mut cli, stage, false)? }
     if current is .Some(entry) && !entry.is_symlink && !entry.is_dir && entry.size_known {
         if entry.size != size { fail FtpError { msg: "Incomplete upload. The original file was kept." } }
+        // Reuse the staged file stat. Some servers acknowledge SETSTAT
+        // but ignore it. An omitted time proves nothing either way.
+        if expected_time is .Some(seconds) && remote_time_ns(entry.modify) is .Some(ns) {
+            let reported = whole_seconds(ns)
+            // Two-second filesystems can round an odd second up or down.
+            if reported != seconds && !(seconds % 2 == 1 && (reported == seconds - 1 || reported == seconds + 1)) {
+                fail FtpError { msg: "SFTP did not retain the modification time. Disable timestamp preservation to upload this file." }
+            }
+        }
         if access_bits(entry.mode) is .Some(bits) { return bits }
     }
     fail FtpError { msg: "Cannot verify permissions on the temporary upload" }
@@ -106,7 +115,8 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage) ->
     }
 }
 
-priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>, guard: RemoteGuard, verify: bool)
+priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
+                             guard: RemoteGuard, verify: bool, expected_time: Option<i64>)
     -> Option<ListedStage> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let bad = "Incomplete upload of ${job.remote_path}"
@@ -124,12 +134,13 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
         // For a newly created file respect the server's creation mode
         // while also retaining restrictions on private source files.
         let source = if before is .Some(st) { st.mode.to_u32() & 0o777 } else { 0o777u32 }
-        if mode is .Some(_) || (source & 0o644) != 0o644 {
-            let current = staged_access(mut cli, stage.remote_path, job.size)?
-            let desired = mode ?? (current & source)
+        let restrict = (source & 0o644) != 0o644
+        if mode is .Some(_) || restrict || expected_time is .Some(_) {
+            let current = staged_access(mut cli, stage.remote_path, job.size, expected_time)?
+            let desired = mode ?? (if restrict { current & source } else { current })
             if desired != current {
                 set_upload_access(mut cli, stage.remote_path, desired)?
-                if staged_access(mut cli, stage.remote_path, job.size)? != desired {
+                if staged_access(mut cli, stage.remote_path, job.size, expected_time)? != desired {
                     fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
                 }
             }
