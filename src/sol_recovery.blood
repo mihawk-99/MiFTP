@@ -143,6 +143,9 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
     // its first byte. Journal that possibility before dispatch. Overwrite
     // can still be waiting for a prompt, which must survive a restart.
     let staged = outcome == 0 && !row.stage_id.is_empty() && (row.policy is .Resume | .SkipSameSize)
+    // An interrupted folder can still have paused children and unvisited
+    // directories. Retry must see the same inventory after another restart.
+    let keep_tree = row.scanned && (outcome == 0 || (outcome == FILE_FAILED && row.incomplete_scan))
     SavedTransfer {
         origin: row.origin,
         schedule: if scheduled { .Some(SavedSchedule { start_utc: row.start_utc, paused: row.paused }) } else { .None },
@@ -152,8 +155,8 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
         incomplete_scan: row.incomplete_scan, verify: row.verify, verify_existing: row.verify_existing,
         preserve_time: row.preserve_time,
         plan: if row.plan.is_empty() { .None } else { .Some(row.plan[0].clone()) },
-        stage_id: if outcome == 0 { row.stage_id.clone() } else { "" },
-        scanned: row.scanned && outcome == 0, remaining_dirs: if outcome == 0 { row.remaining_dirs.clone() } else { [] },
+        stage_id: if outcome == 0 || keep_tree { row.stage_id.clone() } else { "" },
+        scanned: keep_tree, remaining_dirs: if keep_tree { row.remaining_dirs.clone() } else { [] },
         policy: policy_text(row.policy), protocol: row.protocol.clone(), encoding: row.encoding.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
         priority: row.priority, paused: row.paused || scheduled, outcome, started: staged || row.started || row.recovering || row.scanned,
@@ -197,7 +200,8 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
         if r.schedule is .Some(t) && (!r.paused || t.start_utc <= 0 || t.start_utc > LAST_SCHEDULE || r.outcome != 0) { return false }
         if r.filters is .Some(f) && (!valid_setting(f.files) || !valid_setting(f.folders)) { return false }
         if !r.parts.is_empty() { return false }
-        if r.scanned && (!r.started || r.outcome != 0 || r.plan is .Some(_)) { return false }
+        let interrupted = r.outcome == FILE_FAILED && r.incomplete_scan
+        if r.scanned && (!r.started || (r.outcome != 0 && !interrupted) || r.plan is .Some(_)) { return false }
         // An unscanned job starts afresh. Only archived rows may carry
         // children without the inventory needed to resume them.
         if !r.scanned && (!r.remaining_dirs.is_empty() || (r.outcome == 0 && !r.children.is_empty())) { return false }

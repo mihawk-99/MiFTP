@@ -165,15 +165,25 @@ test "Retry after a failed reconnect keeps all unfinished children and their pau
     assert t.queue.get(2) is .Some(held) && held.paused && held.recovering
 }
 
-test "Retry after a failed reconnect includes folders still awaiting discovery" {
+test "Retry after a failed reconnect keeps child controls and folders awaiting discovery" {
     let s = interrupted_retry(["unscanned"])
+    s.failed[0].stage_id = "12-35"
+    s.failed[0].children[2].cancelled = true
     let t = fixture()
     assert restore_queue(mut t, queue_text(s))
     retry_failed(mut t, false)
     assert t.offline.len() == 1 && t.offline[0].local == "/source/tree"
+    let row = t.offline[0]
+    assert row.children.len() == 4 && row.children[2].cancelled && row.children[3].paused
+    assert row.remaining_dirs == ["unscanned"] && row.recovering && row.scanned
+    t.connected = true
+    restore_connected_queue(mut t)
+    assert t.queue.get(0) is .Some(job) && job.stage_id == "12-35" && job.resume_tree is .Some(tree) &&
+           tree.files[2].cancelled && tree.files[3].paused && tree.dirs == ["unscanned"]
     s.paused = true
     retry_row(mut s, 0)
-    assert s.queue.len() == 1 && s.queue.get(0) is .Some(job) && job.paths == ["/source/tree"]
+    assert s.queue.len() == 1 && s.queue.get(0) is .Some(job) && job.paths == ["/source/tree"] &&
+           job.resume_tree is .Some(tree) && tree.files[2].cancelled && tree.files[3].paused
 }
 
 test "Queue completion never credits a failed preflight after a successful parallel batch" {
