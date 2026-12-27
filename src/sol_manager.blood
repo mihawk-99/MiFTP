@@ -6,11 +6,11 @@ namespace miftp
 @derive(Copy, Eq)
 priv enum Transport { Ftp, Ftps, Implicit, Sftp }
 @derive(Copy, Eq)
-priv enum SiteField { Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity, FilePath, ProxyHost, ProxyPort, ProxyUser, ProxySecret }
+priv enum SiteField { Folder, Find, Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity, FilePath, ProxyHost, ProxyPort, ProxyUser, ProxySecret }
 @derive(Copy, Eq)
-priv enum SiteCommand { New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Encoding, Charset(u64), SelectFile(SiteField), Direct, Http, Socks, Import, Export, Browse, AllSites, SingleSite, MiFTP, FileZilla, Apply, Previous, Next }
+priv enum SiteCommand { OpenSelection, FolderAt(u64), Favorite, Favorites, Up, ClearFind, New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Encoding, Charset(u64), SelectFile(SiteField), Direct, Http, Socks, Import, Export, Browse, AllSites, SingleSite, MiFTP, FileZilla, Apply, Previous, Next }
 
-priv const SITE_ROWS: u64 = 8
+priv const SITE_ROWS: u64 = 6
 
 // Only the profile is serializable. Passwords live in the draft until
 // Connect or Save, and may go to the desktop keyring by explicit choice.
@@ -18,7 +18,7 @@ priv struct Manager {
     files: SiteFiles = SiteFiles {}
     draft: Site = Site {}
     index: Option<u64> = .None
-    top: u64 = 0
+    list: LibraryView = LibraryView {}
     secret: str = ""
     limit: str = ""
     note: str = ""
@@ -35,6 +35,8 @@ priv fn protocol_name(kind: Transport) -> str {
 
 priv fn site_value(m: Manager, key: SiteField) -> str {
     match key {
+        .Folder => m.draft.folder.clone(),
+        .Find => m.list.query.clone(),
         .FilePath => m.files.path.clone(),
         .ProxyHost => m.draft.proxy.host.clone(), .ProxyPort => m.draft.proxy.port.clone(),
         .ProxyUser => m.draft.proxy.user.clone(), .ProxySecret => m.proxy_secret.clone(),
@@ -47,6 +49,8 @@ priv fn site_value(m: Manager, key: SiteField) -> str {
 
 priv fn change_site_value(mut m: Manager, key: SiteField, value: str) {
     match key {
+        .Folder => m.draft.folder = value.trim(),
+        .Find => {},
         .FilePath => {
             if value != m.files.path {
                 m.files.path = value.clone()
@@ -160,25 +164,41 @@ priv fn choose_protocol(mut s: SolState, kind: Transport) {
 
 priv fn scroll_sites(mut s: SolState, amount: f64) {
     if !(s.manager.files.mode is .Closed) { scroll_profiles(mut s.manager.files, amount); return }
-    let end = s.sites.len() - std.num.min(SITE_ROWS, s.sites.len())
-    s.manager.top = std.f64.clamp(s.manager.top.to_f64() + amount, 0.0, end.to_f64()).to_u64()
+    let n = s.manager.list.rows.len()
+    let end = n - std.num.min(SITE_ROWS, n)
+    let top = std.f64.clamp(s.manager.list.top.to_f64() + amount, 0.0, end.to_f64()).to_u64()
+    s.manager.list.top = top
+    if n > 0 && (s.manager.list.browsing || s.field is .Site(.Find)) {
+        s.manager.list.cursor = std.num.clamp(s.manager.list.cursor, top, std.num.min(n, top + SITE_ROWS) - 1)
+    }
 }
 
 priv fn choose_site(mut s: SolState, index: u64) {
     if index >= s.sites.len() { return }
     blur(mut s)
+    s.dialog_focus = .None
     let site = s.sites[index].clone()
-    let top = s.manager.top
-    if index < top { top = index }
-    if index >= top + SITE_ROWS { top = index + 1 - SITE_ROWS }
-    s.manager = Manager { index: .Some(index), limit: "${site.maximum}", draft: move site, top }
+    let list = std.mem.replace(mut s.manager.list, LibraryView {})
+    list.browsing = false
+    s.manager = Manager { index: .Some(index), limit: "${site.maximum}", draft: move site, list: move list }
+    // Imports and programmatic selections may be outside the current view.
+    if !reveal_profile(mut s) {
+        s.manager.list = LibraryView { folder: s.manager.draft.folder.clone() }
+        refresh_library(mut s)
+        let _ = reveal_profile(mut s)
+    }
 }
 
 priv fn open_manager(mut s: SolState, current: bool) {
     blur(mut s)
     s.page = .Manager
     s.manager = Manager {}
-    if !current && !s.sites.is_empty() { choose_site(mut s, 0); return }
+    refresh_library(mut s)
+    if !current && !s.sites.is_empty() {
+        if s.manager.list.rows[0].site is .Some(index) { choose_site(mut s, index) }
+        else { s.manager.list.browsing = true }
+        return
+    }
     if current || !s.cfg.host.is_empty() {
         s.manager.draft = current_site(s)
         s.manager.limit = "${s.quota.maximum}"
@@ -195,19 +215,25 @@ priv fn close_manager(mut s: SolState) {
 
 priv fn save_profile(mut s: SolState, connect: bool) {
     blur(mut s)
+    if s.manager.list.browsing { return }
     let site = s.manager.draft.clone()
+    if !valid_site_folder(site.folder) {
+        s.manager.note = tr(s, "Use a folder path like Work/Clients, without empty, . or .. parts.")
+        s.manager.network = false
+        return
+    }
     if site.name.is_empty() { site.name = site.host.clone() }
     if site.port.is_empty() { site.port = "${protocol_port(site.protocol)}" }
     if site.local.is_empty() { site.local = s.local.path.clone() }
     site.maximum = (try std.num.parse_u64(s.manager.limit)).ok() ?? 0
     if !valid_proxy(site.proxy) || (!s.manager.proxy_secret.is_empty() && site.proxy.user.is_empty()) {
         s.manager.network = true
-        s.manager.note = "Check proxy host, port and username. A password requires a username."
+        s.manager.note = tr(s, "Check proxy host, port and username. A password requires a username.")
         return
     }
     if site.host.is_empty() || site.user.is_empty() || !valid_site(site) {
         s.manager.network = false
-        s.manager.note = "Check the host, username, port, absolute folders and transfer limit (0–128)."
+        s.manager.note = tr(s, "Check the host, username, port, absolute folders and transfer limit (0–128).")
         return
     }
     if site.protocol != "sftp" { site.known_hosts = ""; site.identity = "" }
@@ -225,7 +251,7 @@ priv fn save_profile(mut s: SolState, connect: bool) {
             cfg.proxy_pass = proxy_secret
             s.secret_pending = .Some(move cfg)
         }
-        s.status = "Site saved  ·  ${site.name}"
+        s.status = tr_value(s, "Site saved  ·  %1", site.name)
         log_line(mut s, false, s.status.clone())
     }
 }
@@ -234,21 +260,54 @@ priv fn manager_action(mut s: SolState, action: Action) {
     if s.manager.files.waiting { return }
     if !(s.manager.files.mode is .Closed) { exchange_action(mut s, action); return }
     if action is .Cancel { close_manager(mut s); return }
-    if action is .Edit(field) { edit(mut s, field); return }
-    if action is .Protocol(kind) { choose_protocol(mut s, kind); return }
-    if action is .ChooseSite(index) { choose_site(mut s, index); return }
+    if action is .Edit(field) {
+        if field is .Site(.Find) { s.manager.charset = .None }
+        if field is .Site(.Find) || !s.manager.list.browsing { edit(mut s, field) }
+        return
+    }
+    if action is .Protocol(kind) && !s.manager.list.browsing { choose_protocol(mut s, kind); return }
+    if action is .ChooseSite(index) {
+        let top = s.manager.list.top
+        for i in top..std.num.min(top + SITE_ROWS, s.manager.list.rows.len()) {
+            if s.manager.list.rows[i].site == .Some(index) { choose_site(mut s, index); break }
+        }
+        return
+    }
     let .Manage(command) = action else { return }
     blur(mut s)
+    if s.manager.removing && !(command is .Delete) {
+        s.manager.removing = false
+        s.manager.note = ""
+    }
+    if s.manager.list.browsing && !(command is .OpenSelection | .FolderAt(_) | .Favorites | .Up | .ClearFind | .New | .Previous | .Next | .Import | .Export) { return }
     match command {
+        .Favorite => s.manager.draft.favorite = !s.manager.draft.favorite,
+        .Favorites => {
+            s.manager.list.favorites = !s.manager.list.favorites
+            s.manager.list.browsing = true
+            s.manager.charset = .None
+            refresh_library(mut s)
+        },
+        .OpenSelection => open_library_row(mut s, s.manager.list.cursor),
+        .Up => browse_library(mut s, library_parent(s.manager.list.folder), false),
+        .ClearFind => browse_library(mut s, s.manager.list.folder.clone(), s.manager.list.favorites),
+        .FolderAt(index) => {
+            if index < s.manager.list.rows.len() && s.manager.list.rows[index].site is .None {
+                open_library_row(mut s, index)
+            }
+        },
         .Import | .Export => open_site_files(mut s, command is .Import),
         .Browse | .MiFTP | .FileZilla | .Apply | .AllSites | .SingleSite => {},
         .New => {
-            s.manager = Manager { draft: Site { local: s.local.path.clone() } }
+            let list = std.mem.replace(mut s.manager.list, LibraryView {})
+            list.browsing = false
+            s.manager = Manager { draft: Site { local: s.local.path.clone(), folder: list.folder.clone() }, list: move list }
             edit(mut s, .Site(.Name))
         },
         .Duplicate => {
             s.manager.index = .None
-            s.manager.draft.name.push(" copy")
+            s.manager.draft.name.push(tr(s, " copy"))
+            s.manager.draft.favorite = false
             s.manager.secret = ""
             s.manager.proxy_secret = ""
             s.manager.network = false
@@ -259,14 +318,27 @@ priv fn manager_action(mut s: SolState, action: Action) {
         .Delete => {
             let .Some(i) = s.manager.index else { return }
             if !s.manager.removing {
-                s.manager.note = "Select Remove again to delete this saved profile."
+                s.manager.note = tr(s, "Select Remove again to delete this saved profile.")
                 s.manager.removing = true
                 return
             }
+            if i >= s.sites.len() { return }
+            let position = s.manager.list.cursor
             let _ = try s.sites.remove(i)
             s.sites_changed = true
-            s.manager = Manager { draft: Site { local: s.local.path.clone() } }
-            if !s.sites.is_empty() { choose_site(mut s, std.num.min(i, s.sites.len() - 1)) }
+            let list = std.mem.replace(mut s.manager.list, LibraryView {})
+            list.browsing = !s.sites.is_empty()
+            s.manager = Manager { draft: Site { local: s.local.path.clone() }, list: move list }
+            refresh_library(mut s)
+            if s.manager.list.rows.is_empty() && s.manager.list.query.is_empty() && !s.manager.list.favorites {
+                browse_library(mut s, library_parent(s.manager.list.folder), false)
+                if s.sites.is_empty() { s.manager.list.browsing = false }
+            }
+            library_reveal(mut s.manager.list, position)
+            let cursor = s.manager.list.cursor
+            if cursor < s.manager.list.rows.len() && s.manager.list.rows[cursor].site is .Some(index) {
+                choose_site(mut s, index)
+            }
         },
         .Save => save_profile(mut s, false),
         .Connect => save_profile(mut s, true),
@@ -348,12 +420,18 @@ priv fn manager_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: b
         else if key == KEY_DOWN { s.manager.charset = .Some((i + 2) % n) }
         return
     }
+    if ctrl && key == 'f' { edit(mut s, .Site(.Find)); return }
+    if s.field is .Site(.Find) || s.manager.list.browsing {
+        if key == 27 && !(s.field is .Site(.Find)) { close_manager(mut s); return }
+        library_keys(mut s, key, ctrl, enter)
+        return
+    }
     if ctrl && key == 'e' { manager_action(mut s, .Manage(.Encoding)); return }
     if key == 27 { close_manager(mut s) }
     else if enter { save_profile(mut s, true) }
     else if ctrl && key == 's' { save_profile(mut s, false) }
     else if key == 9 {
-        let fields: Vec<SiteField> = [.Name, .Host, .Port, .User]
+        let fields: Vec<SiteField> = [.Folder, .Name, .Host, .Port, .User]
         if !s.manager.draft.agent { fields.push(.Secret) }
         fields.push(.Local)
         fields.push(.Remote)
@@ -373,9 +451,7 @@ priv fn manager_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: b
         }
         edit(mut s, .Site(fields[index]))
     } else if (key == KEY_UP || key == KEY_DOWN) && !s.sites.is_empty() {
-        let i = s.manager.index ?? 0
-        if key == KEY_UP { choose_site(mut s, i - std.num.min(i, 1)) }
-        else { choose_site(mut s, std.num.min(i + 1, s.sites.len() - 1)) }
+        library_keys(mut s, key, ctrl, false)
     } else if s.field is .Site(_) { edit_key(mut s, key, ctrl) }
 }
 
@@ -386,139 +462,118 @@ priv fn manager_field(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: 
 
 priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
     if !(s.manager.files.mode is .Closed) { draw_profiles(c, v, s, mut hits); return }
-    let r = tool_surface(c, v, s, "Site Manager", 876.0, 565.0)
+    let r = tool_surface(c, v, s, tr(s, "Site Manager"), 876.0, 565.0)
     let p = palette(s)
     let left = r.x + 18.0
     let top = r.y + 57.0
     let x = left + 263.0
     let y = top
-    let list = box(left, top + 37.0, 243.0, 361.0)
-    fill(c.cr, list, 3.0, p.body, 1.0)
-    outline(c.cr, list, 3.0, p.border, 1.0)
-    label(c, "My sites  ·  ${s.sites.len()}", box(left, top, 155.0, 28.0), 15.2, true, p.text, .Left)
-    button(c, s, mut hits, box(left + 166.0, top, 77.0, 28.0), "New site", .Manage(.New), false)
-    if s.sites.is_empty() {
-        ui_text(c, "No saved sites", box(left, list.y + 30.0, list.w, 28.0), p.muted, .Center)
-    }
-    for i in s.manager.top..std.num.min(s.sites.len(), s.manager.top + SITE_ROWS) {
-        let site = s.sites[i]
-        let row = box(left + 1.0, list.y + 1.0 + (i - s.manager.top).to_f64()*44.8, list.w - 2.0, 44.8)
-        let a = Action.ChooseSite(i)
-        let selected = s.manager.index == .Some(i)
-        if selected || s.hover == a { fill(c.cr, row, 0.0, if selected { p.selected } else { p.hovered }, 1.0) }
-        let name = if site.name.is_empty() { site.host.clone() } else { site.name.clone() }
-        label(c, name, box(left + 10.0, row.y + 2.0, 220.0, 21.0), 14.3, true, if selected { p.accent } else { p.text }, .Left)
-        label(c, "${to_upper_ascii(site.protocol)}   ${site.user}@${host_label(site.host)}:${site.port}",
-              box(left + 10.0, row.y + 22.0, 220.0, 20.0), 12.0, false, p.muted, .Left)
-        target(mut hits, row, a)
-    }
-    button(c, s, mut hits, box(left, list.y + list.h + 9.0, 81.0, 30.0), "Duplicate", .Manage(.Duplicate), false)
-    if s.manager.index is .Some(_) {
-        button(c, s, mut hits, box(left + 86.0, list.y + list.h + 9.0, 84.0, 30.0),
-               if s.manager.removing { "Remove?" } else { "Remove" }, .Manage(.Delete), false)
-    }
-    if s.sites.len() > SITE_ROWS {
-        button(c, s, mut hits, box(left + 176.0, list.y + list.h + 9.0, 31.0, 30.0), "↑", .Manage(.Previous), false)
-        button(c, s, mut hits, box(left + 211.0, list.y + list.h + 9.0, 31.0, 30.0), "↓", .Manage(.Next), false)
-    }
-    if s.manager.charset is .Some(index) {
-        label(c, "Filename encoding", box(x, top, 577.0, 28.0), 16.0, true, p.text, .Left)
-        ui_text(c, "Choose UTF-8 unless your server uses a different encoding.", box(x, top+31.0, 577.0, 30.0), p.muted, .Left)
+    draw_library(c, s, mut hits, left, top)
+    if s.manager.list.browsing {
+        draw_library_preview(c, s, mut hits, x, top)
+    } else if s.manager.charset is .Some(index) {
+        label(c, tr(s, "Filename encoding"), box(x, top, 577.0, 28.0), 16.0, true, p.text, .Left)
+        ui_text(c, tr(s, "Choose UTF-8 unless your server uses a different encoding."), box(x, top+31.0, 577.0, 30.0), p.muted, .Left)
         let names = ftp_encodings()
         for i in 0..names.len() {
             let column = x + (i % 2).to_f64() * 294.0
             let row = top + 76.0 + (i / 2).to_f64() * 46.0
             button(c, s, mut hits, box(column, row, 283.0, 37.0), names[i], .Manage(.Charset(i)), index == i)
         }
-        ui_text(c, "Use the arrow keys to select, Enter to apply or Esc to return.", box(x, top+358.0, 577.0, 30.0), p.muted, .Left)
+        ui_text(c, tr(s, "Use the arrow keys to select, Enter to apply or Esc to return."), box(x, top+358.0, 577.0, 30.0), p.muted, .Left)
     } else if s.manager.network { draw_site_route(c, s, mut hits, x, top) }
     else { draw_site_login(c, s, mut hits, x, top) }
     y = r.y + r.h - 51.0
     segment(c.cr, left, y - 9.0, r.x + r.w - 18.0, y - 9.0, p.border, 1.0)
-    button(c, s, mut hits, box(left, y, 116.0, 33.0), "Import…", .Manage(.Import), false)
+    button(c, s, mut hits, box(left, y, 116.0, 33.0), tr(s, "Import…"), .Manage(.Import), false)
     if !s.sites.is_empty() {
-        button(c, s, mut hits, box(left + 126.0, y, 116.0, 33.0), "Export…", .Manage(.Export), false)
+        button(c, s, mut hits, box(left + 126.0, y, 116.0, 33.0), tr(s, "Export…"), .Manage(.Export), false)
     }
+    if s.manager.list.browsing {
+        button(c, s, mut hits, box(x + 457.0, y, 120.0, 33.0), tr(s, "Close"), .Cancel, false)
+        return
+    }
+    draw_library_fields(c, s, mut hits, x, r.y + 8.0)
     let route = s.manager.draft.proxy.kind
-    let caption = if s.manager.network || s.manager.charset is .Some(_) { "‹   Site details" } else if route == "direct" { "Proxy settings…" }
+    let caption = if s.manager.network || s.manager.charset is .Some(_) { tr(s, "‹   Site details") } else if route == "direct" { tr(s, "Proxy settings…") }
                   else { "Proxy   ·   ${to_upper_ascii(route)}" }
     button(c, s, mut hits, box(x, y, 175.0, 33.0), caption, .Manage(.Network), s.manager.network)
-    button(c, s, mut hits, box(x + 257.0, y, 92.0, 33.0), "Cancel", .Cancel, false)
-    button(c, s, mut hits, box(x + 357.0, y, 92.0, 33.0), "Save", .Manage(.Save), false)
-    button(c, s, mut hits, box(x + 457.0, y, 120.0, 33.0), "Connect", .Manage(.Connect), true)
+    button(c, s, mut hits, box(x + 257.0, y, 92.0, 33.0), tr(s, "Cancel"), .Cancel, false)
+    button(c, s, mut hits, box(x + 357.0, y, 92.0, 33.0), tr(s, "Save"), .Manage(.Save), false)
+    button(c, s, mut hits, box(x + 457.0, y, 120.0, 33.0), tr(s, "Connect"), .Manage(.Connect), true)
 }
 
 priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, top: f64) needs { Sol } {
     let p = palette(s)
     let y = top
     let proto = s.manager.draft.protocol
-    manager_field(c, s, mut hits, x, y, 220.0, .Name, "Site name")
-    ui_text(c, "Protocol", box(x + 234.0, y, 343.0, 20.0), p.text, .Left)
+    manager_field(c, s, mut hits, x, y, 220.0, .Name, tr(s, "Site name"))
+    ui_text(c, tr(s, "Protocol"), box(x + 234.0, y, 343.0, 20.0), p.text, .Left)
     let bx = x + 234.0
     for kind in [Transport.Ftp, Transport.Ftps, Transport.Implicit, Transport.Sftp] {
         let value = protocol_name(kind)
         let width = if kind is .Implicit { 129.0 } else if kind is .Ftp { 58.0 } else { 72.0 }
-        let caption = if kind is .Implicit { "Implicit FTPS" } else { to_upper_ascii(value) }
+        let caption = if kind is .Implicit { tr(s, "Implicit FTPS") } else { to_upper_ascii(value) }
         button(c, s, mut hits, box(bx, y + 22.0, width, 31.0), caption, .Protocol(kind), proto == value)
         bx += width + 4.0
     }
     y += 62.0
-    manager_field(c, s, mut hits, x, y, 452.0, .Host, "Host")
-    manager_field(c, s, mut hits, x + 466.0, y, 111.0, .Port, "Port")
+    manager_field(c, s, mut hits, x, y, 452.0, .Host, tr(s, "Host"))
+    manager_field(c, s, mut hits, x + 466.0, y, 111.0, .Port, tr(s, "Port"))
     y += 62.0
-    manager_field(c, s, mut hits, x, y, 243.0, .User, "Username")
+    manager_field(c, s, mut hits, x, y, 243.0, .User, tr(s, "Username"))
     if s.manager.draft.agent {
-        ui_text(c, "Authentication", box(x + 257.0, y, 320.0, 20.0), p.text, .Left)
-        ui_text(c, "SSH agent   ·   No password needed", box(x + 257.0, y + 22.0, 320.0, 31.0), p.accent, .Left)
+        ui_text(c, tr(s, "Authentication"), box(x + 257.0, y, 320.0, 20.0), p.text, .Left)
+        ui_text(c, tr(s, "SSH agent   ·   No password needed"), box(x + 257.0, y + 22.0, 320.0, 31.0), p.accent, .Left)
     } else {
-        manager_field(c, s, mut hits, x + 257.0, y, 320.0, .Secret, if proto == "sftp" { "Password or key passphrase" } else { "Password" })
+        manager_field(c, s, mut hits, x + 257.0, y, 320.0, .Secret, if proto == "sftp" { tr(s, "Password or key passphrase") } else { tr(s, "Password") })
     }
     y += 62.0
-    manager_field(c, s, mut hits, x, y, 282.0, .Local, "Default local folder")
-    manager_field(c, s, mut hits, x + 296.0, y, 281.0, .Remote, "Default remote folder")
+    manager_field(c, s, mut hits, x, y, 282.0, .Local, tr(s, "Default local folder"))
+    manager_field(c, s, mut hits, x + 296.0, y, 281.0, .Remote, tr(s, "Default remote folder"))
     y += 62.0
     if is_ftps(proto) {
-        manager_field(c, s, mut hits, x, y, 475.0, .Ca, "CA certificate bundle   ·   Leave blank for system trust")
-        button(c, s, mut hits, box(x + 483.0, y + 22.0, 94.0, 31.0), "Browse…", .Manage(.SelectFile(.Ca)), false)
+        manager_field(c, s, mut hits, x, y, 475.0, .Ca, tr(s, "CA certificate bundle   ·   Leave blank for system trust"))
+        button(c, s, mut hits, box(x + 483.0, y + 22.0, 94.0, 31.0), tr(s, "Browse…"), .Manage(.SelectFile(.Ca)), false)
     } else if proto == "sftp" {
         if s.manager.draft.agent {
-            ui_text(c, "Key source", box(x, y, 282.0, 20.0), p.text, .Left)
+            ui_text(c, tr(s, "Key source"), box(x, y, 282.0, 20.0), p.text, .Left)
             ui_text(c, "SSH_AUTH_SOCK", box(x, y + 22.0, 282.0, 31.0), p.muted, .Left)
         } else {
-            manager_field(c, s, mut hits, x, y, 240.0, .Identity, "Private key file   ·   Optional")
+            manager_field(c, s, mut hits, x, y, 240.0, .Identity, tr(s, "Private key file   ·   Optional"))
             button(c, s, mut hits, box(x + 246.0, y + 22.0, 36.0, 31.0), "…", .Manage(.SelectFile(.Identity)), false)
         }
-        manager_field(c, s, mut hits, x + 296.0, y, 239.0, .Hosts, "Host keys   ·   known_hosts")
+        manager_field(c, s, mut hits, x + 296.0, y, 239.0, .Hosts, tr(s, "Host keys   ·   known_hosts"))
         button(c, s, mut hits, box(x + 541.0, y + 22.0, 36.0, 31.0), "…", .Manage(.SelectFile(.Hosts)), false)
     } else {
         fill(c.cr, box(x, y + 7.0, 577.0, 44.0), 4.0, p.body, 1.0)
-        ui_text(c, "FTP sends credentials and files in clear text.", box(x + 12.0, y + 7.0, 548.0, 44.0), p.muted, .Left)
+        ui_text(c, tr(s, "FTP sends credentials and files in clear text."), box(x + 12.0, y + 7.0, 548.0, 44.0), p.muted, .Left)
     }
     y += 64.0
-    manager_field(c, s, mut hits, x, y, 245.0, .Limit, "Max transfers (0 = global)")
+    manager_field(c, s, mut hits, x, y, 245.0, .Limit, tr(s, "Max transfers (0 = global)"))
     button(c, s, mut hits, box(x + 257.0, y + 22.0, 320.0, 31.0),
-           if s.manager.draft.keyring { "✓  Remember in desktop keyring" } else { "Remember in desktop keyring" },
+           if s.manager.draft.keyring { tr(s, "✓  Remember in desktop keyring") } else { tr(s, "Remember in desktop keyring") },
            .Manage(.Remember), s.manager.draft.keyring)
     if proto != "sftp" {
         button(c, s, mut hits, box(x, y + 60.0, 245.0, 28.0),
-               "Encoding   ·   ${s.manager.draft.encoding}…", .Manage(.Encoding), false)
+               tr_value(s, "Encoding   ·   %1…", s.manager.draft.encoding), .Manage(.Encoding), false)
     }
     if proto == "sftp" {
         button(c, s, mut hits, box(x + 257.0, y + 60.0, 320.0, 28.0),
-               if s.manager.draft.agent { "✓  Use SSH agent" } else { "Use SSH agent" },
+               if s.manager.draft.agent { tr(s, "✓  Use SSH agent") } else { tr(s, "Use SSH agent") },
                .Manage(.Agent), s.manager.draft.agent)
     } else if s.manager.draft.proxy.kind != "direct" {
-        ui_text(c, "Passive data via proxy", box(x + 257.0, y + 60.0, 320.0, 28.0), p.muted, .Center)
+        ui_text(c, tr(s, "Passive data via proxy"), box(x + 257.0, y + 60.0, 320.0, 28.0), p.muted, .Center)
     } else {
         button(c, s, mut hits, box(x + 257.0, y + 60.0, 320.0, 28.0),
-               if s.manager.draft.active { "Data mode   ·   Active" } else { "Data mode   ·   Passive" },
+               if s.manager.draft.active { tr(s, "Data mode   ·   Active") } else { tr(s, "Data mode   ·   Passive") },
                .Manage(.Active), s.manager.draft.active)
     }
     let note = if !s.manager.note.is_empty() { s.manager.note.clone() }
-               else if proto == "sftp" { "SFTP requires a verified host key. Use absolute paths for custom key files." }
-               else if proto == "ftps-implicit" { "Implicit FTPS starts TLS before the server greeting." }
-               else if proto == "ftps" { "Explicit TLS protects both the connection and the file data." }
-               else { "Passwords are never written to the profile file." }
+               else if proto == "sftp" { tr(s, "SFTP requires a verified host key. Use absolute paths for custom key files.") }
+               else if proto == "ftps-implicit" { tr(s, "Implicit FTPS starts TLS before the server greeting.") }
+               else if proto == "ftps" { tr(s, "Explicit TLS protects both the connection and the file data.") }
+               else { tr(s, "Passwords are never written to the profile file.") }
     label(c, note, box(x, y + 86.0, 576.0, 40.0), 13.3, false,
           if s.manager.note.is_empty() { p.muted } else { p.accent }, .Left)
 }
@@ -527,26 +582,26 @@ priv fn draw_site_route(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y
     let p = palette(s)
     let route = s.manager.draft.proxy.kind
     let host = s.manager.draft.host
-    let title = if host.is_empty() { "Proxy settings" } else { "Proxy for $host" }
+    let title = if host.is_empty() { tr(s, "Proxy settings") } else { tr_value(s, "Proxy for %1", host) }
     label(c, title, box(x, y, 577.0, 28.0), 15.2, true, p.text, .Left)
     button(c, s, mut hits, box(x, y + 37.0, 183.0, 32.0), "Direct", .Manage(.Direct), route == "direct")
     button(c, s, mut hits, box(x + 193.0, y + 37.0, 183.0, 32.0), "SOCKS5", .Manage(.Socks), route == "socks5")
     button(c, s, mut hits, box(x + 386.0, y + 37.0, 191.0, 32.0), "HTTP CONNECT", .Manage(.Http), route == "http")
     if route == "direct" {
-        ui_text(c, "This site connects directly to the server.", box(x, y + 90.0, 577.0, 31.0), p.muted, .Left)
+        ui_text(c, tr(s, "This site connects directly to the server."), box(x, y + 90.0, 577.0, 31.0), p.muted, .Left)
         return
     }
-    manager_field(c, s, mut hits, x, y + 91.0, 452.0, .ProxyHost, "Proxy host")
-    manager_field(c, s, mut hits, x + 466.0, y + 91.0, 111.0, .ProxyPort, "Port")
-    manager_field(c, s, mut hits, x, y + 158.0, 282.0, .ProxyUser, "Proxy username   ·   Optional")
-    manager_field(c, s, mut hits, x + 296.0, y + 158.0, 281.0, .ProxySecret, "Proxy password")
+    manager_field(c, s, mut hits, x, y + 91.0, 452.0, .ProxyHost, tr(s, "Proxy host"))
+    manager_field(c, s, mut hits, x + 466.0, y + 91.0, 111.0, .ProxyPort, tr(s, "Port"))
+    manager_field(c, s, mut hits, x, y + 158.0, 282.0, .ProxyUser, tr(s, "Proxy username   ·   Optional"))
+    manager_field(c, s, mut hits, x + 296.0, y + 158.0, 281.0, .ProxySecret, tr(s, "Proxy password"))
     button(c, s, mut hits, box(x, y + 233.0, 310.0, 32.0),
-           if s.manager.draft.keyring { "✓  Remember in desktop keyring" } else { "Remember in desktop keyring" },
+           if s.manager.draft.keyring { tr(s, "✓  Remember in desktop keyring") } else { tr(s, "Remember in desktop keyring") },
            .Manage(.Remember), s.manager.draft.keyring)
-    ui_text(c, "The keyring setting applies to both logins.", box(x, y + 270.0, 576.0, 25.0), p.muted, .Left)
+    ui_text(c, tr(s, "The keyring setting applies to both logins."), box(x, y + 270.0, 576.0, 25.0), p.muted, .Left)
     fill(c.cr, box(x, y + 301.0, 577.0, 87.0), 4.0, p.body, 1.0)
-    ui_text(c, "The proxy resolves the server name and carries all traffic.", box(x + 12.0, y + 308.0, 548.0, 24.0), p.text, .Left)
-    ui_text(c, "FTP and FTPS use passive mode. A failed tunnel stops the connection.", box(x + 12.0, y + 332.0, 548.0, 24.0), p.muted, .Left)
-    ui_text(c, "Use a trusted proxy. Its own login is sent without encryption.", box(x + 12.0, y + 356.0, 548.0, 24.0), p.muted, .Left)
+    ui_text(c, tr(s, "The proxy resolves the server name and carries all traffic."), box(x + 12.0, y + 308.0, 548.0, 24.0), p.text, .Left)
+    ui_text(c, tr(s, "FTP and FTPS use passive mode. A failed tunnel stops the connection."), box(x + 12.0, y + 332.0, 548.0, 24.0), p.muted, .Left)
+    ui_text(c, tr(s, "Use a trusted proxy. Its own login is sent without encryption."), box(x + 12.0, y + 356.0, 548.0, 24.0), p.muted, .Left)
     label(c, s.manager.note, box(x, y + 398.0, 577.0, 40.0), 13.3, false, p.accent, .Left)
 }

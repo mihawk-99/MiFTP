@@ -1,0 +1,115 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn draw_library_fields(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64) needs { Sol } {
+    let p = palette(s)
+    ui_text(c, tr(s, "Folder"), box(x, y, 65.0, 30.0), p.muted, .Left)
+    let r = box(x + 66.0, y, 321.0, 30.0)
+    text_field(c, s, mut hits, r, .Site(.Folder), "")
+    if s.manager.draft.folder.is_empty() && !(s.field is .Site(.Folder)) {
+        ui_text(c, tr(s, "Optional, e.g. Work/Clients"), field_bounds(r), p.muted, .Left)
+    }
+    let star = if s.manager.draft.favorite { tr(s, "★ Favorite") } else { tr(s, "☆ Favorite") }
+    button(c, s, mut hits, box(x + 397.0, y, 124.0, 30.0), star, .Manage(.Favorite), s.manager.draft.favorite)
+}
+
+priv fn draw_library(c: Canvas, s: SolState, mut hits: Vec<Target>, left: f64, top: f64) needs { Sol } {
+    let list: view LibraryView = s.manager.list
+    let p = palette(s)
+    let filtering = !list.query.is_empty()
+    let title = tr(s, "My sites")
+    label(c, "$title  ·  ${s.sites.len()}", box(left, top, 127.0, 28.0), 15.2, true, p.text, .Left)
+    button(c, s, mut hits, box(left + 130.0, top, 113.0, 28.0), tr(s, "New site"), .Manage(.New), false)
+    let find = box(left, top + 35.0, if filtering { 208.0 } else { 243.0 }, 31.0)
+    text_field(c, s, mut hits, find, .Site(.Find), "")
+    if !filtering && !(s.field is .Site(.Find)) {
+        ui_text(c, tr(s, "Search sites   Ctrl+F"), field_bounds(find), p.muted, .Left)
+    }
+    if filtering {
+        button(c, s, mut hits, box(left + 212.0, find.y, 31.0, 31.0), "×", .Manage(.ClearFind), false)
+    }
+    let y = top + 72.0
+    if list.folder.is_empty() || filtering || list.favorites {
+        let caption = if filtering || list.favorites { tr(s, "Results") } else { tr(s, "All sites") }
+        let count = if filtering || list.favorites { list.rows.len() } else { s.sites.len() }
+        ui_text(c, "$caption ($count)", box(left, y, 125.0, 29.0), p.text, .Left)
+    } else {
+        button(c, s, mut hits, box(left, y, 30.0, 29.0), "↑", .Manage(.Up), false)
+        ui_text(c, list.folder, box(left + 36.0, y, 90.0, 29.0), p.text, .Path)
+    }
+    button(c, s, mut hits, box(left + 130.0, y, 113.0, 29.0), tr(s, "★ Favorites"), .Manage(.Favorites), list.favorites)
+    let area = box(left, top + 108.0, 243.0, 290.0)
+    fill(c.cr, area, 3.0, p.body, 1.0)
+    outline(c.cr, area, 3.0, p.border, 1.0)
+    if list.rows.is_empty() {
+        let note = if s.sites.is_empty() { tr(s, "No saved sites") } else { tr(s, "No matching sites") }
+        ui_text(c, note, box(left, area.y + 30.0, area.w, 28.0), p.muted, .Center)
+    }
+    for j in list.top..std.num.min(list.rows.len(), list.top + SITE_ROWS) {
+        let entry = list.rows[j]
+        let row = box(left + 1.0, area.y + 1.0 + (j - list.top).to_f64()*48.0, area.w - 2.0, 48.0)
+        let a = if entry.site is .Some(i) { Action.ChooseSite(i) } else { Action.Manage(.FolderAt(j)) }
+        let selected = if list.browsing || s.field is .Site(.Find) { j == list.cursor }
+                       else { entry.site is .Some(i) && s.manager.index == .Some(i) }
+        if selected || s.hover == a { fill(c.cr, row, 0.0, if selected { p.selected } else { p.hovered }, 1.0) }
+        if entry.site is .Some(i) && i < s.sites.len() {
+            let site: view Site = s.sites[i]
+            let name = if site.name.is_empty() { site.host.clone() } else { site.name.clone() }
+            let detail = if (filtering || list.favorites) && !site.folder.is_empty() { "${site.folder}   ·   ${site.host}" }
+                         else { "${to_upper_ascii(site.protocol)}   ${site.user}@${host_label(site.host)}:${site.port}" }
+            label(c, if site.favorite { "★  $name" } else { name }, box(left + 10.0, row.y + 3.0, 220.0, 21.0),
+                  14.3, true, if selected { p.accent } else { p.text }, .Left)
+            label(c, detail, box(left + 10.0, row.y + 24.0, 220.0, 20.0), 12.0, false, p.muted, .MiddleEllipsis)
+        } else {
+            icon(c.cr, .Folder, left + 19.0, row.y + 24.0, 16.0, p.accent)
+            ui_text(c, entry.folder, box(left + 35.0, row.y, 182.0, row.h), p.text, .Left)
+            ui_text(c, "›", box(left + 219.0, row.y, 18.0, row.h), p.muted, .Center)
+        }
+        target(mut hits, row, a)
+    }
+    y = area.y + area.h + 9.0
+    if !list.browsing {
+        button(c, s, mut hits, box(left, y, 81.0, 30.0), tr(s, "Duplicate"), .Manage(.Duplicate), false)
+        if s.manager.index is .Some(_) {
+            button(c, s, mut hits, box(left + 86.0, y, 89.0, 30.0),
+                   if s.manager.removing { tr(s, "Remove?") } else { tr(s, "Remove") }, .Manage(.Delete), false)
+        }
+    }
+    if list.rows.len() > SITE_ROWS {
+        button(c, s, mut hits, box(left + 179.0, y, 30.0, 30.0), "↑", .Manage(.Previous), false)
+        button(c, s, mut hits, box(left + 213.0, y, 30.0, 30.0), "↓", .Manage(.Next), false)
+    }
+}
+
+// Browsing has its own cursor. Show only saved, non-secret details until
+// the user deliberately opens a result. Enter here never starts a connection.
+priv fn draw_library_preview(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64) needs { Sol } {
+    let list: view LibraryView = s.manager.list
+    let p = palette(s)
+    if list.cursor >= list.rows.len() {
+        ui_text(c, tr(s, "No matching sites"), box(x, y + 139.0, 577.0, 35.0), p.text, .Center)
+        ui_text(c, tr(s, "Try another search or turn off the favorites filter."), box(x, y + 178.0, 577.0, 29.0), p.muted, .Center)
+        return
+    }
+    let row = list.rows[list.cursor]
+    let area = box(x, y + 108.0, 577.0, 210.0)
+    fill(c.cr, area, 4.0, p.body, 1.0)
+    let open = tr(s, "Open directory")
+    let title = row.folder.clone()
+    let detail = if list.folder.is_empty() { tr(s, "My sites") } else { list.folder.clone() }
+    let path = tr(s, "Folder")
+    if row.site is .Some(i) && i < s.sites.len() {
+        let site: view Site = s.sites[i]
+        title = if site.name.is_empty() { site.host.clone() } else { site.name.clone() }
+        detail = "${to_upper_ascii(site.protocol)}    ${site.user}@${host_label(site.host)}:${site.port}"
+        path = if site.folder.is_empty() { tr(s, "My sites") } else { site.folder.clone() }
+        open = tr(s, "Edit site")
+    }
+    label(c, path, box(x + 22.0, area.y + 17.0, 531.0, 27.0), 14.3, true, p.accent, .Path)
+    label(c, title, box(x + 22.0, area.y + 48.0, 531.0, 40.0), 22.0, true, p.text, .MiddleEllipsis)
+    ui_text(c, detail, box(x + 22.0, area.y + 91.0, 531.0, 28.0), p.muted, .MiddleEllipsis)
+    button(c, s, mut hits, box(x + 22.0, area.y + 146.0, 182.0, 36.0), open, .Manage(.OpenSelection), true)
+    ui_text(c, tr(s, "Ctrl+F to search   ·   ↑ ↓ to navigate   ·   Enter to select"), box(x, y + 332.0, 577.0, 29.0), p.muted, .Center)
+}

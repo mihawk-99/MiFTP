@@ -23,3 +23,138 @@ priv fn library_title(site: Site) -> str {
     let name = if site.name.is_empty() { site.host.clone() } else { site.name.clone() }
     if site.folder.is_empty() { name } else { "${site.folder} / $name" }
 }
+
+// A filtered row is either a navigable folder or an index in the original
+// vector. Never pass a visual row number to save_profile or remove.
+priv struct LibraryRow {
+    site: Option<u64> = .None
+    folder: str = ""
+}
+
+priv struct LibraryView {
+    folder: str = ""
+    query: str = ""
+    favorites: bool = false
+    browsing: bool = false
+    rows: Vec<LibraryRow> = []
+    cursor: u64 = 0
+    top: u64 = 0
+}
+
+priv fn quick_sites(sites: Vec<Site>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for pinned in [true, false] {
+        for i in 0..sites.len() {
+            if sites[i].favorite == pinned { order.push(i) }
+            if order.len() == 10 { return order }
+        }
+    }
+    order
+}
+
+priv fn library_parent(path: str) -> str {
+    if (try std.text.rfind(path, "/")).ok() is .Some(i) { return path[0..i].clone() }
+    ""
+}
+
+priv fn library_rows(sites: Vec<Site>, folder: str, query: str, favorites: bool) -> Vec<LibraryRow> {
+    let rows: Vec<LibraryRow> = []
+    let leaves: Vec<LibraryRow> = []
+    let seen = std.Set.new<str>()
+    let prefix = if folder.is_empty() { "" } else { "$folder/" }
+    let needle = std.text.lower(query.trim())
+    for i in 0..sites.len() {
+        let site: view Site = sites[i]
+        if favorites && !site.favorite { continue }
+        if !needle.is_empty() {
+            let text = "${site.folder}/${site.name} ${site.user}@${site.host}:${site.port} ${site.protocol}"
+            if !std.text.lower(text).contains(needle) { continue }
+        } else if !favorites && site.folder != folder {
+            if !site.folder.starts_with(prefix) { continue }
+            let rest = site.folder[prefix.len()..site.folder.len()]
+            let end = (try rest.find("/")).ok() ?? rest.len()
+            let child = rest[0..end].clone()
+            if seen.insert(child.clone()) { rows.push(LibraryRow { folder: child }) }
+            continue
+        }
+        leaves.push(LibraryRow { site: .Some(i) })
+    }
+    for row in move leaves { rows.push(move row) }
+    rows
+}
+
+priv fn library_reveal(mut list: LibraryView, position: u64) {
+    let n = list.rows.len()
+    let cursor = std.num.min(position, n - std.num.min(n, 1))
+    list.cursor = cursor
+    if cursor < list.top { list.top = cursor }
+    if cursor >= list.top + SITE_ROWS { list.top = cursor + 1 - SITE_ROWS }
+    list.top = std.num.min(list.top, n - std.num.min(n, SITE_ROWS))
+}
+
+priv fn refresh_library(mut s: SolState) {
+    let rows = library_rows(s.sites, s.manager.list.folder, s.manager.list.query, s.manager.list.favorites)
+    s.manager.list.rows = move rows
+    library_reveal(mut s.manager.list, 0)
+    s.manager.removing = false
+}
+
+priv fn search_library(mut s: SolState) {
+    if !(s.field is .Site(.Find)) || s.input == s.manager.list.query { return }
+    s.manager.charset = .None
+    s.manager.list.query = s.input.clone()
+    s.manager.list.browsing = true
+    refresh_library(mut s)
+}
+
+priv fn browse_library(mut s: SolState, folder: str, favorites: bool) {
+    blur(mut s)
+    s.manager.list = LibraryView { folder: folder.clone(), favorites, browsing: true }
+    s.manager.charset = .None
+    s.dialog_focus = .None
+    refresh_library(mut s)
+}
+
+priv fn open_library_row(mut s: SolState, position: u64) {
+    if position >= s.manager.list.rows.len() { return }
+    let row = s.manager.list.rows[position].clone()
+    if row.site is .Some(index) { choose_site(mut s, index); return }
+    let parent = s.manager.list.folder.clone()
+    let folder = if parent.is_empty() { row.folder.clone() } else { "$parent/${row.folder}" }
+    browse_library(mut s, folder, false)
+}
+
+priv fn library_keys(mut s: SolState, key: u32, ctrl: bool, enter: bool) needs { Sol } {
+    if key == 27 {
+        blur(mut s)
+        s.manager.list = LibraryView { folder: s.manager.draft.folder.clone() }
+        refresh_library(mut s)
+        let _ = reveal_profile(mut s)
+    } else if enter {
+        open_library_row(mut s, s.manager.list.cursor)
+    } else if key == KEY_UP || key == KEY_DOWN {
+        let i = s.manager.list.cursor
+        let position = if key == KEY_UP { i - std.num.min(i, 1) } else { i + 1 }
+        library_reveal(mut s.manager.list, position)
+        if !(s.field is .Site(.Find)) && !s.manager.list.browsing {
+            let n = s.manager.list.cursor
+            if n < s.manager.list.rows.len() && s.manager.list.rows[n].site is .Some(index) {
+                choose_site(mut s, index)
+            } else { blur(mut s); s.manager.list.browsing = true }
+        }
+    } else if s.field is .Site(.Find) {
+        edit_key(mut s, key, ctrl)
+        search_library(mut s)
+    }
+}
+
+priv fn reveal_profile(mut s: SolState) -> bool {
+    let .Some(index) = s.manager.index else { return false }
+    for j in 0..s.manager.list.rows.len() {
+        if s.manager.list.rows[j].site == .Some(index) {
+            library_reveal(mut s.manager.list, j)
+            return true
+        }
+    }
+    false
+}

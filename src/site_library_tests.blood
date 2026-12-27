@@ -18,3 +18,74 @@ test "FileZilla nested site folders survive import and export" {
         assert std.json.encode(imported.sites) == std.json.encode(again.sites)
     }
 }
+
+test "Site library filters actual profile identities across folders, scrolling, removal and duplication" {
+    provide { Sol } {
+        let s = SolState {}
+        for n in 0..18 {
+            s.sites.push(Site { name: "Same", host: "host$n.test", user: "alice", folder: if n % 2 == 0 { "Work/Paris" } else { "Work/Montréal" }, favorite: n == 13 })
+        }
+        s.sites.push(Site { name: "Work", host: "root.test" })
+        open_manager(mut s, false)
+        assert s.manager.list.rows.len() == 2 && s.manager.list.rows[0].folder == "Work"
+        manager_key(mut s, 13, false, false, true)
+        assert s.manager.list.folder == "Work" && s.manager.list.rows.len() == 2
+        manager_action(mut s, .Manage(.FolderAt(1)))
+        assert s.manager.list.folder == "Work/Montréal" && s.manager.list.rows.len() == 9
+        manager_action(mut s, .Manage(.Next))
+        assert s.manager.list.top == 3
+        open_library_row(mut s, 8)
+        assert s.manager.index == .Some(17)
+        manager_action(mut s, .Manage(.Up))
+        assert s.manager.list.folder == "Work"
+        manager_key(mut s, 'f', true, false, false)
+        insert_text(mut s, "MONTRÉAL")
+        assert s.manager.list.top == 0 && s.manager.list.rows.len() == 9
+        manager_key(mut s, KEY_DOWN, false, false, false)
+        manager_key(mut s, 13, false, false, true)
+        assert s.manager.index == .Some(3) && s.manager.draft.host == "host3.test"
+        assert s.pending is .None && s.page is .Manager
+        manager_action(mut s, .Manage(.Delete))
+        manager_action(mut s, .Manage(.Delete))
+        assert s.sites.len() == 18 && s.sites[3].host == "host4.test"
+        assert s.manager.draft.host == "host5.test" && s.manager.index == .Some(4)
+        manager_action(mut s, .Manage(.Duplicate))
+        assert s.manager.index is .None && s.manager.draft.folder == "Work/Montréal"
+        insert_text(mut s, "Copy")
+        manager_action(mut s, .Manage(.Save))
+        assert s.sites.len() == 19 && s.sites[18].name == "Copy" && s.sites[4].name == "Same"
+    }
+}
+
+test "Site library favorites are prioritized, round-trip and never select a hidden result" {
+    provide { Sol } {
+        let s = SolState {}
+        for n in 0..16 { s.sites.push(Site { name: "Server $n", host: "host$n.test", favorite: n == 15 }) }
+        let order = quick_sites(s.sites)
+        assert order.len() == 10 && order[0] == 15 && order[1] == 0
+        open_manager(mut s, false)
+        manager_action(mut s, .Manage(.Favorites))
+        assert s.manager.list.rows.len() == 1
+        manager_key(mut s, 'f', true, false, false)
+        insert_text(mut s, "missing")
+        assert s.manager.list.rows.is_empty()
+        manager_key(mut s, 13, false, false, true)
+        manager_action(mut s, .Manage(.Delete))
+        manager_action(mut s, .Manage(.Delete))
+        assert s.pending is .None && s.sites.len() == 16 && !s.manager.removing
+        manager_action(mut s, .Manage(.ClearFind))
+        manager_key(mut s, 13, false, false, true)
+        assert s.manager.index == .Some(15)
+        manager_action(mut s, .Edit(.Site(.Folder)))
+        insert_text(mut s, "Team/../Public")
+        manager_action(mut s, .Manage(.Save))
+        assert s.page is .Manager && s.sites[15].folder.is_empty()
+        manager_action(mut s, .Edit(.Site(.Folder)))
+        insert_text(mut s, "Team/Public")
+        manager_action(mut s, .Manage(.Save))
+        let t = SolState {}
+        assert restore_settings(mut t, settings_text(s))
+        assert t.sites[15].favorite && t.sites[15].folder == "Team/Public"
+        assert quick_sites(t.sites)[0] == 15
+    }
+}
