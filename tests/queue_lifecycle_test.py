@@ -91,6 +91,24 @@ class DesktopQueue(unittest.TestCase):
         path.write_bytes(data)
         os.utime(path, (modified, modified))
 
+    def test_queued_verification_can_protect_originals_without_server_checksums(self):
+        for name in ("normal", "strict", "normal2"):
+            self.put(self.local / name, b"new version", 1_750_000_000)
+            self.put(self.remote / name, b"original")
+        # The legacy rows deliberately have no verify_existing field.
+        self.save(self.item("normal", upload=True, policy="newer"),
+                  self.item("strict", upload=True, policy="newer", verify_existing=True),
+                  self.item("normal2", upload=True, policy="newer"))
+        self.finish()
+        rows = self.saved()
+        for name in ("normal", "strict", "normal2"):
+            path = self.remote / name
+            self.assertEqual(rows[name]["outcome"], 1, rows)
+            self.assertEqual(path.read_bytes(), b"new version")
+            self.assertEqual(self.reads.count(path), 2 if name == "strict" else 0)
+            self.assertEqual(rows[name].get("verify_existing", False), name == "strict")
+        self.assertEqual(len(self.reads), 5, self.reads)
+
     def test_paused_child_download_keeps_the_original_approval(self):
         for name in ("unchanged", "changed", "appeared"):
             (self.local / name).mkdir()

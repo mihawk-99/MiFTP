@@ -60,6 +60,7 @@ priv struct SavedTransfer {
     paused: bool
     started: bool
     verify: bool = false
+    verify_existing: bool = false
     preserve_time: bool = true
     stage_id: str = ""
     plan: Option<SavedPlan> = .None
@@ -136,7 +137,8 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
         filters: row.filters.clone(),
         reason: if row.incomplete_scan { "Folder scan incomplete" }
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
-        incomplete_scan: row.incomplete_scan, verify: row.verify, preserve_time: row.preserve_time,
+        incomplete_scan: row.incomplete_scan, verify: row.verify, verify_existing: row.verify_existing,
+        preserve_time: row.preserve_time,
         plan: if row.plan.is_empty() { .None } else { .Some(row.plan[0].clone()) },
         stage_id: if outcome == 0 { row.stage_id.clone() } else { "" },
         scanned: row.scanned && outcome == 0, remaining_dirs: if outcome == 0 { row.remaining_dirs.clone() } else { [] },
@@ -226,7 +228,8 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
             op: if r.upload { .Upload } else { .Download },
             protocol: move r.protocol, encoding: move r.encoding, host: move r.host, port: r.port, user: move r.user,
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
-            incomplete_scan: r.incomplete_scan, verify: r.verify, preserve_time: r.preserve_time,
+            incomplete_scan: r.incomplete_scan, verify: r.verify || r.verify_existing, verify_existing: r.verify_existing,
+            preserve_time: r.preserve_time,
             plan: if move r.plan is .Some(plan) { [move plan] } else { [] }, stage_id: move r.stage_id,
             scanned: r.scanned, remaining_dirs: move r.remaining_dirs,
             policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering, outcome: r.outcome,
@@ -278,7 +281,8 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     job.filters = row.filters.clone() ?? TransferFilters {}
     job.priority = row.priority
     job.opts.conflict = row.policy
-    job.opts.verify_sha256 = job.opts.verify_sha256 || row.verify
+    job.opts.verify_existing = job.opts.verify_existing || row.verify_existing
+    job.opts.verify_sha256 = job.opts.verify_sha256 || row.verify || job.opts.verify_existing
     job.opts.preserve_mtime = row.preserve_time
     job.stage_id = row.stage_id.clone()
     job.source_parent = parent_remote_dir(source)
@@ -336,12 +340,13 @@ priv fn connected_job(s: SolState, row: TransferRow) -> Option<SolJob> {
 // Only the first member of each restored batch needs a new job with a
 // cloned session and credentials. While this pass runs, the same account
 // and filename encoding always resolve to the same connected tab.
-priv fn append_restored_path(mut job: SolJob, row: TransferRow, verify: bool, mut names: std.Set<str>) -> bool {
+priv fn append_restored_path(mut job: SolJob, row: TransferRow, options: EngineOptions, mut names: std.Set<str>) -> bool {
     if job.op != row.op || !same_server(row, job.cfg) || job.cfg.encoding != row.encoding ||
        job.resume_tree is .Some(_) || (row.scanned && row.recovering) ||
        job.opts.conflict != row.policy || job.priority != row.priority ||
        job.paused != row.paused || job.start_utc != row.start_utc || job.stage_id != row.stage_id ||
-       job.recovering != row.recovering || job.opts.verify_sha256 != (verify || row.verify) ||
+       job.recovering != row.recovering || job.opts.verify_sha256 != (options.verify_sha256 || row.verify) ||
+       job.opts.verify_existing != (options.verify_existing || row.verify_existing) ||
        job.opts.preserve_mtime != row.preserve_time || !job.target_name.is_empty() ||
        job.guards.is_empty() != row.plan.is_empty() { return false }
     if row.filters is .Some(filters) {
@@ -377,7 +382,7 @@ priv fn restore_connected_queue(mut s: SolState) {
     let names = std.Set.new<str>()
     for row in move rows {
         if std.mem.replace(mut current, .None) is .Some(job) {
-            let added = append_restored_path(mut job, row, s.opts.verify_sha256, mut names)
+            let added = append_restored_path(mut job, row, s.opts, mut names)
             current = .Some(move job)
             if added { continue }
         }

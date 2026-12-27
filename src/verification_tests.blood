@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Original checks enable SHA-256 and stay attached to paused, retried and restored files" {
+    provide { Sol } {
+        let s = fixture()
+        s.page = .Settings
+        activate(mut s, .VerifyExisting, false)
+        assert s.opts.verify_existing && s.opts.verify_sha256
+        let t = fixture()
+        assert restore_settings(mut t, settings_text(s))
+        assert t.opts.verify_existing && t.opts.verify_sha256
+        t.page = .Settings
+        activate(mut t, .VerifyExisting, false)
+        assert !t.opts.verify_existing && t.opts.verify_sha256
+        activate(mut t, .VerifyExisting, false)
+        activate(mut t, .Tune(.ToggleVerify), false)
+        assert !t.opts.verify_existing && !t.opts.verify_sha256 && !t.prefs.verify_existing && !t.prefs.verify
+
+        let job = queue_test_job(s, .Upload, "/source/first", "/target", 2)
+        let retired = transfer_row(job, 0)
+        let child = child_row(retired, ChildFile { name: "child", size: 3 })
+        assert child.verify && child.verify_existing
+        s.offline = [move retired, move child]
+        assert restore_queue(mut t, queue_text(s))
+        t.connected = true
+        restore_connected_queue(mut t)
+        assert t.queue.len() == 2
+        for i in 0..2 {
+            let .Some(item) = t.queue.get(i) else { assert false; return }
+            let opts = dispatch_options(t.opts, item.opts)
+            assert opts.verify_existing && opts.verify_sha256
+        }
+        assert dispatch_options(s.opts, t.opts).verify_existing
+    }
+}
+
+test "Original checks have distinct bilingual controls and accessible switch states" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 1024)
+        defer Sol.drop_surface(surface)
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for fr in [false, true] {
+                let s = fixture()
+                s.page = .Settings
+                s.prefs.french = fr
+                let hits: Vec<Target> = []
+                draw_settings(c, s, mut hits, 0.0, 0.0)
+                let files = fit_target(hits, .Tune(.ToggleVerify))
+                let original = fit_target(hits, .VerifyExisting)
+                assert files.x + files.w < original.x && ui_width(c, tr(s, "Verify SHA-256")) <= 158.0
+                assert ui_width(c, tr(s, "Check originals")) <= 158.0
+                assert ui_width(c, tr(s, "May read originals twice. Limits in KiB/s, 0 = unlimited.")) <= 526.0
+                assert dialog_order(hits).contains(.VerifyExisting)
+                assert button_label(s, .VerifyExisting, tr(s, "Off")) ==
+                       (if fr { "Vérifier l’original, Non" } else { "Check originals, Off" })
+            }
+        }
+    }
+}
