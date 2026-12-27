@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Keep both preserves earlier aliases when the destination changes during preflight" {
+    provide { std.sys.Host } {
+        let s = fixture()
+        let job = new_job(s, .Upload)
+        job.paths = ["/source/a", "/source/b", "/source/c"]
+        job.destination = "/data"
+        job.opts.conflict = .Overwrite
+        let listing: Vec<RemoteEntry> = [RemoteEntry { name: "a" }, RemoteEntry { name: "b" }]
+        for round in 0..2 {
+            let reply = SolReply {}
+            assert (try inspect_destinations(job, listing, mut reply)).is_ok()
+            if round == 0 { assert reply.conflicts == ["a", "b"] }
+            else { assert reply.conflicts == ["a (1)", "c"] }
+            s.conflicts = move reply.conflicts
+            s.alternatives = move reply.alternatives
+            s.held = .Some(move job)
+            s.apply_all = true
+            resolve_conflict(mut s, .KeepBoth)
+            let .Some(next) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+            job = move next
+            if round == 0 {
+                listing.push(RemoteEntry { name: "a (1)" })
+                listing.push(RemoteEntry { name: "c" })
+            }
+        }
+        let reply = SolReply {}
+        assert (try inspect_destinations(job, listing, mut reply)).is_ok()
+        assert reply.conflicts.is_empty()
+        let restored = fixture()
+        assert restore_queue(mut restored, queue_text(s))
+        assert restored.offline[0].remote == "/data/a (1) (1)"
+        assert restored.offline[1].remote == "/data/b (1)"
+        assert restored.offline[2].remote == "/data/c (1)"
+    }
+}
+
+test "A failed destination check cannot prompt for a partial list of replacements" {
+    provide { std.sys.Host } {
+        let s = fixture()
+        let job = new_job(s, .Upload)
+        job.paths = ["/source/existing", "/source/link", "/source/unseen"]
+        job.destination = "/target"
+        job.opts.conflict = .Overwrite
+        let listing: Vec<RemoteEntry> = [
+            RemoteEntry { name: "existing" }, RemoteEntry { name: "link", is_symlink: true },
+            RemoteEntry { name: "unseen" },
+        ]
+        let reply = SolReply {}
+        let .Err(FtpError { msg }) = try inspect_destinations(job, listing, mut reply) else { assert false; return }
+        reply.error = msg
+        begin_job(mut s, job.clone())
+        s.pending = .None
+        let result = BatchResult { id: 0, job: move job, reply: move reply }
+        assert !finish_batch(mut s, move result, false)
+        assert s.held is .None && s.confirm is .Idle && s.failed.len() == 3
+        assert s.error && s.status.contains("Destination is a link")
+    }
+}
