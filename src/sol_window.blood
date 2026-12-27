@@ -109,7 +109,7 @@ priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
         prepare_sky(mut d.sky, v, d.art.sky, d.base, scale, s.prefs.light)
         base.sky = d.sky
         draw_dashboard(base, v, s, mut d.hits)
-        if d.reader != 0 {
+        if std.os.target() is .Linux && d.reader != 0 {
             let summary = if base.reader == 0 { "" } else { reader_frame(base.reader, s, v, d.hits) }
             Sol.atspi_set(d.reader, terminated(summary), showing, s.prefs.french)
         }
@@ -375,7 +375,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         0x300 => {
             d.selecting = .None
             d.modifiers = (ev.c & 65535).to_u16()
-            if d.outgoing is .Some(_) {
+            if std.os.target() is .Linux && d.outgoing is .Some(_) {
                 if ev.b == 27 {
                     abort_outgoing(mut d, mut s)
                     s.status = tr(s, "Desktop drag cancelled")
@@ -409,7 +409,9 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         0x400 | 0x401 | 0x402 => {
             if d.outgoing is .None {
                 pointer(mut d, mut s, ev)
-                if ev.kind == 0x400 && s.drag is .Some(_) { drag_outside(mut d, mut s) }
+                if std.os.target() is .Linux && ev.kind == 0x400 && s.drag is .Some(_) {
+                    drag_outside(mut d, mut s)
+                }
             }
         },
         0x1000 | 0x1002 | 0x1003 | 0x1004 => {
@@ -485,7 +487,8 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
 priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     save_preferences(mut d, mut s)
     save_rules(mut s)
-    poll_outgoing(mut d, mut s)
+    update_desktop_copy(mut s)
+    if std.os.target() is .Linux { poll_outgoing(mut d, mut s) }
     if poll_profile_picker(mut s) { d.dirty = true }
     if s.next_start != 0 && release_due(mut s, schedule_now()) { d.dirty = true }
     refresh_matches(mut s)
@@ -762,6 +765,14 @@ priv fn install_window_icon(window: u64, art: SolArt) -> bool needs { Sol } {
     applied
 }
 
+// Blood 0.0.23 retains unreachable imports when the target check is inside defer.
+priv fn close_desktop_services(reader: u64, source: u64) needs { Sol } {
+    if std.os.target() is .Linux {
+        Sol.atspi_close(reader)
+        Sol.drag_close(source)
+    }
+}
+
 priv fn run_sol(launch: Launch, remote: str) -> u8
     needs { Sol, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
 {
@@ -794,10 +805,11 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     let beam = Sol.cursor(1)
     defer { if hand != 0 { Sol.destroy_cursor(hand) } }
     defer { if beam != 0 { Sol.destroy_cursor(beam) } }
-    let source = Sol.drag_source(window)
-    defer Sol.drag_close(source)
-    let reader = if std.sys.Env.var("MIFTP_ATSPI") == .Some("1") { Sol.atspi_open() } else { 0u64 }
-    defer Sol.atspi_close(reader)
+    let source = if std.os.target() is .Linux { Sol.drag_source(window) } else { 0u64 }
+    let reader = if std.os.target() is .Linux && std.sys.Env.var("MIFTP_ATSPI") == .Some("1") {
+        Sol.atspi_open()
+    } else { 0u64 }
+    defer close_desktop_services(reader, source)
     let d = Desktop { window, renderer, art, hand, beam, ew, ns, reader, drag_handle: source, start: std.perf.now_ns() }
     let home = std.sys.Env.var("HOME") ?? "/"
     let s = SolState {

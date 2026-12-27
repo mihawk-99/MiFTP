@@ -71,6 +71,11 @@ def check_imports(sources, target):
         "miftp_rename_new": "i32 (ptr, ptr)",
         "miftp_set_mode": "i32 (ptr, i32)",
         "miftp_local_space": "i32 (ptr, ptr, ptr, ptr)",
+        "SDL_CreateWindow": "i64 (ptr, i32, i32, i64)",
+        "SDL_PollEvent": "i8 (ptr)",
+        "miftp_dialog_start": "void (i64, ptr, i8)",
+        "miftp_dialog_key": "void (i64, ptr, i8)",
+        "miftp_dialog_result": "i32 (ptr, i64)",
     }
     attrs = ", ".join([c_long, "i64"] + [c_long] * 5)
     layouts = {"readdir_ex": attrs, "statvfs": ", ".join(["i64"] * 11)}
@@ -97,6 +102,9 @@ def check_imports(sources, target):
     for name in ("renameat2", "statvfs", "fchmodat"):
         if name in imports:
             errors.append(f"unexpected direct binding {name}")
+    for name in sorted(imports):
+        if name.startswith(("miftp_atspi_", "miftp_drag_")):
+            errors.append(f"unexpected Linux desktop binding {name}")
     if errors:
         raise ValueError(f"{target}: " + ", ".join(errors))
 
