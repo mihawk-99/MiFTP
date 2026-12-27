@@ -10,6 +10,7 @@ settings, files, transfer history and server paths use the temporary tree.
 import argparse
 from collections import deque
 import hashlib
+from itertools import islice
 import json
 import math
 import os
@@ -60,6 +61,45 @@ def check_tree(tree, count, flat):
     assert seen == count, (seen, count)
 
 
+MANIFEST_LIMIT = 268_435_456
+PAGE_ROWS = 512
+
+
+def write_paged_queue(journal, rows):
+    parts = journal.with_suffix(".json.parts")
+    parts.mkdir(parents=True)
+    pages = []
+    total_bytes = 0
+    source = iter(rows)
+    while batch := list(islice(source, PAGE_ROWS)):
+        data = json.dumps(batch, separators=(",", ":")).encode()
+        key = hashlib.sha256(data).hexdigest()
+        (parts / key).write_bytes(data)
+        pages.append(key)
+        total_bytes += len(data)
+    manifest = json.dumps(dict(pages=pages, version=2, paused=False, rows=[]))
+    journal.write_text(manifest)
+    return len(pages), total_bytes + len(manifest)
+
+
+def write_fixture(journal, row, count, flat):
+    def item(i):
+        return dict(row, local=row["local"] + "/" + name(i, True),
+                    remote=row["remote"] + "/" + name(i, True), size=len(content(i)))
+
+    if flat:
+        # Keep the v1 workload where it fits. The last index has the
+        # longest name and size. Include the default JSON separators.
+        header = len(json.dumps(dict(version=1, paused=False, rows=[])))
+        if header + count * (len(json.dumps(item(count - 1))) + 2) > MANIFEST_LIMIT:
+            write_paged_queue(journal, (item(i) for i in range(count)))
+            return
+        items = [item(i) for i in range(count)]
+    else:
+        items = [row]
+    journal.write_text(json.dumps(dict(version=1, paused=False, rows=items)))
+
+
 def page(path, key):
     data = (path.with_suffix(".json.parts") / key).read_bytes()
     assert hashlib.sha256(data).hexdigest() == key
@@ -104,7 +144,7 @@ def check_pages(journal, rows):
     return len(active), journal.stat().st_size + sum((folder / key).stat().st_size for key in active)
 
 
-def check_history(journal, count, flat):
+def check_history(journal, count, flat, recovery=False):
     rows = read_queue(journal)
     assert len(rows) == (count if flat else 1)
     if flat:
@@ -117,7 +157,7 @@ def check_history(journal, count, flat):
     for group in groups:
         for file in group:
             leaf = Path(file["remote"]).name if flat else file["name"]
-            assert file["outcome"] == 1, (leaf, file.get("reason") or file.get("error"))
+            assert file["outcome"] == 1 or (recovery and file["outcome"] == 2), (leaf, file.get("reason") or file.get("error"))
             i = int(Path(leaf).stem)
             assert 0 <= i < count and leaf == name(i, flat) and not seen[i], leaf
             seen[i] = 1
@@ -173,7 +213,46 @@ class Usage:
                 f"mean {100 * self.cpu / elapsed:.0f}%, peak {peak}")
 
 
-def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=600):
+def interrupt_transfer(command, env, journal, flat, timeout):
+    # Kill only this disposable client, after a checkpoint has real results
+    # while other files remain pending. The timed run starts on relaunch.
+    original = dict(env)
+    original.pop("MIFTP_SCALE_FD", None)
+    child = subprocess.Popen(command, env=original)
+    deadline = time.monotonic() + timeout
+    last = journal.stat().st_mtime_ns
+    try:
+        while time.monotonic() < deadline:
+            assert child.poll() is None, child.returncode
+            time.sleep(.05)
+            stamp = journal.stat().st_mtime_ns
+            if stamp == last:
+                continue
+            last = stamp
+            metadata = json.loads(journal.read_bytes())
+            if metadata["version"] != 2:
+                continue
+            keys = metadata["pages"] if flat else metadata["rows"][0]["parts"]
+            if len(keys) < 2:
+                continue
+            try:
+                if flat:
+                    if page(journal, keys[0])[0]["outcome"] or not page(journal, keys[-1])[0]["outcome"]:
+                        continue
+                elif metadata["rows"][0]["outcome"] or not any(item["outcome"] for item in page(journal, keys[0])):
+                    continue
+            except FileNotFoundError:
+                continue
+            child.kill()
+            assert child.wait(10) == -signal.SIGKILL
+            print(f"Interrupted transfer after {len(keys):,} checkpoint pages")
+            return
+        raise AssertionError("No partial checkpoint observed. Try a larger workload.")
+    finally:
+        stop(child)
+
+
+def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=600, crash=False):
     env = dict(os.environ, HOME=str(root),
                XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"),
                SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
@@ -203,32 +282,33 @@ def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=60
         journal = config / "queue.json"
         env["XDG_CONFIG_HOME"] = str(config.parent)
         target = (remote if upload else dest) / "tree"
+        # Before a flat selection's next progress sample, Overwrite may
+        # legitimately ask about a destination published just before SIGKILL.
+        # Resume revalidates each such file without an interactive prompt.
+        policy = "resume" if crash and flat else "overwrite"
         row = dict(host="127.0.0.1", port=port, user="anonymous", protocol="ftp",
                    upload=upload, local=str((source if upload else dest) / "tree"),
                    remote=str(remote / "tree"), size=0, priority=2, paused=False,
-                   started=False, outcome=0, policy="overwrite")
+                   started=False, outcome=0, policy=policy)
         expected = count if flat else 1
         if flat:
             target.mkdir()
-            items = [dict(row, local=row["local"] + "/" + name(i, True),
-                          remote=row["remote"] + "/" + name(i, True), size=len(content(i)))
-                     for i in range(count)]
-        else:
-            items = [row]
-        journal.write_text(json.dumps(dict(version=1, paused=False, rows=items)))
-        del items
+        write_fixture(journal, row, count, flat)
+        verbose = os.environ.get("MIFTP_TEST_TRACE") == "1"
+        command = [binary, "-H", "127.0.0.1", "-P", str(port), "-j", str(workers),
+                   *(["-v"] if verbose else []), "--no-turbo", "gui", remote]
+        if crash:
+            print(f"Starting {direction} with {policy} policy")
+            interrupt_transfer(command, env, journal, flat, timeout)
         modified = journal.stat().st_mtime_ns
         start = time.monotonic()
-        verbose = os.environ.get("MIFTP_TEST_TRACE") == "1"
         trace = root / "protocol.log"
         samples = root / "ui.log"
         with trace.open("w") as log, samples.open("w") as events:
             if ui:
                 env["MIFTP_SCALE_FD"] = str(events.fileno())
             launch_ns = time.monotonic_ns()
-            child = subprocess.Popen([binary, "-H", "127.0.0.1", "-P", str(port),
-                                      "-j", str(workers), *(["-v"] if verbose else []),
-                                      "--no-turbo", "gui", remote], env=env, stderr=log,
+            child = subprocess.Popen(command, env=env, stderr=log,
                                      pass_fds=(events.fileno(),) if ui else ())
         usage = Usage(child.pid, start)
         report = start + 15
@@ -261,15 +341,15 @@ def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=60
         finally:
             stop(child)
         try:
-            pages, storage = check_history(journal, count, flat)
+            pages, storage = check_history(journal, count, flat, crash)
         except AssertionError:
             if verbose:
                 with trace.open() as log:
                     print([line.strip() for line in log if "Transfer failed:" in line][:5])
             raise
         check_tree(target, count, flat)
-        print(f"PASS {direction} {count:,} files, {elapsed:.2f} s including startup and history,"
-              f" {count / elapsed:,.0f} files/s, " + usage.metrics(elapsed) +
+        speed = "since restart" if crash else f"including startup and history, {count / elapsed:,.0f} files/s"
+        print(f"PASS {direction} {count:,} files, {elapsed:.2f} s {speed}, " + usage.metrics(elapsed) +
               f", history {storage / 1024**2:.1f} MiB in {pages} pages")
         if ui:
             print(direction, ui_metrics(samples, launch_ns))
@@ -294,6 +374,7 @@ def isolated(options):
             "--files", str(options.files), "--workers", str(options.workers),
             "--timeout", str(options.timeout), "--scratch", "/bench",
             *(["--flat"] if options.flat else []), *(["--ui"] if options.ui else []),
+            *(["--crash"] if options.crash else []),
         ]
         subprocess.run(command, check=True)
 
@@ -303,6 +384,7 @@ if __name__ == "__main__":
     args.add_argument("--files", type=int, default=5000)
     args.add_argument("--workers", type=int, default=16)
     args.add_argument("--flat", action="store_true", help="One queue row for every selected file")
+    args.add_argument("--crash", action="store_true", help="Kill the desktop at a partial checkpoint and verify recovery")
     args.add_argument("--isolated", action="store_true", help="Run in a private bubblewrap network and filesystem")
     args.add_argument("--binary", type=Path, default=MIFTP_BIN)
     args.add_argument("--scratch", type=Path, help="Parent of the private temporary tree")
@@ -321,6 +403,6 @@ if __name__ == "__main__":
         try:
             wait_port(port)
             run(Path(folder).resolve(), port, options.files, options.workers, options.flat,
-                options.binary.resolve(), options.ui, options.timeout)
+                options.binary.resolve(), options.ui, options.timeout, options.crash)
         finally:
             stop(server)
