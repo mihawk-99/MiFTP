@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Clipboard output is intentionally narrower than the in-memory queue.
+// Only file basenames, protocol, port, direction, size, priority and fixed
+// status categories belong here. Never copy account details or server text.
+priv struct QueueReport {
+    text: str = ""
+    lines: u64 = 0
+    full: bool = false
+}
+
+priv fn report_name(path: str) -> str {
+    let leaf = basename_of(path)
+    if leaf.len() > 1024 { return "…" }
+    std.json.encode(leaf)
+}
+
+priv fn report_line(mut out: QueueReport, line: str) {
+    if out.lines >= 200 || out.text.len() + line.len() > 65536 { out.full = true; return }
+    if out.lines != 0 { out.text.push("\n") }
+    out.text.push(line)
+    out.lines += 1
+}
+
+priv fn report_item(mut out: QueueReport, s: SolState, op: Operation, path: str, protocol: str, port: u16,
+                    size: u64, priority: u8, state: str) {
+    let direction = tr(s, if op is .Upload { "Upload" } else { "Download" })
+    let label = tr(s, priority_name(priority))
+    let kind = if valid_protocol(protocol) { to_upper_ascii(protocol) } else { "?" }
+    let bytes = if size == 0 { "—" } else { fmt_bytes(size) }
+    report_line(mut out, "$kind $port · $direction · ${report_name(path)} · $bytes · $label · ${tr(s, state)}")
+}
+
+priv fn report_transfer(mut out: QueueReport, s: SolState, row: TransferRow, offline: bool) {
+    if !row.selected || out.full { return }
+    let state = if row.cancelled { "Cancelled" }
+                else if row.incomplete_scan { "Folder scan incomplete" }
+                else if row.outcome == FILE_FAILED || s.chosen_tab is .Failed { failure_hint(row.status) }
+                else if row.outcome == FILE_SKIPPED { "Skipped" }
+                else if s.chosen_tab is .Successful { "Successful" }
+                else if offline { "Offline" }
+                else if s.paused || row.paused { "Paused" }
+                else if row.started { "Active" } else { "Queued" }
+    report_item(mut out, s, row.op, if row.op is .Upload { row.local } else { row.remote },
+                row.protocol, row.port, row.size, row.priority, state)
+    for file in row.children {
+        if out.full { break }
+        if file.outcome != FILE_FAILED { continue }
+        let reason = tr(s, if file.cancelled { "Cancelled" } else { failure_hint(file.error) })
+        report_line(mut out, "  ↳ ${report_name(file.name)} · $reason")
+    }
+}
+
+priv fn queue_details(s: SolState) -> str {
+    let out = QueueReport {}
+    if s.chosen_tab is .Waiting {
+        for i in s.pending_rows {
+            if out.full { break }
+            report_transfer(mut out, s, s.running[i], false)
+        }
+        for i in 0..s.queue.len() {
+            if out.full { break }
+            let .Some(job) = s.queue.get(i) else { break }
+            if job.picks.is_empty() { continue }
+            let state = if s.paused || job.paused { "Paused" } else { "Queued" }
+            for j in 0..job.paths.len() {
+                if out.full { break }
+                if !job.picks.contains_str(job.paths[j]) { continue }
+                let size = if j < job.sizes.len() { job.sizes[j] } else { 0u64 }
+                report_item(mut out, s, job.op, job.paths[j], job.cfg.protocol, job.cfg.port, size, job.priority, state)
+            }
+        }
+        for row in s.offline {
+            if out.full { break }
+            report_transfer(mut out, s, row, true)
+        }
+    } else {
+        for i in 0..tab_count(s, s.chosen_tab) {
+            if out.full { break }
+            report_transfer(mut out, s, queue_parent(s, i), false)
+        }
+    }
+    if out.full { out.text.push("\n… "); out.text.push(tr(s, "Report shortened. Select fewer transfers.")) }
+    move out.text
+}
+
+priv fn copy_queue_details(mut s: SolState) needs { Sol } {
+    refresh_matches(mut s)
+    let text = queue_details(s)
+    if text.is_empty() { s.status = tr(s, "Select transfers to copy their details."); return }
+    if !Sol.set_clipboard(terminated(text)) { problem(mut s, tr(s, "Cannot access the clipboard.")); return }
+    s.clipboard = .None
+    s.status = tr(s, "Transfer details copied.")
+}

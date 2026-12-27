@@ -118,12 +118,24 @@ priv fn remove_selected(mut s: SolState) {
 }
 
 priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: bool) {
+    // Multiple events can arrive before the next redraw. Retire hidden
+    // selections before applying another command to the current results.
+    refresh_matches(mut s)
     let count = tab_count(s, s.chosen_tab)
     if key == 27 { clear_queue_marks(mut s); return }
     if key == 127 && !repeated { remove_selected(mut s); return }
     if count == 0 { return }
     if ctrl && key == 'a' { mark_queue(mut s, QueueRange { start: 0, end: count }); return }
+    if ctrl && (key == '1' || key == '2' || key == '3') {
+        if s.chosen_tab is .Waiting && !repeated && queue_marked(s) > 0 {
+            adjust_selected(mut s, if key == '1' { .High } else if key == '2' { .Normal } else { .Low }, false)
+            refresh_matches(mut s)
+        }
+        return
+    }
+    if filtering(s.queue_search) && s.queue_search.order.is_empty() { return }
     let i = std.num.min(s.queue_caret ?? 0, count-1)
+    if filtering(s.queue_search) && !s.queue_search.included.contains(i) { i = s.queue_search.order[0] }
     if (key == 13 || key == 0x40000058) && !repeated {
         if s.chosen_tab is .Failed { retry_failed(mut s, true) } else { expand_transfer(mut s, i) }
         return
@@ -135,12 +147,11 @@ priv fn queue_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, repeated: 
              else if key == KEY_DOWN || key == KEY_PAGE_DOWN { if s.queue_caret is .None { 0 } else { std.num.min(count-1, i+step) } }
              else { return }
     if filtering(s.queue_search) {
-        if s.queue_search.order.is_empty() { return }
         let rank = 0u64
         while rank+1 < s.queue_search.order.len() && s.queue_search.order[rank] < i { rank += 1 }
         let last = s.queue_search.order.len()-1
-        if key == KEY_HOME || s.queue_caret is .None { rank = 0 }
-        else if key == KEY_END { rank = last }
+        if key == KEY_END { rank = last }
+        else if key == KEY_HOME || s.queue_caret is .None { rank = 0 }
         else if key == KEY_UP || key == KEY_PAGE_UP { rank -= std.num.min(rank, step) }
         else { rank = std.num.min(last, rank+step) }
         to = s.queue_search.order[rank]

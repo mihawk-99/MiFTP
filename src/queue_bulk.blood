@@ -6,20 +6,33 @@ namespace miftp
 // Partition each waiting batch once. A selection of 100,000 paths must
 // never clone or compact the original vector once per selected file.
 priv fn split_picked(mut job: SolJob) -> SolJob {
+    let search = std.mem.replace(mut job.search, PathMatches {})
     reset_path_caches(mut job)
     let paths = std.mem.replace(mut job.paths, [])
     let sizes = std.mem.replace(mut job.sizes, [])
     let marks = std.mem.replace(mut job.picks, std.Set.new<str>())
     let picked = job.clone()
     picked.picks = move marks
-    for i in 0..paths.len() {
-        if picked.picks.contains_str(paths[i]) {
-            picked.paths.push(paths[i].clone())
+    // Priority and pause change neither name nor endpoint. Carry any
+    // matching path bits with the paths, unless splitting can change
+    // the single-file target name. The disk pages still need rebuilding.
+    let keep = job.target_name.is_empty() && (search.parent || search.names.len() == paths.len())
+    if keep {
+        job.search = PathMatches { revision: search.revision, parent: search.parent }
+        picked.search = PathMatches { revision: search.revision, parent: search.parent }
+    }
+    let i = 0u64
+    for path in move paths {
+        if picked.picks.contains_str(path) {
+            picked.paths.push(move path)
             if i < sizes.len() { picked.sizes.push(sizes[i]) }
+            if keep && !search.parent { picked.search.names.push(search.names[i]) }
         } else {
-            job.paths.push(paths[i].clone())
+            job.paths.push(move path)
             if i < sizes.len() { job.sizes.push(sizes[i]) }
+            if keep && !search.parent { job.search.names.push(search.names[i]) }
         }
+        i += 1
     }
     picked
 }
