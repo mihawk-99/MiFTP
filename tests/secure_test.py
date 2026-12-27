@@ -382,6 +382,31 @@ async def failed_sftp_close(port, args, root):
     print("PASS SFTP rejects incomplete readback and keeps the original after a failed close")
 
 
+async def bounded_sftp_reads(port, args, root, reads):
+    folder = root / "server" / "tiny"
+    folder.mkdir()
+    target = root / "tiny-download"
+    target.mkdir()
+    data = os.urandom(8192)
+    (folder / "file").write_bytes(data)
+    (folder / "empty").touch()
+    await client(port, args, "--verify", "download", "/tiny", target)
+    assert (target / "tiny" / "file").read_bytes() == data
+    assert (target / "tiny" / "empty").read_bytes() == b""
+    # Both the transfer and the independent digest must read to EOF.
+    # Leave room for libssh2 to pipeline a few packets per handle.
+    for name in ("file", "empty"):
+        offsets = [off for leaf, off in reads if leaf == name]
+        assert offsets.count(0) == 2 and len(offsets) <= 8, (name, offsets)
+
+    for name, content in (("grew", data), ("was-empty", b"")):
+        (folder / name).write_bytes(content)
+        await client(port, args, "--retries", "0", "download", f"/tiny/{name}", target,
+                     failure="Download exceeded the expected file size")
+        assert not (target / name).exists()
+    print("PASS SFTP bounds read-ahead on small files and still rejects unexpected bytes")
+
+
 async def short_sftp_reads(port, args, root):
     folder = root / "server" / "short-reads"
     folder.mkdir()
@@ -547,6 +572,7 @@ async def ssh(root):
     lookups = []
     attempts = {}
     same_time_reads = []
+    tiny_reads = []
 
     class Files(asyncssh.SFTPServer):
         async def scandir(self, path):
@@ -591,6 +617,11 @@ async def ssh(root):
 
         def read(self, file_obj, offset, size):
             path = Path(os.fsdecode(file_obj.name))
+            if path.parent.name == "tiny":
+                tiny_reads.append((path.name, offset))
+                if offset == 0 and path.name in ("grew", "was-empty"):
+                    with path.open("ab") as out:
+                        out.write(b"+")
             if path.parent.name == "same-time" and offset == 0:
                 same_time_reads.append(path.name)
             if path.parent.name == "retry-edits":
@@ -709,6 +740,7 @@ async def ssh(root):
         assert auth_attempts
         await mixed_sftp_entries(port, args, root, lookups)
         await failed_sftp_close(port, args, root)
+        await bounded_sftp_reads(port, args, root, tiny_reads)
         await short_sftp_reads(port, args, root)
         await changed_sftp_downloads(port, args, root)
         await untimed_sftp_uploads(port, args, root)

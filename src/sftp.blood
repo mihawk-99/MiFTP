@@ -351,6 +351,13 @@ priv fn sftp_entries(cli: FtpClient, h: u64, folder: str, mut folder_mode: str) 
     entries
 }
 
+// Limit libssh2 read-ahead near the expected end of a file without
+// taking the listed size for EOF. Even an empty file needs a real read
+// so extra bytes still fail the transfer or independent verification.
+priv fn sftp_chunk(lane: RateLane, space: u64, remaining: u64) -> u64 {
+    io_chunk(lane, std.num.min(space, std.num.max(1, remaining)))
+}
+
 priv fn sftp_read(h: u64, mut buf: std.bytes.Bytes, maximum: u64, small: bool, slot: FileMeter, timeout: u64) -> u64
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
@@ -401,7 +408,7 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
         let size = 0u64
         loop {
             cli.io_buf.clear()
-            let want = io_chunk(slots.receive, DATA_CHUNK_BYTES)
+            let want = sftp_chunk(slots.receive, DATA_CHUNK_BYTES, expected - size)
             let got = sftp_read(h, mut cli.io_buf, want, cli.small_sftp_reads, slot, cli.cfg.timeout)?
             if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
             if got == 0 { break }
