@@ -93,6 +93,13 @@ async def test(root, env, listener):
         port = server.get_port()
         command = [BINARY, "--sftp", "-H", HOST, "-P", str(port), "-u", "bench", "-p", password, "--retries", "0"]
         entry = f"[{HOST}]:{port} ".encode()
+        # A known DNS endpoint with a changed key must stay blocked even
+        # if the user pastes the new fingerprint with another host casing.
+        hosts.write_bytes(f"[localhost]:{port} ".encode() + other.export_public_key())
+        async with desktop("-H", "LOCALHOST"):
+            enter(fingerprint)
+            await asyncio.sleep(.3)
+        assert not attempts and not list(pins.glob("*.json"))
         # Neither a previously recorded different algorithm nor an OpenSSH
         # revocation is a new host. An unrelated host entry is harmless.
         for data in (entry + asyncssh.generate_private_key("ecdsa-sha2-nistp256").export_public_key(),
@@ -167,7 +174,7 @@ def main():
                    MIFTP_REDUCED_MOTION="1", NO_AT_BRIDGE="1", PATH=os.environ["PATH"],
                    LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", ""))
         subprocess.run(["xauth", "-f", auth, "add", display, ".", secrets.token_hex(16)], env=env, check=True)
-        with subprocess.Popen(["Xvfb", display, "-auth", auth, "-extension", "GLX", "-nolisten", "tcp",
+        with subprocess.Popen(["Xvfb", display, "-auth", auth, "-nolisten", "tcp",
                                "-screen", "0", "1400x900x24"], env=env, cwd=root) as xvfb:
             try:
                 xvfb.wait(timeout=.5)

@@ -52,6 +52,13 @@ int miftp_ssh_hosts(LIBSSH2_KNOWNHOSTS *keys, LIBSSH2_KNOWNHOSTS *restricted, co
             // libssh2 cannot apply OpenSSH wildcards or negated patterns.
             size_t hostlen = strcspn(p, " \t");
             if (!hostlen || !p[hostlen] || strcspn(p, "*?!") < hostlen) break;
+            // libssh2 compares literal names byte for byte. Canonicalize
+            // just the hostname list, never the OpenSSH hash or key data.
+            if (*p != '|') {
+                for (size_t i = 0; i < hostlen; ++i) {
+                    if (p[i] >= 'A' && p[i] <= 'Z') p[i] += 'a' - 'A';
+                }
+            }
             if (libssh2_knownhost_readline(store, p, strlen(p), LIBSSH2_KNOWNHOST_FILE_OPENSSH)) break;
         }
         if (ch == EOF) {

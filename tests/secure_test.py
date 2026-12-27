@@ -314,6 +314,22 @@ async def ssh(root):
         await client(port, args, "ls", "/", failure="Unknown SSH host")
         assert not auth_attempts
         print("PASS SSH refuses missing, changed and wrong-port host keys before login")
+        # DNS case is immaterial even when the saved entry is mixed-case,
+        # hashed with ssh-keygen or associated with an OpenSSH restriction.
+        name = f"[localhost]:{port} ".encode()
+        mixed = f"[LocalHost]:{port} ".encode()
+        hosts.write_bytes(name + user_key.export_public_key())
+        await client(port, args, "ls", "/", host="LOCALHOST", failure="host key mismatch")
+        hosts.write_bytes(b"@revoked " + mixed + host_key.export_public_key())
+        await client(port, args, "ls", "/", host="localhost", failure="revocation")
+        assert not auth_attempts
+        hosts.write_bytes(mixed + host_key.export_public_key())
+        await client(port, args, "ls", "/", host="localhost")
+        hosts.write_bytes(name + host_key.export_public_key())
+        subprocess.run(["ssh-keygen", "-H", "-f", hosts], check=True, capture_output=True)
+        assert hosts.read_bytes().startswith(b"|1|")
+        await client(port, args, "ls", "/", host="LOCALHOST")
+        print("PASS SSH matches DNS case for literal and hashed host keys, mismatches and revocations")
         hosts.write_bytes(address + host_key.export_public_key())
         await client(port, [*args, "--identity", key], "ls", "/", password=False, failure="passphrase")
         await client(port, [*args, "--identity", key], "ls", "/")

@@ -17,6 +17,24 @@ priv struct SftpAttrs {
 
 priv const SSH_AGAIN: i32 = -37
 
+// Only an absent endpoint may proceed to first contact. A different key
+// algorithm, a restriction or a lookup error always stops the connection.
+priv fn known_ssh_key(hosts: u64, restricted: u64, name: str, key: u64, size: u64, kind: i32) -> bool
+    needs { SecureIO } fails { FtpError }
+{
+    let raw = 1 | (1 << 16)
+    let address = terminated(name)
+    if SecureIO.match_host(restricted, address, key, size, raw, 0) != 2 {
+        fail FtpError { msg: "SSH known_hosts lists a revocation or certificate authority for $name. Connection refused." }
+    }
+    let check = SecureIO.match_host(hosts, address, key, size, raw | ((kind + 1) << 18), 0)
+    if check == 0 { return true }
+    if check != 2 || SecureIO.match_host(hosts, address, key, size, raw, 0) != 2 {
+        fail FtpError { msg: "SSH host key mismatch for $name. Connection refused." }
+    }
+    false
+}
+
 // Match the literal OpenSSH host:port identity. Never accept a bare key
 // for a different port, and never send credentials on a first-use mismatch.
 priv fn verify_ssh_host(ssh: u64, cfg: ServerConfig, mut prompt: Option<SshHostPin>)
@@ -44,15 +62,13 @@ priv fn verify_ssh_host(ssh: u64, cfg: ServerConfig, mut prompt: Option<SshHostP
     if loaded < 0 && !(loaded == -2 && missing) {
         fail FtpError { msg: "Cannot load SSH known_hosts. Add the verified host key first." }
     }
-    // Match the literal endpoint first. An entry for another algorithm is
-    // still a known host and must never turn into a first-contact prompt.
-    let raw = 1 | (1 << 16)
-    if SecureIO.match_host(restricted, terminated(name), key, size, raw, 0) != 2 {
-        fail FtpError { msg: "SSH known_hosts lists a revocation or certificate authority for $name. Connection refused." }
-    }
-    let check = SecureIO.match_host(hosts, terminated(name), key, size, raw | ((kind + 1) << 18), 0)
-    if check != 0 && (check != 2 || SecureIO.match_host(hosts, terminated(name), key, size, raw, 0) != 2) {
-        fail FtpError { msg: "SSH host key mismatch for $name. Connection refused." }
+    // OpenSSH normally hashes the lowercase name. Check the exact input
+    // too so an existing mixed-case hash can still refuse a changed key.
+    let canonical = std.text.ascii_lower_str(name)
+    let known = known_ssh_key(hosts, restricted, canonical, key, size, kind)?
+    if canonical != name {
+        let exact = known_ssh_key(hosts, restricted, name, key, size, kind)?
+        known = known || exact
     }
     if cfg.ssh_trust is .Some(trust) && trust.known_hosts == cfg.known_hosts {
         if trust.pin is .Some(pin) {
@@ -63,9 +79,9 @@ priv fn verify_ssh_host(ssh: u64, cfg: ServerConfig, mut prompt: Option<SshHostP
             }
             return
         }
-        if check == 2 { prompt = .Some(ssh_host_pin(ssh,cfg,kind)?) }
+        if !known { prompt = .Some(ssh_host_pin(ssh,cfg,kind)?) }
     }
-    if check != 0 { fail FtpError { msg: "Unknown SSH host $name. Verify its key in known_hosts." } }
+    if !known { fail FtpError { msg: "Unknown SSH host $name. Verify its key in known_hosts." } }
 }
 
 // The agent signs locally. Use it only when explicitly selected, and
