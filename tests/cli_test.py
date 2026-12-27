@@ -9,6 +9,7 @@ import re
 import select
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -47,7 +48,9 @@ class CommandLine(unittest.TestCase):
                 self.assertIn(message, text)
 
     def test_help_and_version(self):
-        for args in ([], ["--help"], ["-h"], ["rm", "--help"]):
+        if sys.platform.startswith("linux"):
+            self.check([], "--version", ok=True)
+        for args in (["--help"], ["-h"], ["rm", "--help"]):
             self.check(args, "--version", ok=True)
         for args in (["--version"], ["-V"], ["-p", "--help", "--version"], ["--version", "--proxy-user", MARKER]):
             self.check(args, f"MiFTP v{VERSION}", ok=True, exact=True)

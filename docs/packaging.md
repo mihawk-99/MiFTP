@@ -132,7 +132,7 @@ The workflow publishes nothing. Before distribution, review the bundled library 
 
 Linux is the only supported desktop target. After the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It checks socket, file, libssh2 and OpenSSL declarations in the generated LLVM modules, compiles every module for both targets and checks object headers. These checks stop before linking.
 
-Both targets keep the SDL window, event loop and file dialog calls. The check rejects references to Linux’s AT-SPI bridge and outgoing X11, Wayland and KDE drag adapters. Neither target has a native accessibility or outgoing drag adapter yet.
+With no arguments, both targets try to open the native SDL desktop without requiring a Linux display variable. The target check requires the SDL window, event loop and file dialog calls. The check rejects references to Linux’s AT-SPI bridge and outgoing X11, Wayland and KDE drag adapters. Neither target has a native accessibility or outgoing drag adapter yet.
 
 The target check also inspects the SFTP records passed to libssh2. On 64-bit Windows, C `long` is 32 bits and `LIBSSH2_SFTP_ATTRIBUTES` occupies 40 bytes. On 64-bit Linux and macOS the record occupies 56 bytes. File sizes, seek offsets and all eleven `LIBSSH2_SFTP_STATVFS` fields stay 64 bits on each target. Run `blood --frozen test -k "Windows SFTP"` to test the attribute conversions on Linux.
 
