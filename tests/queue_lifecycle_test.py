@@ -565,6 +565,22 @@ class DesktopQueue(unittest.TestCase):
     def test_changed_prefix_before_restored_upload_retry(self):
         self.check_changed_upload_prefix(True)
 
+    def test_recovery_rejects_local_edits_during_a_mismatched_comparison(self):
+        for root in (self.local, self.remote):
+            (root / "tree").mkdir()
+        target = self.local / "tree/report"
+        self.put(target, b"old!")
+        self.put(self.remote / "tree/report", b"copy", 1_700_000_000)
+        # The first comparison rejects these unequal bytes. A later worker
+        # must not adopt an intervening local edit as the original target.
+        self.after_open = (1, lambda _: self.put(target, b"edit", 1_650_000_000))
+        self.save(self.item("tree", started=True, scanned=True, size=4,
+                            children=[dict(name="report", size=4, outcome=0)]))
+        self.finish()
+        self.assertTrue(self.reads)
+        self.assertEqual(target.read_bytes(), b"edit")
+        self.assertEqual(self.saved()["tree"]["children"][0]["outcome"], 4)
+
     def test_changed_download_source_during_recovery(self):
         self.replace_source = self.remote / "restore"
         self.put(self.replace_source, b"initial")
@@ -731,6 +747,24 @@ class DesktopQueue(unittest.TestCase):
             self.assertEqual(row["outcome"], 4)
             for name in outcomes:
                 self.assertEqual(self.reads.count(self.remote / folder / name), 1)
+
+    def test_resume_retries_an_interrupted_equality_check_before_replacing(self):
+        for base in (self.local, self.remote):
+            (base / "resume").mkdir()
+        target = self.local / "resume/report"
+        source = self.remote / "resume/report"
+        self.put(target, b"same")
+        self.put(source, b"same", 1_700_000_000)
+        before = target.stat()
+        # Refuse only the first comparison. The next session can prove
+        # equality and skip the transfer without republishing the file.
+        self.on_first_read = lambda _: True
+        self.save(self.item("resume", verify=False))
+        self.finish()
+        self.assertEqual(target.stat().st_ino, before.st_ino)
+        self.assertEqual(target.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(self.reads, [source, source])
+        self.assertEqual(self.saved()["resume"]["children"][0]["outcome"], 2)
 
     def test_folder_of_skips_keeps_its_result(self):
         for base in (self.local, self.remote):
