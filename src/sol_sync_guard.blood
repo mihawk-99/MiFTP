@@ -50,19 +50,10 @@ priv fn check_sync_file(mut cli: FtpClient, job: FileJob, upload: bool, publishi
     if pair.blocked || !permits_direction(pair, if upload { .Upload } else { .Download }) {
         fail FtpError { msg: error }
     }
-    // Recheck each selected ancestor below the chosen root. A rename to
-    // a symlink must not redirect a worker that waited in the queue.
-    let relative = pair.path.clone()
-    let local = job.local_path.clone()
-    let remote = job.remote_path.clone()
-    while relative.contains("/") {
-        relative = parent_remote_dir(relative)
-        local = parent_remote_dir(local)
-        remote = parent_remote_dir(remote)
-        let .Some(dir) = sync_remote_entry(mut cli, remote)? else { fail FtpError { msg: error } }
-        if !dir.is_dir || dir.is_symlink { fail FtpError { msg: error } }
-    }
-    check_tree_path(parent_remote_dir(local), parent_remote_dir(job.local_path))?
+    // A queued job can outlive its chosen root. Check every ancestor
+    // again, including the root and any folder leading to it.
+    check_tree_path("/", parent_remote_dir(job.local_path))?
+    require_remote_folder(mut cli, parent_remote_dir(job.remote_path))?
     let current = local_snapshot(job.local_path)?
     if pair.local is .Some(expected) && current is .Some(st) {
         if expected.link || expected.dir || expected.size != st.len ||
@@ -75,7 +66,7 @@ priv fn check_sync_file(mut cli: FtpClient, job: FileJob, upload: bool, publishi
         }
     } else if !(pair.local is .None && current is .None) { fail FtpError { msg: error } }
     if pair.remote is .Some(expected) {
-        if !same_metadata(pair.remote, sync_remote_entry(mut cli, job.remote_path)?) {
+        if !same_metadata(pair.remote, remote_child(mut cli, job.remote_path, false)?) {
             fail FtpError { msg: error }
         }
         if publishing && !expected.digest.is_empty() &&

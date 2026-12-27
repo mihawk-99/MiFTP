@@ -23,8 +23,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def races(root):
+    # The editor and comparison tests may run concurrently. Avoid mutating
+    # the comparison's root directory while it reconciles MLSD and LIST.
+    (root / "remote/editor").mkdir(parents=True)
     for name in ("upload-source", "upload-target", "download-source", "download-target",
-                 "folder", "appeared", "inflight"):
+                 "folder", "appeared", "inflight", "upload-link", "download-link"):
         for side in ("local", "remote"):
             folder = root / side / name
             folder.mkdir(parents=True)

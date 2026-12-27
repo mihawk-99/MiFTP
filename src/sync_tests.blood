@@ -10,6 +10,14 @@ test "Sync rejects impossible timestamps instead of selecting the invalid date" 
     assert choose_difference(mut pair, false, false) && pair.direction is .Idle
 }
 
+test "Sync does not infer a newer copy from precision omitted by the other side" {
+    let item = TreeItem { path: "notes", size: 1, modified: "20250101120000", dir: false }
+    let pair = Difference { path: "notes", local: .Some(item.clone()),
+        remote: .Some(TreeItem { modified: "20250101120000.123", ..item }) }
+    assert choose_difference(mut pair, false, false)
+    assert pair.suggested is .Idle && pair.direction is .Idle
+}
+
 test "Sync editing an unchanged working copy does not report an unverified success" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-unverified-edit") { root =>
@@ -45,7 +53,9 @@ priv fn sync_race(root: str, port: u16, name: str)
     let job = new_job(s, .CompareTree)
     job.query.checksum = true
     s.scan.query.checksum = true
-    let .Ok(report) = try tree_report(job) else { assert false; return }
+    let result_scan = try tree_report(job)
+    if result_scan is .Err(FtpError { msg }) { std.sys.Stdio.eprintln("Compare $name: $msg") }
+    let .Ok(report) = move result_scan else { assert false; return }
     finish_scan(mut s, SolReply { report })
     let up = !name.starts_with("download")
     sync_choices(mut s.scan, if up { .Upload } else { .Download })
@@ -57,7 +67,14 @@ priv fn sync_race(root: str, port: u16, name: str)
     restore_connected_queue(mut s)
     let .Some(copy) = s.queue.get(0) else { assert false; return }
     assert (try check_sync_plan(copy)).is_ok()
-    if name == "folder" {
+    if name.ends_with("-link") {
+        // Preserve all file bytes, identities and times, but replace the
+        // compared folder with an indirect path to its former contents.
+        let dir = if up { "$root/remote/$name" } else { local.clone() }
+        assert (try std.sys.Fs.rename(dir, "$dir-retained")).is_ok()
+        assert (try std.sys.Fs.symlink("$dir-retained", dir)).is_ok()
+        assert (try check_sync_plan(copy)).is_err()
+    } else if name == "folder" {
         assert (try std.sys.Fs.remove(file)).is_ok()
         assert (try std.sys.Fs.make_dir_all(file)).is_ok()
         assert (try std.sys.Fs.write_atomic("$file/extra", "private")).is_ok()
@@ -74,7 +91,8 @@ priv fn sync_race(root: str, port: u16, name: str)
     let _ = std.sync.Mutex.into_inner(move notices)
     if name == "folder" { assert (try std.sys.Fs.exists(target)).ok() == .Some(false) }
     else {
-        let expected = if name == "appeared" { "late" } else if name == "upload-source" { "away" }
+        let expected = if name.ends_with("-link") { if up { "away" } else { "home" } }
+                       else if name == "appeared" { "late" } else if name == "upload-source" { "away" }
                        else if name == "download-source" { "home" } else { "edit" }
         assert (try std.sys.Fs.read_text(if up { target } else { file })).ok() == .Some(expected)
     }
@@ -92,7 +110,7 @@ test "Sync metadata and worker guards reject edits, replaced folders and late ar
         if std.sys.Env.var("MIFTP_SYNC_ROOT") is .Some(root) {
             let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
             assert port > 0 && root.starts_with("/tmp/miftp-sync-")
-            for name in ["upload-source","upload-target","download-source","download-target","folder","appeared","inflight"] {
+            for name in ["upload-source","upload-target","download-source","download-target","folder","appeared","inflight","upload-link","download-link"] {
                 sync_race(root, port, name)
             }
         }
@@ -111,28 +129,28 @@ test "Sync editor recovery keeps the original and any intervening remote copy" {
             let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
             let s = SolState { cfg, connected: true, feat: ServerFeatures { probed: true, mlsd: true, size: true } }
             let local = "$root/notes.txt"
-            let target = "$root/remote/notes.txt"
+            let target = "$root/remote/editor/notes.txt"
             assert (try std.sys.Fs.write_atomic(target, "base")).is_ok()
             assert (try std.sys.Fs.write_atomic(local, "work")).is_ok()
             let item = EditedFile {
-                local: local.clone(), remote: "/notes.txt", host: s.cfg.host.clone(), user: s.cfg.user.clone(), port,
+                local: local.clone(), remote: "/editor/notes.txt", host: s.cfg.host.clone(), user: s.cfg.user.clone(), port,
                 protocol: "ftp", base: (try compute_local_sha256(target)).ok() ?? "", size: 4, stamp: 1, changed: true,
             }
             let job = new_job(s, .UploadEdit)
             job.edit = .Some(item.clone())
             assert (try std.sys.Fs.write_atomic(target, "other")).is_ok()
             assert (try upload_edit(job, transfer_slots(1), TransferMeter {})).is_err()
-            assert (try std.sys.Fs.write_atomic("$root/remote/notes (1).txt", "busy")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/remote/editor/notes (1).txt", "busy")).is_ok()
             job.target_name = numbered_copy("notes.txt", 1)
             assert (try upload_edit(job, transfer_slots(1), TransferMeter {})).is_ok()
-            assert (try std.sys.Fs.read_text("$root/remote/notes (1).txt")).ok() == .Some("busy")
-            assert (try std.sys.Fs.read_text("$root/remote/notes (2).txt")).ok() == .Some("work")
+            assert (try std.sys.Fs.read_text("$root/remote/editor/notes (1).txt")).ok() == .Some("busy")
+            assert (try std.sys.Fs.read_text("$root/remote/editor/notes (2).txt")).ok() == .Some("work")
             assert (try std.sys.Fs.read_text(target)).ok() == .Some("other")
             assert (try std.sys.Fs.read_text(local)).ok() == .Some("work")
             // Trigger a late name collision after the FTP directory read.
-            assert (try std.sys.Fs.write_atomic("$root/remote/create-late", "")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/remote/editor/create-late", "")).is_ok()
             assert (try upload_edit(job, transfer_slots(1), TransferMeter {})).is_err()
-            assert (try std.sys.Fs.read_text("$root/remote/notes (3).txt")).ok() == .Some("late")
+            assert (try std.sys.Fs.read_text("$root/remote/editor/notes (3).txt")).ok() == .Some("late")
         }
     }
 }
