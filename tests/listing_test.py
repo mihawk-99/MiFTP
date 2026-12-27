@@ -80,6 +80,7 @@ class ListingTest(unittest.TestCase):
                         SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
                         MIFTP_REDUCED_MOTION="1", DBUS_SESSION_BUS_ADDRESS="disabled:")
         self.listings = {}
+        self.sizes = {}
         self.mlsd = False
         self.events = []
         test = self
@@ -93,10 +94,15 @@ class ListingTest(unittest.TestCase):
                 self.respond("211 End")
 
             def ftp_SIZE(self, path):
+                test.events.append(("SIZE", Path(path)))
+                if Path(path) in test.sizes:
+                    return self.respond(f"213 {test.sizes[Path(path)]}")
                 self.respond("502 Metadata unavailable")
 
-            ftp_MDTM = ftp_SIZE
-            ftp_MLST = ftp_SIZE
+            def ftp_MDTM(self, path):
+                self.respond("502 Metadata unavailable")
+
+            ftp_MLST = ftp_MDTM
 
             def ftp_LIST(self, path):
                 folder = Path(path)
@@ -280,6 +286,49 @@ class ListingTest(unittest.TestCase):
             with self.subTest(data=data):
                 self.assertEqual(self.classify(command, data, expected), ("matched", ""))
 
+    def test_other_systems(self):
+        examples = [
+            (b"docs.txt 906 01/02/24 Tue. 23:10:00", ("FILE", 906, "docs.txt")),
+            (b"512 Mar-27-2000 08:09:10   Work notes <DIR>", ("DIR", 512, "Work notes")),
+            (b"456 Mar-27-2000 08:09:10   Work notes", ("FILE", 456, "Work notes")),
+            (b"11.8 99/03/30 0930 d-ewrewr 998 1357 Test folder", ("DIR", 1357, "Test folder")),
+            (b"5.5 14/01/02 1000 ----re-r 74 98 Data.bin", ("FILE", 98, "Data.bin")),
+            (b'letter 101 528 6-Apr-07 14:21:18 255, 0 "oooo"', ("FILE", 528, "letter")),
+            (b'draft 101 20 6-Apr-07 14:21:18 0,1 "oogn"', ("FILE", 20, "draft")),
+            (b"VOL100 3390 2023/05/29 1 2 FB 80 800 PO ARCH.TEST", ("DIR", -1, "ARCH.TEST")),
+            (b"VOL100 3390 **NONE** 1 2 NONE 0 0 PO-E ARCH.TEST", ("DIR", -1, "ARCH.TEST")),
+        ]
+        for line, expected in examples:
+            with self.subTest(line=line):
+                self.assertEqual(self.classify("LIST", line + b"\r\n", expected), ("matched", ""))
+        malformed = [
+            b"docs.txt 906 01/02/24 aa. 23:10:00",
+            b"docs.txt 906 01/02/24 Tue. 23:10:00 extra",
+            b"512 Mar-32-2000 08:09:10 Work notes <DIR>",
+            b"512 Mar-27-2000 25:09:10 Work notes <DIR>",
+            b"512 Mar-27-2000 08:09:10 <DIR>",
+            b"11.8 99/02/30 0930 d-ewrewr 998 1357 Test folder",
+            b"11.8 99/03/30 0930 z-ewrewr 998 1357 Test folder",
+            b'letter 101 528 6-Apr-07 14:21:18 255, 0 "oooo" extra',
+            b'letter 101 528 6-Apr-07 14:21:18 255, "oooo"',
+            b"VOL100 3390 **NONE** 1 2 NONE 0 0 PO-E ARCH.TEST more",
+        ]
+        for line in malformed:
+            with self.subTest(line=line):
+                result, _ = self.listing("LIST", UNIX + line + b"\r\n")
+                self.assertEqual(result.returncode, 1)
+
+    def test_confirms_rounded_or_missing_sizes(self):
+        for proto, data, name in [
+            ("MLSD", b"type=file; empty.txt", "empty.txt"),
+            ("LIST", b"-rwxr-xr-x 1 alex users 1.1K Mar 27 20:04 note", "note"),
+            ("LIST", b"LOG.TXT;9 10/12 12-JAN-2026 10:05", "LOG.TXT;9"),
+        ]:
+            with self.subTest(name=name):
+                self.assertEqual(self.classify(proto, data + b"\r\n", ("FILE", 1117, name))[0], "rejected")
+                self.sizes[self.remote / name] = 1117
+                self.assertEqual(self.classify(proto, data + b"\r\n", ("FILE", 1117, name)), ("matched", ""))
+
     def test_empty_vs_malformed(self):
         for command in ("LIST", "MLSD"):
             with self.subTest(command=command, empty=True):
@@ -296,18 +345,32 @@ class ListingTest(unittest.TestCase):
     def test_filezilla(self):
         cases = list(filezilla_rows())
         self.assertEqual(Counter(row[0] for row in cases), {"LIST": 78, "MLSD": 10})
-        # Rejecting everything is safe but would hide major compatibility losses.
-        required = {1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 37, 73, 77, 86}
+        # Pin the outcome of every fixture. A new safe refusal is still a
+        # compatibility regression. Also exercise a server with precise SIZE.
+        needs_size = {8, *range(38, 45), 57, 61, 75, 76, 80, 83, 84}
+        unsupported = {33, 34, 35, 36, 47, 51, *range(65, 73), 74}
         counts = Counter()
         for number, (command, data, expected) in enumerate(cases, 1):
             with self.subTest(number=number, expected=expected):
                 status, detail = self.classify(command, data, expected)
                 counts[command, status] += 1
                 print(f"{number:02} {command} {expected!r}: {status} {detail}".rstrip())
-                allowed = {"matched"} if number in required else {"matched", "rejected"}
-                self.assertIn(status, allowed, detail)
+                refused = number in needs_size or number in unsupported
+                self.assertEqual(status, "rejected" if refused else "matched", detail)
+                if number in needs_size:
+                    tag, size, name = expected
+                    path = self.remote / name
+                    self.assertIn(("SIZE", path), self.events)
+                    self.sizes[path] = size if size >= 0 else 417
+                    verified = (tag, self.sizes[path], name)
+                    self.assertEqual(self.classify(command, data, verified), ("matched", ""))
+                    self.assertIn(("SIZE", path), self.events)
+                    self.sizes.clear()
+                    counts[command, "verified with SIZE"] += 1
+        # Case 33 uses Japanese month/day/year in Shift JIS.
+        self.cmd += ["--encoding", "SHIFT_JIS"]
+        self.assertEqual(self.classify(*cases[32]), ("matched", ""))
         print("FileZilla 3.72.1:", dict(counts))
-        self.assertGreaterEqual(counts["LIST", "matched"] + counts["MLSD", "matched"], 40)
 
 
 if __name__ == "__main__":

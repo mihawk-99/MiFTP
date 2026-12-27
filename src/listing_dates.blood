@@ -76,6 +76,15 @@ priv fn date_word(word: str) -> str {
     word[0..end].clone()
 }
 
+// The three UTF-8 date suffixes are each three bytes. Validate the
+// entire numeric field so corrupted column text cannot become a date.
+priv fn labeled_date(year: str, month: str, day: str) -> bool {
+    if year.len() != 7 || month.len() < 4 || month.len() > 5 || day.len() < 4 || day.len() > 5 { return false }
+    let yyyy = listing_uint(year[0..4]) ?? 0
+    yyyy >= 1000 && listing_day(yyyy, listing_uint(month[0..(month.len()-3)]) ?? 0,
+                                listing_uint(day[0..(day.len()-3)]) ?? 0)
+}
+
 // Return the number of fields consumed, never guessing a missing year.
 priv fn unix_date(f: Vec<str>, pos: u64) -> u64 {
     if pos+1 >= f.len() { return 0 }
@@ -92,9 +101,10 @@ priv fn unix_date(f: Vec<str>, pos: u64) -> u64 {
     let c = f[pos+2].clone()
     if (a.ends_with("년") && b.ends_with("월") && c.ends_with("일")) ||
        (a.ends_with("年") && b.ends_with("月") && c.ends_with("日")) {
-        let year = parse_u64_prefix(a) ?? 0
-        if year > 0 && listing_day(year,parse_u64_prefix(b) ?? 0,parse_u64_prefix(c) ?? 0) { return 3 }
-        return 0
+        return if labeled_date(a,b,c) { 3 } else { 0 }
+    }
+    if a.ends_with("月") && b.ends_with("日") && c.ends_with("年") {
+        return if labeled_date(c,a,b) { 3 } else { 0 }
     }
     let year = if c.len() == 4 { listing_uint(c) ?? 0 } else { 0u64 }
     if year < 1000 && !listing_clock(c) { return 0 }

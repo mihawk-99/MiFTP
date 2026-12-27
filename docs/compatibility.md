@@ -9,19 +9,21 @@ MiFTP uses the supplied FileZilla 3.72.1 source archive as a local engineering r
 
 The test reads the 88 cases in `tests/dirparsertest.cpp`, sends each over a fresh loopback FTP connection and checks the resulting name, item type and exact size when specified. It checks for omissions, duplicate rows and wrong names. These are transfer-oriented checks. They do not establish a match for every optional field, permission or date in FileZilla's tests.
 
-| Protocol | Exact matches | Explicit refusals |
-| --- | ---: | ---: |
-| LIST | 42 | 36 |
-| MLSD | 7 | 3 |
-| Total | **49** | **39** |
+| Test conditions | LIST accepted | MLSD accepted | Total accepted | Explicit refusals |
+| --- | ---: | ---: | ---: | ---: |
+| UTF-8, no exact size lookup | 51 | 7 | 58 | 30 |
+| UTF-8, server provides exact sizes | 63 | 10 | 73 | 15 |
+| Same, plus Shift JIS for the Japanese case | 64 | 10 | **74** | **14** |
 
-Results use UTF-8 by default and a server that cannot supply a missing size. Fixture numbers below are one-based in archive order.
+The test pins each case individually. The first pass disables the server’s `SIZE` command. The second repeats the 15 size-dependent cases with exact byte counts and checks the precise filename used for each request. A final pass retries the Japanese row with its matching encoding. These are controlled replies from the fixture server. A real server must supply a reliable byte count. Case numbers start at 1 in archive order.
 
-- **12 need a more precise size.** Cases 8, 38–44, 57, 75, 76 and 80 include rounded sizes, VMS allocation units or missing facts. MiFTP requests an exact `SIZE` before accepting a file. Guessing can truncate the transfer or create a false empty file.
-- **3 contain non-UTF-8 bytes.** Cases 33–35 fail in the default mode. Select a [matching character set](desktop.md#filename-encoding) for legacy FTP servers. Choosing an encoding does not add support for a particular server's date syntax.
-- **24 have unsupported or ambiguous fields.** Cases 36, 47, 49–52, 58–59, 61–72, 74 and 83–85 include concatenated columns, unusual separators and specialized host formats such as MVS, z/VM and HP NonStop. MiFTP refuses the directory instead of guessing a path from those columns.
+- **15 require an exact size.** Cases 8, 38–44, 57, 61, 75, 76, 80, 83 and 84 include rounded sizes, VMS allocation units, MVS record counts and missing facts. MiFTP asks for the file’s size in bytes, including when names begin or end with whitespace.
+- **3 have invalid UTF-8.** Cases 33–35 fail in the default mode. Case 33 works after selecting [Shift JIS](desktop.md#filename-encoding). The date formats in 34–35 remain unsupported.
+- **12 have unsupported or ambiguous fields.** Cases 36, 47, 51, 65–72 and 74 include indistinguishable time-column padding, joined columns, specialty host formats and incomplete dates. MiFTP refuses the directory when it cannot identify the name and type reliably.
 
-Supported cases include Unix and DOS/Windows variants, EPLF, some OS/2 and IBM i records and VMS directories. A valid empty data stream followed by a positive completion is allowed. An incomplete last record, an unrecognized line mixed with valid rows, a duplicate name, a failed final reply or an invalid encoding fails the whole listing. A server that deliberately omits complete rows and reports an otherwise valid success cannot be detected from a single listing.
+Recognized formats include Unix and DOS/IIS variants, EPLF, VMS, OS/2, IBM i, selected MVS datasets, Nortel WfFTP and VxWorks, OS-9 and HP NonStop. A matched row confirms listing behavior. The tests do not exercise host-specific navigation or mutation commands on those operating systems.
+
+A valid empty data stream followed by a positive completion is allowed. An incomplete last record, an unrecognized line mixed with valid rows, a duplicate name, a failed final reply or an invalid encoding fails the whole listing. A server that deliberately omits complete rows and reports an otherwise valid success cannot be detected from a single listing.
 
 ## Connection and queue behavior
 

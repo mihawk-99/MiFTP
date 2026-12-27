@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Specialty LIST formats have no reliable time zone. Keep the raw date
+// for display only. Require their record markers and complete fields.
+priv fn nortel_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
+    let f = cols.fields
+    if f.len() == 5 && f[2].contains("/") && listing_date(f[2]) && listing_clock(f[4]) {
+        match to_upper_ascii(f[3]) {
+            "MON." | "TUE." | "TUES." | "WED." | "THU." | "THUR." | "THURS." | "FRI." | "SAT." | "SUN." => {},
+            _ => return .None,
+        }
+        let .Some(size) = listing_uint(f[1]) else { return .None }
+        return .Some(RemoteEntry { name: f[0].clone(), size, modify: "${f[2]} ${f[4]}" })
+    }
+    // VxWorks records end in the name, with a separate <DIR> suffix.
+    if f.len() < 4 || f[1].len() != 11 || f[1].byte(3) != '-' ||
+       !listing_date(f[1]) || !listing_clock(f[2]) { return .None }
+    let .Some(size) = listing_uint(f[0]) else { return .None }
+    let name = listing_tail(line, cols.ends[2], true)
+    let tag = to_upper_ascii(name)
+    let dir = tag.ends_with(" <DIR>")
+    if dir {
+        let end = name.len()-6
+        if end == 0 || listing_space(name.byte(end-1)) { return .None }
+        name = name[0..end].clone()
+    } else if tag.trim().ends_with("<DIR>") { return .None }
+    .Some(RemoteEntry { name, size, is_dir: dir, modify: "${f[1]} ${f[2]}" })
+}
+
+// NonStop owner fields can be joined or padded after the comma.
+priv fn nonstop_row(f: Vec<str>) -> Option<RemoteEntry> {
+    if (f.len() != 7 && f.len() != 8) || listing_uint(f[1]) is .None ||
+       !f[3].contains("-") || !listing_date(f[3]) || !listing_clock(f[4]) { return .None }
+    let .Some(size) = listing_uint(f[2]) else { return .None }
+    let owner = f[5].split(",")
+    if owner.len() != 2 || (listing_uint(owner[0]) ?? 256) > 255 ||
+       owner[1].is_empty() != (f.len() == 8) { return .None }
+    let user = if f.len() == 8 { f[6].clone() } else { owner[1].clone() }
+    if (listing_uint(user) ?? 256) > 255 { return .None }
+    let mask = to_upper_ascii(f[f.len()-1])
+    if mask.len() != 6 || mask.byte(0) != '"' || mask.byte(5) != '"' { return .None }
+    for i in 1..5 {
+        match mask.byte(i) {
+            'A' | 'G' | 'O' | 'N' | 'C' | 'U' | '-' => {},
+            _ => return .None,
+        }
+    }
+    .Some(RemoteEntry { name: f[0].clone(), size, modify: "${f[3]} ${f[4]}" })
+}
+
+priv fn os9_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
+    let f = cols.fields
+    if f.len() < 7 || f[3].len() != 8 || f[1].len() != 8 ||
+       f[2].len() != 4 || listing_uint(f[4]) is .None { return .None }
+    let owner = f[0].split(".")
+    if owner.len() != 2 || listing_uint(owner[0]) is .None || listing_uint(owner[1]) is .None { return .None }
+    let date = f[1].split("/")
+    if date.len() != 3 || date[0].len() != 2 || date[1].len() != 2 || date[2].len() != 2 { return .None }
+    let .Some(year) = listing_uint(date[0]) else { return .None }
+    let .Some(clock) = listing_uint(f[2]) else { return .None }
+    if !listing_day(if year < 70 { 2000+year } else { 1900+year }, listing_uint(date[1]) ?? 0, listing_uint(date[2]) ?? 0) ||
+       clock / 100 >= 24 || clock % 100 >= 60 { return .None }
+    let attributes = "dsewrewr"
+    for i in 0..8 {
+        if f[3].byte(i) != '-' && f[3].byte(i) != attributes.byte(i) { return .None }
+    }
+    let .Some(size) = listing_uint(f[5]) else { return .None }
+    .Some(RemoteEntry { name: listing_tail(line, cols.ends[5], true), size, is_dir: f[3].starts_with("d"),
+                        modify: "${f[1]} ${f[2]}" })
+}
+
+// Partitioned MVS datasets are directories. Record and block counts on
+// sequential datasets cannot determine their transfer size. Require SIZE.
+priv fn mvs_row(f: Vec<str>) -> Option<RemoteEntry> {
+    let n = f.len()
+    if (n != 9 && n != 10) || f[0].len() > 6 || f[1].len() != 4 || listing_uint(f[1]) is .None { return .None }
+    let dir = f[n-2] == "PO" || f[n-2] == "PO-E"
+    if !dir && f[n-2] != "PS" { return .None }
+    if f[2] != "**NONE**" && (f[2].len() != 10 || f[2].byte(4) != '/' || !listing_date(f[2])) { return .None }
+    if listing_uint(f[3]) is .None || (n == 9 && f[3].len() != 6) ||
+       (n == 10 && f[4] != "????" && f[4] != "++++" && listing_uint(f[4]) is .None) ||
+       listing_uint(f[n-4]) is .None || listing_uint(f[n-3]) is .None { return .None }
+    match f[n-5] {
+        "NONE" | "U" | "F" | "FB" | "FBA" | "V" | "VB" | "VBA" | "VBS" => {},
+        _ => return .None,
+    }
+    .Some(RemoteEntry { name: f[n-1].clone(), is_dir: dir, size_known: false,
+                        modify: if f[2] == "**NONE**" { "" } else { f[2].clone() } })
+}
+
+priv fn host_listing(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
+    if cols.fields.len() < 4 { return .None }
+    if cols.fields[0].contains(".") && os9_row(line, cols) is .Some(item) { return .Some(move item) }
+    if nortel_row(line, cols) is .Some(item) { return .Some(move item) }
+    if nonstop_row(cols.fields) is .Some(item) { return .Some(move item) }
+    mvs_row(cols.fields)
+}
