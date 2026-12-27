@@ -400,20 +400,28 @@ priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload:
 // A failed read can leave a completion reply pending or another file
 // at the temporary name. Do not delete or retry unless the same session
 // can still confirm the upload. Length alone does not establish ownership.
-priv fn release_checked_upload(mut cli: FtpClient, stage: FileJob, proof: UploadCheck, keep: bool,
-                               observed: str, slots: TransferSlots, slot: FileMeter) -> bool
-    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks }
+priv fn release_checked_upload(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
+                               proof: UploadCheck, keep: bool, observed: str, slots: TransferSlots, slot: FileMeter) -> bool
+    needs { std.sys.Net, std.sys.Fs, SecureIO, std.sys.Stdio, std.tasks.Tasks }
 {
     let identified = match proof {
         .Inspected(saved) => !saved.entry.modify.is_empty(),
         .Legacy(entry) => !entry.modify.is_empty(),
         .Ready | .Length | .Listed(_) => false,
     }
-    // A SIZE-only server cannot distinguish a corrupt transfer from a
-    // replacement. Require a second complete read of the same bytes.
-    // Never adopt a new version after a short or interrupted first read.
-    if !identified {
-        if observed.is_empty() { return false }
+    if observed.is_empty() {
+        // A failed verification produced no content evidence. Even a
+        // matching Unique and modification time can hide an in-place
+        // edit. Require a bounded read matching the original source.
+        if !identified || file_stopped(slot) { return false }
+        // The interrupted read may have been a short SFTP reply.
+        // Use the same conservative request size as a normal retry.
+        if cli.sftp != 0 { cli.small_sftp_reads = true }
+        if (try upload_still_matches(mut cli, stage, proof)).ok() != .Some(true) { return false }
+        if (try owns_unpublished(mut cli, stage, before, slots, slot, .Complete)).ok() != .Some(true) { return false }
+    } else if !identified {
+        // A SIZE-only server cannot distinguish a corrupt transfer from a
+        // replacement. Require a second complete read of the same bytes.
         let .Ok(current) = try hash_remote_size(mut cli, stage.remote_path, .Some(stage.size), slots, slot) else { return false }
         if current != observed { return false }
     }
@@ -704,7 +712,7 @@ priv fn checked_file(
             writing = false
         }
         if writing && checked_upload {
-            if !release_checked_upload(mut cli, stage, pending, keep, observed, slots, slot) {
+            if !release_checked_upload(mut cli, stage, before, pending, keep, observed, slots, slot) {
                 first.partial_error = "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}"
             }
             writing = keep && first.partial_error.is_empty()
@@ -909,7 +917,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         let observed = ""
         errdefer {
             if created && (verify || !guard.digest.is_empty()) {
-                let _ = release_checked_upload(mut cli, stage, pending, false, observed, slots, slot)
+                let _ = release_checked_upload(mut cli, stage, before, pending, false, observed, slots, slot)
                 created = false
             }
         }

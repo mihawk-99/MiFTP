@@ -1361,13 +1361,15 @@ class PublicationTest(unittest.TestCase):
 
     def test_failed_readback_preserves_same_size_replacement(self):
         write(self.client, b"client", MIDDLE)
-        for profile in ("unique", "mtime", "untimed", "size", "list", "unavailable"):
+        for profile in ("unique", "mtime", "restored-time", "no-id", "untimed", "size", "list", "unavailable"):
             with self.subTest(profile=profile):
                 stages = []
                 self.target.unlink(missing_ok=True)
 
                 class Handler(FTPHandler):
                     def ftp_FEAT(self, line):
+                        if profile == "no-id":
+                            return self.respond("211-Features\r\n SIZE\r\n MLST type*;size*;modify*;\r\n211 End")
                         if profile == "untimed":
                             return self.respond("211-Features\r\n MLST type*;size*;\r\n211 End")
                         if profile == "size":
@@ -1384,6 +1386,8 @@ class PublicationTest(unittest.TestCase):
                     def ftp_MLST(self, path):
                         if profile == "untimed":
                             self._current_facts = ["type", "size"]
+                        elif profile == "no-id":
+                            self._current_facts = ["type", "size", "modify"]
                         if profile == "unavailable" and stages and Path(path) == stages[0]:
                             return self.respond("450 File busy.")
                         return super().ftp_MLST(path)
@@ -1393,9 +1397,13 @@ class PublicationTest(unittest.TestCase):
                             return super().ftp_RETR(path)
                         stage = Path(path)
                         stages.append(stage)
-                        replacement = stage.with_name("replacement")
-                        write(replacement, b"edited", LATE if profile == "mtime" else MIDDLE)
-                        replacement.replace(stage)
+                        stamp = stage.stat().st_mtime
+                        if profile == "restored-time":
+                            write(stage, b"edited", stamp)
+                        else:
+                            replacement = stage.with_name("replacement")
+                            write(replacement, b"edited", LATE if profile == "mtime" else stamp)
+                            replacement.replace(stage)
                         return self.respond("451 Retry later.")
 
                 with server(self.remote, Handler) as run:
