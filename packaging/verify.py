@@ -28,8 +28,14 @@ def verify(package, work):
         prefix = app / "usr"
         if sha256(prefix / "share/miftp/update.py") != sha256(ROOT / "packaging/update.py"):
             raise RuntimeError("Missing or changed AppImage updater")
-        help_text = run(app / "AppRun", "--help")
-        bundled = dict(libraries(app / "AppRun", env=env))
+        launcher = app / "AppRun"
+        binary = launcher.resolve(strict=True)
+        if binary != app.resolve() / "usr/bin/miftp":
+            raise RuntimeError("AppRun must point to the bundled executable")
+        help_text = run(launcher, "--help")
+        # Debian 13's ldd expands $ORIGIN relative to the name it receives,
+        # while execve follows AppRun's symlink before expanding $ORIGIN.
+        bundled = dict(libraries(binary, env=env))
         for name, path in bundled.items():
             if path.resolve() != prefix.resolve() / "lib" / name:
                 raise RuntimeError(f"AppImage used a host library: {name}")

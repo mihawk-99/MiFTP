@@ -22,6 +22,8 @@ class ReleaseTest(unittest.TestCase):
         self.prefix = self.work / "squashfs-root/usr"
         build.stage(self.prefix, self.image)
         build.copy(build.ROOT / "packaging/update.py", self.prefix / "share/miftp/update.py")
+        self.launcher = self.prefix.parent / "AppRun"
+        self.launcher.symlink_to("usr/bin/miftp")
         self.library = self.prefix / "lib/libexample.so.1"
         build.copy(self.image, self.library)
         manifest = self.prefix / "share/licenses/miftp/libraries.sha256"
@@ -32,6 +34,7 @@ class ReleaseTest(unittest.TestCase):
 
     def output(self, args, **kwargs):
         if args[0] == "ldd":
+            self.assertEqual(args[1], (self.prefix / "bin/miftp").resolve())
             return self.loader
         if args[-1] == "--help":
             return self.help
@@ -46,6 +49,12 @@ class ReleaseTest(unittest.TestCase):
 
     def test_bundle_in_directory_with_spaces(self):
         self.check()
+
+    def test_refuse_unexpected_launcher(self):
+        self.launcher.unlink()
+        self.launcher.symlink_to(self.image)
+        with self.assertRaisesRegex(RuntimeError, "AppRun"):
+            self.check()
 
     def test_refuse_stale_binary(self):
         self.help = self.help.replace(f"v{build.VERSION}", "v0.0.0")
