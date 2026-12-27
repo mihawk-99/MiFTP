@@ -156,7 +156,11 @@ test "Edited files never replace the last readable index with an oversized snaps
 
 test "Sync editor rejects a truncated readback of a changed server file" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
-        let .Some(root) = std.sys.Env.var("MIFTP_SYNC_ROOT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_SYNC_ROOT") else {
+            assert std.sys.Env.var("MIFTP_SYNC_PORT") is .None
+            std.test.skip("Requires tests/sync_test.py")
+            return
+        }
         let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
         assert port > 0 && root.starts_with("/tmp/miftp-sync-")
         let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
@@ -182,6 +186,18 @@ test "Sync editor rejects a truncated readback of a changed server file" {
     }
 }
 
+// A fast atomic replacement can share the original file's change time.
+// Restore mtime until the filesystem actually reports a distinct ctime.
+priv fn preserve_edit_time(path: str, original: std.sys.Stat) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    loop {
+        if (try std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: original.modified })).is_err() { return false }
+        let .Ok(now) = try std.sys.Fs.lstat(path) else { return false }
+        if now.changed.ns != original.changed.ns { return now.modified == original.modified && now.len == original.len }
+        if std.perf.now_ns() - start > 2000000000 || (try std.tasks.sleep(std.time.millis(1))).is_err() { return false }
+    }
+}
+
 test "Edited copies detect equal-length saves with a preserved modification time after restart" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-editor-watch") { root =>
@@ -200,9 +216,8 @@ test "Edited copies detect equal-length saves with a preserved modification time
             s.editor.files.push(move old)
             s.editor.dirty = true
             save_edits(mut s)
-            let _ = try std.tasks.sleep(std.time.millis(10))
             assert (try std.sys.Fs.write_atomic(item.local, "edit")).is_ok()
-            assert (try std.sys.Fs.set_times_nofollow(item.local, .Omit, .At { value: st.modified })).is_ok()
+            assert preserve_edit_time(item.local, st)
             let next = SolState {}
             load_edits(mut next, index, root)
             assert next.editor.files.len() == 1 && !next.editor.files[0].automatic

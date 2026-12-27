@@ -3,12 +3,22 @@
 
 namespace miftp
 
+priv fn cut_review_config(root: str) -> ServerConfig needs { std.sys.Env } {
+    let port = (try std.num.parse_u64(std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") ?? "")).ok() ?? 0
+    assert port > 0 && port <= 65535
+    assert root.contains("/build/.blood/miftp-cut-review-") && root.ends_with("/local")
+    ServerConfig { port: port.to_u16() }
+}
+
 test "Cut review keeps originals when a row is cancelled before discovery" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
-        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
-        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
         let s = fixture()
-        s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+        s.cfg = cut_review_config(root)
         let job = new_job(s, .Download)
         job.cut = true
         job.side = .Remote
@@ -32,11 +42,14 @@ test "Cut review keeps originals when a row is cancelled before discovery" {
 }
 
 priv fn cut_late_edit(side: ActivePane)
-    needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, SecureIO, LocalFiles } {
-    let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
-    let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+    needs { std.test.Asserts, std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, SecureIO, LocalFiles } {
+    let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+        assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+        std.test.skip("Requires tests/cut_review_test.py")
+        return
+    }
     let s = fixture()
-    s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+    s.cfg = cut_review_config(root)
     let job = new_job(s, .Delete)
     job.cut = true
     job.approved = true
@@ -74,7 +87,7 @@ test "Cut review declines partial results and restored work" {
     job.side = .Local
     let sum = TransferSummary { total_files: 1, completed_files: 1,
         receipt: [CutItem { local: "/local/first", remote: "/remote/first" }] }
-    confirm_cut(mut s, job, SolReply { summary: .Some(sum.clone()) })
+    confirm_cut(mut s, job, SolReply { summary: .Some(move sum) })
     assert s.after_cut is .None
     s.running = transfer_rows(job)
     let restored = fixture()
@@ -86,11 +99,15 @@ test "Cut review declines partial results and restored work" {
 
 test "Cut review requires a full scan and copy before removing any originals" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
-        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
-        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let cfg = cut_review_config(root)
         for name in ["blocked", "link-up", "link-down", "clean-up", "clean-down"] {
             let s = fixture()
-            s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+            s.cfg = cfg.clone()
             let up = name.ends_with("-up")
             let job = new_job(s, if up { .Upload } else { .Download })
             job.cut = true
@@ -151,10 +168,13 @@ test "Cut review keeps a cancelled selection's remaining files copy-only" {
 
 test "Cut review stops when a verified remote folder is replaced by a link" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
-        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
-        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
         let s = fixture()
-        s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+        s.cfg = cut_review_config(root)
         let job = new_job(s, .Delete)
         job.cut = true
         job.approved = true
@@ -178,9 +198,13 @@ test "Cut review stops when a verified remote folder is replaced by a link" {
 
 test "Cut review refuses late remote paste collisions during moves and relay copies" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
-        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
         let s = fixture()
-        s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+        s.cfg = cut_review_config(root)
         let blocked = 0u64
         for name in ["paste-copy", "paste-move"] {
             let copying = name == "paste-copy"
@@ -198,10 +222,13 @@ test "Cut review refuses late remote paste collisions during moves and relay cop
 
 test "Cut review keeps server originals after late local edits and incomplete final readbacks" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
-        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
-        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
         let s = fixture()
-        s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+        s.cfg = cut_review_config(root)
         let blocked = 0u64
         for name in ["last-check", "short-read"] {
             let job = new_job(s, .Delete)
