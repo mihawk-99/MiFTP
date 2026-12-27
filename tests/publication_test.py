@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
-"""Change file metadata while an overwrite-if-newer transfer is running."""
+"""Check publication and removal when metadata or command replies change."""
 
 import logging
 import os
@@ -11,6 +11,18 @@ import unittest
 from unittest.mock import patch
 
 from integrity_test import EARLY, FTPHandler, LATE, MIDDLE, config_logging, server, write
+
+
+def incomplete_reply(command, code, commands):
+    class Handler(FTPHandler):
+        def process_command(self, cmd, *args, **kwargs):
+            commands.append(cmd)
+            if cmd == command:
+                self.respond(f"{code} Still waiting.")
+                return
+            return super().process_command(cmd, *args, **kwargs)
+
+    return Handler
 
 
 class PublicationTest(unittest.TestCase):
@@ -50,6 +62,42 @@ class PublicationTest(unittest.TestCase):
 
     def test_newer_upload_mlsd_only_timestamp_changed(self):
         self.check_touch(mlst=False)
+
+    def test_incomplete_upload_replies_keep_destination(self):
+        write(self.client, b"client", MIDDLE)
+        for command, code in (("TYPE", 350), ("SIZE", 350), ("MFMT", 150),
+                              ("MFMT", 350), ("RNTO", 350)):
+            with self.subTest(command=command, code=code):
+                self.target.unlink(missing_ok=True)
+                # An existing target may use MLST instead of SIZE.
+                if command != "SIZE":
+                    write(self.target, b"original", EARLY)
+                commands = []
+                with server(self.remote, incomplete_reply(command, code, commands)) as run:
+                    result = run("upload", self.client, "/")
+                self.assertIn(command, commands)
+                self.assertEqual(result.returncode, 1, result)
+                if command != "RNTO":
+                    self.assertNotIn("RNTO", commands)
+                if command != "SIZE":
+                    self.assertEqual(self.target.read_bytes(), b"original")
+                    self.assertEqual(self.target.stat().st_mtime, EARLY)
+                self.assertEqual(list(self.remote.iterdir()), [] if command == "SIZE" else [self.target])
+
+    def test_incomplete_removal_replies_are_failures(self):
+        for command in ("DELE", "RMD"):
+            with self.subTest(command=command):
+                target = self.remote / command
+                if command == "DELE":
+                    target.touch()
+                else:
+                    target.mkdir()
+                commands = []
+                with server(self.remote, incomplete_reply(command, 350, commands)) as run:
+                    result = run("rm", "/" + command)
+                self.assertIn(command, commands)
+                self.assertTrue(target.exists())
+                self.assertEqual(result.returncode, 1, result)
 
     def test_turbo_missing_target_does_not_reread_siblings(self):
         write(self.client, b"client", MIDDLE)
