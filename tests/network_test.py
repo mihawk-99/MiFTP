@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Test data channel negotiation with isolated IPv4 and IPv6 FTP servers."""
+
+from contextlib import contextmanager
+import logging
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.ioloop import IOLoop
+from pyftpdlib.log import config_logging
+from pyftpdlib.servers import FTPServer
+
+BINARY = Path(__file__).resolve().parents[1] / "miftp"
+
+
+def run(host, port, *args, failure=None, env=None):
+    completed = subprocess.run([BINARY, "-H", host, "-P", str(port), "-u", "client",
+                                "-p", "loopback-test", "-j", "3", "--timeout", "5",
+                                "--retries", "0", "-q", "-v", *args],
+                               env=env, capture_output=True, text=True, timeout=25)
+    out = completed.stdout + completed.stderr
+    assert "loopback-test" not in out, "FTP password leak in verbose mode"
+    assert completed.returncode == (1 if failure else 0), (args, out[-2000:])
+    if failure:
+        assert failure in out, (failure, out)
+    return out
+
+
+@contextmanager
+def ftp(root, address):
+    events = []
+
+    class Handler(FTPHandler):
+        authorizer = DummyAuthorizer()
+
+        def pre_process_command(self, line, cmd, arg):
+            events.append(cmd)
+            super().pre_process_command(line, cmd, arg)
+
+        def ftp_FEAT(self, line):
+            self.respond("502 Features unavailable")
+
+    Handler.authorizer.add_user("client", "loopback-test", str(root), perm="elradfmwMT")
+    loop = IOLoop()
+    server = FTPServer((address, 0), Handler, ioloop=loop)
+    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+    thread.start()
+    try:
+        yield server.socket.getsockname()[1], events
+    finally:
+        server.close_all()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+
+def transfer(tmp, host, port, events, command, *options):
+    events.clear()
+    data = bytes(range(256)) * 8193
+    local = tmp / "sample"
+    local.write_bytes(data)
+    download = tmp / "download"
+    download.mkdir(exist_ok=True)
+    run(host, port, *options, "--verify", "upload", local, "/")
+    assert (tmp / "server/sample").read_bytes() == data
+    assert "sample" in run(host, port, *options, "ls", "/")
+    run(host, port, *options, "--verify", "download", "/sample", download)
+    assert (download / "sample").read_bytes() == data
+    assert set(events) & {"EPSV", "PASV", "PORT", "EPRT"} == {command}, events
+    print(f"PASS {host} with {command} for upload, download, verification and directory listing")
+
+
+def main():
+    config_logging(level=logging.ERROR)
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        root = tmp / "server"
+        root.mkdir()
+        with ftp(root, "127.0.0.1") as (port, events):
+            transfer(tmp, "127.0.0.1", port, events, "PASV")
+            assert "sample" in run("localhost", port, "ls", "/")
+        with ftp(root, "::1") as (port, events):
+            transfer(tmp, "::1", port, events, "EPSV")
+            assert "sample" in run("[::1]", port, "ls", "/")
+
+
+if __name__ == "__main__":
+    main()

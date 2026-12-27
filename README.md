@@ -147,6 +147,8 @@ Run `./miftp tui` for the dual-pane terminal commander. Type a name to select, p
 
 Run `./miftp --help` for all options. Use `--upload-workers` and `--download-workers` for direction caps or `--fixed-workers` to disable adaptive backoff. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
 
+Host accepts DNS names, IPv4 and bare or bracketed IPv6 addresses. For example, run `./miftp -H ::1 -P 2121 ls /`. IPv6 uses `EPSV` even when the server omits it from its feature list.
+
 FTP uses passive `EPSV` or `PASV` data connections, `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On compatible servers Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. The default transfer buffer is 2 MiB. Use `--no-turbo` to disable ranged transfers.
 
 ## Build and install

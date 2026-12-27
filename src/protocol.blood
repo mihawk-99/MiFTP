@@ -10,7 +10,7 @@ pub const DATA_CHUNK_BYTES: u64 = 2 * 1024 * 1024
 pub linear struct FtpClient {
     pub cfg: ServerConfig
     pub feat: ServerFeatures
-    pub resolved_ip: std.sys.Ipv4Addr
+    pub peer: std.sys.SocketAddr
     priv ctrl_fd: std.os.Fd
     priv ssh: u64 = 0
     priv sftp: u64 = 0
@@ -21,36 +21,63 @@ pub linear struct FtpClient {
     priv io_buf: std.bytes.Bytes
 }
 
-/// Resolve host string (IPv4 literal or DNS name) to an IPv4 address.
-pub fn resolve_ipv4(host: str) -> std.sys.Ipv4Addr
-    needs { std.sys.Dns }
+// Keep a bare address as the connection identity for TLS, SSH and the
+// keyring. Only put brackets around an IPv6 literal in a host:port label.
+priv fn host_name(host: str) -> str {
+    let value = host.trim()
+    if value.starts_with("[") && value.ends_with("]") && value.len() > 2 {
+        let ip = value[1..(value.len() - 1)]
+        if (try std.sys.Ipv6Addr.parse(ip)).is_ok() { return ip.clone() }
+    }
+    value
+}
+
+priv fn host_label(host: str) -> str {
+    if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host.clone() }
+}
+
+priv fn endpoint(host: str, port: u16) -> str {
+    "${host_label(host)}:$port"
+}
+
+priv linear struct Dialed {
+    peer: std.sys.SocketAddr
+    fd: std.os.Fd
+}
+
+// Try both address families in resolver order. Always reuse the actual
+// control peer for passive data, even if the server gives another IP.
+priv fn dial_server(host: str, port: u16, timeout: u64) -> Dialed
+    needs { std.sys.Dns, std.sys.Net, std.tasks.Tasks, SecureIO }
     fails { FtpError }
 {
-    if (try std.sys.Ipv4Addr.parse(host)).ok() is .Some(ip) {
-        return ip
+    if (try std.sys.SocketAddr.parse_ip(host, port)).ok() is .Some(peer) {
+        return Dialed { peer, fd: move dial_tcp(peer, timeout)? }
     }
     let addrs = try {
         std.sys.Dns.resolve(host)?
     } catch {
         e => fail FtpError { msg: "DNS resolve failed for $host: $e" }
     }
+    let reason = "No usable address found for $host"
     for a in addrs {
-        if (try std.sys.Ipv4Addr.parse(a)).ok() is .Some(ip) {
-            return ip
+        let .Some(peer) = (try std.sys.SocketAddr.parse_ip(a, port)).ok() else { continue }
+        match move (try dial_tcp(peer, timeout)) {
+            .Ok(fd) => return Dialed { peer, fd: move fd },
+            .Err(FtpError { msg }) => reason = msg,
         }
     }
-    fail FtpError { msg: "No IPv4 address found for $host" }
+    fail FtpError { msg: reason }
 }
 
-priv fn dial_tcp(ip: std.sys.Ipv4Addr, port: u16, timeout: u64) -> std.os.Fd
+priv fn dial_tcp(addr: std.sys.SocketAddr, timeout: u64) -> std.os.Fd
     needs { std.sys.Net, std.tasks.Tasks, SecureIO }
     fails { FtpError }
 {
-    let addr = std.sys.SocketAddr.v4(ip, port)
     let fd = try {
         std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: timeout.to_i64(), nsec: 0 }))?
     } catch {
-        e => fail FtpError { msg: "TCP connect failed (${ip.text()}:$port): $e" }
+        e => fail FtpError { msg: "TCP connect failed (${addr.text()}): $e" }
     }
     errdefer std.sys.Net.close_quiet(move fd)
     // Bound the initial greeting and all command and directory traffic
@@ -72,12 +99,11 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
        cfg.user.contains("\0") || cfg.pass.contains("\0") {
         fail FtpError { msg: "Invalid connection settings" }
     }
-    let ip = resolve_ipv4(cfg.host)?
-    let fd = dial_tcp(ip, cfg.port, cfg.timeout)?
+    let Dialed { peer, fd } = move dial_server(cfg.host, cfg.port, cfg.timeout)?
     let cli = FtpClient {
         cfg: cfg.clone(),
         feat: feat_hint,
-        resolved_ip: ip,
+        peer,
         ctrl_fd: move fd,
         rx_buf: std.bytes.Bytes.with_capacity(8192),
         rx_pos: 0,
@@ -253,13 +279,14 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
-    if cli.feat.epsv {
-        let er = try cli.send_command("EPSV")
-        if er is .Ok(r) && r.code == 229 {
+    if cli.feat.epsv || cli.peer.is_v6() {
+        let r = cli.send_command("EPSV")?
+        if r.code == 229 {
             if parse_epsv_port(r.text) is .Some(port) {
-                return dial_tcp(cli.resolved_ip, port, cli.cfg.timeout)?
+                return dial_tcp(cli.peer.with_port(port), cli.cfg.timeout)?
             }
         }
+        if cli.peer.is_v6() { fail FtpError { msg: "IPv6 requires EPSV: ${r.text}" } }
     }
     let pr = cli.send_command("PASV")?
     if pr.code != 227 {
@@ -268,7 +295,7 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
     let .Some(port) = parse_pasv_port(pr.text) else {
         fail FtpError { msg: "Invalid PASV reply: ${pr.text}" }
     }
-    dial_tcp(cli.resolved_ip, port, cli.cfg.timeout)?
+    dial_tcp(cli.peer.with_port(port), cli.cfg.timeout)?
 }
 
 pub fn FtpClient.pwd(mut cli: FtpClient) -> str
