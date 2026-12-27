@@ -50,7 +50,7 @@ class DesktopTest(unittest.TestCase):
         subprocess.run(["xauth", "-f", auth, "add", display, ".", secrets.token_hex(16)],
                        env=self.env, check=True)
         server = subprocess.Popen(["Xvfb", display, "-auth", auth, "-nolisten", "tcp",
-                                   "-screen", "0", f"{width}x{height}x24"], env=self.env)
+                                   "-extension", "GLX", "-screen", "0", f"{width}x{height}x24"], env=self.env)
         self.addCleanup(self.stop, server)
         for _ in range(60):
             time.sleep(.05)
@@ -62,15 +62,21 @@ class DesktopTest(unittest.TestCase):
     def launch(self):
         self.app = subprocess.Popen([BINARY, "gui"], cwd=ROOT, env=self.env)
         self.addCleanup(self.stop, self.app)
+        # SDL can replace its initial X window during renderer setup. Wait
+        # for the same visible MiFTP window on consecutive polls before focus.
+        previous = None
         for _ in range(100):
             time.sleep(.05)
             self.assertIsNone(self.app.poll())
-            self.window = self.tool("search", "--onlyvisible", "--pid", str(self.app.pid),
-                                    "--name", "^MiFTP$").splitlines()
-            if self.window:
+            windows = self.tool("search", "--onlyvisible", "--pid", str(self.app.pid),
+                                "--name", "^MiFTP$").splitlines()
+            current = windows[-1] if windows else None
+            if current and current == previous:
+                self.window = current
                 break
-        self.assertTrue(self.window, "No MiFTP window on the isolated display")
-        self.window = self.window[-1]
+            previous = current
+        else:
+            self.fail("No stable MiFTP window on the isolated display")
         self.tool("windowfocus", "--sync", self.window)
         w, h = self.geometry()
         # The mapped window can still be loading its initial directory. Its
