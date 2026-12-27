@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Two windows can change different exclusion fields without erasing rules" {
+    let original = SolState {}
+    let a = SolState {}
+    let b = SolState {}
+    edit(mut a, .ExcludeFiles)
+    a.input = "*.private"
+    blur(mut a)
+    a.filters.enabled = false
+    edit(mut b, .ExcludeFolders)
+    b.input = "temp"
+    blur(mut b)
+    b.filters.sensitive = true
+    let .Some(text) = merged_settings(settings_text(original), b, settings_text(a)) else { assert false; return }
+    let t = SolState {}
+    assert restore_settings(mut t, text)
+    assert t.filters.files == "*.private" && t.filters.folders == "temp"
+    assert !t.filters.enabled && t.filters.sensitive
+}
+
+test "Two windows appending bookmarks at capacity preserve the newest entries and other settings" {
+    let original = SolState {}
+    for i in 0..18 {
+        original.local.path = "/original/$i"
+        remember(mut original, true)
+    }
+    let a = original.clone()
+    let b = original.clone()
+    a.local.path = "/first"
+    remember(mut a, true)
+    b.local.path = "/second"
+    remember(mut b, true)
+    b.sites.push(Site { host: "unrelated.example" })
+    let .Some(text) = merged_settings(settings_text(original), b, settings_text(a)) else { assert false; return }
+    let t = SolState {}
+    assert restore_settings(mut t, text)
+    assert t.bookmarks.len() == 18 && t.bookmarks[0].local == "/original/2"
+    assert t.bookmarks[16].local == "/first" && t.bookmarks[17].local == "/second"
+    assert t.sites.len() == 1
+}
+
+test "Two windows changing file limits preserve the newer stream recommendation" {
+    let original = SolState { connected: true }
+    original.cfg.host = "test.example"
+    save_transfer_profile(mut original, false, 4, 1, false)
+    let a = original.clone()
+    let b = original.clone()
+    save_measured_profile(mut a, Tuning { files: 4, streams: 3, turbo: true })
+    b.input = "6"
+    commit_limit(mut b, .SiteDown)
+    let .Some(text) = merged_settings(settings_text(original), b, settings_text(a)) else { assert false; return }
+    let t = SolState {}
+    assert restore_settings(mut t, text)
+    assert t.profiles.len() == 1 && t.profiles[0].files == 6
+    assert t.profiles[0].streams == 3 && t.profiles[0].turbo
+}
+
+test "Two windows save independent column widths on one pane" {
+    let original = SolState {}
+    let a = SolState {}
+    let b = SolState {}
+    set_stop(mut a.prefs.local_cols, 0, 1300)
+    set_stop(mut b.prefs.local_cols, 2, 5300)
+    let .Some(text) = merged_settings(settings_text(original), b, settings_text(a)) else { assert false; return }
+    let t = SolState {}
+    assert restore_settings(mut t, text)
+    assert t.prefs.local_cols.first == 1300 && t.prefs.local_cols.third == 5300
+}

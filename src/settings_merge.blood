@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Apply just the fields changed in this window. Work on canonical values
+// so new preferences and older files with omitted defaults compare alike.
+priv fn merge_layout(base: Preferences, mine: Preferences, disk: Preferences) -> Option<Preferences> {
+    if mine == base { return .Some(disk) }
+    if disk == base || mine == disk { return .Some(mine) }
+    let .Ok(before) = try std.json.decode<std.json.Value>(std.json.encode(base)) else { return .None }
+    let .Ok(after) = try std.json.decode<std.json.Value>(std.json.encode(mine)) else { return .None }
+    let .Ok(current) = try std.json.decode<std.json.Value>(std.json.encode(disk)) else { return .None }
+    let .Some(merged) = merge_layout_fields(before, after, move current) else { return .None }
+    (try std.json.decode<Preferences>(std.json.encode(merged))).ok()
+}
+
+// Column stops are independent fields inside each pane's settings.
+priv fn merge_layout_fields(before: std.json.Value, after: std.json.Value, move current: std.json.Value)
+    -> Option<std.json.Value>
+{
+    let .Object { keys, values } = move current else { return .None }
+    for i in 0..keys.len() {
+        let .Ok(old) = try before.get(keys.get(i)) else { return .None }
+        let .Ok(value) = try after.get(keys.get(i)) else { return .None }
+        if old == value { continue }
+        if value is .Object { .. } {
+            let .Some(merged) = merge_layout_fields(old, value, values.get(i).clone()) else { return .None }
+            values.set(i, move merged)
+        } else { values.set(i, move value) }
+    }
+    .Some(std.json.Value.Object { keys, values })
+}
+
+// Saved sites have no stable ID and names need not be unique. Count
+// exact records so an edit only replaces the version this window saw.
+priv fn take_site(mut counts: std.Map<str, u64>, site: Site) -> bool {
+    let key = std.json.encode(site)
+    let .Some(n) = counts.remove(key.clone()) else { return false }
+    if n > 1 { counts.insert(key, n - 1) }
+    true
+}
+
+priv fn merge_sites(base: Vec<Site>, mine: Vec<Site>, mut disk: Vec<Site>) -> bool {
+    if mine == base || mine == disk { return true }
+    if disk == base { disk = mine.clone(); return true }
+    let removed = std.Map.new<str, u64>()
+    for item in base {
+        let key = std.json.encode(item)
+        let count = removed.get_cloned_str(key) ?? 0
+        removed.insert(key, count + 1)
+    }
+    let added: Vec<Site> = []
+    for item in mine { if !take_site(mut removed, item) { added.push(item.clone()) } }
+    let next = 0u64
+    let entries = std.mem.replace(mut disk, [])
+    for item in move entries {
+        if !take_site(mut removed, item) { disk.push(move item) }
+        else if next < added.len() { disk.push(added[next].clone()); next += 1 }
+    }
+    if !removed.is_empty() { return false }
+    for i in next..added.len() { disk.push(added[i].clone()) }
+    true
+}
+
+// Remember moves a bookmark to the end and drops the oldest entry at
+// capacity. Replay the new or promoted suffix, including its evictions,
+// against today's list instead of deleting yesterday's oldest twice.
+priv fn merge_bookmarks(base: Vec<Site>, mine: Vec<Site>, mut disk: Vec<Site>) {
+    if mine == base || mine == disk { return }
+    if disk == base { disk = mine.clone(); return }
+    let next = 0u64
+    for item in base {
+        if next < mine.len() && item == mine[next] { next += 1 }
+    }
+    for i in next..mine.len() { add_bookmark(mut disk, mine[i].clone()) }
+}
+
+priv fn saved_profile_key(p: TransferProfile) -> str {
+    "${account_key(p.protocol, p.host, p.port, p.user)}\0${p.upload}"
+}
+
+// A manual limit edit can reorder the vector. Reconcile by account and
+// direction to avoid reviving removed measurements for unrelated sites.
+priv fn merge_profiles(base: Vec<TransferProfile>, mine: Vec<TransferProfile>, mut disk: Vec<TransferProfile>) {
+    let previous = std.Map.new<str, u64>()
+    let current = std.Map.new<str, u64>()
+    for i in 0..base.len() { previous.insert(saved_profile_key(base[i]), i) }
+    for i in 0..disk.len() { current.insert(saved_profile_key(disk[i]), i) }
+    for p in mine {
+        let key = saved_profile_key(p)
+        let old = previous.remove(key.clone())
+        if old is .Some(i) && base[i] == p { continue }
+        let next = p.clone()
+        // Manual and small-file tests change only file concurrency. Keep
+        // the latest stream recommendation, even if it was reset.
+        let keep_streams = p.streams == 0 ||
+            (old is .Some(i) && base[i].streams == p.streams && base[i].turbo == p.turbo)
+        if current.get_cloned_str(key) is .Some(j) {
+            if old is .Some(i) && base[i].files == p.files { next.files = disk[j].files }
+            if keep_streams { next.streams = disk[j].streams; next.turbo = disk[j].turbo }
+            disk[j] = move next
+        } else {
+            if keep_streams && next.streams > 0 { next.streams = 0; next.turbo = true }
+            disk.push(move next)
+        }
+    }
+    disk.retain { p => !previous.contains_str(saved_profile_key(p)) }
+}
+
+priv fn merged_settings(previous: str, s: SolState, text: str) -> Option<str> {
+    let disk = SolState {}
+    if !restore_settings(mut disk, text) { return .None }
+    let .Ok(base) = try std.json.decode<DesktopConfig>(previous) else { return .None }
+    let .Some(layout) = merge_layout(base.layout, s.prefs, disk.prefs) else { return .None }
+    disk.prefs = layout
+    if disk.prefs.verify_existing { disk.prefs.verify = true }
+    if s.filters.enabled != base.filters.enabled { disk.filters.enabled = s.filters.enabled }
+    if s.filters.sensitive != base.filters.sensitive { disk.filters.sensitive = s.filters.sensitive }
+    if s.filters.files != base.filters.files { disk.filters.files = s.filters.files.clone() }
+    if s.filters.folders != base.filters.folders { disk.filters.folders = s.filters.folders.clone() }
+    if !merge_sites(base.sites, s.sites, mut disk.sites) { return .None }
+    merge_bookmarks(base.bookmarks, s.bookmarks, mut disk.bookmarks)
+    merge_profiles(base.profiles, s.profiles, mut disk.profiles)
+    .Some(settings_text(disk))
+}
+
+// The lock covers the read/merge/atomic replacement, not a window's
+// lifetime. Autosave can yield to a busy writer without blocking the UI.
+priv fn save_window_settings(mut d: Desktop, s: SolState, path: str, wait: bool) -> Option<bool> needs { std.sys.Fs } {
+    let empty = SitePreview {}
+    commit_window_settings(mut d, s, path, wait, mut empty)
+}
+
+priv fn commit_window_settings(mut d: Desktop, s: SolState, path: str, wait: bool, mut review: SitePreview)
+    -> Option<bool> needs { std.sys.Fs }
+{
+    if path.is_empty() || (try std.sys.Fs.make_dir_all(parent_remote_dir(path))).is_err() { return .Some(false) }
+    let mine = settings_text(s)
+    if mine.len() > 16777216 { return .Some(false) }
+    let holder: Option<std.sys.Fs.Lock> = if wait {
+        let .Ok(lock) = move (try std.sys.Fs.lock_path(path)) else { return .Some(false) }
+        .Some(move lock)
+    } else {
+        let .Ok(lock) = move (try std.sys.Fs.try_lock_path(path)) else { return .Some(false) }
+        move lock
+    }
+    let .Some(owner) = move holder else { return .None }
+    defer std.sys.Fs.Lock.release(move owner)
+    let output = mine.clone()
+    if (try std.sys.Fs.lstat(path)).is_ok() || (try std.sys.Fs.exists(path)).ok() != .Some(false) {
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) else { return .Some(false) }
+        let .Ok(text) = try bytes.to_str() else { return .Some(false) }
+        if text != d.settings_base {
+            let .Some(merged) = merged_settings(d.settings_base, s, text) else { return .Some(false) }
+            output = move merged
+        }
+    }
+    if !review.sites.is_empty() {
+        // A different window may have imported these profiles between
+        // preview and confirmation. Check against the locked site list.
+        let .Ok(target) = try std.json.decode<DesktopConfig>(output) else { return .Some(false) }
+        resolve_profiles(mut review, target.sites)
+        if review.sites.is_empty() { return .Some(true) }
+        let .Ok(local) = try std.json.decode<DesktopConfig>(mine) else { return .Some(false) }
+        for site in review.sites {
+            target.sites.push(site.clone())
+            local.sites.push(site.clone())
+        }
+        output = std.json.encode(target)
+        mine = std.json.encode(local)
+        if mine.len() > 16777216 { return .Some(false) }
+    }
+    if output.len() > 16777216 || (try std.sys.Fs.write_atomic(path, output)).is_err() { return .Some(false) }
+    // Keep this window's own baseline. Other windows' edits are on disk,
+    // not in this window's open Site Manager or active transfer options.
+    d.settings_base = move mine
+    d.saved_prefs = s.prefs
+    d.save_error = false
+    .Some(true)
+}

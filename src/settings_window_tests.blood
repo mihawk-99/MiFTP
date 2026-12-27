@@ -1,0 +1,165 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn settings_window(mut s: SolState, path: str) -> Desktop needs { std.sys.Fs } {
+    let file = load_settings(mut s, path)
+    let art = SolArt { sky: 0, atlas: 0, app_icon: 0, regular: 0, medium: 0, bold: 0, display: 0 }
+    Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0,
+              settings_file: file, settings_base: settings_text(s), saved_prefs: s.prefs }
+}
+
+test "A stale layout change cannot erase another window's site or tuning settings" {
+    provide { std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-layout-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/desktop.json"
+        let a = SolState {}
+        let b = SolState {}
+        let first = settings_window(mut a, path)
+        let second = settings_window(mut b, path)
+        a.sites.push(Site { name: "Archives", host: "first.example", port: "2121", remote: "/data" })
+        a.profiles.push(TransferProfile { protocol: "ftp", user: "owner", host: "first.example", port: 2121, upload: true, files: 17 })
+        a.filters.files = "*.private"
+        a.sites_changed = true
+        a.prefs.preserve_time = false
+        save_preferences(mut first, mut a)
+        assert !first.save_error
+        b.prefs.left = 590
+        save_preferences(mut second, mut b)
+        assert !second.save_error
+        let t = SolState {}
+        assert load_settings(mut t, path) == path
+        assert t.sites.len() == 1 && t.sites[0].remote == "/data" && t.profiles.len() == 1
+        assert t.prefs.left == 590 && !t.prefs.preserve_time && t.filters == a.filters
+    }
+}
+
+test "Independent site additions survive repeated saves from two windows" {
+    provide { std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-windows-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/desktop.json"
+        let a = SolState {}
+        let b = SolState {}
+        let first = settings_window(mut a, path)
+        let second = settings_window(mut b, path)
+        a.sites.push(Site { name: "A", host: "first.example" })
+        a.sites_changed = true
+        save_preferences(mut first, mut a)
+        b.sites.push(Site { name: "B", host: "second.example" })
+        b.sites_changed = true
+        save_preferences(mut second, mut b)
+        assert !first.save_error && !second.save_error
+        first.last_save = 0
+        a.sites[0].remote = "/updated"
+        a.sites_changed = true
+        save_preferences(mut first, mut a)
+        second.last_save = 0
+        b.sites[0].remote = "/other"
+        b.sites_changed = true
+        save_preferences(mut second, mut b)
+        assert !first.save_error && !second.save_error
+        let t = SolState {}
+        assert load_settings(mut t, path) == path
+        assert t.sites.len() == 2 && t.sites[0].remote == "/updated"
+        assert t.sites[1].remote == "/other" && t.sites[1].host == "second.example"
+    }
+}
+
+test "A window never replaces desktop settings that became unreadable after opening" {
+    provide { std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-unreadable-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/desktop.json"
+        let s = SolState {}
+        assert store_settings(s, path)
+        let d = settings_window(mut s, path)
+        assert (try std.sys.Fs.write_atomic(path, "unreadable")).is_ok()
+        s.prefs.left = 520
+        save_preferences(mut d, mut s)
+        assert d.save_error && d.saved_prefs.left != s.prefs.left
+        let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, 16384) else { assert false; return }
+        assert (try raw.to_str()).ok() == .Some("unreadable")
+    }
+}
+
+test "The settings lock defers autosave without a spurious save error" {
+    provide { std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-settings-lock-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/desktop.json"
+        let s = SolState {}
+        assert store_settings(s, path)
+        let d = settings_window(mut s, path)
+        let .Ok(lock) = move (try std.sys.Fs.lock_path(path)) else { assert false; return }
+        s.prefs.left = 520
+        save_preferences(mut d, mut s)
+        std.sys.Fs.Lock.release(move lock)
+        assert !d.save_error && d.saved_prefs.left != s.prefs.left
+        d.last_save = 0
+        save_preferences(mut d, mut s)
+        assert !d.save_error && d.saved_prefs.left == 520
+    }
+}
+
+test "Stale site edits cannot replace a competing edit to the same site" {
+    provide { std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-conflict-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/desktop.json"
+        let a = SolState { sites: [Site { name: "A", host: "first.example" }] }
+        assert store_settings(a, path)
+        let b = SolState {}
+        let first = settings_window(mut a, path)
+        let second = settings_window(mut b, path)
+        a.sites[0].host = "new.example"
+        a.sites_changed = true
+        save_preferences(mut first, mut a)
+        b.sites[0].host = "other.example"
+        b.sites_changed = true
+        save_preferences(mut second, mut b)
+        assert !first.save_error && second.save_error && b.sites_changed
+        let t = SolState {}
+        assert load_settings(mut t, path) == path
+        assert t.sites.len() == 1 && t.sites[0].host == "new.example"
+    }
+}
+
+test "Stale site import keeps independent edits, removed limits and the recovery path" {
+    provide { std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-import-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/desktop.json"
+        assert (try std.sys.Fs.write_atomic(path, "unreadable")).is_ok()
+        let a = SolState { connected: true }
+        a.cfg.host = "profile.example"
+        save_transfer_profile(mut a, false, 4, 2, true)
+        save_transfer_profile(mut a, true, 3, 0, false)
+        a.sites = [Site { host: "ftp.example", name: "Original" }]
+        assert store_settings(a, "$path.new")
+        let b = SolState { connected: true, cfg: a.cfg.clone() }
+        let first = settings_window(mut a, path)
+        let second = settings_window(mut b, path)
+        assert first.settings_file == "$path.new" && second.settings_file == "$path.new"
+        a.sites[0].remote = "/new"
+        save_transfer_profile(mut a, true, 0, 0, false)
+        save_preferences(mut first, mut a)
+        assert !first.save_error
+        save_transfer_profile(mut b, false, 8, 1, true)
+        b.manager.files.review = .Some(SitePreview { sites: [Site { host: "second.example", name: "Imported" }] })
+        apply_profiles(mut second, mut b, "$path.new")
+        assert !b.sites_changed && b.manager.index == .Some(1)
+        let t = SolState {}
+        assert load_settings(mut t, path) == "$path.new"
+        assert t.sites.len() == 2 && t.sites[0].remote == "/new" && t.sites[1].host == "second.example"
+        assert t.profiles.len() == 1 && t.profiles[0].files == 8 && !t.profiles[0].upload
+    }
+}

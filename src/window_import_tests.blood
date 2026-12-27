@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Two windows importing sites still skip exact duplicates and number name clashes" {
+    provide { Sol, std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-window-import-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/desktop.json"
+        let a = SolState {}
+        let b = SolState {}
+        let first = settings_window(mut a, path)
+        let second = settings_window(mut b, path)
+        let old = Site { name: "Lab", host: "a.example" }
+        let duplicate = Site { name: "Duplicate", host: "shared.example" }
+        let incoming = Site { name: "Lab", host: "b.example" }
+        let .Ok(review) = try prepare_profiles(site_bundle([incoming, duplicate.clone()], false), root, b.sites) else { assert false; return }
+        b.manager.files.review = .Some(move review)
+        a.sites = [old, duplicate]
+        a.sites_changed = true
+        save_preferences(mut first, mut a)
+        assert !first.save_error
+        apply_profiles(mut second, mut b, path)
+        let t = SolState {}
+        assert load_settings(mut t, path) == path
+        assert t.sites.len() == 3 && t.sites[2].host == "b.example" && t.sites[2].name == "Lab (2)"
+        assert b.manager.index is .Some(i) && b.sites[i] == t.sites[2]
+    }
+}
+
+test "A repeated import only reports new sites and keeps the previous baseline on error" {
+    provide { Sol, std.sys.Host } {
+        let root = std.path.join(std.sys.temp_dir(), "miftp-window-retry-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(root)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/desktop.json"
+        let s = SolState {}
+        let d = settings_window(mut s, path)
+        let shared = Site { name: "Main", host: "shared.example" }
+        let remote = SolState { sites: [shared.clone()] }
+        assert store_settings(remote, path)
+        s.manager.files.review = .Some(SitePreview { sites: [shared] })
+        apply_profiles(mut d, mut s, path)
+        assert s.sites.is_empty() && s.manager.files.review is .Some(r) && r.duplicates == 1 && r.sites.is_empty()
+        assert d.settings_base == settings_text(s)
+        let next = Site { name: "Reports", host: "reports.example" }
+        assert (try std.sys.Fs.write_atomic(path, "unreadable")).is_ok()
+        s.manager.files.review = .Some(SitePreview { sites: [next.clone()] })
+        apply_profiles(mut d, mut s, path)
+        assert !s.manager.files.note.is_empty() && s.sites.is_empty() && d.settings_base == settings_text(s)
+        let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, 4096) else { assert false; return }
+        assert (try raw.to_str()).ok() == .Some("unreadable")
+        assert store_settings(remote, path)
+        s.manager.files.review = .Some(SitePreview { sites: [next] })
+        apply_profiles(mut d, mut s, path)
+        assert s.sites.len() == 1 && d.settings_base == settings_text(s)
+        s.sites[0].remote = "/updates"
+        s.sites_changed = true
+        save_preferences(mut d, mut s)
+        let t = SolState {}
+        assert load_settings(mut t, path) == path && t.sites.len() == 2
+        assert t.sites[0].host == "shared.example" && t.sites[1].remote == "/updates"
+    }
+}
