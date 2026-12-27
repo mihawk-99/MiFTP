@@ -73,6 +73,13 @@ def include_libs(prefix, libs):
     for name, source in sorted(libs.items()):
         lib = prefix / "lib" / name
         copy(source, lib)
+        # A library can have its own RUNPATH (e.g. Debian libpulse).
+        # That overrides the main executable's RPATH for its dependencies.
+        # Relocate only the staged copy, before taking the inventory hash.
+        search = subprocess.check_output(["patchelf", "--print-rpath", lib], text=True)
+        if search.strip():
+            subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", lib],
+                           check=True)
         manifest.append(f"{sha256(lib)}  {name}\n")
         if shutil.which("dpkg-query"):
             info = subprocess.run(["dpkg-query", "-S", source.resolve()],

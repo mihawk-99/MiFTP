@@ -4,6 +4,7 @@
 """Exercise the release checks without downloading a runtime or running a desktop."""
 
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -49,6 +50,37 @@ class ReleaseTest(unittest.TestCase):
 
     def test_bundle_in_directory_with_spaces(self):
         self.check()
+
+    def test_dependencies_with_private_search_paths_stay_inside_appimage(self):
+        # Reproduce Debian's libpulse -> private libpulsecommon lookup. The
+        # system libraries remain available, so checking --help alone passes.
+        system = self.work / "host"
+        system.mkdir()
+        helper, driver = "libhelper.so.1", "libdriver.so.1"
+
+        def compile_source(output, code, *args):
+            subprocess.run(["cc", "-o", output, "-x", "c", "-", *args],
+                           input=code, text=True, check=True)
+
+        compile_source(system / helper, "int value(void) {return 1;}", "-shared",
+                       "-fPIC", f"-Wl,-soname,{helper}")
+        compile_source(system / driver, "int value(void); int run(void) {return value();}",
+                       "-shared", "-fPIC", f"-Wl,-soname,{driver}", f"-L{system}",
+                       f"-l:{helper}", "-Wl,--enable-new-dtags", f"-Wl,-rpath,{system}")
+        binary = self.prefix / "bin/miftp"
+        compile_source(binary, "int run(void); int main(void) {return run() != 1;}",
+                       f"-L{system}", f"-l:{driver}", "-Wl,--disable-new-dtags",
+                       "-Wl,-rpath,$ORIGIN/../lib")
+        before = build.sha256(system / driver)
+        with patch("build.shutil.which", return_value=None):
+            build.include_libs(self.prefix, {name: system / name for name in (helper, driver)})
+        self.assertEqual(before, build.sha256(system / driver))
+        dependencies = dict(build.libraries(binary))
+        for name in (helper, driver):
+            self.assertEqual(dependencies[name].resolve(), self.prefix / "lib" / name)
+        # Check that the private path is not needed at run time.
+        system.rename(self.work / "off-line")
+        subprocess.run([binary], check=True)
 
     def test_refuse_unexpected_launcher(self):
         self.launcher.unlink()
