@@ -43,7 +43,7 @@ priv fn probe_upload_info(mut cli: FtpClient, path: str, mut unique: str) -> Opt
             },
         }
     } else {
-        let entry = probe_remote_entry(mut cli, path, mut unique)?
+        let entry = probe_remote_entry(mut cli, path, mut unique, .Ready)?
         if entry is .None { return .None }
         if entry is .Some(e) && !e.is_dir && !e.is_symlink && e.size_known { return entry }
     }
@@ -157,6 +157,32 @@ priv fn upload_still_matches(mut cli: FtpClient, stage: FileJob, proof: UploadCh
         .Inspected(expected) => upload_snapshot(mut cli, stage.remote_path)? is .Some(current) && current == expected,
         .Legacy(expected) => remote_child(mut cli, stage.remote_path, false)? is .Some(current) && current == expected,
     }
+}
+
+// Compare like-for-like when both snapshots are listings. If MLST
+// requires a directory fallback, names and modes can be formatted
+// differently and LIST can omit the machine timestamp or Unique.
+priv fn verified_pair(mut cli: FtpClient, path: str, saved: RemoteEntry, exact: bool) -> Option<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let name = basename_of(path)
+    let sibling = basename_of(saved.name)
+    let target: Option<RemoteEntry> = .None
+    let matched = false
+    for e in move publication_entries(mut cli, path, sibling)? {
+        if e.name == name { target = .Some(move e) }
+        else if e.name == sibling {
+            if exact { matched = e == saved; continue }
+            let before = remote_time_ns(saved.modify)
+            let now = remote_time_ns(e.modify)
+            matched = !e.is_dir && !e.is_symlink && e.size_known && e.size == saved.size &&
+                      (saved.mode.is_empty() || access_bits(e.mode) == access_bits(saved.mode)) &&
+                      (saved.stamp is .Missing || e.stamp is .Missing || saved.stamp == e.stamp) &&
+                      (before is .None || now is .None || before == now)
+        }
+    }
+    if !matched { fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: $sibling" } }
+    target
 }
 
 priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,

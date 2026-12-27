@@ -286,15 +286,18 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
     if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
     // Readbacks can complete on an old descriptor. Compare the current
     // temporary name with the one inspected before verification.
-    if (try upload_still_matches(mut cli, stage, proof)).ok() != .Some(true) {
+    // A legacy replacement already needs a full directory listing.
+    // Recheck both names in that one response after the last readback.
+    let paired = proof is .Legacy(_) && !cli.feat.turbo && job.comparison.is_empty() &&
+                 !guard.missing && guard.size is .Some(_) && guard.mode is .Some(_)
+    if !paired && (try upload_still_matches(mut cli, stage, proof)).ok() != .Some(true) {
         owned = false
         fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
     }
     if job.comparison.is_empty() {
-        let pending: Option<ListedStage> = if proof is .Listed(check) { .Some(check.clone()) } else { .None }
-        if guard.missing && pending is .None {
-            require_new_destination(mut cli, job.remote_path, stage.remote_path, stage.size)?
-        } else { check_remote_facts(mut cli, job.remote_path, guard, pending)? }
+        if guard.missing && !(proof is .Listed(_)) {
+            require_new_destination(mut cli, job.remote_path, stage.remote_path, stage.size, proof)?
+        } else { check_remote_facts(mut cli, job.remote_path, guard, proof)? }
     }
     // A LIST-only server has now confirmed the complete stage too.
     if proof is .Listed(_) { proof = .Ready }

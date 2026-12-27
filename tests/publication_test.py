@@ -2204,6 +2204,83 @@ class PublicationTest(unittest.TestCase):
                 else:
                     self.assertFalse(staged[0].exists())
 
+    def test_verified_replacement_checks_stage_in_fallback_destination_listing(self):
+        target = self.target
+        write(self.client, b"client", MIDDLE)
+        for case in ("clean", "replace", "new", "mode", "short", "target", "time", "legacy", "list", "fallback"):
+            with self.subTest(case=case):
+                write(target, b"original", EARLY)
+                target.chmod(0o600)
+                if case == "new":
+                    target.unlink()
+                stages, reads, probes, lists = [], [], [], []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        if case == "legacy":
+                            return self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n211 End")
+                        if case == "list":
+                            return self.respond("211 End")
+                        return super().ftp_FEAT(line)
+
+                    def on_file_received(self, path):
+                        stages.append(Path(path))
+                        Path(path).chmod(0o644)
+
+                    def ftp_RETR(self, path):
+                        reads.append(Path(path))
+                        return super().ftp_RETR(path)
+
+                    def ftp_MLST(self, path):
+                        if stages and not probes and Path(path) == target:
+                            probes.append(path)
+                            stage = stages[0]
+                            if case in ("replace", "new"):
+                                copy = stage.with_name("replacement")
+                                write(copy, b"edited", stage.stat().st_mtime)
+                                copy.chmod(stage.stat().st_mode & 0o777)
+                                copy.replace(stage)
+                            elif case == "mode":
+                                stage.chmod(0o644)
+                            elif case == "short":
+                                stage.write_bytes(b"cli")
+                            elif case == "time":
+                                write(stage, b"edited", LATE)
+                            elif case == "target":
+                                target.write_bytes(b"other")
+                            return self.respond("550 Permission denied.")
+                        return super().ftp_MLST(path)
+
+                    def ftp_MLSD(self, path):
+                        if case == "fallback" and probes:
+                            return self.respond("502 MLSD unavailable.")
+                        return super().ftp_MLSD(path)
+
+                    def ftp_LIST(self, path):
+                        if len(reads) >= 3 or probes:
+                            lists.append(path)
+                        return super().ftp_LIST(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--verify-existing", "upload", self.client, "/")
+                self.assertEqual(len(stages), 1, result)
+                self.assertTrue(lists, result)
+                self.assertEqual(bool(probes), case not in ("legacy", "list"), result)
+                ok = case in ("clean", "legacy", "list", "fallback")
+                self.assertEqual(result.returncode, int(not ok), result)
+                expected = b"client" if ok else b"other" if case == "target" else b"original"
+                if case == "new":
+                    self.assertFalse(target.exists(), result)
+                else:
+                    self.assertEqual(target.read_bytes(), expected, result)
+                if ok:
+                    self.assertEqual(len(lists), 1, result)
+                    self.assertEqual(reads, [target, stages[0], target], result)
+                    self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                elif case != "target":
+                    self.assertTrue(stages[0].exists(), result)
+                    stages[0].unlink()
+
     def test_legacy_list_replacement_preserves_modes(self):
         write(self.client, b"client", MIDDLE)
         target = self.target

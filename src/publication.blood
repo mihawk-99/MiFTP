@@ -133,13 +133,13 @@ priv fn mlst_absent(feat: ServerFeatures, reply: FtpReply) -> bool {
 priv fn require_remote_absent(mut cli: FtpClient, path: str)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    require_new_destination(mut cli, path, "", 0)?
+    require_new_destination(mut cli, path, "", 0, .Ready)?
 }
 
 // A fresh upload has already passed its length check. When a server
 // also requires a fallback listing, inspect the sibling in that same
 // response. Never publish a shorter replacement or delete it as a prefix.
-priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size: u64)
+priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size: u64, proof: UploadCheck)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if cli.sftp != 0 {
@@ -159,8 +159,9 @@ priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size:
         // listing. Confirm the name is still absent on the live server.
         if optional_size(mut cli, path)? is .None {
             if !stage.is_empty() {
-                let sibling = ListedStage { name: basename_of(stage), size }
-                if check_listed_stage(mut cli, path, sibling)? is .Some(_) {
+                let target = if proof is .Inspected(saved) { verified_pair(mut cli, path, saved.entry, false)? }
+                             else { check_listed_stage(mut cli, path, ListedStage { name: basename_of(stage), size })? }
+                if target is .Some(_) {
                     fail FtpError { msg: "Remote file appeared since listing: $path" }
                 }
                 return
@@ -195,7 +196,8 @@ priv fn check_remote_guard(mut cli: FtpClient, path: str, guard: RemoteGuard, pe
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     check_remote_digest(mut cli, path, guard, slots, slot)?
-    check_remote_facts(mut cli, path, guard, pending)?
+    let proof: UploadCheck = if pending is .Some(stage) { .Listed(stage.clone()) } else { .Ready }
+    check_remote_facts(mut cli, path, guard, proof)?
 }
 
 priv fn check_remote_digest(mut cli: FtpClient, path: str, guard: RemoteGuard, slots: TransferSlots, slot: FileMeter)
@@ -206,12 +208,12 @@ priv fn check_remote_digest(mut cli: FtpClient, path: str, guard: RemoteGuard, s
     }
 }
 
-priv fn check_remote_facts(mut cli: FtpClient, path: str, guard: RemoteGuard, pending: Option<ListedStage>)
+priv fn check_remote_facts(mut cli: FtpClient, path: str, guard: RemoteGuard, proof: UploadCheck)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    if guard.missing && pending is .None { require_remote_absent(mut cli, path)?; return }
+    if guard.missing && !(proof is .Listed(_)) { require_remote_absent(mut cli, path)?; return }
     let listed: Option<RemoteEntry> = .None
-    if pending is .Some(stage) {
+    if proof is .Listed(stage) {
         if guard.missing && optional_size(mut cli, path)? is .Some(_) {
             fail FtpError { msg: "Remote file appeared since listing: $path" }
         }
@@ -226,7 +228,12 @@ priv fn check_remote_facts(mut cli: FtpClient, path: str, guard: RemoteGuard, pe
         // A second-precision timestamp alone can miss a concurrent edit.
         let permissions = guard.mode is .Some(_)
         if cli.sftp != 0 || permissions || cli.feat.mlst || !cli.feat.size || (!cli.feat.mdtm && guard.stamp is .Some(_)) {
-            let current = if pending is .Some(_) { listed }
+            let current = if proof is .Listed(_) { listed }
+                          else if proof is .Legacy(saved) && !cli.feat.turbo { verified_pair(mut cli, path, saved, true)? }
+                          else if proof is .Inspected(_) && cli.sftp == 0 {
+                              let ignored = ""
+                              probe_remote_entry(mut cli, path, mut ignored, proof)?
+                          }
                           else if permissions && cli.sftp == 0 && !cli.feat.unix_mode { remote_child(mut cli, path, false)? }
                           else { upload_info(mut cli, path)? }
             let .Some(entry) = current else {
