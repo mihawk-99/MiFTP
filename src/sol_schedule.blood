@@ -169,14 +169,46 @@ priv fn draw_schedule(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect) ne
 
 // Only a naturally drained queue may trigger an action. A deferred copy,
 // conflict or paused/offline job means more work is expected.
-priv fn queue_drained(s: SolState, completed: u64, failed: u64) -> bool {
-    !s.quit && !s.cancel && !s.paused && s.busy is .Idle && s.confirm is .Idle &&
-    s.held is .None && s.pending is .None && s.after_cut is .None && s.pending_rows.is_empty() &&
-    s.queue.is_empty() && s.offline.is_empty() && (s.succeeded.len() > completed || s.failed.len() > failed)
+priv fn queue_continues(s: SolState) -> bool {
+    copying(s.confirm) || (s.held is .Some(held) && copying(held.op)) ||
+    (s.pending is .Some(next) && copying(next.op)) ||
+    !s.pending_rows.is_empty() || !s.queue.is_empty() || !s.offline.is_empty()
 }
 
-priv fn review_completion(mut s: SolState, completed: u64, failed: u64) needs { Sol } {
-    if !queue_drained(s, completed, failed) || !(s.page is .None) || s.menu is .Some(_) ||
+priv fn end_cancelled_run(mut s: SolState) {
+    if s.busy is .Idle && !queue_continues(s) { s.queue_run += 1 }
+}
+
+// History can be filtered, removed or retried between batches. Mark
+// completed rows in memory, so restored history and previous runs never
+// interfere with a queue that was waiting for its next timer or account.
+priv fn first_for_run(rows: Vec<TransferRow>, run: u64, before: u64) -> u64 {
+    let first = 0u64
+    let end = std.num.min(rows.len(), before)
+    // Histories are append-only apart from removal. The current run's
+    // results always form a suffix, even after a selective retry.
+    while first < end {
+        let mid = first + (end-first)/2
+        if rows[mid].completed_in == run { end = mid }
+        else { first = mid+1 }
+    }
+    first
+}
+
+priv fn queue_drained(s: SolState, completed: u64, failed: u64) -> bool {
+    !s.quit && !s.cancel && !s.paused && s.busy is .Idle && !queue_continues(s) &&
+    s.confirm is .Idle && s.held is .None && s.pending is .None && s.after_cut is .None &&
+    (s.succeeded.len() > first_for_run(s.succeeded, s.queue_run, completed) ||
+     s.failed.len() > first_for_run(s.failed, s.queue_run, failed))
+}
+
+priv fn review_completion(mut s: SolState, completed_before: u64, failed_before: u64) needs { Sol } {
+    if queue_continues(s) { return }
+    let ready = queue_drained(s, completed_before, failed_before)
+    let completed = first_for_run(s.succeeded, s.queue_run, completed_before)
+    let failed = first_for_run(s.failed, s.queue_run, failed_before)
+    s.queue_run += 1
+    if !ready || !(s.page is .None) || s.menu is .Some(_) ||
        s.drag is .Some(_) || !(s.field is .None) || !(s.naming is .Idle) { return }
     let errors = s.failed.len() > failed
     if s.prefs.review_queue {

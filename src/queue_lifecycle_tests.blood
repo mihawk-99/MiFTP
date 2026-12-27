@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Queue completion remembers a failure before a later scheduled success" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.prefs.disconnect_idle = true
+        s.prefs.review_queue = true
+        let job = new_job(s, .Download)
+        job.paths = ["/missing"]
+        job.destination = "/tmp"
+        s.running = transfer_rows(job)
+        s.running[0].outcome = FILE_FAILED
+        archive_transfer(mut s, true, "Failed")
+        job.paths = ["/later"]
+        job.start_utc = 2000
+        remember_start(mut s, job.start_utc)
+        s.queue.push_back(move job)
+        review_completion(mut s, 0, 0)
+        assert s.connected && s.chosen_tab is .Waiting
+        assert release_due(mut s, 2000)
+        let .Some(later) = next_ready(mut s) else { assert false; return }
+        s.running = transfer_rows(later)
+        s.running[0].outcome = FILE_OK
+        archive_transfer(mut s, false, "Successful")
+        review_completion(mut s, 0, 1)
+        assert s.connected && s.chosen_tab is .Failed
+        // The problem belongs to the prior run. Leave unrelated work alone.
+        s.succeeded.push(transfer_row(later, 0))
+        s.succeeded[1].outcome = FILE_OK
+        review_completion(mut s, 1, 1)
+        assert !s.connected && s.chosen_tab is .Successful
+    }
+}
+
+test "Queue completion excludes old history and follows selective retry and cancellation" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.prefs.review_queue = true
+        s.prefs.disconnect_idle = true
+        let job = new_job(s, .Upload)
+        job.paths = ["/tmp/previous"]
+        job.destination = "/data"
+        s.failed = transfer_rows(job)
+        s.failed[0].outcome = FILE_FAILED
+        job.paths = ["/tmp/first", "/tmp/second"]
+        s.running = transfer_rows(job)
+        for i in 0..2 { s.running[i].outcome = FILE_FAILED }
+        sync_queue_rows(mut s)
+        archive_transfer(mut s, true, "Failed")
+        s.paused = true
+        s.failed[1].selected = true
+        retry_failed(mut s, true)
+        assert s.failed.len() == 2 && s.queue.len() == 1
+        assert first_for_run(s.failed, s.queue_run, 2) == 1
+        // Clearing unrelated history still leaves this run's failure.
+        s.chosen_tab = .Failed
+        s.failed[0].selected = true
+        remove_selected(mut s)
+        assert first_for_run(s.failed, s.queue_run, 1) == 0
+        s.chosen_tab = .Waiting
+        review_completion(mut s, 0, 1)
+        assert s.connected && s.chosen_tab is .Waiting
+        remove_waiting(mut s, 0)
+        assert first_for_run(s.failed, s.queue_run, 1) == 1
+        s.paused = false
+        job.paths = ["/tmp/next"]
+        s.running = transfer_rows(job)
+        s.running[0].outcome = FILE_OK
+        archive_transfer(mut s, false, "Successful")
+        review_completion(mut s, 0, 1)
+        assert !s.connected && s.chosen_tab is .Successful
+    }
+}
+
+test "Queue completion keeps the active account open after an inactive tab's last transfer" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.prefs.disconnect_idle = true
+        s.prefs.review_queue = true
+        let other = new_job(s, .Download)
+        other.paths = ["/later"]
+        other.destination = "/tmp"
+        new_tab(mut s)
+        s.cfg.host = "other.example"
+        s.connected = true
+        blur(mut s)
+        s.running = transfer_rows(other)
+        s.running[0].outcome = FILE_OK
+        archive_transfer(mut s, false, "Successful")
+        review_completion(mut s, 0, 0)
+        assert s.connected && s.tab_id != other.tab_id && s.chosen_tab is .Successful
+    }
+}
