@@ -462,7 +462,7 @@ priv fn parse_options(args: Vec<str>) -> Launch {
 }
 
 // Check the entire command before looking up credentials or opening a session.
-priv fn parse_command(args: Vec<str>) -> Launch {
+priv fn parse_command(args: Vec<str>, os: std.os.Os = std.os.target()) -> Launch {
     let launch = parse_options(args)
     let pos = launch.pos
     if launch.help || launch.version || !launch.error.is_empty() || pos.is_empty() { return launch }
@@ -476,6 +476,11 @@ priv fn parse_command(args: Vec<str>) -> Launch {
         if n != 3 || pos[1].is_empty() || pos[2].is_empty() {
             launch.error = if cmd == "upload" { "Usage: miftp upload <local_path> <remote_dir>" }
                            else { "Usage: miftp download <remote_path> <local_dir>" }
+        } else if os is .Windows {
+            let local = if cmd == "upload" { 1u64 } else { 2u64 }
+            if (try local_walk(os, pos[local])).is_err() {
+                launch.error = "Use a valid Windows drive path or relative path."
+            } else { launch.pos[local] = pos[local].replace("\\", "/") }
         }
     } else if cmd == "bench" {
         if n < 2 || n > 3 || pos[1].is_empty() {
@@ -558,7 +563,7 @@ priv fn run_cli(launch: Launch) -> u8
             }
             let job = SolJob {
                 filters: launch.filters.clone(), op: if upload { .Upload } else { .Download }, cfg: cfg.clone(), feat, opts,
-                local: if upload { parent_remote_dir(pos[1]) } else { pos[2].clone() },
+                local: if upload { browser_parent(pos[1]) } else { pos[2].clone() },
                 remote: if upload { pos[2].clone() } else { parent_remote_dir(pos[1]) },
                 paths: [pos[1].clone()], destination: pos[2].clone(), approved: true,
             }

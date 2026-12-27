@@ -91,3 +91,29 @@ test "An empty command opens the desktop on Windows and macOS without X11 or Way
         }
     }
 }
+
+test "Windows CLI transfer operands keep drive roots and remote syntax" {
+    let up = parse_command(["upload", "D:\\Users\\José\\水.txt", "/remote\\dir"], .Windows)
+    assert up.error.is_empty() && up.pos[1] == "D:/Users/José/水.txt" && up.pos[2] == "/remote\\dir"
+    let down = parse_command(["download", "/source", "D:\\"], .Windows)
+    assert down.error.is_empty() && down.pos[1] == "/source" && down.pos[2] == "D:/"
+    let relative = parse_command(["upload", "data\\file", "/"], .Windows)
+    assert relative.error.is_empty() && relative.pos[1] == "data/file"
+    assert parse_command(["upload", "a\\b", "/"], .Linux).pos[1] == "a\\b"
+    for path in ["D:relative", "D:", "\\\\host\\share", "\\\\?\\C:\\secret", "D:\\doc:stream", "NUL.txt"] {
+        assert !parse_command(["upload", path.clone(), "/"], .Windows).error.is_empty()
+        assert !parse_command(["download", "/file", path.clone()], .Windows).error.is_empty()
+    }
+}
+
+test "Windows transfer walks retain each parent and check local leaf names" {
+    assert (try local_walk(.Windows, "D:\\a\\..\\b")).ok() == .Some(("D:/", "a/../b"))
+    assert (try local_walk(.Windows, "D:/")).ok() == .Some(("D:/", ""))
+    assert (try local_walk(.Windows, "a\\file")).ok() == .Some((".", "a/file"))
+    assert (try local_walk(.Linux, "/tmp\\foo")).ok() == .Some(("/", "/tmp\\foo"))
+    for leaf in ["..\\outside", "NUL.txt", "name:stream", "a.", "a "] {
+        assert !local_transfer_name(leaf, .Windows)
+        assert local_transfer_name(leaf, .Linux)
+    }
+    assert local_transfer_name("Málaga 水.txt", .Windows)
+}

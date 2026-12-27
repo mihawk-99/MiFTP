@@ -221,7 +221,7 @@ pub fn scan_local_upload(
     mut dirs: Vec<str>,
 ) needs { std.sys.Fs } fails { FtpError } {
     if !listing_name(basename_of(local_path)) { fail FtpError { msg: "Invalid transfer name: $local_path" } }
-    walk_local_folder(parent_remote_dir(local_path), false)?
+    walk_local_folder(browser_parent(local_path), false)?
     let st = try {
         std.sys.Fs.lstat(std.path.normalize(local_path))?
     } catch {
@@ -288,12 +288,36 @@ priv fn ensure_download_dir(path: str) needs { std.sys.Fs } fails { FtpError } {
     walk_local_folder(path, true)?
 }
 
+priv fn local_transfer_name(name: str, os: std.os.Os = std.os.target()) -> bool {
+    listing_name(name) && (!(os is .Windows) || windows_local_name(name))
+}
+
+// Preserve every parent for lstat. Resolving ".." before the walk would
+// skip checking the directory immediately before it.
+priv fn local_walk(os: std.os.Os, path: str) -> (str, str) fails { FtpError } {
+    if !(os is .Windows) {
+        return (if path.starts_with("/") { "/" } else { "." }, path.clone())
+    }
+    let clean = path.replace("\\", "/")
+    let kind = std.path.parse_win_prefix(clean).kind
+    let drive = kind is .DriveAbs && absolute_local(.Windows, clean)
+    if !drive && !(kind is .Relative) {
+        fail FtpError { msg: "Use a local drive path or relative path: $path" }
+    }
+    let rest = if drive { clean[3..clean.len()].clone() } else { clean.clone() }
+    for part in rest.split("/") {
+        if part.is_empty() || part == "." || part == ".." { continue }
+        if !windows_local_name(part) { fail FtpError { msg: "Unsupported Windows path: $path" } }
+    }
+    (if drive { clean[0..3].clone() } else { "." }, rest)
+}
+
 // Check parents before creating anything. lstat on just the last component
 // would already have traversed a substituted parent directory.
 priv fn walk_local_folder(path: str, create: bool) needs { std.sys.Fs } fails { FtpError } {
-    let step = if path.starts_with("/") { "/" } else { "." }
+    let (step, tail) = local_walk(std.os.target(), path)?
     try {
-        for part in path.split("/") {
+        for part in tail.split("/") {
             if part.is_empty() || part == "." { continue }
             step = std.path.join(step, part)
             let st = try std.sys.Fs.lstat(step)
@@ -319,7 +343,7 @@ pub fn scan_remote_download(
 ) needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Fs, std.sys.Stdio } fails { FtpError } {
     let probe = scan_request(mut ctrl, .Inspect, remote_path)?
     if probe[0].is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $remote_path" } }
-    if remote_path != "/" && !listing_name(basename_of(remote_path)) {
+    if remote_path != "/" && !local_transfer_name(basename_of(remote_path)) {
         fail FtpError { msg: "Invalid transfer name: $remote_path" }
     }
     ensure_download_dir(local_dir)?
@@ -348,6 +372,7 @@ pub fn scan_remote_download(
         let entries = ctrl.list_dir(rdir)?
         for ent in entries {
             if ent.is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: ${ent.name}" } }
+            if !local_transfer_name(ent.name) { fail FtpError { msg: "Unsupported filename in $rdir" } }
             let rchild = join_remote_path(rdir, ent.name)
             let lchild = std.path.join(ldir, ent.name)
             if ent.is_dir {

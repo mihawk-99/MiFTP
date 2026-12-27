@@ -138,6 +138,8 @@ The Windows desktop expects local drive paths in `USERPROFILE` for the initial f
 
 The folder tree starts at the current drive root. Use the local path field to change drives with synchronized browsing off. Run `blood --frozen test -k "Windows navigation" -k "Windows folder trees" -k "Windows synchronized"` to check path selection with a simulated target.
 
+For CLI uploads and downloads, local operands may use either slash direction. The client validates each parent from the drive root or current directory. It rejects Windows device names, alternate data streams and ambiguous drive-relative paths. Run `blood --frozen test -k "Windows CLI transfer" -k "Windows transfer walks"` to exercise those checks.
+
 Run `blood --frozen test -k "Windows queue recovery"` to check drive-root transfers, folder inventories and saved synchronization plans with a simulated target. Local queue paths use forward slashes and a drive letter such as `C:/Data/file.txt`. The reader rejects ambiguous relative paths, device names and case-colliding inventory entries. Real transfers, recovery after interruption and filesystem-specific naming rules still need validation on Windows.
 
 The target check also inspects the SFTP records passed to libssh2. On 64-bit Windows, C `long` is 32 bits and `LIBSSH2_SFTP_ATTRIBUTES` occupies 40 bytes. On 64-bit Linux and macOS the record occupies 56 bytes. File sizes, seek offsets and all eleven `LIBSSH2_SFTP_STATVFS` fields stay 64 bits on each target. Run `blood --frozen test -k "Windows SFTP"` to test the attribute conversions on Linux.
