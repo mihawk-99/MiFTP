@@ -300,7 +300,16 @@ priv fn sftp_list(cli: FtpClient, path: str, mut folder_mode: str) -> Vec<Remote
 {
     let folder = if path.is_empty() { "/" } else { path.clone() }
     let h = sftp_open(cli, folder, true, false, false)?
-    defer { let _ = try sftp_close(h, cli.cfg.timeout) }
+    let entries = sftp_entries(cli, h, folder, mut folder_mode)?
+    sftp_close(h, cli.cfg.timeout)?
+    move entries
+}
+
+priv fn sftp_entries(cli: FtpClient, h: u64, folder: str, mut folder_mode: str) -> Vec<RemoteEntry>
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    // Preserve a listing error. On success the caller checks CLOSE.
+    errdefer { let _ = try sftp_close(h, cli.cfg.timeout) }
     let entries: Vec<RemoteEntry> = []
     let seen = std.Set.new<str>()
     let name = std.bytes.Bytes.zeroed(8192)
@@ -320,17 +329,20 @@ priv fn sftp_list(cli: FtpClient, path: str, mut folder_mode: str) -> Vec<Remote
         if !listing_name(leaf) || !seen.insert(leaf.clone()) {
             fail FtpError { msg: "Invalid or duplicate SFTP entry in $folder" }
         }
-        if (attrs.flags & 4) == 0 || (attrs.flags & 1) == 0 {
-            attrs = sftp_info(cli.sftp, cli.cfg.timeout, join_remote_path(folder, leaf))?
-        }
+        // READDIR may include only access bits. Ask LSTAT for a missing
+        // file type or file length. Directories and links need no size.
         let kind = attrs.permissions & 0o170000
+        if (attrs.flags & 4) == 0 || kind == 0 || (kind == 0o100000 && (attrs.flags & 1) == 0) {
+            attrs = sftp_info(cli.sftp, cli.cfg.timeout, join_remote_path(folder, leaf))?
+            kind = attrs.permissions & 0o170000
+        }
         if (attrs.flags & 4) == 0 || (kind != 0o040000 && kind != 0o120000 &&
            (kind != 0o100000 || (attrs.flags & 1) == 0)) {
             fail FtpError { msg: "Incomplete or unsupported SFTP entry: $leaf" }
         }
         entries.push(RemoteEntry {
-            name: leaf, size: attrs.filesize, is_dir: sftp_dir(attrs),
-            is_symlink: (attrs.permissions & 0o170000) == 0o120000,
+            name: leaf, size: attrs.filesize, size_known: (attrs.flags & 1) != 0,
+            is_dir: kind == 0o040000, is_symlink: kind == 0o120000,
             modify: sftp_time(attrs), mode: sftp_mode(attrs),
         })
     }
@@ -376,18 +388,21 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let h = sftp_open(cli, path, false, false, false)?
-    defer { let _ = try sftp_close(h, cli.cfg.timeout) }
     let hash = std.crypto.Sha256.new()
-    let size = 0u64
-    loop {
-        cli.io_buf.clear()
-        let got = sftp_read(h, mut cli.io_buf, io_chunk(slots.receive, DATA_CHUNK_BYTES), slot, cli.cfg.timeout)?
-        if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
-        if got == 0 { break }
-        size += got
-        if size > expected { fail FtpError { msg: "Verification size changed: $path" } }
-        hash.update(cli.io_buf.view_of())
+    {
+        errdefer { let _ = try sftp_close(h, cli.cfg.timeout) }
+        let size = 0u64
+        loop {
+            cli.io_buf.clear()
+            let got = sftp_read(h, mut cli.io_buf, io_chunk(slots.receive, DATA_CHUNK_BYTES), slot, cli.cfg.timeout)?
+            if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
+            if got == 0 { break }
+            size += got
+            if size > expected { fail FtpError { msg: "Verification size changed: $path" } }
+            hash.update(cli.io_buf.view_of())
+        }
+        if size != expected { fail FtpError { msg: "Incomplete verification read: $path" } }
     }
-    if size != expected { fail FtpError { msg: "Incomplete verification read: $path" } }
+    sftp_close(h, cli.cfg.timeout)?
     hex_of_digest(hash.finish())
 }

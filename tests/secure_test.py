@@ -301,6 +301,43 @@ async def agent_login(port, args, root, key):
         agent.wait(timeout=5)
 
 
+async def mixed_sftp_entries(port, args, root, lookups):
+    folder = root / "server" / "mixed"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "sub" / "empty").touch()
+    (folder / "東京.txt").write_bytes(b"listed")
+    (folder / "missing-size").write_bytes(b"resized")
+    os.utime(folder / "東京.txt", (1612325106,) * 2)
+    names = await client(port, args, "ls", "/mixed")
+    assert "東京.txt" in names and "missing-size" in names and "sub" in names
+    assert b"/mixed/sub" not in lookups, "A known directory needs no size lookup"
+    target = root / "mixed-download"
+    target.mkdir()
+    await client(port, args, "--verify", "download", "/mixed", target)
+    copy = target / "mixed"
+    assert (copy / "sub" / "empty").read_bytes() == b""
+    assert (copy / "東京.txt").read_bytes() == b"listed"
+    assert int((copy / "東京.txt").stat().st_mtime) == 1612325106
+    assert (copy / "missing-size").read_bytes() == b"resized"
+    print("PASS SFTP recovers missing file type and size without looking up directory sizes")
+
+
+async def failed_sftp_close(port, args, root):
+    folder = root / "server" / "interrupted"
+    folder.mkdir()
+    original = folder / "report"
+    original.write_bytes(b"original")
+    source = root / "report"
+    source.write_bytes(b"replacement")
+    (root / "server" / "closing").mkdir()
+    await client(port, args, "--timeout", "1", "ls", "/closing", failure="Error: ")
+    await client(port, args, "sha256", "/interrupted/report", failure="SFTP close failed")
+    await client(port, args, "--retries", "0", "--verify", "upload", source, "/interrupted",
+                 failure="SFTP close failed")
+    assert original.read_bytes() == b"original"
+    print("PASS SFTP rejects incomplete readback and keeps the original after a failed close")
+
+
 async def ssh(root):
     server_root = root / "server"
     server_root.mkdir(parents=True)
@@ -312,6 +349,31 @@ async def ssh(root):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", plain], check=True)
     plain_key = asyncssh.read_public_key(str(plain) + ".pub")
     auth_attempts = []
+    lookups = []
+
+    class Files(asyncssh.SFTPServer):
+        async def scandir(self, path):
+            if path == b"/closing":
+                # End the session after READDIR returns EOF, before CLOSE.
+                asyncio.get_running_loop().call_soon(self.channel.close)
+                return
+            async for item in super().scandir(path):
+                if path == b"/mixed":
+                    if item.filename == "東京.txt".encode():
+                        item.attrs.permissions &= 0o7777  # No file type in READDIR
+                    elif item.filename in (b"missing-size", b"sub"):
+                        item.attrs.size = None
+                yield item
+
+        def lstat(self, path):
+            lookups.append(path)
+            return super().lstat(path)
+
+        def close(self, file_obj):
+            interrupt = not file_obj.writable() and b"/interrupted/" in os.fsencode(file_obj.name)
+            super().close(file_obj)
+            if interrupt:
+                raise asyncssh.SFTPFailure("Read close interrupted")
 
     class Server(asyncssh.SSHServer):
         def begin_auth(self, username):
@@ -332,7 +394,7 @@ async def ssh(root):
 
     async with await asyncssh.create_server(
         Server, HOST, 0, server_host_keys=[host_key],
-        sftp_factory=lambda ch: asyncssh.SFTPServer(ch, chroot=os.fsencode(server_root)),
+        sftp_factory=lambda ch: Files(ch, chroot=os.fsencode(server_root)),
     ) as server:
         port = server.get_port()
         hosts = root / "known_hosts"
@@ -376,6 +438,8 @@ async def ssh(root):
             await desktop(port, [*args, "--identity", key, "--proxy", url, "--proxy-user", PROXY_USER], root)
             assert len(seen) >= 3
         assert auth_attempts
+        await mixed_sftp_entries(port, args, root, lookups)
+        await failed_sftp_close(port, args, root)
 
 
 async def main():
