@@ -214,12 +214,19 @@ priv fn file_rate_text(finished: u64, elapsed: u64) -> str {
     "  ·  $value files/s"
 }
 
-priv fn report_batches(mut s: SolState, live: Vec<LiveBatch>, slots: TransferSlots, finished: TransferTotals, start: u64, now: u64) {
+priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: TransferSlots, finished: TransferTotals,
+                       start: u64, now: u64, notices: std.sync.Mutex<ChildBoard>) {
     let totals = finished
     let prior = std.mem.replace(mut s.active_rates, [])
     for i in 0..live.len() {
         add_reading(mut totals, refresh_batch(mut s.running, live[i], now, false))
-        if !s.paused { sample_rates(mut s.active_rates, prior, s.running, live[i], now) }
+    }
+    // Workers publish child inventories and errors before releasing the
+    // final meter count. Drain those events after the sample and before
+    // archiving a row or allowing a checkpoint to see its terminal state.
+    collect_notices(mut s, mut live, notices)
+    if !s.paused {
+        for i in 0..live.len() { sample_rates(mut s.active_rates, prior, s.running, live[i], now) }
     }
     sync_queue_rows(mut s)
     let TransferTotals { total, done, existing, .. } = totals
@@ -401,8 +408,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
             }
             let now = std.perf.now_ns()
             if last == 0 || now - last >= 125000000 {
-                collect_notices(mut s, mut live, notices)
-                report_batches(mut s, live, slots, finished, start, now)
+                report_batches(mut s, mut live, slots, finished, start, now, notices)
                 d.dirty = true
                 last = now
             }

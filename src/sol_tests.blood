@@ -1307,7 +1307,9 @@ test "Sol shows independent file progress when the whole queue reaches 26 percen
         slots.active.store(3, .Release)
         let live: Vec<LiveBatch> = Vec.new_linear()
         live.push_linear(LiveBatch { id: 0, first: 0, count: 5, meter: std.sync.Shared.new(move meter) })
-        report_batches(mut s, live, slots, TransferTotals {}, 0, 5500000000)
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        defer { let _ = std.sync.Mutex.into_inner(move notices) }
+        report_batches(mut s, mut live, slots, TransferTotals {}, 0, 5500000000, notices)
         assert s.active_rates.len() == 3 && s.active_rates[0].left == 195*mib
         for batch in move live { release_monitor(move batch) }
         assert s.status.contains("0.36 files/s") && (s.progress*100.0).to_u64() == 39
@@ -1347,13 +1349,15 @@ test "A completed drop stays in aggregate progress and leaves the waiting tab ex
             if i == 0 { finish_file(slot, true, false) }
         }
     }
-    report_batches(mut s, live, slots, finished, 0, 1000000000)
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    report_batches(mut s, mut live, slots, finished, 0, 1000000000, notices)
     assert waiting_count(s) == 1 && s.succeeded.len() == 1
     assert s.progress == 0.75 && s.speed == "3.00 MiB/s"
     let reply = SolReply { summary: .Some(TransferSummary { total_files: 1, completed_files: 1 }) }
     let result = BatchResult { id: 0, job: move first, reply: move reply }
     assert !complete_batch(mut s, mut live, mut finished, move result)
-    report_batches(mut s, live, slots, finished, 0, 2000000000)
+    report_batches(mut s, mut live, slots, finished, 0, 2000000000, notices)
     assert s.progress == 0.75 && s.speed == "1.50 MiB/s"
     assert s.pending_rows[0] == 0 && s.running[0].remote == "/remote/second.bin"
     assert waiting_count(s) == 1 && s.succeeded.len() == 1

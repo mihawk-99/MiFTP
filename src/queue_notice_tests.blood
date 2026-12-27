@@ -1,0 +1,62 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Reproduce the ordering without sleeps. The desktop just drained the
+// notice board when a worker posts the last events and releases its meter.
+priv fn race_progress_notice(tree: bool) -> SolState {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/data/transfer", "/data/other"], "/tmp")
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch {
+        id: 0, first: 0, count: 2, children: [ChildSlot {}], meter: std.sync.Shared.new(move meter),
+    })
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    collect_notices(mut s, mut live, notices)
+    if tree {
+        // The first directory is already visible. A failed file in the
+        // last directory must still be retried after a crash on this tick.
+        s.running[0].scanned = true
+        s.running[0].children = [ChildFile { name: "first", size: 1, outcome: FILE_FAILED }]
+        s.running[0].remaining_dirs = ["nested"]
+        post_notice(notices, ChildNotice {
+            batch: 0, row: 0, worker: 0, page: .Some(FolderResume {
+                files: [ChildFile { name: "nested/last", size: 2 }], dirs: [],
+            }),
+        })
+        post_notice(notices, ChildNotice {
+            batch: 0, row: 0, worker: 0, index: 1, name: "nested/last", size: 2,
+        })
+    }
+    post_notice(notices, ChildNotice {
+        batch: 0, row: 0, worker: 0, standalone: !tree, error: "Timed out", outcome: FILE_FAILED,
+    })
+    live[0].meter.with { m =>
+        expect_file(m.rows[0], 2)
+        finish_file(m.rows[0], false, false)
+    }
+    report_batches(mut s, mut live, transfer_slots(1), TransferTotals {}, 0, 1000000000, notices)
+    let _ = std.sync.Mutex.into_inner(move notices)
+    for batch in move live { release_monitor(move batch) }
+    let restored = fixture()
+    assert restore_queue(mut restored, queue_text(s))
+    assert restored.failed.len() == 1 && restored.offline.len() == 1
+    move restored
+}
+
+test "Queue progress checkpoint includes the final directory in a failed folder retry" {
+    let restored = race_progress_notice(true)
+    retry_failed(mut restored, false)
+    assert restored.offline.len() == 3
+    assert restored.offline[1].remote == "/data/transfer/first"
+    assert restored.offline[2].remote == "/data/transfer/nested/last"
+}
+
+test "Queue progress preserves the final error before moving a file into history" {
+    let restored = race_progress_notice(false)
+    assert restored.failed[0].status == "Timed out"
+}
