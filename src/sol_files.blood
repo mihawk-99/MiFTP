@@ -92,8 +92,8 @@ priv fn check_change(job: SolJob) fails { FtpError } {
 
 priv struct FileNode {
     path: str
-    dir: bool
-    link: bool = false
+    entry: RemoteEntry
+    has_children: bool = false
 }
 
 priv fn check_entry(job: SolJob, path: str, dir: bool) fails { FtpError } {
@@ -200,25 +200,56 @@ priv fn expand_remote_changes(mut cli: FtpClient, mut pending: Vec<FileNode>)
         if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
         let node = pending[index].clone()
         index += 1
-        if !node.dir || node.link { continue }
-        for e in cli.list_dir(node.path)? {
+        if !node.entry.is_dir || node.entry.is_symlink { continue }
+        let children = cli.list_dir(node.path)?
+        pending[index-1].has_children = !children.is_empty()
+        for e in move children {
             let path = join_remote_path(node.path, e.name)
             if !valid_queue_path(path) { fail FtpError { msg: "Unsupported path in ${node.path}" } }
-            pending.push(FileNode { path: move path, dir: e.is_dir && !e.is_symlink, link: e.is_symlink })
+            pending.push(FileNode { path: move path, entry: move e })
         }
     }
 }
 
-// Discovery can take minutes. A path may now reach the same child name
-// through a different folder. CHMOD also follows links at the leaf itself.
+// Compare regular and special permission bits across symbolic LIST and
+// octal MLSD modes. Preserve unknown formats for exact comparisons.
+priv fn change_mode(text: str) -> str {
+    if text.len() > 4 && listing_octal(text) { return entry_mode(text[(text.len()-4)..]) }
+    let mode = entry_mode(text)
+    if mode.is_empty() { text.clone() } else { mode }
+}
+
+// A direct MLST may omit the mode or describe the target of a link.
+// Re-read the same views as the inventory. Only deleting children can
+// legitimately change a folder timestamp during the operation.
+priv fn remote_item_unchanged(mut cli: FtpClient, path: str, original: RemoteEntry, removed_children: bool) -> bool
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let current = if cli.sftp != 0 { remote_child(mut cli, path, false)? } else {
+        let rows = publication_entries(mut cli, path, "")?
+        if rows.len() != 1 || rows[0].name != basename_of(path) { return false }
+        (try rows.pop()).ok()
+    }
+    let .Some(now) = move current else { return false }
+    if now.is_dir != original.is_dir || now.is_symlink != original.is_symlink ||
+       change_mode(now.mode) != change_mode(original.mode) { return false }
+    if !now.is_dir && !now.is_symlink && (!now.size_known || !original.size_known || now.size != original.size) {
+        return false
+    }
+    if now.modify == original.modify || (now.is_dir && removed_children) { return true }
+    // UTC timestamps may be padded with fractional zeros. Keep the
+    // exact comparison above for LIST dates with unknown precision.
+    let .Some(stamp) = remote_time_ns(original.modify) else { return false }
+    remote_time_ns(now.modify) == .Some(stamp)
+}
+
 priv fn recheck_remote_change(mut cli: FtpClient, node: FileNode, permissions: bool)
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if node.dir { require_remote_folder(mut cli, node.path)? }
-    else {
+    if node.path != "/" {
         require_remote_folder(mut cli, parent_remote_dir(node.path))?
-        if permissions && !(remote_child(mut cli, node.path, false)? is .Some(now) && !now.is_dir && !now.is_symlink) {
-            fail FtpError { msg: "The type of ${node.path} has changed. Refresh and try again." }
+        if !remote_item_unchanged(mut cli, node.path, node.entry, !permissions && node.has_children)? {
+            fail FtpError { msg: "Item changed: ${node.path}. Refresh and try again." }
         }
     }
     if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
@@ -231,19 +262,19 @@ priv fn change_remote(job: SolJob, mut reply: SolReply)
     defer FtpClient.close(move cli)
     let pending: Vec<FileNode> = []
     if job.change.current && job.remote == "/" {
-        pending.push(FileNode { path: "/", dir: true })
+        pending.push(FileNode { path: "/", entry: RemoteEntry { name: "/", is_dir: true } })
     } else {
         let parent = if job.change.current { parent_remote_dir(job.remote) } else { job.remote.clone() }
         require_remote_folder(mut cli, parent)?
         let wanted = std.Map.new<str, u64>()
         for i in 0..job.paths.len() { wanted.insert_str_view(job.paths[i], i) }
-        for e in cli.list_dir(parent)? {
+        for e in move cli.list_dir(parent)? {
             let path = join_remote_path(parent, e.name)
             let .Some(i) = wanted.remove(path.clone()) else { continue }
             let dir = e.is_dir && !e.is_symlink
             check_entry(job, path, dir)?
             check_move_origin(job, i, dir, e.is_symlink, e.size, remote_time_ns(e.modify))?
-            pending.push(FileNode { path: move path, dir, link: e.is_symlink })
+            pending.push(FileNode { path: move path, entry: move e })
         }
         if !wanted.is_empty() { fail FtpError { msg: "The server could not confirm the selection. Refresh and try again." } }
     }
@@ -253,11 +284,11 @@ priv fn change_remote(job: SolJob, mut reply: SolReply)
     scope {
         while (try pending.pop()) is .Ok(node) {
             if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
-            if node.link && job.op is .Permissions { reply.skipped_links += 1; continue }
-            if job.op is .Permissions && !change_applies(job.change.apply_to, node.dir) { continue }
+            if node.entry.is_symlink && job.op is .Permissions { reply.skipped_links += 1; continue }
+            if job.op is .Permissions && !change_applies(job.change.apply_to, node.entry.is_dir) { continue }
             recheck_remote_change(mut cli, node, job.op is .Permissions)?
             if job.op is .Delete {
-                if node.dir { cli.remove_dir(node.path)? } else { cli.remove_file(node.path)? }
+                if node.entry.is_dir { cli.remove_dir(node.path)? } else { cli.remove_file(node.path)? }
             } else {
                 if cli.sftp != 0 {
                     let .Some(bits) = parse_mode(job.change.mode) else { fail FtpError { msg: "Invalid permissions" } }

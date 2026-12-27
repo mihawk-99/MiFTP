@@ -59,6 +59,20 @@ def run(root):
             folder.mkdir(parents=True)
             (folder / ".hidden").write_bytes(b"keep")
             (folder / ".hidden").chmod(0o640)
+    saved = ("late-delete", "late-mode", "late-cli")
+    def saved_file(name):
+        return remote / name / "tree" / (".work" if name == "late-mode" else "work")
+
+    for name in saved:
+        folder = remote / name / "tree"
+        folder.mkdir(parents=True)
+        saved_file(name).write_bytes(b"data")
+        saved_file(name).chmod(0o640)
+        os.utime(saved_file(name), (1600000000,) * 2)
+    for name in ("dos-view", "legacy-view", "mixed-view"):
+        (remote / name).mkdir()
+        (remote / name / ".work").write_bytes(b"keep")
+        (remote / name / ".work").chmod(0o640)
     facts = ("plain-facts", "machine-facts")
     files = ("one", "two", "three", "four")
     for name in facts:
@@ -112,6 +126,11 @@ def run(root):
             return super().ftp_MLST(path)
 
         def ftp_MLSD(self, path):
+            if Path(path) == remote / "mixed-view":
+                stamp = "20200913122640.000;" if getattr(self, "checked", False) else "20200913122640;unix.mode=0640;"
+                self.checked = True
+                row = f"type=file;size=4;modify={stamp} .work\r\n"
+                return self.push_dtp_data(row.encode(), cmd="MLSD")
             if Path(path).parent == remote and Path(path).name in facts:
                 rows = []
                 for file in Path(path).iterdir():
@@ -126,6 +145,24 @@ def run(root):
             return super().ftp_MLSD(path)
 
         def ftp_LIST(self, path):
+            if Path(path) == remote / "dos-view":
+                return self.push_dtp_data(b"09-13-20  12:26PM  4 .work\r\n", cmd="LIST")
+            if Path(path) in (remote / "legacy-view", remote / "mixed-view"):
+                return self.push_dtp_data(b"-rw-r----- 1 user group 4 Sep 13 2020 .work\r\n", cmd="LIST")
+            for name in saved:
+                if Path(path) == remote / name / "tree":
+                    self.discovered = name
+                if (getattr(self, "discovered", None) == name and Path(path) == remote / name
+                        and name not in edited):
+                    # A server-side save lands between recursive inventory
+                    # and the last parent lookup before DELE or SITE CHMOD.
+                    if name == "late-mode":
+                        saved_file(name).write_bytes(b"edit")
+                    elif name == "late-cli":
+                        saved_file(name).chmod(0o600)
+                    else:
+                        saved_file(name).write_bytes(b"late save")
+                    edited.add(name)
             if Path(path) == remote / "redirect-leaf/tree" and "redirect-leaf" not in edited:
                 # Simulate a snapshot already assembled by the server
                 # when a save replaces the file with a symbolic link.
@@ -213,8 +250,14 @@ def run(root):
         result = subprocess.run(["blood", "test", "-k", "Cut review"], env=env,
                                 cwd=Path(__file__).resolve().parents[1], timeout=120)
         assert edited == {"local-edit", "remote-edit", "chain", "paste-copy", "paste-move",
-                          "last-check", "short-read", "remote-final", "redirect-leaf", "late-link", *redirected}, edited
+                          "last-check", "short-read", "remote-final", "redirect-leaf", "late-link", *redirected, *saved}, edited
         damaged = []
+        for name in saved:
+            file = saved_file(name)
+            content = {"late-mode": b"edit", "late-cli": b"data"}.get(name, b"late save")
+            mode = 0o600 if name == "late-cli" else 0o640
+            if not file.exists() or file.read_bytes() != content or file.stat().st_mode & 0o777 != mode:
+                damaged.append(file.relative_to(remote))
         for name in (*redirected, "redirect-leaf"):
             for child in ("original", "unrelated"):
                 file = remote / name / child / ".hidden"
@@ -238,6 +281,8 @@ def run(root):
         assert (root / "xdg/Trash/files/link").is_symlink()
         assert (root / "xdg/Trash/files/file").read_bytes() == b"discard"
         assert not damaged, damaged
+        for name in ("dos-view", "legacy-view", "mixed-view"):
+            assert (remote / name / ".work").stat().st_mode & 0o777 == 0o600, name
         for name in ("clean-delete", "clean-cli"):
             assert not (remote / name / "tree").exists()
         assert (remote / "clean-mode/tree/.hidden").stat().st_mode & 0o777 == 0o700
