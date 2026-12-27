@@ -55,6 +55,7 @@ priv struct EditWatch {
     root: str = ""
     index: str = ""
     files: Vec<EditedFile> = []
+    waiting: std.Set<str> = std.Set.new<str>()
     selected: u64 = 0
     top: u64 = 0
     checked: u64 = 0
@@ -319,13 +320,13 @@ priv fn finish_edit(mut s: SolState, op: Operation, move reply: SolReply) {
         populate_tree(mut s.remote_tree, s.remote, true)
     }
     if !reply.error.is_empty() {
-        problem(mut s, reply.error)
+        problem(mut s, editor_notice(s, reply.error))
         if uploaded && s.editor.selected < s.editor.files.len() {
             s.editor.dirty = true
             s.editor.files[s.editor.selected].automatic = false
             s.editor.files[s.editor.selected].notified = true
             show_edits(mut s)
-            s.editor.note = reply.error.clone()
+            s.editor.note = s.status.clone()
         }
     } else if !copy.is_empty() {
         show_edits(mut s)
@@ -388,17 +389,28 @@ priv fn editor_action(mut s: SolState, action: Action) needs { Sol } {
         s.editor.note = if s.prefs.french { "Connectez-vous à ${file.user}@${endpoint(file.host, file.port)} avant l’envoi." } else { "Connect to ${file.user}@${endpoint(file.host, file.port)} before uploading." }
         return
     }
+    if !submit_edit(mut s, i, command is .SaveCopy) {
+        s.editor.note = tr(s, "A queued transfer is using this file.")
+    }
+}
+
+// Only acknowledge a save after a job owns it. An automatic save must
+// not open a modal that prevents the conflicting queue item from running.
+priv fn submit_edit(mut s: SolState, i: u64, copy: bool) -> bool {
     let job = new_job(s, .UploadEdit)
     job.side = .Remote
-    job.paths = [file.remote.clone()]
-    if command is .SaveCopy {
-        job.target_name = numbered_copy(basename_of(file.remote), 1)
+    job.paths = [s.editor.files[i].remote.clone()]
+    if paths_in_use(s, job) {
+        let _ = s.editor.waiting.insert(s.editor.files[i].local.clone())
+        return false
     }
-    if paths_in_use(s, job) { s.editor.note = tr(s, "A queued transfer is using this file."); return }
-    job.edit = .Some(move file)
+    if copy { job.target_name = numbered_copy(basename_of(job.paths[0]), 1) }
+    job.edit = .Some(s.editor.files[i].clone())
+    s.editor.selected = i
     s.editor.files[i].notified = true
     s.page = .None
     begin_job(mut s, move job)
+    true
 }
 
 priv fn changed_edit(mut file: EditedFile, now: u64) -> bool needs { std.sys.Fs } {
@@ -421,7 +433,7 @@ priv fn changed_edit(mut file: EditedFile, now: u64) -> bool needs { std.sys.Fs 
 
 // Debounce atomic editor saves. No stored credential is consulted by the
 // watcher, and a disconnected or different endpoint can never receive it.
-priv fn poll_edits(mut s: SolState) -> bool needs { std.sys.Fs, Sol } {
+priv fn poll_edits(mut s: SolState) -> bool needs { std.sys.Fs } {
     // Back off between attempts in the frame loop. Closing the desktop
     // calls save_edits directly so the final retry never waits.
     if s.editor.dirty && std.perf.now_ns() >= s.editor.retry_save { save_edits(mut s) }
@@ -434,11 +446,15 @@ priv fn poll_edits(mut s: SolState) -> bool needs { std.sys.Fs, Sol } {
     for i in 0..s.editor.files.len() {
         if !editor_matches(s.editor.files[i], s.cfg) { continue }
         if !changed_edit(mut s.editor.files[i], now) { continue }
+        if s.editor.files[i].automatic {
+            if s.editor.waiting.contains_str(s.editor.files[i].local) { continue }
+            if submit_edit(mut s, i, false) { return true }
+            continue
+        }
         s.editor.selected = i
         s.editor.files[i].notified = true
         show_edits(mut s)
         s.editor.note = tr(s, "Saved changes detected. Upload this version to the server?")
-        if s.editor.files[i].automatic { editor_action(mut s, .Editor(.Upload)) }
         return true
     }
     false

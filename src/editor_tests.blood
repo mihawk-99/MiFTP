@@ -287,3 +287,69 @@ test "Sync editor verifies legacy FTP permissions before the final readback" {
         assert correct == 5
     }
 }
+
+test "Edited copies wait for queued paths without consuming a save or blocking other edits" {
+    provide { std.sys.Host, Sol } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-editor-queue") { root =>
+            let cfg = ServerConfig { host: "files.test", user: "Editor", port: 22, protocol: "sftp" }
+            let s = SolState { cfg, connected: true, paused: true }
+            enqueue(mut s, .Download, ["/notes.txt"], "$root/downloads")
+            assert s.queue.len() == 1
+            for name in ["notes.txt", "other.txt"] {
+                let item = EditedFile {
+                    local: "$root/$name", remote: "/$name", changed: true, ..watched_edit(root)
+                }
+                assert (try std.sys.Fs.write_atomic(item.local, "work")).is_ok()
+                let .Ok(st) = try std.sys.Fs.lstat(item.local) else { assert false; return }
+                item.stamp = st.modified.ns
+                s.editor.files.push(move item)
+            }
+            assert poll_edits(mut s)
+            assert s.pending is .Some(job) && job.op is .UploadEdit && job.paths[0] == "/other.txt"
+            assert s.page is .None && !s.editor.files[0].notified
+            s.pending = .None
+            let done = EditedFile { changed: false, ..s.editor.files[1].clone() }
+            finish_job(mut s, SolReply { edit: .Some(move done) })
+            s.editor.checked = 0
+            assert !poll_edits(mut s) && s.page is .None
+            activate(mut s, .ClearQueue, false)
+            enqueue(mut s, .Upload, ["$root/notes.txt"], "/")
+            s.editor.checked = 0
+            assert !poll_edits(mut s) && s.pending is .None && !s.editor.files[0].notified
+            show_edits(mut s)
+            editor_action(mut s, .Edited(0))
+            editor_action(mut s, .Editor(.Upload))
+            assert s.editor.note.contains("queued transfer") && s.pending is .None
+            editor_action(mut s, .Cancel)
+            activate(mut s, .ClearQueue, false)
+            s.editor.checked = 0
+            assert poll_edits(mut s)
+            assert s.pending is .Some(job) && job.op is .UploadEdit && job.paths[0] == "/notes.txt"
+            s.pending = .None
+            finish_job(mut s, SolReply { error: "550 Upload refused" })
+            assert s.page is .Editors && !s.editor.files[0].automatic
+            editor_action(mut s, .Cancel)
+            queue_changed(mut s)
+            s.editor.checked = 0
+            assert !poll_edits(mut s) && s.page is .None && s.pending is .None
+        }).is_ok()
+    }
+}
+
+test "Edited copies explain conflicts in French and leave server replies untouched" {
+    let s = SolState {}
+    s.prefs.french = true
+    s.editor.files.push(watched_edit("/cache"))
+    for (message, part) in [
+        ("The remote file changed. Your local copy was kept. Neither version was overwritten.", "fichier distant"),
+        ("The original remote file was moved or removed. Your local copy is safe.", "déplacé"),
+        ("Cannot preserve the remote file’s permissions. Your local copy is safe.", "droits"),
+        ("550 Could not update Delete", "550 Could not update Delete"), ("Delete", "Delete"),
+    ] {
+        s.busy = .UploadEdit
+        finish_job(mut s, SolReply { error: message.clone() })
+        assert s.page is .Editors && s.error && !s.editor.files[0].automatic
+        assert s.editor.note == s.status && s.log[s.log.len()-1].text == s.status
+        assert s.status.contains(part)
+    }
+}

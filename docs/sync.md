@@ -46,6 +46,8 @@ FTP provides no portable atomic compare-and-swap operation. A concurrent server 
 
 ## Recover an edited file
 
+An automatic upload waits for the matching connection tab to be active and for queued transfers using the same remote path to finish or leave the queue. You can keep editing while it waits. MiFTP checks the latest saved version once the file is available.
+
 If the server copy changes or disappears during editing, MiFTP keeps the private local working copy and stops automatic uploads. **Copy local path** locates the working file. **Save a copy on server** writes a verified numbered sibling such as `notes (2).txt` without choosing the original for replacement. If another writer takes the new name during transfer, try again. The editor still tracks the original path and automatic uploads remain off. **Stop watching** retains the local file.
 
 ## Run the regression checks
