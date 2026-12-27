@@ -17,6 +17,8 @@ from pyftpdlib.authorizers import DummyAuthorizer
 from pyftpdlib.handlers import FTPHandler
 from pyftpdlib.servers import FTPServer
 
+from scale_test import read_queue
+
 BINARY = Path(__file__).resolve().parents[1] / "miftp"
 OLD = b"previous contents"
 SIZE = 6 * 1024 * 1024
@@ -53,7 +55,7 @@ def integration(root):
     for directory in (local, remote, queue.parent):
         directory.mkdir(parents=True)
     offsets = []
-    listings, reads = [], []
+    listings, reads, published = [], [], []
     auth = DummyAuthorizer()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -69,6 +71,10 @@ def integration(root):
         def ftp_RETR(self, path):
             reads.append(Path(path))
             return super().ftp_RETR(path)
+
+        def ftp_RNTO(self, path):
+            published.append(Path(path))
+            return super().ftp_RNTO(path)
 
         def ftp_REST(self, arg):
             offsets.append(int(arg))
@@ -174,6 +180,70 @@ def integration(root):
         for f in source.rglob("*.bin"):
             assert f.read_bytes() == (local / "tree" / f.relative_to(source)).read_bytes()
         print("PASS restored folder without relisting or rereading", len(completed), "completed children")
+
+        # Saturate the producer's 4096-file look-ahead. At the first
+        # checkpoint the folder inventory spans nine pages and one nested
+        # directory is still undiscovered. Kill during actual data transfer.
+        if os.environ.get("MIFTP_LARGE_TESTS") == "1":
+            count = 4200
+            for upload in (False, True):
+                name = "upload-tree" if upload else "download-tree"
+                source = (local if upload else remote) / name
+                target = (remote if upload else local) / name
+                (source / "later").mkdir(parents=True)
+                (source / "later/leaf").write_text("not discovered yet")
+                for i in range(count):
+                    (source / f"{i:04}.bin").write_bytes(i.to_bytes(4, "big") * 1024)
+                queue.write_text(json.dumps(dict(version=1, rows=[row(upload, name)])))
+                child = start("--upload-limit" if upload else "--download-limit", "256")
+                try:
+                    def paged_checkpoint():
+                        try:
+                            entry = read_queue(queue, children=True)[0]
+                        except FileNotFoundError:
+                            # A simultaneous atomic publish retired this page.
+                            return False
+                        files = entry.get("children", [])
+                        return (entry.get("scanned") and entry["remaining_dirs"] == ["later"]
+                                and len(files) == count and len(entry["parts"]) == 9
+                                and any(item["outcome"] == 1 for item in files))
+
+                    wait_for(child, paged_checkpoint, "a paged checkpoint during discovery")
+                finally:
+                    stop(child, crash=True)
+                entry = read_queue(queue, children=True)[0]
+                completed = {(remote / name / f["name"]) for f in entry["children"] if f["outcome"] == 1}
+                assert completed and entry["remaining_dirs"] == ["later"]
+                # Workers can publish additional files between the last disk
+                # checkpoint and SIGKILL. Resume must verify and skip precisely
+                # those files, without misreporting them as new transfers.
+                on_disk = {remote / name / f.name for f in target.glob("*.bin")}
+                assert completed <= on_disk
+                listings.clear()
+                reads.clear()
+                published.clear()
+                child = start()
+                try:
+                    wait_for(child, lambda: saved()[0]["outcome"] != 0, "paged folder completion", timeout=90)
+                finally:
+                    stop(child)
+                entry = read_queue(queue, children=True)[0]
+                assert entry["outcome"] == 1 and len(entry["children"]) == count + 1, entry["reason"]
+                assert all(item["outcome"] in (1, 2) for item in entry["children"])
+                skipped = {remote / name / f["name"] for f in entry["children"] if f["outcome"] == 2}
+                assert skipped == on_disk - completed
+                assert all(item["transferred"] == item["size"] for item in entry["children"])
+                if upload:
+                    assert not on_disk.intersection(published)
+                else:
+                    assert not completed.intersection(reads)
+                    assert source not in listings and listings.count(source / "later") == 1, listings
+                assert not list(target.rglob(".miftp-*.part"))
+                assert len(list(target.glob("*.bin"))) == count
+                for f in source.rglob("*"):
+                    if f.is_file():
+                        assert f.read_bytes() == (target / f.relative_to(source)).read_bytes()
+                print(f"PASS {name} resumed nine pages with {len(completed)} completed files, {len(skipped)} verified skips and one unscanned folder")
     finally:
         server.close_all()
         thread.join(2)
