@@ -1966,6 +1966,46 @@ class PublicationTest(unittest.TestCase):
                 self.assertIn(edits[0].name, result.stderr)
                 edits[0].unlink()
 
+    def test_turbo_verification_disconnect_keeps_only_edited_downloads(self):
+        data = b"a" * (3 * 1024 * 1024)
+        write(self.target, data, MIDDLE)
+        for checksum in (False, True):
+            for preserve, edit in ((True, False), (False, False), (True, True)):
+                with self.subTest(checksum=checksum, preserve=preserve, edit=edit):
+                    local = self.local / f"{checksum}-{preserve}-{edit}"
+                    local.mkdir()
+                    ranges, checks = [], []
+
+                    class Handler(ChecksumHandler if checksum else FTPHandler):
+                        def on_connect(self):
+                            super().on_connect()
+                            self._extra_feats = [*self._extra_feats, "PRETR"]
+
+                        def pre_process_command(self, line, cmd, arg):
+                            if self.authenticated and cmd == "PRETR":
+                                start, length, _ = arg.split(" ", 2)
+                                ranges.append(start)
+                                return self.push_dtp_data(data[int(start):int(start) + int(length)], cmd="RETR")
+                            if self.authenticated and cmd in ("RETR", "XSHA256"):
+                                checks.append(cmd)
+                                if edit:
+                                    stage, = local.glob(".miftp-*.part")
+                                    write(stage, b"edited", EARLY)
+                                return self.close()
+                            return super().pre_process_command(line, cmd, arg)
+
+                    with server(self.remote, Handler) as run:
+                        flags = [] if preserve else ["--no-preserve-time"]
+                        result = run("--verify", *flags, "-j", "2", "-s", "2", "-c", "1", "download", "/report", local)
+                    self.assertEqual(len(ranges), 2, result)
+                    self.assertEqual(checks, ["XSHA256" if checksum else "RETR"], result)
+                    self.assertEqual(result.returncode, 1, result)
+                    if edit:
+                        stage, = local.glob(".miftp-*.part")
+                        self.assertEqual(stage.read_bytes(), b"edited", result)
+                        stage.unlink()
+                    self.assertEqual(list(local.iterdir()), [], result)
+
     def test_turbo_failed_slice_retains_changed_stage(self):
         self.check_failed_slice(2, 1)
         self.check_failed_slice(3, 2)

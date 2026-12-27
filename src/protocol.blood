@@ -918,11 +918,22 @@ priv fn pump_payload(
             // Only the local write and its two snapshots are serialized.
             // Reads, network waits and rate limits remain parallel.
             if p.ranges is .Some(ranges) {
-                ranges.with { mut saved => write_download(local, at, buf.view_of(), mut saved)? }
+                if p.verify {
+                    // The worker can hash its input while the serialized write
+                    // completes. Keep the buffer borrowed until both finish.
+                    scope {
+                        let chunk = buf.view_of()
+                        let task = fork { ranges.with { mut saved => try write_download(local, at, chunk, mut saved) } }
+                        hash.update(chunk)
+                        if std.tasks.Task.join_ok(move task) is .Err(FtpError { msg }) { fail FtpError { msg } }
+                    }
+                } else {
+                    ranges.with { mut saved => write_download(local, at, buf.view_of(), mut saved)? }
+                }
             } else {
                 write_download(local, at, buf.view_of(), mut p.written)?
+                if p.verify { hash.update(buf.view_of()) }
             }
-            if p.verify { hash.update(buf.view_of()) }
             at += buf.len()
             buf.clear()
         }
@@ -1035,11 +1046,12 @@ pub fn FtpClient.upload_slice_pstor(
 pub fn FtpClient.download_slice_pretr(
     mut cli: FtpClient, remote_path: str, local_fd: std.os.Fd, offset: u64, length: u64,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-    ranges: std.sync.Mutex<Option<std.sys.Stat>>,
-) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    let p = Payload { upload: false, offset, length, ranged: true, ranges: .Some(ranges) }
+    ranges: std.sync.Mutex<Option<std.sys.Stat>>, verify: bool = false,
+) -> str needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let p = Payload { upload: false, offset, length, ranged: true, ranges: .Some(ranges), verify }
     let allocated = true
     transfer_payload(mut cli, local_fd, remote_path, mut p, slot, slots, current, mut allocated)?
+    move p.digest
 }
 
 /// Stream local file in 2 MiB chunks through native Blood `std.crypto.Sha256`.
@@ -1056,32 +1068,39 @@ priv fn hash_local(local_path: str, slot: FileMeter) -> str
     hash_local_bytes(local_path, slot, .None)?
 }
 
-priv fn hash_local_bytes(local_path: str, slot: FileMeter, limit: Option<u64>) -> str
-    needs { std.sys.Fs } fails { FtpError }
-{
+priv fn open_hash_input(local_path: str) -> std.os.Fd needs { std.sys.Fs } fails { FtpError } {
     let fd = try {
         std.sys.Fs.open(local_path, .ReadNonBlockNoFollow)?
     } catch {
         e => fail FtpError { msg: "SHA-256 open failed ($local_path): $e" }
     }
+    move fd
+}
+
+priv fn hash_local_bytes(local_path: str, slot: FileMeter, limit: Option<u64>) -> str
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let fd = open_hash_input(local_path)?
     defer { let _ = try std.sys.Fs.close(move fd) }
 
     hash_open_file(fd, slot, limit)?
 }
 
-priv fn hash_open_file(fd: std.os.Fd, slot: FileMeter, limit: Option<u64>) -> str
+priv fn hash_open_file(fd: std.os.Fd, slot: FileMeter, limit: Option<u64>, start: u64 = 0, finish_paused: bool = false) -> str
     needs { std.sys.Fs } fails { FtpError }
 {
     let hasher = std.crypto.Sha256.new()
     let buf = std.bytes.Bytes.with_capacity(DATA_CHUNK_BYTES)
     let off: u64 = 0
     loop {
-        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+        // A paused, journaled Turbo job must settle the ownership of its
+        // private name before it can be requeued. Cancellation always wins.
+        if file_cancelled(slot) || (!finish_paused && slot.paused.load(.Acquire)) { fail FtpError { msg: "Cancelled" } }
         buf.clear()
         let want = if limit is .Some(n) { std.num.min(n-off, DATA_CHUNK_BYTES) } else { DATA_CHUNK_BYTES }
         if want == 0 { break }
         let got = try {
-            std.sys.Fs.read_at(fd, off, want, mut buf)?
+            std.sys.Fs.read_at(fd, start + off, want, mut buf)?
         } catch {
             e => fail FtpError { msg: "SHA-256 read failed: $e" }
         }

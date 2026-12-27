@@ -76,8 +76,8 @@ priv fn updated_download(path: str, expected: std.sys.Stat, stamp: bool) -> std.
     fail FtpError { msg: "Partial download changed during publication. Left unchanged: $path" }
 }
 
-priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: Option<std.sys.Stat>,
-                         mut downloaded: Option<std.sys.Stat>, digest: str, slot: FileMeter)
+priv fn download_metadata(stage: FileJob, job: FileJob, preserve: bool, before: Option<std.sys.Stat>,
+                         mut downloaded: Option<std.sys.Stat>) -> std.sys.Stat
     needs { std.sys.Fs, SecureIO } fails { FtpError }
 {
     try {
@@ -88,11 +88,6 @@ priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: O
         if !(st.kind is .File) || st.nlink != 1 || st.len != job.size {
             fail FtpError { msg: "Incomplete download of ${job.remote_path}" }
         }
-        // Open before restoring permissions. The original mode can deny reads.
-        let check: Option<std.os.Fd> = if !digest.is_empty() {
-            .Some(std.sys.Fs.open(stage.local_path, .ReadNonBlockNoFollow)?)
-        } else { .None }
-        defer { if move check is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
         if preserve && job.source_ns is .Some(ns) && st.modified.ns != ns {
             st.modified = std.time.Timestamp { ns }
             std.sys.Fs.set_times_nofollow(stage.local_path, .Omit, .At { value: st.modified })?
@@ -109,19 +104,19 @@ priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: O
             st.mode = (st.mode & 0o170000) | (old.mode & 0o777)
             st = updated_download(stage.local_path, st, false)?
         }
-        // A same-size edit can be hidden by our own timestamp operation.
-        // Keep the pre-metadata cleanup evidence until the bytes are proven.
-        if check is .Some(fd) {
-            if (try std.sys.Fs.stat_fd(fd)).ok() != .Some(st) ||
-               !((try hash_open_file(fd, slot, .None)) is .Ok(current) && current == digest) {
-                downloaded = .None
-                if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
-                fail FtpError { msg: "Partial download changed during verification. Left unchanged: ${stage.local_path}" }
-            }
-            downloaded = .Some(st)
-        }
+        st
+    } catch {
+        std.sys.IoError { kind, .. } => fail FtpError { msg: "Cannot publish ${job.local_path} ($kind)" },
+        FtpError { msg } => fail FtpError { msg },
+    }
+}
+
+priv fn place_download(stage: FileJob, job: FileJob, before: Option<std.sys.Stat>, st: std.sys.Stat, verified: bool)
+    needs { std.sys.Fs, SecureIO } fails { FtpError }
+{
+    try {
         if before is .Some(_) { check_local_guard(job.local_path, before)? }
-        if (before is .Some(_) || check is .Some(_)) && (try std.sys.Fs.lstat(stage.local_path)).ok() != .Some(st) {
+        if (before is .Some(_) || verified) && (try std.sys.Fs.lstat(stage.local_path)).ok() != .Some(st) {
             fail FtpError { msg: "Partial download changed during publication. Left unchanged: ${stage.local_path}" }
         }
         if before is .None {
@@ -137,6 +132,30 @@ priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: O
         std.sys.IoError { kind, .. } => fail FtpError { msg: "Cannot publish ${job.local_path} ($kind)" },
         FtpError { msg } => fail FtpError { msg },
     }
+}
+
+priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: Option<std.sys.Stat>,
+                         mut downloaded: Option<std.sys.Stat>, digest: str, slot: FileMeter)
+    needs { std.sys.Fs, SecureIO } fails { FtpError }
+{
+    // Open before restoring permissions. The original mode can deny reads.
+    let check: Option<std.os.Fd> = if !digest.is_empty() {
+        .Some(open_hash_input(stage.local_path)?)
+    } else { .None }
+    defer { if move check is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    let st = download_metadata(stage, job, preserve, before, mut downloaded)?
+    // A same-size edit can be hidden by our own timestamp operation.
+    // Keep the pre-metadata cleanup evidence until the bytes are proven.
+    if check is .Some(fd) {
+        if (try std.sys.Fs.stat_fd(fd)).ok() != .Some(st) ||
+           !((try hash_open_file(fd, slot, .None)) is .Ok(current) && current == digest) {
+            downloaded = .None
+            if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+            fail FtpError { msg: "Partial download changed during verification. Left unchanged: ${stage.local_path}" }
+        }
+        downloaded = .Some(st)
+    }
+    place_download(stage, job, before, st, !digest.is_empty())?
 }
 
 // Finalize metadata before checking the staged bytes. A successful
@@ -1014,7 +1033,9 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
             }
         }
         if verify {
-            verify_sha256_parallel(mut cli, stage.local_path, stage.remote_path, job.size, job.expected_hash, slots, slot, mut observed)?
+            let fd = open_hash_input(stage.local_path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            verify_sha256_parallel(mut cli, fd, stage.remote_path, job.size, job.expected_hash, slots, slot, mut observed)?
             verified = true
         }
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
@@ -1022,18 +1043,91 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
     } else {
         let downloaded: Option<std.sys.Stat> = .None
         errdefer { discard_owned_download(cfg, stage.local_path, downloaded) }
-        download_single_turbo(cfg, before is .Some(_), mut downloaded, feat, opts, stage, slot, slots, current)?
-        if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-        if !job.comparison.is_empty() || guard.stamp is .Some(_) || !first.remote_parent.is_empty() {
+        let received = download_single_turbo(cfg, before is .Some(_), mut downloaded, feat, opts, stage, slot, slots, current)?
+        let finalized = try finish_turbo_download(cfg, feat, stage, job, slot, slots, opts, first, guard, before, mut downloaded, received)
+        if finalized is .Err(FtpError { msg }) {
+            if file_cancelled(slot) && downloaded is .None {
+                fail FtpError { msg: "Cancelled. Could not confirm the partial download. Left unchanged: ${stage.local_path}" }
+            }
+            fail FtpError { msg }
+        }
+    }
+}
+
+// Only a byte-for-byte match with the approved source or every received
+// range permits removal after we changed the timestamp or permissions.
+priv fn owns_turbo_bytes(fd: std.os.Fd, st: std.sys.Stat, approved: str, received: Vec<ReceivedRange>, slot: FileMeter) -> bool
+    needs { std.sys.Fs }
+{
+    if (try std.sys.Fs.stat_fd(fd)).ok() != .Some(st) { return false }
+    if file_cancelled(slot) { return false }
+    if !approved.is_empty() {
+        return (try hash_open_file(fd, slot, .None, 0, true)).ok() == .Some(approved.clone())
+    }
+    let at = 0u64
+    for item in received {
+        let n = item.part.length
+        if at != item.part.offset || n > st.len - at ||
+           (try hash_open_file(fd, slot, .Some(n), at, true)).ok() != .Some(item.digest.clone()) { return false }
+        at += n
+    }
+    !received.is_empty() && at == st.len
+}
+
+priv fn finish_turbo_download(cfg: ServerConfig, feat: ServerFeatures, stage: FileJob, job: FileJob, slot: FileMeter, slots: TransferSlots,
+                              opts: EngineOptions, first: AttemptGuard, guard: RemoteGuard, before: Option<std.sys.Stat>,
+                              mut downloaded: Option<std.sys.Stat>, received: Vec<ReceivedRange> = [])
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
+    // Verify the descriptor after our timestamp and permission changes.
+    // Hashing still overlaps the server check and reads each byte once.
+    let verified = opts.verify_sha256 || !stage.expected_hash.is_empty()
+    if verified {
+        let _ = transfer_parent(job.local_path, first.local_parent)?
+        check_local_guard(job.local_path, before)?
+        let fd = open_hash_input(stage.local_path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = download_metadata(stage, job, opts.preserve_mtime, before, mut downloaded)?
+        let unchanged = downloaded == .Some(st)
+        downloaded = .None
+        errdefer {
+            if unchanged || owns_turbo_bytes(fd, st, stage.expected_hash, received, slot) {
+                downloaded = .Some(st)
+            }
+        }
+        if (try std.sys.Fs.stat_fd(fd)).ok() != .Some(st) {
+            fail FtpError { msg: "Partial download changed during verification. Left unchanged: ${stage.local_path}" }
+        }
+        if !feat.xsha256 && !stage.expected_hash.is_empty() && stage.comparison.is_empty() {
+            // A complete read of this source already established its digest.
+            if hash_open_file(fd, slot, .None, 0, true)? != stage.expected_hash {
+                fail FtpError { msg: "SHA-256 differs from the approved source: ${stage.remote_path}" }
+            }
+        } else {
             let cli = FtpClient.connect(cfg, feat)?
             defer FtpClient.close(move cli)
-            if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
-            else { check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)? }
-            if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
+            let observed = ""
+            verify_sha256_parallel(mut cli, fd, stage.remote_path, stage.size, stage.expected_hash, slots, slot, mut observed)?
+            if stage.comparison.is_empty() && guard.stamp is .None {
+                check_verified_source(mut cli, stage, slots, slot)?
+            }
         }
-        let _ = transfer_parent(job.local_path, first.local_parent)?
-        // Resolve a conflict that already exists while the last write
-        // still proves ownership. Publication checks the name again.
+        downloaded = .Some(st)
+    }
+    if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
+    if !job.comparison.is_empty() || guard.stamp is .Some(_) || !first.remote_parent.is_empty() {
+        let cli = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move cli)
+        if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
+        else { check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)? }
+        if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
+    }
+    let _ = transfer_parent(job.local_path, first.local_parent)?
+    if verified {
+        let .Some(st) = downloaded else { fail FtpError { msg: "Cannot confirm the temporary download" } }
+        place_download(stage, job, before, st, true)?
+    } else {
         check_local_guard(job.local_path, before)?
         publish_download(stage, job, opts.preserve_mtime, before, mut downloaded, "", slot)?
     }

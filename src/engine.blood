@@ -417,7 +417,7 @@ priv fn print_progress(meter: TransferMeter, started_ns: u64, active: u64, done_
 /// Hash locally in parallel with the remote check on the publishing session.
 priv fn verify_sha256_parallel(
     mut cli: FtpClient,
-    local_path: str,
+    fd: std.os.Fd,
     remote_path: str,
     size: u64,
     expected: str,
@@ -426,7 +426,7 @@ priv fn verify_sha256_parallel(
   fails { FtpError }
 {
     scope {
-        let worker = fork { try hash_local(local_path, slot) }
+        let worker = fork { try hash_open_file(fd, slot, .None) }
         let remote = try hash_remote_size(mut cli, remote_path, .Some(size), slots, slot)
         let local_sha = match std.tasks.Task.join_ok(move worker) {
             .Ok(digest) => move digest,
@@ -567,6 +567,11 @@ priv fn allocate_download(job: FileJob, private_copy: bool, mut saved: Option<st
     move fd
 }
 
+priv struct ReceivedRange {
+    part: SlicePlan
+    digest: str = ""
+}
+
 /// Parallel multi-stream download of a single large file using N concurrent PRETR streams.
 priv fn download_single_turbo(
     cfg: ServerConfig, private_copy: bool, mut downloaded: Option<std.sys.Stat>,
@@ -574,7 +579,7 @@ priv fn download_single_turbo(
     opts: EngineOptions,
     job: FileJob,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+) -> Vec<ReceivedRange> needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
     let streams: u64 = std.num.min(opts.streams_per_file, opts.max_workers)
@@ -582,6 +587,14 @@ priv fn download_single_turbo(
 
     let local_fd = allocate_download(job, private_copy, mut downloaded)?
     let ranges = std.sync.Mutex.new(downloaded)
+    // Keep evidence from the network for cleanup if verification fails
+    // after our timestamp or mode change. Each stream hashes its own
+    // incoming bytes. A successful download never needs a second read.
+    let record = opts.verify_sha256 && job.expected_hash.is_empty() &&
+                 (private_copy || (opts.preserve_mtime && job.source_ns is .Some(_)))
+    let plan: Vec<ReceivedRange> = []
+    if record { for part in slices { plan.push(ReceivedRange { part }) } }
+    let receipts = std.sync.Mutex.new(move plan)
     let failed = std.sync.Atomic.new<bool>(false)
     let first_err = std.sync.Mutex.new<str>("")
     let next_idx = std.sync.Atomic.new<u64>(0)
@@ -608,7 +621,8 @@ priv fn download_single_turbo(
                     let step = try {
                         let wcli = FtpClient.connect(cfg_ref, feat)?
                         defer FtpClient.close(move wcli)
-                        wcli.download_slice_pretr(remote_ref, local_fd, sl.offset, sl.length, slot, slots, current, ranges)?
+                        let hash = wcli.download_slice_pretr(remote_ref, local_fd, sl.offset, sl.length, slot, slots, current, ranges, record)?
+                        if record { receipts.with { mut parts => parts[idx].digest = hash.clone() } }
                         true
                     } catch {
                         FtpError { msg } => {
@@ -636,6 +650,7 @@ priv fn download_single_turbo(
         }
     }
 
+    let received = std.sync.Mutex.into_inner(move receipts)
     downloaded = std.sync.Mutex.into_inner(move ranges)
     let closed = try finish_download(move local_fd)
     let em = std.sync.Mutex.into_inner(move first_err)
@@ -644,21 +659,5 @@ priv fn download_single_turbo(
     }
     if failed.load(std.sync.Ordering.Relaxed) { fail FtpError { msg: em } }
     if closed is .Err(FtpError { msg }) { fail FtpError { msg } }
-
-    if !feat.xsha256 && !job.expected_hash.is_empty() && job.comparison.is_empty() {
-        // The remote source was streamed into a hash before this download.
-        if hash_local(job.local_path, slot)? != job.expected_hash {
-            fail FtpError { msg: "SHA-256 differs from the approved source: ${job.remote_path}" }
-        }
-    } else if opts.verify_sha256 || !job.expected_hash.is_empty() {
-        let cli = FtpClient.connect(cfg, feat)?
-        defer FtpClient.close(move cli)
-        let observed = ""
-        verify_sha256_parallel(mut cli, job.local_path, job.remote_path, job.size, job.expected_hash, slots, slot, mut observed)?
-        // Reuse this connection when the caller has no replacement
-        // timestamp or sync comparison to recheck before publication.
-        if job.comparison.is_empty() && download_guard(job, private_copy, opts.conflict).stamp is .None {
-            check_verified_source(mut cli, job, slots, slot)?
-        }
-    }
+    move received
 }

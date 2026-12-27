@@ -320,3 +320,127 @@ test "Download publication retains edits when both timestamps land on the same t
         }).is_ok()
     }
 }
+
+test "Verified Turbo downloads check the local bytes after restoring the timestamp" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-turbo-stamp") { root =>
+            let job = FileJob { local_path: "$root/name", remote_path: "/name", size: 4, source_ns: .Some(1700000001000000000) }
+            let stage = stage_job(job, false)
+            assert (try std.sys.Fs.write_atomic(stage.local_path, "data")).is_ok()
+            let .Ok(digest) = try compute_local_sha256(stage.local_path) else { assert false; return }
+            stage.expected_hash = digest.clone()
+            let saved = (try std.sys.Fs.lstat(stage.local_path)).ok()
+            let feat = ServerFeatures { xsha256: false }
+            let opts = EngineOptions { verify_sha256: true, preserve_mtime: true }
+            let slots = transfer_slots(1)
+            provide { Fs.EditBeforeStamp } {
+                assert (try finish_turbo_download(ServerConfig {}, feat, stage, job, FileMeter {}, slots, opts, AttemptGuard {},
+                                                  RemoteGuard {}, .None, mut saved)).is_err()
+            }
+            discard_owned_download(ServerConfig {}, stage.local_path, saved)
+            assert (try std.sys.Fs.read_text(stage.local_path)).ok() == .Some("edit")
+            assert (try std.sys.Fs.exists(job.local_path)).ok() == .Some(false)
+        }).is_ok()
+    }
+}
+
+test "Turbo pause preserves the journaled worker's resume precondition" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-turbo-pause") { root =>
+            let job = FileJob { local_path: "$root/name", remote_path: "/name", size: 4, source_ns: .Some(1700000001000000000), stage_id: "11-55" }
+            let stage = stage_job(job, false)
+            assert (try std.sys.Fs.write_atomic(stage.local_path, "data")).is_ok()
+            let .Ok(digest) = try compute_local_sha256(stage.local_path) else { assert false; return }
+            stage.expected_hash = digest.clone()
+            let saved = (try std.sys.Fs.lstat(stage.local_path)).ok()
+            let slot = FileMeter {}
+            slot.paused.store(true, .Release)
+            let opts = EngineOptions { verify_sha256: true, preserve_mtime: true }
+            let first = AttemptGuard {}
+            assert (try finish_turbo_download(ServerConfig {}, ServerFeatures {}, stage, job, slot, transfer_slots(1), opts,
+                                              first, RemoteGuard {}, .None, mut saved)).is_err()
+            discard_owned_download(ServerConfig {}, stage.local_path, saved)
+            assert (try std.sys.Fs.exists(job.local_path)).ok() == .Some(false)
+            // workers.blood requeues the suspended job and compares its journaled stage with first.local_partial.
+            assert (try local_snapshot(stage.local_path)).ok() == .Some(first.local_partial)
+        }).is_ok()
+    }
+}
+
+priv layer Fs.StopDuringHash(slot: FileMeter, cancel: bool, read: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if count != 0 && read.fetch_add(count, .Relaxed) == 0 {
+            if cancel { slot.cancelled.store(true, .Release) }
+            else { slot.paused.store(true, .Release) }
+        }
+        count
+    }
+    ..
+}
+
+priv fn stop_during_hash(root: str, slot: FileMeter, cancel: bool, read: std.sync.Atomic<u64>)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let job = FileJob { local_path: "$root/name", remote_path: "/name", size: DATA_CHUNK_BYTES*2 + 1,
+                        source_ns: .Some(1700000001000000000), stage_id: "11-55" }
+    let stage = stage_job(job, false)
+    let saved: Option<std.sys.Stat> = .None
+    let .Ok(fd) = try allocate_download(stage, false, mut saved) else { assert false; return }
+    assert (try finish_download(move fd)).is_ok()
+    let .Ok(digest) = try compute_local_sha256(stage.local_path) else { assert false; return }
+    stage.expected_hash = digest.clone()
+    let opts = EngineOptions { verify_sha256: true, preserve_mtime: true }
+    let first = AttemptGuard {}
+    provide { Fs.StopDuringHash(slot, cancel, read) } {
+        assert (try finish_turbo_download(ServerConfig {}, ServerFeatures {}, stage, job, slot, transfer_slots(1), opts,
+                                          first, RemoteGuard {}, .None, mut saved)).is_err()
+    }
+    assert file_stopped(slot)
+    discard_owned_download(ServerConfig {}, stage.local_path, saved)
+    assert (try std.sys.Fs.exists(job.local_path)).ok() == .Some(false)
+    if cancel {
+        // A cancellation must neither discard an edit nor rehash the entire file.
+        assert (try std.sys.Fs.read_text(stage.local_path)).ok() is .Some(text) && text.starts_with("edit")
+        assert read.load(.Acquire) == DATA_CHUNK_BYTES
+    } else {
+        // On resume the worker compares this name with the checkpoint.
+        assert (try local_snapshot(stage.local_path)).ok() == .Some(first.local_partial)
+    }
+}
+
+test "Turbo pause and cancellation during the final checksum preserve the right stage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-turbo-stop") { root =>
+            stop_during_hash(root, FileMeter {}, false, std.sync.Atomic.new<u64>(0))
+            provide { Fs.EditBeforeStamp } {
+                stop_during_hash(root, FileMeter {}, true, std.sync.Atomic.new<u64>(0))
+            }
+        }).is_ok()
+    }
+}
+
+priv fn receipt_for_test(offset: u64, bytes: str) -> ReceivedRange {
+    let hash = std.crypto.Sha256.new()
+    hash.update(bytes)
+    ReceivedRange { part: SlicePlan { offset, length: bytes.len() }, digest: hex_of_digest(hash.finish()) }
+}
+
+test "Turbo failure cleanup requires every received range in the right place" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-turbo-parts") { root =>
+            let path = "$root/file"
+            assert (try std.sys.Fs.write_atomic(path, "firsttail")).is_ok()
+            let .Ok(fd) = try open_hash_input(path) else { assert false; return }
+            defer std.sys.Fs.close_quiet(move fd)
+            let .Ok(st) = try std.sys.Fs.stat_fd(fd) else { assert false; return }
+            let valid: Vec<ReceivedRange> = [receipt_for_test(0, "first"), receipt_for_test(5, "tail")]
+            assert owns_turbo_bytes(fd, st, "", valid, FileMeter {})
+            assert !owns_turbo_bytes(fd, st, "", [], FileMeter {})
+            assert !owns_turbo_bytes(fd, st, "", [receipt_for_test(0, "first")], FileMeter {})
+            assert !owns_turbo_bytes(fd, st, "", [receipt_for_test(0, "first"), receipt_for_test(6, "ail")], FileMeter {})
+            assert !owns_turbo_bytes(fd, st, "", [receipt_for_test(0, "first"), receipt_for_test(4, "ttail")], FileMeter {})
+            assert !owns_turbo_bytes(fd, st, "", [receipt_for_test(0, "first"), receipt_for_test(5, "edit")], FileMeter {})
+        }).is_ok()
+    }
+}
