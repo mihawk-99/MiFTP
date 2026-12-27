@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Stopping a batch discards unsent child controls before the next folder starts" {
+    provide { Sol } {
+        for cancel in [false, true] {
+            let s = fixture()
+            let first = queue_test_job(s, .Download, "/one", "/local", 2)
+            begin_job(mut s, move first)
+            s.pending = .None
+            s.running[0].children = [ChildFile { name: "first", size: 1 }]
+            // One SDL event drain can contain a child command followed by
+            // Stop. The old batch exits before the next apply_controls.
+            change_child(mut s, 0, 0, cancel)
+            activate(mut s, .Cancel, false)
+            assert s.cancel && s.child_edits.len() == 1
+            s.busy = .Idle
+            archive_transfer(mut s, true, "Cancelled")
+            s.cancel = false
+            let second = queue_test_job(s, .Upload, "/other", "/target", 2)
+            begin_job(mut s, move second)
+            s.pending = .None
+            let meter = TransferMeter {}
+            watch_ordered_rows(mut meter, s.running, 0)
+            let live: Vec<LiveBatch> = Vec.new_linear()
+            live.push_linear(LiveBatch { id: 0, first: 0, count: 1, meter: std.sync.Shared.new(move meter) })
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            apply_controls(mut s, live, notices)
+            let board = std.sync.Mutex.into_inner(move notices)
+            for batch in move live { release_monitor(move batch) }
+            assert child_command(board, 0, 0, 0) == 0
+        }
+    }
+}
+
+test "A late cancellation cannot relabel a published file for Retry all" {
+    for early in [true, false] {
+        let s = fixture()
+        let job = new_job(s, .Download)
+        job.paths = ["/published", "/blocked", "/skipped"]
+        job.destination = "/local"
+        begin_job(mut s, job.clone())
+        s.pending = .None
+        let meter = TransferMeter {}
+        watch_ordered_rows(mut meter, s.running, 0)
+        for i in 0..3 {
+            expect_file(meter.rows[i], 1)
+            finish_file(meter.rows[i], i != 1, i == 2)
+            // The worker has settled. The desktop has yet to sample it.
+            adjust_waiting(mut s, i, .Cancel)
+        }
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        live.push_linear(LiveBatch { id: 0, first: 0, count: 3, meter: std.sync.Shared.new(move meter) })
+        if early {
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            report_batches(mut s, mut live, transfer_slots(1), TransferTotals {}, 0, 1000000000, notices)
+            let _ = std.sync.Mutex.into_inner(move notices)
+        }
+        let reply = SolReply { summary: .Some(TransferSummary {
+            total_files: 3, completed_files: 2, failed_files: 1, skipped_files: 1,
+        }) }
+        let totals = TransferTotals {}
+        assert !complete_batch(mut s, mut live, mut totals, BatchResult { id: 0, job: move job, reply: move reply })
+        for batch in move live { release_monitor(move batch) }
+        let restored = fixture()
+        assert restore_queue(mut restored, queue_text(s))
+        assert restored.succeeded.len() == 2 && restored.succeeded[0].remote == "/published"
+        assert restored.succeeded[1].outcome == FILE_SKIPPED && restored.succeeded[1].remote == "/skipped"
+        assert restored.failed.len() == 1 && restored.failed[0].status == "Cancelled"
+        retry_failed(mut restored, false)
+        assert restored.offline.len() == 1 && restored.offline[0].remote == "/blocked"
+    }
+}
+
+test "Clearing waiting jobs retires the stopped run from the next completion review" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.prefs.review_queue = true
+        let job = queue_test_job(s, .Download, "/blocked", "/local", 2)
+        s.running = transfer_rows(job)
+        archive_transfer(mut s, true, "Connection lost")
+        let waiting = queue_test_job(s, .Download, "/later", "/local", 2)
+        waiting.paused = true
+        s.queue.push_back(move waiting)
+        review_completion(mut s, 0, 0)
+        assert s.chosen_tab is .Waiting
+        activate(mut s, .ClearQueue, false)
+        let next = queue_test_job(s, .Download, "/next", "/local", 2)
+        s.running = transfer_rows(next)
+        s.running[0].outcome = FILE_OK
+        archive_transfer(mut s, false, "Successful")
+        review_completion(mut s, 0, 1)
+        assert s.failed.len() == 1 && s.chosen_tab is .Successful
+    }
+}
