@@ -76,7 +76,7 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     let saved = hit.job is .Some(j) && s.queue.get(j) is .Some(job) &&
                 job.resume_tree is .Some(tree) && !tree.files.is_empty()
     let indent: f64 = if saved || !row.children.is_empty() { 19.0 } else { 0.0 }
-    if indent > 0.0 {
+    if indent > 0.0 && !hit.revealed {
         ui_text(c, if row.expanded { "▾" } else { "▸" }, box(x + 4.0, y, 15.0, h), p.accent, .Center)
     }
     cell(c, box(x + indent, y, cols.local - indent, h), row.local, p.text, .Path)
@@ -239,11 +239,30 @@ priv fn queue_lines(s: SolState) -> u64 {
         let row = queue_parent(s, i)
         if row.expanded { count += row.children.len() }
     }
+    if s.chosen_tab is .Waiting {
+        for j in 0..s.queue.len() {
+            if s.queue.get(j) is .Some(job) { count += expanded_files(job) }
+        }
+        for row in s.offline { if row.expanded { count += row.children.len() } }
+    }
     count
 }
 
+// A saved result describes the previous run. Recovery must still confirm
+// the file before the queue can claim success. Never echo a saved error.
+priv fn inventory_status(s: SolState, parent: TransferRow, file: ChildFile, offline: bool) -> str {
+    if file.cancelled { return tr(s, if file.outcome == 0 { "Cancellation pending" } else { "Cancelled" }) }
+    if file.outcome == FILE_FAILED { return tr_value(s, "Last error · %1", tr(s, failure_hint(file.error))) }
+    if file.outcome == FILE_OK { return tr(s, "Copied · awaiting verification") }
+    if file.outcome == FILE_SKIPPED { return tr(s, "Skipped · awaiting verification") }
+    if s.paused || parent.paused || file.paused { return tr(s, "Paused") }
+    if offline { return tr(s, "Offline") }
+    if parent.start_utc > 0 { return tr(s, "Scheduled") }
+    tr(s, "Queued")
+}
+
 priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: TransferRow, file: ChildFile,
-                   position: u64, index: u64, y: f64, cols: QueueColumns)
+                   hit: QueueHit, index: u64, y: f64, cols: QueueColumns)
     needs { Sol }
 {
     let row = child_row(parent, file)
@@ -256,11 +275,14 @@ priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: Transf
     x += cols.remote
     size_cell(c, box(x, y, cols.size, LINE_H), file.size, fg)
     x += cols.size + cols.priority
-    let actionable = s.chosen_tab is .Waiting && file.outcome == 0 && !file.cancelled && !parent.cancelled
+    let position = hit.index
+    let saved = hit.offline || hit.job is .Some(_)
+    let actionable = !saved && s.chosen_tab is .Waiting && file.outcome == 0 && !file.cancelled && !parent.cancelled
     let w = cols.status - if actionable { 65.0 } else { 5.0 }
     // Translate known results only. A server message may happen to match
     // an unrelated menu label, and a pending cancellation is still live.
-    let text = if actionable { detailed_status(c, s, row, position, .Some(index), w) }
+    let text = if saved { inventory_status(s, parent, file, hit.offline) }
+               else if actionable { detailed_status(c, s, row, position, .Some(index), w) }
                else if file.cancelled && (file.outcome != 0 || !(s.chosen_tab is .Waiting)) { tr(s, "Cancelled") }
                else if file.outcome == FILE_FAILED && !file.error.is_empty() {
                    if file.error == failure_hint(file.error) { tr(s, file.error) } else { file.error.clone() }
@@ -281,6 +303,17 @@ priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: Transf
     }
 }
 
+// Draw just the visible slice. The logical parent index used by actions
+// is independent of the number of expanded lines above it.
+priv fn visible_children(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: TransferRow, files: Vec<ChildFile>,
+                         hit: QueueHit, offset: u64, start: u64, end: u64, first_y: f64, cols: QueueColumns) -> f64 needs { Sol } {
+    let y = first_y
+    for line in std.num.max(offset, start)..std.num.min(offset + files.len(), end) {
+        child_line(c, s, mut hits, parent, files[line-offset], hit, line-offset, y, cols)
+        y += LINE_H
+    }
+    y
+}
 
 priv fn unfiltered_lines(c: Canvas, s: SolState, mut hits: Vec<Target>, start: u64, end: u64, first_y: f64,
                          cols: QueueColumns) needs { Sol } {
@@ -298,35 +331,47 @@ priv fn unfiltered_lines(c: Canvas, s: SolState, mut hits: Vec<Target>, start: u
             queue_row(c, s, mut hits, parent, QueueHit { index: i }, y, cols)
             y += LINE_H
         }
-        if stop > start && offset + 1 < end {
-            for line in std.num.max(offset + 1, start)..std.num.min(stop, end) {
-                child_line(c, s, mut hits, parent, parent.children[line - offset - 1], i, line - offset - 1, y, cols)
-                y += LINE_H
-            }
+        if parent.expanded && stop > start && offset + 1 < end {
+            y = visible_children(c, s, mut hits, parent, parent.children, QueueHit { index: i }, offset+1, start, end, y, cols)
         }
         offset = stop
     }
-    if s.chosen_tab is .Waiting {
-        let base = offset
-        for j in 0..s.queue.len() {
-            if offset >= end { break }
-            let .Some(job) = s.queue.get(j) else { break }
-            let limit = offset + job.paths.len()
-            if limit > start {
-                for i in std.num.max(offset, start)..std.num.min(limit, end) {
-                    let hit = QueueHit { index: s.pending_rows.len() + i - base, job: .Some(j), offset: i - offset }
-                    queue_row(c, s, mut hits, transfer_header(job, hit.offset), hit, y, cols)
-                    y += LINE_H
-                }
-            }
-            offset = limit
-        }
-        if offset < end {
-            for i in std.num.max(offset, start)..end {
-                let hit = QueueHit { index: s.pending_rows.len() + i - base, offline: true, offset: i - offset }
-                queue_row(c, s, mut hits, s.offline[hit.offset], hit, y, cols)
+    if !(s.chosen_tab is .Waiting) { return }
+    let base = rows
+    for j in 0..s.queue.len() {
+        if offset >= end { return }
+        let .Some(job) = s.queue.get(j) else { return }
+        let limit = offset + job.paths.len()
+        if limit > start {
+            for i in std.num.max(offset, start)..std.num.min(limit, end) {
+                let hit = QueueHit { index: base + (i-offset), job: .Some(j), offset: i-offset }
+                queue_row(c, s, mut hits, transfer_header(job, hit.offset), hit, y, cols)
                 y += LINE_H
             }
+        }
+        offset = limit + expanded_files(job)
+        if offset > start && limit < end && job.expanded && job.resume_tree is .Some(tree) {
+            let hit = QueueHit { index: base, job: .Some(j) }
+            y = visible_children(c, s, mut hits, transfer_header(job, 0), tree.files, hit, limit, start, end, y, cols)
+        }
+        base += job.paths.len()
+    }
+    let skip = if !s.queue_expanded && start > offset { start-offset } else { 0u64 }
+    offset += skip
+    for i in skip..s.offline.len() {
+        if offset >= end { break }
+        let parent: view TransferRow = s.offline[i]
+        let hit = QueueHit { index: base+i, offline: true, offset: i }
+        if offset >= start {
+            queue_row(c, s, mut hits, parent, hit, y, cols)
+            y += LINE_H
+        }
+        offset += 1
+        if parent.expanded {
+            if offset + parent.children.len() > start && offset < end {
+                y = visible_children(c, s, mut hits, parent, parent.children, hit, offset, start, end, y, cols)
+            }
+            offset += parent.children.len()
         }
     }
 }
@@ -335,16 +380,19 @@ priv fn filtered_line(c: Canvas, s: SolState, mut hits: Vec<Target>, hit: QueueH
     if hit.index >= tab_count(s, s.chosen_tab) { return }
     if hit.job is .Some(j) {
         if s.queue.get(j) is .Some(job) && hit.offset < job.paths.len() {
-            queue_row(c, s, mut hits, transfer_header(job, hit.offset), hit, y, cols)
+            let row = transfer_header(job, hit.offset)
+            if hit.child is .Some(i) {
+                if job.resume_tree is .Some(tree) && i < tree.files.len() {
+                    child_line(c, s, mut hits, row, tree.files[i], hit, i, y, cols)
+                }
+            } else { queue_row(c, s, mut hits, row, hit, y, cols) }
         }
-    } else if hit.offline {
-        if hit.offset >= s.offline.len() { return }
-        queue_row(c, s, mut hits, s.offline[hit.offset], hit, y, cols)
     } else {
-        if s.chosen_tab is .Waiting && hit.index >= s.pending_rows.len() { return }
-        let row = queue_parent(s, hit.index)
+        if hit.offline && hit.offset >= s.offline.len() { return }
+        if !hit.offline && s.chosen_tab is .Waiting && hit.index >= s.pending_rows.len() { return }
+        let row: view TransferRow = if hit.offline { s.offline[hit.offset] } else { queue_parent(s, hit.index) }
         if hit.child is .Some(i) {
-            if i < row.children.len() { child_line(c, s, mut hits, row, row.children[i], hit.index, i, y, cols) }
+            if i < row.children.len() { child_line(c, s, mut hits, row, row.children[i], hit, i, y, cols) }
         } else { queue_row(c, s, mut hits, row, hit, y, cols) }
     }
 }

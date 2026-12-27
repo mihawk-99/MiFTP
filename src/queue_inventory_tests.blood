@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn recovered_inventory(s: SolState) -> TransferRow {
+    let row = transfer_row(queue_test_job(s, .Download, "/remote/tree", "/target", 2), 0)
+    row.local = "/target/renamed"
+    row.scanned = true
+    row.recovering = true
+    row.remaining_dirs = ["later"]
+    row.filters = .Some(TransferFilters { files: "*.bak" })
+    row.children = [
+        ChildFile { name: "nested/report.TXT", size: 9, paused: true },
+        ChildFile { name: "photo.png", size: 5, outcome: FILE_OK },
+        ChildFile { name: "notes", size: 2 },
+    ]
+    row.size = 16
+    row
+}
+
+test "Saved inventory expands offline and stays open through reconnect and dispatch" {
+    provide { Sol } {
+        let original = fixture()
+        original.offline.push(recovered_inventory(original))
+        let saved = queue_text(original)
+        let s = fixture()
+        assert restore_queue(mut s, saved)
+        activate(mut s, .QueueItem(0), false)
+        assert queue_lines(s) == 4 && s.offline[0].expanded && waiting_count(s) == 1
+        assert !s.queue_dirty && queue_text(s) == saved
+        s.connected = true
+        restore_connected_queue(mut s)
+        assert queue_lines(s) == 4 && s.offline.is_empty() && s.queue.len() == 1
+        assert queue_text(s) == saved
+        let .Some(job) = next_ready(mut s) else { assert false; return }
+        assert job.filters.files == "*.bak" && job.target_name == "renamed"
+        begin_job(mut s, move job)
+        assert queue_lines(s) == 4 && s.running[0].expanded && s.running[0].remaining_dirs == ["later"]
+        queue_key(mut s, 13, false, false, false)
+        assert queue_lines(s) == 1
+    }
+}
+
+test "Saved inventory expands with Enter in the waiting queue" {
+    let s = fixture()
+    s.queue.push_back(row_job(s, recovered_inventory(s)))
+    queue_key(mut s, KEY_HOME, false, false, false)
+    queue_key(mut s, 13, false, false, false)
+    assert queue_lines(s) == 4 && queue_marked(s) == 1
+    queue_key(mut s, 13, false, false, false)
+    assert queue_lines(s) == 1
+}
+
+test "Saved inventory child searches select only the matching parent" {
+    let s = fixture()
+    s.queue.push_back(row_job(s, recovered_inventory(s)))
+    s.offline.push(recovered_inventory(s))
+    apply_query(mut s, "*.txt", .Offline)
+    assert s.queue_search.order == [1u64] && queue_lines(s) == 2
+    assert s.queue_search.lines[1].offline && s.queue_search.lines[1].child == .Some(0)
+    // A child-only match is already visible. Activating this parent must
+    // not silently expand the rest of the inventory after clearing search.
+    queue_key(mut s, KEY_HOME, false, false, false)
+    queue_key(mut s, 13, false, false, false)
+    apply_query(mut s, "", .All)
+    assert queue_lines(s) == 2 && !s.offline[0].expanded
+    apply_query(mut s, "report", .Paused)
+    assert s.queue_search.order == [0u64, 1u64] && queue_lines(s) == 4
+    assert s.queue_search.lines[1].job == .Some(0) && s.queue_search.lines[1].child == .Some(0)
+    queue_key(mut s, 'a', true, false, false)
+    assert queue_marked(s) == 2
+    apply_query(mut s, "report", .Active)
+    assert queue_lines(s) == 0 && queue_marked(s) == 0
+}
+
+test "Saved inventory scrolling keeps mixed parent actions aligned and children read only" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.running = [recovered_inventory(s)]
+        sync_queue_rows(mut s)
+        let flat = queue_test_job(s, .Upload, "/tmp/a", "/data", 2)
+        flat.paths.push("/tmp/b")
+        s.queue.push_back(move flat)
+        s.queue.push_back(row_job(s, recovered_inventory(s)))
+        s.queue.push_back(queue_test_job(s, .Download, "/data/next", "/tmp", 2))
+        s.offline.push(recovered_inventory(s))
+        s.offline.push(transfer_row(queue_test_job(s, .Download, "/data/last", "/tmp", 2), 0))
+        for i in [0u64, 3, 5] { expand_transfer(mut s, i) }
+        assert waiting_count(s) == 7 && queue_lines(s) == 16
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 900)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let cols = queue_columns(1280.0, s.prefs.transfer_cols)
+        let hits: Vec<Target> = []
+        // First visible row is the first child of the waiting folder.
+        unfiltered_lines(c, s, mut hits, 7, 16, 0.0, cols)
+        for h in hits { assert !(h.action is .ChildControl { .. }) }
+        for (i, line) in [(4u64, 3u64), (5, 4), (6, 8)] {
+            let r = fit_target(hits, .QueueItem(i))
+            assert std.f64.abs(r.y-line.to_f64()*LINE_H) < 0.01
+            assert fit_target(hits, .Unqueue(i-1)).y == r.y
+        }
+        s.queue_visible = 3
+        queue_key(mut s, KEY_END, false, false, false)
+        assert s.queue_top == 13 && s.queue_caret == .Some(6) && s.offline[1].selected
+        queue_key(mut s, KEY_UP, false, false, false)
+        assert s.queue_top == 11 && s.offline[0].selected
+        apply_query(mut s, "*.txt", .All)
+        assert s.queue_search.order == [0u64, 3u64, 5u64] && queue_lines(s) == 6
+        hits.clear()
+        for i in 0..queue_lines(s) {
+            filtered_line(c, s, mut hits, s.queue_search.lines[i], i.to_f64()*LINE_H, cols)
+        }
+        let controls = 0u64
+        for h in hits {
+            if h.action is .ChildControl { parent, index, .. } {
+                assert parent == 0 && index == 0
+                controls += 1
+            }
+        }
+        assert controls == 2
+        assert fit_target(hits, .Unqueue(2)).y == 2.0*LINE_H
+        assert fit_target(hits, .Unqueue(4)).y == 4.0*LINE_H
+        apply_query(mut s, "", .All)
+        for i in [0u64, 5, 3] { expand_transfer(mut s, i) }
+        assert queue_lines(s) == 7 && !s.queue_expanded
+    }
+}
+
+test "Saved inventory statuses distinguish previous results from verified outcomes" {
+    let s = fixture()
+    let parent = recovered_inventory(s)
+    assert inventory_status(s, parent, parent.children[0], true) == "Paused"
+    assert inventory_status(s, parent, parent.children[1], true) == "Copied · awaiting verification"
+    assert inventory_status(s, parent, parent.children[2], true) == "Offline"
+    assert inventory_status(s, parent, parent.children[2], false) == "Queued"
+    parent.start_utc = 123
+    assert inventory_status(s, parent, parent.children[2], false) == "Scheduled"
+    s.prefs.french = true
+    let error = ChildFile { name: "Delete", size: 1, outcome: FILE_FAILED, error: "RETR rejected: private" }
+    assert inventory_status(s, parent, error, true) == "Dernière erreur · Le serveur a refusé l’opération"
+    assert inventory_status(s, parent, parent.children[1], true) == "Copié · à vérifier"
+}
+
+test "Saved inventory redraws at the tail borrow only visible files" {
+    provide { Sol, std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 512u64 }
+        let s = fixture()
+        let row = recovered_inventory(s)
+        row.children = Vec.with_capacity<ChildFile>(n)
+        for i in 0..n { row.children.push(ChildFile { name: "sub/file-$i", size: i }) }
+        s.offline.push(move row)
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 900)
+        defer Sol.drop_surface(surface)
+        let v = layout_custom(1280, 900, s.prefs)
+        sync_rows(mut s, v)
+        let c = canvas(surface, art, v.scale)
+        defer drop_canvas(c)
+        expand_transfer(mut s, 0)
+        for connected in [false, true] {
+            if connected { s.connected = true; restore_connected_queue(mut s) }
+            let hits: Vec<Target> = []
+            assert queue_lines(s) == n+1
+            s.queue_top = n+1-s.queue_visible
+            queue_view(c, v, s, mut hits)
+            let start = std.perf.now_ns()
+            for _ in 0..20 {
+                hits.clear()
+                queue_view(c, v, s, mut hits)
+            }
+            let drawn = std.perf.now_ns()
+            for h in hits { assert !(h.action is .QueueItem(_) | .ChildControl { .. }) }
+            apply_query(mut s, "*file-${n-1}", .All)
+            let found = std.perf.now_ns()
+            assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(n-1)
+            apply_query(mut s, "", .All)
+            if n > 10000 {
+                std.sys.Stdio.eprintln("Saved $n files, connected=$connected, 20 tail redraws ${(drawn-start)/1000} us, search ${(found-drawn)/1000} us")
+            }
+        }
+    }
+}

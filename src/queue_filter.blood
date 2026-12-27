@@ -40,6 +40,7 @@ priv struct QueueHit {
     job: Option<u64> = .None
     offset: u64 = 0
     offline: bool = false
+    revealed: bool = false
 }
 
 // Names stay with their transfer even as rows move between tabs. Reuse
@@ -145,8 +146,55 @@ priv fn match_transfer(mut out: QueueSearch, term: str, mut row: TransferRow, in
     }
 }
 
+// A recovered folder owns one selectable parent and a fixed list of
+// children. Search that same inventory before and after reconnect. Ignore
+// stale activity and raw error text from the previous session.
+priv fn match_inventory(mut out: QueueSearch, term: str, hit: QueueHit, in_scope: bool, matched: bool,
+                        expanded: bool, files: Vec<ChildFile>, mut cache: PathMatches) {
+    let added = in_scope && matched
+    if added {
+        append_hit(mut out, hit)
+        if !expanded { return }
+    }
+    if !matched {
+        for i in cache.names.len()..files.len() { cache.names.push(queue_match(term, files[i].name)) }
+    }
+    let state = out.mode is .Paused | .Queued
+    for i in 0..files.len() {
+        if !matched && !cache.names[i] { continue }
+        let file: view ChildFile = files[i]
+        if state && (file.outcome != 0 || file.cancelled) { continue }
+        if !in_scope && !file.paused { continue }
+        if out.mode is .Queued && file.paused { continue }
+        if !added {
+            // This folder provides context for matching children. Its
+            // unfiltered expansion state should survive selecting it.
+            let parent = hit
+            parent.revealed = true
+            append_hit(mut out, parent)
+            added = true
+        }
+        let child = hit
+        child.child = .Some(i)
+        append_hit(mut out, child)
+    }
+}
+
 priv fn match_waiting(mut out: QueueSearch, term: str, mut job: SolJob, j: u64, base: u64, paused: bool) {
-    if !scoped(out.mode, job.op, false, paused || job.paused, job.priority, false, job.start_utc) { return }
+    let in_scope = scoped(out.mode, job.op, false, paused || job.paused, job.priority, false, job.start_utc)
+    if !in_scope && !(out.mode is .Paused) { return }
+    if job.resume_tree is .Some(tree) && !tree.files.is_empty() {
+        if !term.is_empty() && job.search.revision != out.revision {
+            let row = transfer_header(job, 0)
+            let _ = match_parent(mut row, term, out.revision)
+            job.search = move row.search
+        }
+        let matched = term.is_empty() || job.search.parent
+        match_inventory(mut out, term, QueueHit { index: base, job: .Some(j) }, in_scope, matched,
+                        job.expanded, tree.files, mut job.search)
+        return
+    }
+    if !in_scope { return }
     if job.search.revision != out.revision {
         let parent = term.is_empty() || matches_pattern(term, job.cfg.host) || matches_pattern(term, job.cfg.user) ||
                      matches_pattern(term, job.destination)
@@ -207,10 +255,17 @@ priv fn queue_projection(mut s: SolState) -> QueueSearch {
         s.queue.push_back(move job)
     }
     for i in 0..s.offline.len() {
-        if scoped(out.mode, s.offline[i].op, false, s.paused || s.offline[i].paused, s.offline[i].priority, true, s.offline[i].start_utc) &&
-           match_parent(mut s.offline[i], term, out.revision) {
-            append_hit(mut out, QueueHit { index: base+i, offline: true, offset: i })
+        let in_scope = scoped(out.mode, s.offline[i].op, false, s.paused || s.offline[i].paused, s.offline[i].priority, true, s.offline[i].start_utc)
+        if !in_scope && (!(out.mode is .Paused) || s.offline[i].children.is_empty()) { continue }
+        let hit = QueueHit { index: base+i, offline: true, offset: i }
+        let matched = match_parent(mut s.offline[i], term, out.revision)
+        if s.offline[i].children.is_empty() {
+            if matched { append_hit(mut out, hit) }
+            continue
         }
+        let cache = std.mem.replace(mut s.offline[i].search, PathMatches {})
+        match_inventory(mut out, term, hit, in_scope, matched, s.offline[i].expanded, s.offline[i].children, mut cache)
+        s.offline[i].search = move cache
     }
     move out
 }
