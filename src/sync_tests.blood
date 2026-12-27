@@ -467,3 +467,45 @@ test "Sync restores a legacy queued comparison without parent evidence" {
     let upgraded = SolState {}
     assert restore_queue(mut upgraded, queue_text(s)) && upgraded.paused && upgraded.offline.len() == 1
 }
+
+test "Sync preview reports a failed comparison and logs its details after closing" {
+    let s = fixture()
+    s.connected = true
+    for french in [false, true] {
+        s.prefs.french = french
+        open_scan(mut s, true)
+        scan_action(mut s, .Scan(.Start))
+        let _ = std.mem.replace(mut s.pending, .None)
+        let detail = "Cannot inspect /data/report"
+        let before = s.log.len()
+        finish_job(mut s, SolReply { error: detail.clone() })
+        assert s.error && s.status == detail && s.scan.note == detail
+        assert s.scan.selected == 0 && s.scan.report.differences.is_empty()
+        close_scan(mut s)
+        assert s.log.len() == before + 1 && s.log[before].error && s.log[before].text == detail
+    }
+}
+
+test "Sync preview distinguishes empty folders from an unstarted comparison" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let a = Sol.surface(0, 960, 636)
+        let b = Sol.surface(0, 960, 636)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        let before = canvas(a, art, 1.0)
+        let after = canvas(b, art, 1.0)
+        defer { drop_canvas(before); drop_canvas(after) }
+        let s = SolState { connected: true }
+        let v = layout_for(960, 636)
+        let hits: Vec<Target> = []
+        open_scan(mut s, true)
+        // Suppress the separate count line to compare the preview prompt.
+        s.scan.note = ""
+        draw_sync(before, v, s, mut hits)
+        finish_scan(mut s, SolReply {})
+        s.scan.note = ""
+        draw_sync(after, v, s, mut hits)
+        assert !equal_focus_frames(a, b)
+    }
+}

@@ -350,15 +350,26 @@ priv fn insert_text(mut s: SolState, text: str) {
     // SDL can still deliver text while the submitted path is being read.
     if s.field is .LocalPath | .RemotePath && !interactive(s) { return }
     defer { if s.field is .QueueSearch { let phrase = s.input.clone(); let mode = s.queue_search.mode; apply_query(mut s, phrase, mode) } }
-    if s.field is .None || text.contains("\n") || text.contains("\r") || text.contains("\t") { return }
+    if s.field is .None { return }
+    let multiline = text.contains("\n") || text.contains("\r") || text.contains("\t")
     if s.field is .Site(.Port) | .Site(.ProxyPort) | .Site(.Limit) | .Limit(_) | .Port | .MaxTransfers | .UpLimit | .DownLimit | .MinSize | .MaxSize {
         let bytes: [u8] = text
         for b in bytes { if b < '0' || b > '9' { return } }
     }
-    let limit: u64 = if s.field is .ScheduleTime | .Site(.Port) | .Site(.ProxyPort) | .Port { 5 } else if s.field is .Site(.Limit) | .Limit(_) | .MaxTransfers { 3 }
+    let limit: u64 = if s.field is .Site(.Port) | .Site(.ProxyPort) | .Port { 5 } else if s.field is .Site(.Limit) | .Limit(_) | .MaxTransfers { 3 }
                      else if s.field is .UpLimit | .DownLimit { 9 } else if s.field is .MinSize | .MaxSize { 13 } else if s.field is .Mode { 4 } else { 4096 }
     let (first, last) = edit_range(s)
-    if s.input.len() - (last - first) + text.len() > limit { return }
+    // Let the schedule validator see the whole time. If a paste cannot
+    // fit this field, Enter must not schedule the old value instead.
+    if multiline || s.input.len() - (last - first) + text.len() > limit {
+        if s.field is .ScheduleTime {
+            s.input = ""
+            s.cursor = 0
+            s.all_selected = false
+            s.edit_anchor = .None
+        }
+        return
+    }
     s.input = "${s.input[0..first]}$text${s.input[last..]}"
     s.cursor = first + text.len()
     s.all_selected = false

@@ -7,8 +7,8 @@
 
 1. Connect to the site and open the destination folder in the opposite pane.
 2. Select files or folders. Press **Ctrl+J**, right-click and choose **Schedule…**, or use **Transfer → Schedule selected files…**.
-3. Choose **After a delay** for 1 to 43,200 minutes, or **Local time** for the next occurrence of a 24-hour time such as `22:30`.
-4. Choose **Schedule**. The queue displays the date and time. Use the **Scheduled** filter to find timers.
+3. Choose **After a delay** for 1 to 43,200 minutes, or **Local time** for the next occurrence of a 24-hour time such as `22:30`. Leave out seconds.
+4. Choose **Schedule** or press **Enter**. If MiFTP rejects the time, correct it and try again. The queue displays the date and time. Use the **Scheduled** filter to find timers.
 
 For work already in the queue, select the rows and press **Ctrl+J** or choose **Schedule queued transfers…** from the context menu. Pause active transfers first. Scheduling a paused row lets it resume when the timer expires. Pauses applied afterward stay in effect. The global **Process queue** switch and individual pauses inside a folder still apply.
 

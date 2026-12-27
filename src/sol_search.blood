@@ -7,7 +7,11 @@ namespace miftp
 priv enum ScanAction { Start, Local, Remote, Subfolders, Hidden, Kind, Checksum, Both, UpdateRemote, UpdateLocal,
                        NewOnly, Upload, Download, Clear, Apply, Prev, Next, ShowAll, ShowNew, ShowUpdates, ShowConflicts, Reset }
 
+@derive(Copy, Eq)
+priv enum ScanOutcome { Initial, Complete, Failed }
+
 priv struct ScanPanel {
+    outcome: ScanOutcome = .Initial
     query: FileQuery = FileQuery {}
     local: str = ""
     remote: str = ""
@@ -61,6 +65,7 @@ priv fn start_scan(mut s: SolState) {
         s.scan.note = tr(s, "The maximum must be at least the minimum.")
         return
     }
+    s.scan.outcome = .Initial
     s.scan.report = TreeReport {}
     s.scan.totals = SyncTotals {}
     set_sync_scope(mut s.scan, .All)
@@ -72,12 +77,14 @@ priv fn start_scan(mut s: SolState) {
 }
 
 priv fn finish_scan(mut s: SolState, move reply: SolReply) {
-    s.scan.report = move reply.report
     if !reply.error.is_empty() {
+        s.scan.outcome = .Failed
         s.scan.note = move reply.error
-        s.status = s.scan.note.clone()
+        problem(mut s, s.scan.note)
         return
     }
+    s.scan.outcome = .Complete
+    s.scan.report = move reply.report
     if s.page is .Synchronize {
         sync_choices(mut s.scan, .Reset)
         let differences = sync_label(s.scan.report.differences.len(), tr(s, "difference"))
@@ -161,6 +168,7 @@ priv fn scan_action(mut s: SolState, action: Action) {
         .ShowUpdates => set_sync_scope(mut s.scan, .Updates),
         .ShowConflicts => set_sync_scope(mut s.scan, .Conflicts),
         _ => {
+            s.scan.outcome = .Initial
             s.scan.report = TreeReport {}
             s.scan.totals = SyncTotals {}
             set_sync_scope(mut s.scan, .All)
@@ -272,7 +280,7 @@ priv fn draw_scan(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) need
         y += 28.0
     }
     y = r.y + 416.0
-    ui_text(c, s.scan.note, box(x, y, 806.0, 29.0), p.muted, .Left)
+    ui_text(c, s.scan.note, box(x, y, 806.0, 29.0), if s.scan.outcome is .Failed { p.error } else { p.muted }, .Left)
     y += 48.0
     if count > SCAN_ROWS {
         button(c, s, mut hits, box(x, y, 36.0, 32.0), "‹", .Scan(.Prev), false)

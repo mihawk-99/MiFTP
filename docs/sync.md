@@ -16,6 +16,8 @@ The preview never queues deletions. An empty selected folder creates a directory
 
 ## Review changes
 
+**No differences found** also applies when both folders are empty or your filters exclude every item. If the comparison fails, read the error below the preview. The message log keeps the details after you close the window.
+
 **New**, **Updates** and **Conflicts** filter the rows in view. They leave the selection intact. The footer counts the entire selection, including rows outside the current view. It shows upload and download file counts and bytes, folders and replacements. The byte counts describe the selected files. Verification reads, retries and protocol overhead add network traffic.
 
 Hover over a row or use the arrow keys to see the exact sizes and UTC timestamps. Click the row or press **Space** to cycle through available actions. This creates a custom selection. **Clear all** resets every row to Skip. Choosing a direction again rebuilds the suggestions.

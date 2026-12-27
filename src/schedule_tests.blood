@@ -232,3 +232,45 @@ test "Schedule instructions distinguish new files from paused queue rows" {
         s.paused = false
     }
 }
+
+test "Schedule rejects overlong time input without using the default or a valid prefix" {
+    provide { Sol } {
+        for french in [false, true] {
+            for clock in [false, true] {
+                let s = fixture()
+                s.prefs.french = french
+                s.connected = true
+                s.remote.path = "/data"
+                open_schedule(mut s, .Files)
+                if clock { schedule_action(mut s, .Schedule(.Clock)) }
+                // Pasting a time with seconds must not silently keep 22:00.
+                // Typing six digits must not set a ten times shorter delay.
+                if clock { insert_text(mut s, "13:45:00") }
+                else { insert_text(mut s, "10000"); insert_text(mut s, "0") }
+                handle_key(mut s, 13, 0, false)
+                assert s.page is .Schedule && s.queue.is_empty() && s.next_start == 0
+                assert s.schedule.note == tr(s, if clock { "Use local time from 00:00 to 23:59." } else { "Enter 1 to 43200 minutes." })
+                insert_text(mut s, if clock { "13:45" } else { "15" })
+                handle_key(mut s, 13, 0, false)
+                assert s.page is .None && s.queue.len() == 1 && s.next_start > 0
+                if clock { assert schedule_label(s.next_start).ends_with(" 13:45") }
+            }
+        }
+    }
+}
+
+test "Schedule rejects malformed clipboard text without keeping the previous time" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        s.remote.path = "/data"
+        open_schedule(mut s, .Files)
+        schedule_action(mut s, .Schedule(.Clock))
+        for invalid in ["13:45:00", "12:30\n10:45", std.text.repeat("0", 4097)] {
+            insert_text(mut s, invalid)
+            handle_key(mut s, 13, 0, false)
+            assert s.page is .Schedule && s.queue.is_empty() && !s.schedule.note.is_empty()
+            schedule_action(mut s, .Schedule(.Clock))
+        }
+    }
+}
