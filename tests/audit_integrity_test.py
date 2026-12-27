@@ -29,6 +29,47 @@ class IntegrityTest(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
 
+    def test_hidden_upload_target_is_not_free_to_replace(self):
+        write(self.client, b"local", MIDDLE)
+        target = self.target
+        mutations = []
+
+        class Handler(FTPHandler):
+            def process_command(self, cmd, *args, **kwargs):
+                if cmd == "FEAT":
+                    return self.respond("211-Features\r\n SIZE\r\n" + features + "211 End")
+                if cmd in ("MLSD", "LIST", "MLST", "MDTM") or (cmd == "SIZE" and Path(args[0]) == target):
+                    return self.respond("550 Permission denied.")
+                if cmd in ("STOR", "DELE", "RNFR", "RNTO"):
+                    mutations.append(cmd)
+                return super().process_command(cmd, *args, **kwargs)
+
+        for features in (" MLST type*;size*;modify*;\r\n", ""):
+            for flags in ([], ["--newer"], ["--skip"], ["--resume"]):
+                with self.subTest(features=features, flags=flags):
+                    write(target, b"newer on server", LATE)
+                    mutations.clear()
+                    with server(self.remote, Handler) as run:
+                        result = run(*flags, "upload", self.client, "/")
+                    self.assertEqual(target.read_bytes(), b"newer on server", result)
+                    self.assertEqual(mutations, [], result)
+                    self.assertNotEqual(result.returncode, 0, result)
+
+    def test_named_upload_with_restricted_directory_and_working_mlst(self):
+        write(self.client, b"client", MIDDLE)
+
+        class Handler(FTPHandler):
+            def ftp_MLSD(self, path):
+                self.respond("550 Permission denied.")
+
+            def ftp_LIST(self, path):
+                self.respond("550 Permission denied.")
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", self.client, "/")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(self.target.read_bytes(), b"client")
+
     def test_download_parent_cannot_escape(self):
         (self.remote / "reports").mkdir()
         write(self.target, b"server", MIDDLE)
