@@ -3,41 +3,87 @@
 
 namespace miftp
 
-// Some FTP servers report the target in MLSD and the link itself in
-// LIST. Keep machine-readable dates and sizes, but never follow a link
-// identified by either view. Each parser has already rejected duplicates.
+// Directory operations require two consistent listings. A batch of
+// named destination lookups can tolerate another worker changing a
+// sibling, but a disputed name is never "missing" or safe to replace.
+// Reserve it for Keep both even if only LIST returned it.
+priv struct ListingCheck {
+    by_name: bool = false
+    disputed: std.Set<str> = std.Set.new<str>()
+}
+
+priv fn check_name(check: ListingCheck, folder: str, name: str) fails { FtpError } {
+    if check.disputed.contains_str(name) {
+        fail FtpError { msg: "MLSD and LIST disagree about the directory listing for $folder" }
+    }
+}
+
 priv fn reconcile_listing(path: str, mut entries: Vec<RemoteEntry>, legacy: Vec<RemoteEntry>)
     fails { FtpError }
 {
+    let check = ListingCheck {}
+    check_listing(path, mut entries, legacy, mut check)?
+}
+
+// Some servers report a link target in one view. A link in either
+// wins, independently of listing order, reported type or target size.
+priv fn merge_entry(mut entry: RemoteEntry, listed: RemoteEntry) -> bool {
+    if listed.is_symlink || entry.is_symlink {
+        entry.is_symlink = true
+        entry.is_dir = false
+        if listed.is_symlink { entry.mode = listed.mode.clone(); entry.size = listed.size }
+        return true
+    }
+    if entry.is_dir != listed.is_dir || (!listed.is_dir && entry.size_known && listed.size_known &&
+        entry.size != listed.size) { return false }
+    // Some servers use machine-readable facts for both commands.
+    // A changed Unique denotes a different object even at equal size.
+    if listed.stamp is .Remote(id) {
+        if entry.stamp is .Remote(first) && first != id { return false }
+        if entry.stamp is .Missing { entry.stamp = .Remote(id.clone()) }
+    }
+    if listed.joined_size {
+        // Keep the claim for the exact SIZE check, even if MLSD
+        // supplied a byte count. A known contradiction already fails.
+        if entry.size_known && entry.size != listed.size { return false }
+        entry.joined_size = true
+        entry.size_known = false
+        entry.size = listed.size
+    } else if !entry.size_known && listed.size_known { entry.size_known = true; entry.size = listed.size }
+    if entry.mode.is_empty() { entry.mode = listed.mode.clone() }
+    true
+}
+
+priv fn check_listing(path: str, mut entries: Vec<RemoteEntry>, legacy: Vec<RemoteEntry>, mut check: ListingCheck)
+    fails { FtpError }
+{
     let error = "MLSD and LIST disagree about the directory listing for $path"
-    if entries.len() != legacy.len() { fail FtpError { msg: error } }
+    if !check.by_name && entries.len() != legacy.len() { fail FtpError { msg: error } }
+    // Both parsers reject duplicates. Usually the listings are in the
+    // same order, so only index an out-of-order suffix.
+    let i = 0u64
+    while i < entries.len() && i < legacy.len() && entries[i].name == legacy[i].name {
+        if !merge_entry(mut entries[i], legacy[i]) {
+            if !check.by_name { fail FtpError { msg: error } }
+            let _ = check.disputed.insert(entries[i].name.clone())
+        }
+        i += 1
+    }
+    if i == entries.len() && i == legacy.len() { return }
     let index = std.Map.new<str, u64>()
-    for i in 0..entries.len() {
-        let j = i
-        if entries[i].name != legacy[i].name {
-            if index.is_empty() {
-                for k in 0..legacy.len() { index.insert_str_view(legacy[k].name, k) }
-            }
-            let .Some(found) = index.get_cloned_str(entries[i].name) else { fail FtpError { msg: error } }
-            j = found
+    for k in i..legacy.len() { index.insert_str_view(legacy[k].name, k) }
+    while i < entries.len() {
+        let key = entries[i].name.clone()
+        let matched = if index.remove(key) is .Some(j) { merge_entry(mut entries[i], legacy[j]) } else { false }
+        if !matched {
+            if !check.by_name { fail FtpError { msg: error } }
+            let _ = check.disputed.insert(move key)
         }
-        let listed: view RemoteEntry = legacy[j]
-        if listed.is_symlink || entries[i].is_symlink {
-            entries[i].is_symlink = true
-            entries[i].is_dir = false
-            if listed.is_symlink { entries[i].mode = listed.mode.clone(); entries[i].size = listed.size }
-            continue
-        }
-        if entries[i].is_dir != listed.is_dir || (!listed.is_dir && entries[i].size_known && listed.size_known &&
-            entries[i].size != listed.size) { fail FtpError { msg: error } }
-        // Some servers use machine-readable facts for both commands.
-        // A changed Unique denotes a different object even at equal size.
-        if listed.stamp is .Remote(id) {
-            if entries[i].stamp is .Remote(first) && first != id { fail FtpError { msg: error } }
-            if entries[i].stamp is .Missing { entries[i].stamp = .Remote(id.clone()) }
-        }
-        if !entries[i].size_known && listed.size_known { entries[i].size_known = true; entries[i].size = listed.size }
-        if entries[i].mode.is_empty() { entries[i].mode = listed.mode.clone() }
+        i += 1
+    }
+    if !index.is_empty() {
+        if !check.by_name { fail FtpError { msg: error } }
+        for name in index.keys_view() { let _ = check.disputed.insert(name.clone()) }
     }
 }
 
@@ -87,19 +133,41 @@ priv fn publication_entries(mut cli: FtpClient, path: str, sibling: str) -> Vec<
 priv fn selected_ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str, name: str, sibling: str)
     -> Option<Vec<RemoteEntry>> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
+    let check = ListingCheck {}
+    read_views(mut cli, folder, direct, mut mode, name, sibling, mut check)?
+}
+
+// Only for a batch of named lookups. Never use the returned rows to
+// enumerate a directory or infer absence without consulting check.
+priv fn lookup_rows(mut cli: FtpClient, folder: str, mut check: ListingCheck) -> Vec<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.sftp != 0 || !check.by_name { return cli.list_dir(folder)? }
+    let mode = ""
+    let .Some(rows) = move read_views(mut cli, folder, false, mut mode, "", "", mut check)? else {
+        fail FtpError { msg: "Directory listing unsupported: $folder" }
+    }
+    move rows
+}
+
+priv fn read_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str, name: str, sibling: str, mut check: ListingCheck)
+    -> Option<Vec<RemoteEntry>> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
     let policy: ListingPolicy = if direct { .Optional } else { .Required }
     if cli.feat.mlsd {
         if move ftp_listing(mut cli, folder, true, policy, mut mode)? is .Some(primary) {
             let entries = lookup_view(move primary, name, sibling)
             let legacy_mode = ""
-            if move ftp_listing(mut cli, folder, false, .Required, mut legacy_mode)? is .Some(legacy) {
-                reconcile_listing(folder, mut entries, lookup_view(move legacy, name, sibling))?
+            if move ftp_listing(mut cli, folder, false, .Required, mut legacy_mode, true)? is .Some(legacy) {
+                check_listing(folder, mut entries, lookup_view(move legacy, name, sibling), mut check)?
                 if mode.is_empty() { mode = move legacy_mode }
             }
+            if check.by_name { return .Some(move entries) }
             return .Some(sized_listing(mut cli, folder, move entries)?)
         }
     }
-    if move ftp_listing(mut cli, folder, false, policy, mut mode)? is .Some(entries) {
+    if move ftp_listing(mut cli, folder, false, policy, mut mode, true)? is .Some(entries) {
+        if check.by_name { return .Some(move entries) }
         return .Some(sized_listing(mut cli, folder, lookup_view(move entries, name, sibling))?)
     }
     .None

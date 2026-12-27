@@ -85,10 +85,22 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
 priv fn scan_directory(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64, slots: TransferSlots) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
+    let check = ListingCheck {}
+    scan_with_check(mut cli, kind, path, retries, slots, mut check)?
+}
+
+priv fn scan_with_check(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64, slots: TransferSlots,
+                        mut check: ListingCheck) -> Vec<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
     let n = 0u64
     let since = 0u64
     loop {
-        match (try scan_request(mut cli, kind, path)) {
+        let attempt = try {
+            if check.by_name && kind is .List { lookup_rows(mut cli, path, mut check)? }
+            else { scan_request(mut cli, kind, path)? }
+        }
+        match move attempt {
             .Ok(entries) => return move entries,
             .Err(FtpError { msg }) => {
                 // A listing needs a passive port too. Give it the same

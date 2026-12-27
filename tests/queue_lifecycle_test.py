@@ -48,6 +48,7 @@ class DesktopQueue(unittest.TestCase):
         self.no_list = False
         self.no_mlst = False
         self.folder_list_only = False
+        self.omit_sizes = False
         self.before_list = None
         self.before_mlsd = None
         self.late_mode = False
@@ -95,7 +96,14 @@ class DesktopQueue(unittest.TestCase):
             def ftp_MLSD(self, path):
                 if fixture.before_mlsd:
                     fixture.before_mlsd(Path(path))
-                return super().ftp_MLSD(path)
+                if not fixture.omit_sizes:
+                    return super().ftp_MLSD(path)
+                facts = self._current_facts
+                try:
+                    self._current_facts = [item for item in facts if item != "size"]
+                    return super().ftp_MLSD(path)
+                finally:
+                    self._current_facts = facts
 
             def ftp_LIST(self, path):
                 if fixture.before_list:
@@ -433,6 +441,106 @@ class DesktopQueue(unittest.TestCase):
 
     def test_upload_cache_retains_failed_joined_size_check(self):
         self.rejected_inventory(True)
+
+    def upload_listing_race(self, names, change, expected):
+        # The browser takes the first snapshot. Alter the next view
+        # after the upload scanner has read MLSD and before it sees LIST.
+        listings = []
+
+        def before_list(path):
+            if path == self.remote:
+                listings.append(path)
+                if len(listings) == 2:
+                    change()
+
+        self.before_list = before_list
+        for name in names:
+            self.put(self.local / name, b"new version", 1_750_000_000)
+            self.put(self.remote / name, b"original")
+        self.save(*(self.item(name, upload=True, policy="newer", verify_existing=True) for name in names))
+        self.finish()
+        self.assertGreaterEqual(len(listings), 2)
+        rows = self.saved()
+        for name in names:
+            self.assertEqual(rows[name]["outcome"], expected, rows)
+            if expected == 1:
+                self.assertEqual((self.remote / name).read_bytes(), b"new version")
+                self.assertEqual(self.reads.count(self.remote / name), 2)
+        return rows
+
+    def test_upload_preflight_while_sibling_starts(self):
+        stage = self.remote / (".miftp-" + "8" * 32 + ".part")
+        self.upload_listing_race(["report"], lambda: self.put(stage, b"in progress"), 1)
+        self.assertEqual(stage.read_bytes(), b"in progress")
+
+    def test_upload_preflight_while_sibling_finishes(self):
+        stage = self.remote / (".miftp-" + "8" * 32 + ".part")
+        self.put(stage, b"other")
+        target = self.remote / "finishing"
+        self.upload_listing_race(["report", "chart"], lambda: stage.rename(target), 1)
+        self.assertEqual(target.read_bytes(), b"other")
+
+    def test_upload_preflight_rejects_target_disagreement(self):
+        # Even a single inconsistent pair for the requested name is an
+        # error. A second pair would see only the substituted older file.
+        target = self.remote / "report"
+        self.upload_listing_race(["report"], lambda: self.put(target, b"replacement"), 4)
+        self.assertEqual(target.read_bytes(), b"replacement")
+        self.assertEqual(self.reads, [])
+
+    def test_upload_preflight_does_not_size_a_disappearing_sibling(self):
+        self.omit_sizes = True
+        sibling = self.remote / "unfinished"
+        self.put(sibling, b"private")
+        commands = []
+        self.on_file_command = lambda cmd, path: commands.append((cmd, path))
+        self.upload_listing_race(["report", "chart"], sibling.unlink, 1)
+        self.assertNotIn(("SIZE", sibling), commands)
+
+    def cache_race(self, fault):
+        sibling = self.remote / "unfinished"
+        self.put(sibling, b"private")
+        self.omit_sizes = fault == "unknown"
+        names = ("report", "chart")
+        changed = self.remote / "chart"
+        commands = []
+        calls = []
+        self.on_file_command = lambda cmd, path: commands.append((cmd, path))
+
+        def before_list(path):
+            if path != self.remote:
+                return
+            calls.append(path)
+            if len(calls) == 3:  # Initial pane, preflight, then shared discovery.
+                self.put(changed, b"older replacement")
+                if fault == "joined":
+                    # The third entry disappears after its LIST row.
+                    sibling.unlink()
+                    return (b"-rw-r--r-- 1 user group 8 Jun 6 12:34 report\r\n"
+                            b"-rw-r--r-- 1 user group 17 Jun 6 12:34 chart\r\n"
+                            b"-rw-r--r-- user group7 Jun 6 12:34 unfinished\r\n")
+                sibling.unlink()
+
+        self.before_list = before_list
+        for name in names:
+            self.put(self.local / name, b"new version", 1_750_000_000)
+            self.put(self.remote / name, b"original")
+        self.save(*(self.item(name, upload=True, policy="newer", verify_existing=True) for name in names))
+        self.finish()
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(changed.read_bytes(), b"older replacement")
+        self.assertNotIn(("RETR", changed), commands)
+        self.assertNotIn(("SIZE", sibling), commands)
+        rows = self.saved()
+        self.assertEqual(rows["chart"]["outcome"], 4, rows)
+        self.assertEqual((self.remote / "report").read_bytes(), b"new version")
+        self.assertEqual(rows["report"]["outcome"], 1, rows)
+
+    def test_upload_cache_keeps_conflict_after_legacy_sibling_disappears(self):
+        self.cache_race("joined")
+
+    def test_upload_cache_keeps_conflict_after_unsized_sibling_disappears(self):
+        self.cache_race("unknown")
 
     def test_queued_verification_can_protect_originals_without_server_checksums(self):
         for name in ("normal", "strict", "normal2"):

@@ -24,38 +24,59 @@ priv fn utc_stamp(value: str) -> Option<u64> {
 
 // One index per directory, owned by this transfer batch. Never hold the
 // ready queue lock while reading the network or building a large index.
-priv enum ListingLookup { Load, Wait, Rejected, Found { entry: Option<RemoteEntry> } }
+priv struct NameIndex {
+    entries: std.Map<str, RemoteEntry> = std.Map.new<str, RemoteEntry>()
+    check: ListingCheck = ListingCheck {}
+}
+
+priv enum ListingLookup { Load { by_name: bool }, Wait, Rejected, Disputed, Found { entry: Option<RemoteEntry> } }
 
 priv fn cached_entry(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str) -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
+    let .Some(entry) = move cached_candidate(mut cli, queue, path)? else { return .None }
+    require_listing_size(mut cli, path, mut entry)?
+    .Some(move entry)
+}
+
+priv fn cached_candidate(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str) -> Option<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
     let dir = parent_remote_dir(path)
     let name = basename_of(path)
+    let index = NameIndex {}
     loop {
         let lookup = queue.with { mut ready =>
             if ready.listings.get_view_str(dir) is .Some(index) {
-                ListingLookup.Found { entry: index.get_cloned_str(name) }
+                if index.check.disputed.contains_str(name) { ListingLookup.Disputed }
+                else { ListingLookup.Found { entry: index.entries.get_cloned_str(name) } }
             } else if ready.rejected.contains_str(dir) { ListingLookup.Rejected }
-            else if ready.loading.insert(dir.clone()) { ListingLookup.Load }
+            else if ready.loading.insert(dir.clone()) { ListingLookup.Load { by_name: ready.by_name } }
             else { ListingLookup.Wait }
         }
         if lookup is .Found { entry } { return entry.clone() }
         if lookup is .Rejected { fail FtpError { msg: "Cannot verify directory listing: $dir" } }
-        if lookup is .Load { break }
+        if lookup is .Disputed { fail FtpError { msg: "MLSD and LIST disagree about the directory listing for $dir" } }
+        if lookup is .Load { by_name } { index.check.by_name = by_name; break }
         if (try std.tasks.sleep(std.time.millis(3))).is_err() { fail FtpError { msg: "Cancelled" } }
     }
     defer queue.with { mut ready => let _ = ready.loading.remove(dir) }
     // A second snapshot could silently approve the very change that
     // rejected the first. A new batch may retry, never the next item.
-    errdefer queue.with { mut ready => let _ = ready.rejected.insert(dir.clone()) }
-    let index = std.Map.new<str, RemoteEntry>()
-    for e in move cli.list_dir(dir)? {
-        if index.contains_str(e.name) { fail FtpError { msg: "Ambiguous entry: ${e.name}" } }
-        let key = e.name.clone()
-        index.insert(move key, move e)
+    errdefer queue.with { mut ready =>
+        // A disputed name can fail after the index was published.
+        // Other names still use the same, fully parsed pair.
+        if !ready.listings.contains_str(dir) { let _ = ready.rejected.insert(dir.clone()) }
     }
-    let found = index.get_cloned_str(name)
+    for e in move lookup_rows(mut cli, dir, mut index.check)? {
+        if index.entries.contains_str(e.name) { fail FtpError { msg: "Ambiguous entry: ${e.name}" } }
+        let key = e.name.clone()
+        index.entries.insert(move key, move e)
+    }
+    let found = index.entries.get_cloned_str(name)
+    let disputed = index.check.disputed.contains_str(name)
     queue.with { mut ready => ready.listings.insert_str_view(dir, move index) }
+    if disputed { fail FtpError { msg: "MLSD and LIST disagree about the directory listing for $dir" } }
     found
 }
 

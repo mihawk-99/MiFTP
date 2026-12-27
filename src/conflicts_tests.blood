@@ -3,6 +3,44 @@
 
 namespace miftp
 
+test "Destination lookups reserve every disputed name and require a fresh consistent pair for directory scans" {
+    provide { std.sys.Host } {
+        let job = new_job(fixture(), .Upload)
+        job.destination = "/files"
+        job.paths = ["/source/a"]
+        job.opts.conflict = .Overwrite
+        let primary: Vec<RemoteEntry> = [RemoteEntry { name: "a" }, RemoteEntry { name: "growing", size: 9 },
+                       RemoteEntry { name: "renamed" }, RemoteEntry { name: "gone" },
+                       RemoteEntry { name: "conflict", is_dir: true }, RemoteEntry { name: "alias" },
+                       RemoteEntry { name: "changed", stamp: .Remote("before") }]
+        let legacy: Vec<RemoteEntry> = [RemoteEntry { name: "a" }, RemoteEntry { name: "growing", size: 12 },
+                      RemoteEntry { name: "conflict" }, RemoteEntry { name: "a (1)" },
+                      RemoteEntry { name: "alias", is_symlink: true }, RemoteEntry { name: "renamed" },
+                      RemoteEntry { name: "changed", stamp: .Remote("after") }]
+        let strict = primary.clone()
+        assert (try reconcile_listing("/files", mut strict, legacy)).is_err()
+        let check = ListingCheck { by_name: true }
+        assert (try check_listing("/files", mut primary, legacy, mut check)).is_ok()
+        assert primary[5].is_symlink
+        assert check.disputed.len() == 5
+        assert !check.disputed.contains_str("renamed")
+        let reply = SolReply {}
+        assert (try inspect_checked_destinations(job, primary, check, mut reply)).is_ok()
+        assert reply.conflicts == ["a"] && reply.alternatives.get_cloned_str("a") == .Some("a (2)")
+        for name in ["gone", "a (1)", "growing", "changed", "conflict", "alias"] {
+            job.paths = ["/source/a", "/source/$name"]
+            let second = SolReply {}
+            assert (try inspect_checked_destinations(job, primary, check, mut second)).is_err()
+            assert second.conflicts.is_empty() && second.replacements.is_empty() && second.alternatives.is_empty()
+        }
+        job.cut = true
+        assert !named_destinations(job)
+        job.cut = false
+        job.recovering = true
+        assert !named_destinations(job)
+    }
+}
+
 test "Keep both preserves earlier aliases when the destination changes during preflight" {
     provide { std.sys.Host } {
         let s = fixture()

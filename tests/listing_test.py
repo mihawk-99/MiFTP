@@ -576,11 +576,23 @@ class ListingTest(unittest.TestCase):
                 self.sizes[path] = size
                 self.mlsd_rows[self.remote] = f"type=file;size={mlsd}; notes\r\n".encode()
                 result = self.cli("ls", "/", "--bytes")
-                for event in (("MLSD", self.remote), ("LIST", self.remote), ("SIZE", path)):
+                for event in (("MLSD", self.remote), ("LIST", self.remote)):
                     self.assertIn(event, self.events)
+                # Contradictory views stop before a SIZE reply could
+                # obscure the conflict with an unrelated network error.
+                self.assertEqual(("SIZE", path) in self.events, mlsd == 123456)
                 self.assertEqual(result.returncode, int(mlsd != size), result)
                 if mlsd != size:
                     self.assertNotIn("FILE ", result.stdout)
+
+    def test_named_download_avoids_unrelated_size_checks(self):
+        (self.remote / "plain.txt").write_bytes(b"my text")
+        self.listings[self.remote] = UNIX + b"".join(
+            f"-rw-r--r-- user group6 Jun 6 12:34 other{i}\r\n".encode() for i in range(32))
+        result = self.cli("download", "/plain.txt", self.local)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual((self.local / "plain.txt").read_bytes(), b"my text")
+        self.assertFalse(any(cmd == "SIZE" and path.name.startswith("other") for cmd, path in self.events))
 
     def test_joined_group_download(self):
         folder = self.remote / "reports"

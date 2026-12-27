@@ -396,8 +396,10 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply) -> Opt
     if job.op is .Upload {
         let cli = scan_connection(job.cfg, job.feat, job.opts.max_retries)?
         errdefer FtpClient.close(move cli)
-        let listing = scan_directory(mut cli, .List, job.destination, job.opts.max_retries, slots)?
-        inspect_destinations(job, listing, mut reply)?
+        let check = ListingCheck { by_name: named_destinations(job) }
+        let listing = scan_with_check(mut cli, .List, job.destination, job.opts.max_retries, slots, mut check)?
+        preflight_sizes(mut cli, job, mut listing, check)?
+        inspect_checked_destinations(job, listing, check, mut reply)?
         // Reuse only the authenticated connection. The producer still
         // checks each destination against a fresh directory snapshot.
         return .Some(move cli)
@@ -407,6 +409,36 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply) -> Opt
 }
 
 priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: SolReply)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    inspect_checked_destinations(job, listing, ListingCheck {}, mut reply)?
+}
+
+priv fn named_destinations(job: SolJob) -> bool {
+    job.op is .Upload && !job.cut && !job.recovering && job.guards.is_empty()
+}
+
+// Match the two parsed views before issuing SIZE. One worker's
+// disappearing temporary file cannot make us forget another target's
+// conflict, even if the server would reply with a transient error.
+priv fn preflight_sizes(mut cli: FtpClient, job: SolJob, mut listing: Vec<RemoteEntry>, check: ListingCheck)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if !check.by_name || cli.sftp != 0 { return }
+    let wanted = std.Set.new<str>()
+    for i in 0..listing.len() {
+        if listing[i].size_known || listing[i].is_dir || listing[i].is_symlink { continue }
+        if wanted.is_empty() {
+            for path in job.paths { let _ = wanted.insert(transfer_name(job, path)) }
+        }
+        if !wanted.contains_str(listing[i].name) { continue }
+        check_name(check, job.destination, listing[i].name)?
+        let file = join_remote_path(job.destination, listing[i].name)
+        require_listing_size(mut cli, file, mut listing[i])?
+    }
+}
+
+priv fn inspect_checked_destinations(job: SolJob, listing: Vec<RemoteEntry>, check: ListingCheck, mut reply: SolReply)
     needs { std.sys.Fs } fails { FtpError }
 {
     // Only a complete check can supply a replacement prompt. A later
@@ -430,6 +462,7 @@ priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: 
         if !seen.insert(name.clone()) {
             fail FtpError { msg: "Two items use the same name: $name" }
         }
+        check_name(check, job.destination, name)?
         let found: Option<Replacement> = .None
         if job.op is .Upload && existing.get_cloned_str(name) is .Some(index) {
             let entry: view RemoteEntry = listing[index]
@@ -455,7 +488,7 @@ priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: 
         let n = 1u64
         loop {
             let candidate = numbered_copy(name, n)
-            let taken = existing.contains_str(candidate) || seen.contains_str(candidate) ||
+            let taken = existing.contains_str(candidate) || seen.contains_str(candidate) || check.disputed.contains_str(candidate) ||
                         (job.op is .Download && (try std.sys.Fs.exists(std.path.join(job.destination, candidate))).ok() != .Some(false))
             if !taken {
                 let _ = seen.insert(candidate.clone())
