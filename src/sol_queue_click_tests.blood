@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Clicking the queue background or dismissing its filter keeps shortcuts in the queue" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        for filter in [false, true] {
+            let s = fixture()
+            s.queue.push_back(queue_test_job(s, .Download, "/data/a", "/tmp", 2))
+            if !filter { select_queue(mut s, 0, false, false) }
+            draw_dashboard(c, d.layout, s, mut d.hits)
+            click_action(mut d, mut s, .Row { pane: .Local, index: 0 })
+            assert !s.queue_focus && s.local.marked.len() == 1
+            if filter {
+                click_action(mut d, mut s, .MenuBar(.QueueFilter))
+                assert s.menu is .Some(popup) && popup.menu is .QueueFilter
+                assert keyboard_menu(mut s, d.hits, 27, 0, false)
+            } else {
+                let y = d.layout.queue.y + 78.0
+                assert hit(d.hits, 70.0, y).action is .None
+                mouse_event(mut d, mut s, 0x401, 0x010101, 70.0, y)
+                mouse_event(mut d, mut s, 0x402, 1, 70.0, y)
+            }
+            handle_key(mut s, 127, 0, false)
+            assert s.page is .None && s.local.marked.len() == 1
+            assert waiting_count(s) == 1 && queue_marked(s) == 0
+            handle_key(mut s, 'f', 0x40, false)
+            assert s.queue_focus && s.field is .QueueSearch
+            click_action(mut d, mut s, .Row { pane: .Local, index: 1 })
+            assert !s.queue_focus && s.field is .None && s.local.selected == 1
+        }
+    }
+}

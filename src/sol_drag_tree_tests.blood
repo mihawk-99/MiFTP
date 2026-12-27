@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Tree drops cannot target a folder below the last painted row" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for side in [ActivePane.Local, .Remote] {
+            let s = fixture()
+            s.connected = true
+            s.paused = true
+            s.remote = Browser { path: "/srv/books", items: s.local.items.clone() }
+            populate_tree(mut s.remote_tree, s.remote, true)
+            // Two rows fit, followed by unused space above the splitter.
+            s.prefs.tree_height = 94
+            let v = layout_custom(1280, 760, s.prefs)
+            let tree = if side is .Local { v.local_tree } else { v.remote_tree }
+            let hits: Vec<Target> = []
+            sites(c, v, s, mut hits)
+            let x = tree.x + 180.0
+            let y = tree.y + tree.h - 4.0
+            assert hit(hits, x, y).action is .None
+            begin_drag(mut s, side, 4, 50.0, 500.0, 0)
+            update_drag(mut s, v, x, y)
+            finish_drag(mut s)
+            assert s.pending is .None
+            let other = if side is .Local { ActivePane.Remote } else { ActivePane.Local }
+            begin_drag(mut s, other, 4, 50.0, 500.0, 0)
+            // At both boundaries the drop indicator must follow the painted row.
+            for offset in [0.5f64, TREE_LINE - 0.5, TREE_LINE + 0.5, 2.0*TREE_LINE - 0.5] {
+                let at = tree.y + offset
+                let .Tree { index, .. } = hit(hits, x, at).action else { assert false; return }
+                update_drag(mut s, v, x, at)
+                assert s.drag is .Some(drag) && drag.tree == .Some(index)
+            }
+            update_drag(mut s, v, x, y)
+            finish_drag(mut s)
+            let current = if side is .Local { s.local.path } else { s.remote.path }
+            assert s.queue.get(0) is .Some(job) && job.destination == current
+        }
+    }
+}
