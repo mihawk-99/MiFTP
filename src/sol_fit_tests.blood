@@ -175,3 +175,43 @@ test "Long Site Manager paths keep the root and filename distinguishable" {
         }
     }
 }
+
+test "Transfer settings separate timestamp controls from optional upload tests" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1600, 1024)
+        defer Sol.drop_surface(surface)
+        for fr in [false, true] {
+            let s = fixture()
+            s.page = .Settings
+            s.prefs.french = fr
+            s.connected = true
+            for (width, height, scale) in [(800i32, 480i32, 1.0f64), (1360i32, 810i32, 1.0f64), (1600i32, 1024i32, 2.0f64)] {
+                let v = scaled_layout(width, height, s.prefs, false, scale)
+                let c = canvas(surface, art, v.scale)
+                defer drop_canvas(c)
+                for tab in [SettingsTab.General, .Parallel, .Connection, .Filters] {
+                    s.settings_tab = tab
+                    let hits: Vec<Target> = []
+                    dialog(c, v, s, mut hits)
+                    if tab is .General {
+                        let times = fit_target(hits, .PreserveTime)
+                        let uploads = fit_target(hits, .UploadTest)
+                        assert times.y + times.h + 8.0 <= uploads.y
+                    }
+                    for item in hits {
+                        let r = item.bounds
+                        assert r.y >= 0.0 && r.y + r.h <= v.h
+                        assert hit(hits, r.x + r.w*0.5, r.y + r.h*0.5).action == item.action
+                        for other in hits {
+                            if item.action == other.action { continue }
+                            let b = other.bounds
+                            assert r.x + r.w <= b.x || b.x + b.w <= r.x || r.y + r.h <= b.y || b.y + b.h <= r.y
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
