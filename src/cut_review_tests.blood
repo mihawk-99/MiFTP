@@ -175,3 +175,23 @@ test "Cut review stops when a verified remote folder is replaced by a link" {
         assert reply.changed <= 1
     }
 }
+
+test "Cut review refuses late remote paste collisions during moves and relay copies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
+        let s = fixture()
+        s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+        let blocked = 0u64
+        for name in ["paste-copy", "paste-move"] {
+            let copying = name == "paste-copy"
+            let job = new_job(s, if copying { .CopyItems } else { .Move })
+            job.side = .Remote
+            job.source_parent = "/$name/src"
+            job.destination = "/$name/dst"
+            job.paths = ["/$name/src/first", "/$name/src/second"]
+            let reply = SolReply {}
+            if (try move_selection(job, mut reply)).is_err() && reply.moved == 1 { blocked += 1 }
+        }
+        assert blocked == 2
+    }
+}

@@ -30,6 +30,12 @@ def run(root):
         (base / "chain/dir").mkdir(parents=True)
         (base / "chain/dir/first").write_bytes(b"first")
         (base / "chain/second").write_bytes(b"second")
+    for name in ("paste-copy", "paste-move"):
+        folder = remote / name
+        (folder / "src").mkdir(parents=True)
+        (folder / "dst").mkdir()
+        for leaf in ("first", "second"):
+            (folder / "src" / leaf).write_text(leaf)
     (remote / "replacement").mkdir()
     (remote / "replacement/first").write_bytes(b"first")
     (remote / "cancel/stop").write_bytes(b"stop")
@@ -64,7 +70,16 @@ def run(root):
                 return
             return super().ftp_LIST(path)
 
+        def ftp_RNTO(self, path):
+            if Path(path) == remote / "paste-move/dst/first":
+                (remote / "paste-move/dst/second").write_text("late")
+                edited.add("paste-move")
+            return super().ftp_RNTO(path)
+
         def ftp_RETR(self, path):
+            if Path(path) == remote / "paste-copy/src/second":
+                (remote / "paste-copy/dst/second").write_text("late")
+                edited.add("paste-copy")
             if Path(path) == remote / "chain/second" and "chain" not in edited:
                 (remote / "chain/dir").rename(remote / "original")
                 (remote / "chain/dir").symlink_to(remote / "replacement", target_is_directory=True)
@@ -92,7 +107,15 @@ def run(root):
                    DBUS_SESSION_BUS_ADDRESS="disabled:")
         result = subprocess.run(["blood", "test", "-k", "Cut review"], env=env,
                                 cwd=Path(__file__).resolve().parents[1], timeout=120)
-        assert edited == {"local-edit", "remote-edit", "chain"}, edited
+        assert edited == {"local-edit", "remote-edit", "chain", "paste-copy", "paste-move"}, edited
+        pasted = {name: (remote / name / "dst/second").read_text()
+                  for name in ("paste-copy", "paste-move")}
+        assert pasted == {"paste-copy": "late", "paste-move": "late"}, pasted
+        for name in pasted:
+            folder = remote / name
+            assert (folder / "dst/first").read_text() == "first", name
+            assert (folder / "src/second").read_text() == "second", name
+            assert not any(p.name.startswith(".miftp-") for p in (folder / "dst").iterdir())
         assert (remote / "original/first").read_bytes() == b"first"
         assert (remote / "replacement/first").read_bytes() == b"first"
         for base, name in ((local, "local-edit"), (remote, "remote-edit")):
