@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -49,6 +50,25 @@ def copy_dependencies(exe, prefix):
     return len(copied)
 
 
+def compile_resources(work):
+    version = re.search(r'version: "(\d+\.\d+\.\d+)"', (ROOT / "package.blood").read_text())[1]
+    fields = [int(value) for value in version.split(".")]
+    if max(fields) > 65535:
+        raise ValueError(f"Version exceeds PE limits: {version}")
+    (work / "version.h").write_text(
+        f"#define MIFTP_VERSION {fields[0]},{fields[1]},{fields[2]},0\n"
+        f'#define MIFTP_VERSION_STRING "{version}"\n')
+    png = (ROOT / "assets/sol/miftp.png").read_bytes()
+    if png[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack_from(">IIBB", png, 16) != (256, 256, 8, 6):
+        raise ValueError("Expected a 256px RGBA miftp.png")
+    # ICO stores 256px dimensions as zero. The PNG payload is unchanged.
+    header = struct.pack("<HHHBBBBHHII", 0, 1, 1, 0, 0, 0, 0, 1, 32, len(png), 22)
+    (work / "miftp.ico").write_bytes(header + png)
+    shutil.copyfile(ROOT / "packaging/windows.rc", work / "miftp.rc")
+    subprocess.run(["x86_64-w64-mingw32-windres", "-O", "coff", "miftp.rc", "resources.o"],
+                   cwd=work, check=True)
+
+
 def compile_ir(source):
     # Blood emits MSVC-flavoured IR. Select MinGW for CRT and stack probes.
     with source.open("rb") as file:
@@ -77,6 +97,7 @@ def build(prefix, output):
         files = sorted(ir.glob("*.ll"))
         check_native_sources(ir, TARGET)
         check_imports(files, TARGET)
+        compile_resources(ir)
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(compile_ir, files))
         for source in [*sorted((ir / "native").rglob("*.c")), ROOT / "packaging/windows_entry.c"]:

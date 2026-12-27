@@ -74,6 +74,10 @@ def desktop():
                     subprocess.run(["xdotool", "windowfocus", window, "key", "alt+F4"],
                                    check=True, timeout=5)
                     if app.wait(timeout=15) == 0:
+                        # The sandbox starts in /test, away from /app/assets.
+                        log.seek(0)
+                        if b"Missing MiFTP artwork" in log.read():
+                            raise RuntimeError("Desktop could not find assets next to miftp.exe")
                         return
                     break
                 time.sleep(.1)

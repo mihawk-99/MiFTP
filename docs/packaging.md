@@ -157,7 +157,7 @@ The Windows adapter reports unsupported POSIX permission changes. Both ports sti
 
 ### Windows cross-build for local tests
 
-On Linux, use Blood 0.0.23 with the locked dependencies cached, Clang, LLD and a UCRT-based MinGW-w64 cross compiler and binutils named `x86_64-w64-mingw32-*`. Supply a trusted, signature-verified MSYS2 UCRT64 prefix containing SDL3, Cairo, Pango, GLib, Fontconfig, OpenSSL, libssh2 with `libssh2_sftp_posix_rename_ex`, libxml2, libiconv and their runtime dependencies. The prefix must contain `include/`, `lib/*.dll.a` and `bin/*.dll`. The builder does not fetch or authenticate these packages.
+On Linux, use Blood 0.0.23 with the locked dependencies cached, Clang, LLD and a UCRT-based MinGW-w64 cross compiler and binutils named `x86_64-w64-mingw32-*`, including `windres`. Supply a trusted, signature-verified MSYS2 UCRT64 prefix containing SDL3, Cairo, Pango, GLib, Fontconfig, OpenSSL, libssh2 with `libssh2_sftp_posix_rename_ex`, libxml2, libiconv and their runtime dependencies. The prefix must contain `include/`, `lib/*.dll.a` and `bin/*.dll`. The builder does not fetch or authenticate these packages.
 
 ```sh
 blood check
@@ -165,8 +165,10 @@ python3 packaging/build_windows.py --prefix /path/to/ucrt64 --output build/windo
 python3 tests/windows_client_test.py build/windows-x86_64
 ```
 
-Choose a new output directory. The builder checks the Blood ABI, compiles its Windows LLVM modules and C adapters, then links with LLD. A wide-character entry point converts command-line arguments to UTF-8 before handing them to Blood. The directory includes `miftp.exe`, the Sol assets and the DLLs found by following import tables. A missing import fails the build. Dynamically loaded plugins, CA bundles and optional system services need separate testing.
+Choose a new output directory. The builder checks the Blood ABI, compiles its Windows LLVM modules and C adapters, then links with LLD. A wide-character entry point converts command-line arguments to UTF-8 before handing them to Blood. The executable embeds the original 256px `assets/sol/miftp.png` as the Windows shell icon and reads its file and product versions from `package.blood`. The directory includes `miftp.exe`, the Sol assets and the DLLs found by following import tables. A missing import fails the build. Dynamically loaded plugins, CA bundles and optional system services need separate testing.
 
-The optional test requires Wine, Bubblewrap with user namespaces, Xvfb, xdotool, Fontconfig, fonts and Python with pyftpdlib. Use `--tools /path/to/prefix` for a separate Xvfb and xdotool installation with `bin/` and `lib/`. The test uses a disposable prefix, a private display with software rendering and an isolated loopback FTP server. It checks help and version output, verifies binary round trips using Unicode filenames and both Windows separators, then opens and closes the desktop.
+To inspect the icon bytes and both version fields without executing the client, install the optional Python `pefile` module and run `python3 tests/windows_resources_test.py build/windows-x86_64/miftp.exe`.
+
+The optional runtime test requires Wine, Bubblewrap with user namespaces, Xvfb, xdotool, Fontconfig, fonts and Python with pyftpdlib. Use `--tools /path/to/prefix` for a separate Xvfb and xdotool installation with `bin/` and `lib/`. The test uses a disposable prefix, a private display with software rendering and an isolated loopback FTP server. It checks help and version output, verifies binary round trips using Unicode filenames and both Windows separators, then opens and closes the desktop from outside the application directory to check artwork discovery.
 
 This is an unsigned local test build. Before distributing it, verify the runtime dependency licenses and source obligations, test on native Windows and check the encrypted protocols and trust stores there. The Wine test covers plain FTP only.
