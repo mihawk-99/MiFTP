@@ -6,6 +6,7 @@
 from pathlib import Path
 import os
 import secrets
+import shutil
 import subprocess
 import tempfile
 import time
@@ -124,6 +125,31 @@ class DesktopTest(unittest.TestCase):
 
 
 class AccessibilityTest(DesktopTest):
+    @unittest.skipUnless(shutil.which("xprop"), "requires xprop to inspect X11 window icons")
+    def test_taskbar_and_title_icons(self):
+        self.start(1280, 800, 1)
+        # A desktop entry alone cannot supply the icon to unregistered
+        # builds or to panels reading the window's own _NET_WM_ICON.
+        props = subprocess.check_output([
+            "xprop", "-id", self.window, "-len", "1048576", "-notype",
+            "-f", "_NET_WM_ICON", "32c", "WM_CLASS", "_NET_WM_ICON",
+        ], env=self.env, text=True, timeout=5)
+        self.assertIn('"io.github.mihawk99.MiFTP"', props)
+        pixels = list(map(int, props.split("_NET_WM_ICON = ", 1)[1].split(",")))
+        white = {}
+        start = 0
+        while start < len(pixels):
+            w, h = pixels[start:start + 2]
+            self.assertEqual(w, h)
+            image = pixels[start + 2:start + 2 + w*h]
+            self.assertEqual(len(image), w*h)
+            white[w] = sum(p >> 24 >= 128 and min(p >> n & 255 for n in (0, 8, 16)) > 225
+                           for p in image)
+            start += 2 + w*h
+        self.assertEqual(white.get(24), 0, white)
+        for size in (32, 48, 128):
+            self.assertGreater(white.get(size, 0), size*size//50, white)
+
     def test_small_display(self):
         w, h = self.start(1024, 640, 1)
         self.assertLessEqual(w, 1024)
