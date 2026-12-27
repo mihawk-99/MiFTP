@@ -146,7 +146,7 @@ priv fn enqueue_children(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter
         if restoring {
             // Do not walk a link substituted for an ancestor since shutdown.
             let parent = parent_remote_dir(local)
-            if parents.insert(parent.clone()) { check_saved_parent(root.local, parent)? }
+            if parents.insert(parent.clone()) { check_tree_path(root.local, parent)? }
             if upload {
                 let .Ok(st) = try std.sys.Fs.lstat(local) else { fail FtpError { msg: "Missing source: $local" } }
                 if !(st.kind is .File) || st.len != file.size || file.modified != .Some(st.modified.ns) {
@@ -163,15 +163,29 @@ priv fn enqueue_children(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter
     }
 }
 
-priv fn check_saved_parent(root: str, path: str) needs { std.sys.Fs } fails { FtpError } {
+priv fn check_tree_path(root: str, path: str) needs { std.sys.Fs } fails { FtpError } {
     let dir = path.clone()
     loop {
         if (try std.sys.Fs.lstat(dir)).ok() is .Some(st) && st.kind is .Dir {
             if dir == root { return }
             if dir.len() > root.len() { dir = parent_remote_dir(dir); continue }
         }
-        fail FtpError { msg: "Missing or unsafe folder since shutdown: $dir" }
+        fail FtpError { msg: "Missing or unsafe folder in transfer: $dir" }
     }
+}
+
+// A queued subfolder can be replaced by a link between discovery and
+// traversal. Validate each path component below the selected root before
+// following it, including on a fresh scan.
+priv fn scan_folder(root: ScanDir, relative: str, upload: bool) -> ScanDir
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let dir = if relative.is_empty() { root.clone() } else {
+        ScanDir { local: std.path.join(root.local, relative), remote: join_remote_path(root.remote, relative) }
+    }
+    if upload { check_tree_path(root.local, dir.local)? }
+    else if !relative.is_empty() { check_tree_path(root.local, parent_remote_dir(dir.local))? }
+    dir
 }
 
 priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
@@ -194,12 +208,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
     } else { stack.push("") }
     while (try stack.pop()).ok() is .Some(relative) {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
-        let dir = if relative.is_empty() { root.clone() } else {
-            ScanDir { local: std.path.join(root.local, relative), remote: join_remote_path(root.remote, relative) }
-        }
-        if job.resume_tree is .Some(_) {
-            check_saved_parent(root.local, if upload { dir.local } else { parent_remote_dir(dir.local) })?
-        }
+        let dir = scan_folder(root, relative, upload)?
         if report.cut { report.receipt.push(CutItem { local: dir.local.clone(), remote: dir.remote.clone(), dir: true }) }
         let page = FolderResume { files: [], dirs: [] }
         if upload {
