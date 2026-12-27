@@ -31,7 +31,7 @@ priv struct RowCheckpoint {
 priv struct QueueWriter {
     path: str
     paged: bool
-    previous: std.Set<str>
+    available: std.Map<str, std.sys.Stat>
     parts: std.Set<str> = std.Set.new<str>()
     created: Vec<str> = []
     manifest: SavedQueue
@@ -52,7 +52,7 @@ priv fn page_hash(data: str) -> str {
 priv fn write_part(mut out: QueueWriter, data: str) -> str needs { std.sys.Fs } fails { FtpError } {
     if data.len() > PAGE_LIMIT { fail FtpError { msg: "Queue page too large" } }
     let key = page_hash(data)
-    if out.parts.insert(key.clone()) && !out.previous.contains_str(key) {
+    if out.parts.insert(key.clone()) && !out.available.contains_str(key) {
         let folder = "${out.path}.parts"
         if (try std.sys.Fs.make_dir_all(folder)).is_err() ||
            !((try std.sys.Fs.lstat(folder)).ok() is .Some(st) && st.kind is .Dir) {
@@ -72,6 +72,9 @@ priv fn write_part(mut out: QueueWriter, data: str) -> str needs { std.sys.Fs } 
                 out.created.push(key.clone())
             },
         }
+        let .Ok(st) = try std.sys.Fs.lstat(path) else { fail FtpError { msg: "Missing queue page" } }
+        if !(st.kind is .File) || st.len != data.len() { fail FtpError { msg: "Unexpected queue page" } }
+        out.available.insert_str_view(key, st)
     }
     key
 }
@@ -86,7 +89,7 @@ priv fn save_large_row(mut out: QueueWriter, mut row: TransferRow, outcome: u8) 
         let n = first/PAGE_ROWS
         if n >= row.checkpoint.children.len() { row.checkpoint.children.push("") }
         let key = row.checkpoint.children[n].clone()
-        if key.is_empty() || !out.previous.contains_str(key) {
+        if key.is_empty() || !out.available.contains_str(key) {
             let files: Vec<ChildFile> = []
             for i in first..std.num.min(first + PAGE_ROWS, row.children.len()) {
                 files.push(save_child(row.children[i]))
@@ -116,7 +119,7 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
     while first < rows.len() {
         let end = std.num.min(first + PAGE_ROWS, rows.len())
         let key = rows[first].checkpoint.page.clone()
-        let same = out.paged && out.previous.contains_str(key) && rows[first].checkpoint.count == end - first
+        let same = out.paged && out.available.contains_str(key) && rows[first].checkpoint.count == end - first
         if same {
             for i in first..end {
                 if rows[i].checkpoint.tag != .Some(row_tag(rows[i], i, section)) || rows[i].scanned ||
@@ -168,8 +171,8 @@ priv fn reuse_waiting(out: QueueWriter, job: SolJob) -> bool {
     let cache: view WaitingPages = job.waiting_pages
     if cache.start_utc != job.start_utc || cache.count != job.paths.len() || cache.paused != job.paused || cache.priority != job.priority ||
        cache.headers.is_empty() { return false }
-    for id in cache.headers { if !out.previous.contains_str(id) { return false } }
-    for id in cache.children { if !out.previous.contains_str(id) { return false } }
+    for id in cache.headers { if !out.available.contains_str(id) { return false } }
+    for id in cache.children { if !out.available.contains_str(id) { return false } }
     true
 }
 
@@ -228,11 +231,42 @@ priv fn store_backlog(mut out: QueueWriter, mut jobs: std.VecDeque<SolJob>)
     store_rows(mut out, mut small, 2)?
 }
 
-priv fn discard_new_pages(path: str, ids: Vec<str>) -> bool needs { std.sys.Fs } {
+// A page can disappear while this window owns the workspace. Rebuild
+// missing pages from the live rows. A directory timestamp cannot detect
+// in-place edits, so check each file and hash it again if metadata changed.
+priv fn available_pages(s: SolState) -> std.Map<str, std.sys.Stat> needs { std.sys.Fs } fails { FtpError } {
+    let pages = std.Map.new<str, std.sys.Stat>()
+    if s.queue_parts.is_empty() { return pages }
+    let folder = "${s.queue_path}.parts"
+    match try std.sys.Fs.lstat(folder) {
+        .Ok(st) => { if !(st.kind is .Dir) { fail FtpError { msg: "Invalid queue page directory" } } },
+        .Err(e) => {
+            if e.kind is .NotFound { return pages }
+            fail FtpError { msg: "Cannot inspect queue page directory" }
+        },
+    }
+    for key in s.queue_parts.keys_view() {
+        match try std.sys.Fs.lstat("$folder/$key") {
+            .Ok(st) => {
+                if !(st.kind is .File) || (s.queue_parts.get_cloned_str(key) != .Some(st) && read_part(s.queue_path, key) is .None) {
+                    fail FtpError { msg: "Unexpected change to a queue page" }
+                }
+                pages.insert_str_view(key, st)
+            },
+            .Err(e) => { if !(e.kind is .NotFound) { fail FtpError { msg: "Cannot inspect a queue page" } } },
+        }
+    }
+    pages
+}
+
+priv fn discard_new_pages(s: SolState, ids: Vec<str>) -> bool needs { std.sys.Fs } {
     if ids.is_empty() { return true }
+    let path = s.queue_path
     if !((try std.sys.Fs.lstat("$path.parts")).ok() is .Some(st) && st.kind is .Dir) { return false }
     let clean = true
     for id in ids {
+        // A repaired page is still referenced by the previous manifest.
+        if s.queue_parts.contains_str(id) { continue }
         if read_part(path, id) is .None || (try std.sys.Fs.remove("$path.parts/$id")).is_err() { clean = false }
     }
     clean
@@ -247,7 +281,7 @@ priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } 
         }
     }
     let writer = QueueWriter {
-        path: s.queue_path.clone(), paged: count > PAGE_ROWS, previous: s.queue_parts.clone(),
+        path: s.queue_path.clone(), paged: count > PAGE_ROWS, available: available_pages(s)?,
         manifest: SavedQueue { paused: s.paused, rows: [] },
     }
     // desktop_workspace holds this queue's exclusive lock until exit.
@@ -255,7 +289,7 @@ priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } 
     // created by this attempt. The prior manifest still owns its pages.
     let published = false
     defer {
-        if !published && !discard_new_pages(writer.path, writer.created) {
+        if !published && !discard_new_pages(s, writer.created) {
             log_line(mut s, true, "Could not remove all unpublished queue pages.")
         }
     }
@@ -270,10 +304,14 @@ priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } 
         fail FtpError { msg: "Could not publish queue checkpoint" }
     }
     published = true
-    for key in writer.previous.items_view() {
-        if !writer.parts.contains_str(key) { let _ = try std.sys.Fs.remove("${writer.path}.parts/$key") }
+    for key in s.queue_parts.keys_view() {
+        if writer.parts.contains_str(key) { continue }
+        let path = "${writer.path}.parts/$key"
+        if writer.available.remove(key.clone()) is .Some(st) && (try std.sys.Fs.lstat(path)).ok() == .Some(st) {
+            let _ = try std.sys.Fs.remove(path)
+        }
     }
-    s.queue_parts = move writer.parts
+    s.queue_parts = move writer.available
 }
 
 priv fn read_part(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
@@ -288,16 +326,23 @@ priv fn read_part(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
     .Some(move text)
 }
 
+priv fn restore_part(mut pending: SolState, path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(data) = read_part(path, key) else { return .None }
+    let .Ok(st) = try std.sys.Fs.lstat("$path.parts/$key") else { return .None }
+    if !(st.kind is .File) || st.len != data.len() { return .None }
+    pending.queue_parts.insert_str_view(key, st)
+    .Some(move data)
+}
+
 priv fn restore_page(mut pending: SolState, path: str, move rows: Vec<SavedTransfer>) -> bool needs { std.sys.Fs } {
     for i in 0..rows.len() {
         let keys = std.mem.replace(mut rows[i].parts, [])
         if !keys.is_empty() && !rows[i].children.is_empty() { return false }
         for key in keys {
-            let .Some(data) = read_part(path, key) else { return false }
+            let .Some(data) = restore_part(mut pending, path, key) else { return false }
             let .Ok(page) = move (try std.json.decode<Vec<ChildFile>>(data)) else { return false }
             if page.is_empty() || page.len() > PAGE_ROWS { return false }
             for file in move page { rows[i].children.push(move file) }
-            let _ = pending.queue_parts.insert(key.clone())
         }
     }
     restore_snapshot(mut pending, SavedQueue { rows: move rows })
@@ -319,10 +364,9 @@ priv fn restore_disk_queue(mut s: SolState, path: str, text: str) -> bool needs 
     let pending = SolState {}
     if !saved.rows.is_empty() && !restore_page(mut pending, path, move saved.rows) { return false }
     for key in saved.pages {
-        let .Some(data) = read_part(path, key) else { return false }
+        let .Some(data) = restore_part(mut pending, path, key) else { return false }
         let .Ok(page) = move (try std.json.decode<Vec<SavedTransfer>>(data)) else { return false }
         if page.is_empty() || page.len() > PAGE_ROWS || !restore_page(mut pending, path, move page) { return false }
-        let _ = pending.queue_parts.insert(key.clone())
     }
     if pending.queue_parts.is_empty() { return false }
     append_restored(mut s.offline, move pending.offline)

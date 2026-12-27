@@ -126,3 +126,67 @@ test "Queue recovery keeps the first page private if the last one fails" {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => reject_last_page(root) }).is_ok()
     }
 }
+
+priv fn cached_folder(root: str) -> SolState needs { std.sys.Fs } {
+    let s = fixture()
+    s.connected = true
+    s.queue_path = "$root/queue.json"
+    enqueue(mut s, .Upload, ["/home/mihawk/Documents"], "/data")
+    s.running[0].scanned = true
+    for i in 0..PAGE_ROWS+1 { s.running[0].children.push(ChildFile { name: "file$i", size: 20 }) }
+    checkpoint_queue(mut s, true)
+    assert !s.queue_dirty && s.queue_parts.len() == 2
+    s.paused = true
+    queue_changed(mut s)
+    move s
+}
+
+test "Cached queue pages are recreated after a missing page or folder" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root =>
+            let s = cached_folder(root)
+            let folder = "${s.queue_path}.parts"
+            let id = s.running[0].checkpoint.children[0].clone()
+            assert (try std.sys.Fs.remove("$folder/$id")).is_ok()
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty && read_part(s.queue_path, id) is .Some(_)
+            assert (try std.sys.Fs.remove_tree(folder)).is_ok()
+            queue_changed(mut s)
+            checkpoint_queue(mut s, true)
+            let t = fixture()
+            load_queue(mut t, s.queue_path)
+            assert t.paused && t.offline.len() == 1 && t.offline[0].children.len() == PAGE_ROWS+1
+        }).is_ok()
+    }
+}
+
+test "Cached queue pages reject unexpected replacements before committing a new manifest" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root =>
+            let s = cached_folder(root)
+            let .Ok(before) = try std.sys.Fs.read_regular_bounded_nofollow(s.queue_path, 4096) else { assert false; return }
+            let file = "${s.queue_path}.parts/${s.running[0].checkpoint.children[0]}"
+            assert (try std.sys.Fs.write_atomic(file, "unrelated")).is_ok()
+            checkpoint_queue(mut s, true)
+            assert s.queue_dirty
+            let .Ok(after) = try std.sys.Fs.read_regular_bounded_nofollow(s.queue_path, 4096) else { assert false; return }
+            assert (try before.to_str()).ok() == (try after.to_str()).ok()
+            let .Ok(kept) = try std.sys.Fs.read_regular_bounded_nofollow(file, 64) else { assert false; return }
+            assert (try kept.to_str()).ok() == .Some("unrelated")
+        }).is_ok()
+    }
+}
+
+test "Cached queue page repairs still belong to the previous manifest on a failed save" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root =>
+            let s = cached_folder(root)
+            let id = s.running[0].checkpoint.children[0].clone()
+            assert (try std.sys.Fs.remove("${s.queue_path}.parts/$id")).is_ok()
+            assert (try std.sys.Fs.rename(s.queue_path, "$root/before")).is_ok()
+            assert (try std.sys.Fs.make_dir_all(s.queue_path)).is_ok()
+            checkpoint_queue(mut s, true)
+            assert s.queue_dirty && read_part(s.queue_path, id) is .Some(_)
+        }).is_ok()
+    }
+}
