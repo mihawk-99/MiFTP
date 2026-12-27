@@ -5,6 +5,9 @@
 
 from contextlib import contextmanager
 import logging
+import os
+import sys
+import time
 from pathlib import Path
 import subprocess
 import tempfile
@@ -33,11 +36,15 @@ def run(host, port, *args, failure=None, env=None):
 
 
 @contextmanager
-def ftp(root, address):
+def ftp(root, address, *, delay=0):
     events = []
 
     class Handler(FTPHandler):
         authorizer = DummyAuthorizer()
+
+        def on_connect(self):
+            if delay:
+                time.sleep(delay)
 
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
@@ -75,12 +82,40 @@ def transfer(tmp, host, port, events, command, *options):
     print(f"PASS {host} with {command} for upload, download, verification and directory listing")
 
 
+def slow_login(tmp, root):
+    # A previously hard-coded desktop timer aborted every login after 15s.
+    env = dict(os.environ, HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "cfg"),
+               XDG_DATA_HOME=str(tmp / "data"), XDG_CACHE_HOME=str(tmp / "cache"),
+               SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
+               DBUS_SESSION_BUS_ADDRESS=f"unix:path={tmp}/no-session-bus")
+    with ftp(root, "127.0.0.1", delay=16) as (port, events):
+        process = subprocess.Popen([BINARY, "-H", "127.0.0.1", "-P", str(port),
+                                    "-u", "client", "-p", "loopback-test", "--timeout", "20", "gui", "/"],
+                                   env=env)
+        try:
+            deadline = time.monotonic() + 23
+            while time.monotonic() < deadline:
+                if (tmp / "cfg/miftp/quickconnect.json").is_file():
+                    break
+                assert process.poll() is None
+                time.sleep(.1)
+            else:
+                raise AssertionError(events)
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+        assert "LIST" in events
+    print("PASS 16-second greeting with a 20-second desktop inactivity timeout")
+
+
 def main():
     config_logging(level=logging.ERROR)
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
         root = tmp / "server"
         root.mkdir()
+        if "--slow-greeting" in sys.argv:
+            slow_login(tmp, root)
         with ftp(root, "127.0.0.1") as (port, events):
             transfer(tmp, "127.0.0.1", port, events, "PASV")
             transfer(tmp, "127.0.0.1", port, events, "PORT", "--active")
