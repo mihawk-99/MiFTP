@@ -110,7 +110,7 @@ On a connected site, **Find optimized settings** saves a separate upload or down
 
 The desktop starts transfers while it scans a tree. A bounded work queue feeds reusable connections. Each row shows its own progress and average speed. Expand a folder to see its files. The status bar reports the overall average rate, active transfers, file count, files per second, bytes remaining and estimated time. While scanning, more files can still join the total.
 
-Right-click a queued item to pause, resume, cancel, change priority or move it to the top or bottom. A paused item frees its slot. **Transfer → Process queue** pauses and resumes the whole queue. Retry from **Failed transfers**. A completed folder scan lets MiFTP retry just the failed children.
+Right-click a queued item to pause, resume, cancel, change priority or move it to the top or bottom. A paused item frees its slot. **Transfer → Process queue** pauses and resumes the whole queue. Under **Failed transfers**, use the circular arrow to retry one item or **Retry all** for every failure. Open sites use their own connections. Other sites wait until the matching account reconnects. A completed folder scan lets MiFTP retry just the failed children.
 
 When a name already exists, choose **Replace**, **Resume**, **Overwrite if newer**, **Rename / keep both** or **Skip existing**. Apply the decision to one conflict or all. **Rename / keep both** uses a numbered name. A folder decision applies to its contents.
 

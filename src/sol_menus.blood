@@ -112,6 +112,7 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
                 checked(mut items, "Low priority", row.priority == 1, .Adjust(.Low))
             }
             if menu is .Transfer && s.connected { menu_item(mut items, "Synchronize folders…", "Ctrl+Shift+S", .Page(.Synchronize)) }
+            if !s.failed.is_empty() { menu_item(mut items, "Retry all failed transfers", "", .RetryAll) }
             checked(mut items, "Process queue", !s.paused, .Pause)
             if copying(s.busy) { menu_item(mut items, "Cancel all active transfers", "Esc", .Cancel) }
             if !s.queue.is_empty() || !s.offline.is_empty() { menu_item(mut items, "Clear waiting transfers", "", .ClearQueue) }
@@ -237,29 +238,4 @@ priv fn visit_history(mut s: SolState, menu: Menu, i: u64) {
         let site = s.sites[i].clone()
         use_site(mut s, site, "", site.keyring || site.user == "anonymous" || !site.identity.is_empty())
     }
-}
-
-priv fn retry_row(mut s: SolState, i: u64) {
-    if i >= s.failed.len() { return }
-    let row = s.failed[i].clone()
-    if !s.connected || !same_server(row, s.cfg) {
-        for n in 0..s.tabs.len() {
-            if n != s.tab && s.tabs[n].connected && same_server(row, s.tabs[n].cfg) {
-                switch_tab(mut s, n)
-                break
-            }
-        }
-    }
-    if !s.connected || !same_server(row, s.cfg) {
-        problem(mut s, "Reconnect to ${row.host}:${row.port} to retry.")
-        return
-    }
-    if !retry_children(mut s, row) {
-        let job = row_job(s, row)
-        job.paused = false
-        if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }
-        else { begin_job(mut s, move job) }
-    }
-    s.queue_dirty = true
-    assert (try s.failed.remove(i)).is_ok()
 }

@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Build a single set of pending rows, then group adjacent retries just
+// like recovered work. No per-row launches or repeated vector removals.
+priv fn retry_targets(mut pending: Vec<TransferRow>, move row: TransferRow) {
+    let first = pending.len()
+    if !row.incomplete_scan {
+        for child in row.children {
+            if child.outcome != FILE_FAILED { continue }
+            let leaf = child_row(row, child)
+            leaf.status = ""
+            leaf.paused = false
+            leaf.started = false
+            leaf.outcome = 0
+            leaf.progress = 0.0
+            leaf.transferred = 0
+            pending.push(move leaf)
+        }
+    }
+    if first < pending.len() { return }
+    // A scan failure can have undiscovered siblings. Keep the original
+    // folder, policy and filters. Never turn a retry into a cut.
+    row.cancelled = false
+    row.selected = false
+    row.paused = false
+    row.started = false
+    row.recovering = false
+    row.scanned = false
+    row.incomplete_scan = false
+    row.status = ""
+    row.speed = ""
+    row.progress = 0.0
+    row.transferred = 0
+    row.stage_id = ""
+    row.outcome = 0
+    row.children.clear()
+    row.remaining_dirs.clear()
+    row.checkpoint = RowCheckpoint {}
+    pending.push(move row)
+}
+
+priv fn submit_retries(mut s: SolState, first: u64) {
+    if s.offline.len() == first { return }
+    let n = s.offline.len() - first
+    let ready = s.queue.is_empty() && !s.paused && s.busy is .Idle
+    restore_connected_queue(mut s)
+    s.queue_dirty = true
+    s.chosen_tab = .Waiting
+    s.queue_top = 0
+    s.error = false
+    s.status = "Requeued $n transfers"
+    if !s.offline.is_empty() { s.status.push("  ·  ${s.offline.len()} waiting for a connection") }
+    if ready && next_ready(mut s) is .Some(job) { begin_job(mut s, move job) }
+}
+
+priv fn retry_row(mut s: SolState, i: u64) {
+    if i >= s.failed.len() { return }
+    let .Ok(row) = try s.failed.remove(i) else { return }
+    let first = s.offline.len()
+    retry_targets(mut s.offline, move row)
+    submit_retries(mut s, first)
+}
+
+priv fn retry_failed(mut s: SolState, selected_only: bool) {
+    let first = s.offline.len()
+    let failed = std.mem.replace(mut s.failed, [])
+    for row in move failed {
+        if !selected_only || row.selected { retry_targets(mut s.offline, move row) }
+        else { s.failed.push(move row) }
+    }
+    submit_retries(mut s, first)
+}

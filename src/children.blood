@@ -114,36 +114,8 @@ priv fn child_row(parent: TransferRow, file: ChildFile) -> TransferRow {
         op: parent.op, local: std.path.join(parent.local, file.name), remote: join_remote_path(parent.remote, file.name),
         host: parent.host.clone(), user: parent.user.clone(), protocol: parent.protocol.clone(), port: parent.port,
         priority: parent.priority, started: file.active || file.outcome != 0, paused: parent.paused && file.outcome == 0, size: file.size, status,
-        verify: parent.verify, policy: parent.policy,
+        verify: parent.verify, policy: parent.policy, filters: parent.filters.clone(),
         outcome: file.outcome, transferred: file.transferred,
         progress: if file.size > 0 { file.transferred.to_f64()/file.size.to_f64() } else { 0.0 },
     }
-}
-
-priv fn retry_children(mut s: SolState, row: TransferRow) -> bool {
-    // Interrupted scans have undiscovered files. Retrying only the
-    // recorded children would silently lose the rest of the selection.
-    if row.incomplete_scan { return false }
-    let groups = std.Map.new<str, u64>()
-    let jobs: Vec<SolJob> = []
-    for file in row.children {
-        if file.outcome != FILE_FAILED { continue }
-        let leaf = child_row(row, file)
-        let job = row_job(s, leaf)
-        job.paused = false
-        if groups.get_cloned_str(job.destination) is .Some(i) {
-            jobs[i].paths.push(job.paths[0].clone())
-            jobs[i].sizes.push(file.size)
-        } else {
-            groups.insert_str_view(job.destination, jobs.len())
-            jobs.push(move job)
-        }
-    }
-    if jobs.is_empty() { return false }
-    for job in move jobs {
-        if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }
-        else { begin_job(mut s, move job) }
-    }
-    s.queue_dirty = true
-    true
 }

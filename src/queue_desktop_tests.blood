@@ -1,0 +1,33 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Retry all groups failed siblings by account and waits for the right connection" {
+    let s = fixture()
+    s.paused = true
+    s.connected = true
+    s.cfg.pass = "current secret"
+    let a = new_job(s, .Upload)
+    a.paths = ["/tmp/tree", "/tmp/other"]
+    a.destination = "/data"
+    s.failed = transfer_rows(a)
+    s.failed[0].children = [
+        ChildFile { name: "skip", size: 1, outcome: FILE_OK },
+        ChildFile { name: "nested/a", size: 2, outcome: FILE_FAILED },
+        ChildFile { name: "nested/b", size: 3, outcome: FILE_FAILED },
+    ]
+    s.tabs = [SiteTab {}, SiteTab { id: 8, connected: true, cfg: ServerConfig { user: "second", pass: "another secret", ..s.cfg.clone() } }]
+    let third = s.failed[1].clone()
+    third.user = "unavailable"
+    s.failed[1].user = "second"
+    s.failed.push(move third)
+    retry_failed(mut s, false)
+    assert s.tab == 0 && s.failed.is_empty() && s.offline.len() == 1 && s.queue.len() == 2
+    assert s.queue.get(0) is .Some(job) && job.paths == ["/tmp/tree/nested/a", "/tmp/tree/nested/b"] &&
+           job.destination == "/data/tree/nested" && job.cfg.pass == "current secret"
+    assert s.queue.get(1) is .Some(other) && other.tab_id == 8 && other.cfg.pass == "another secret"
+    assert s.offline[0].user == "unavailable" && !queue_text(s).contains("secret")
+    let restored = fixture()
+    assert restore_queue(mut restored, queue_text(s)) && waiting_count(restored) == 4
+}

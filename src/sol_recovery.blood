@@ -262,17 +262,41 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     job
 }
 
+// Requeue against an exact account. Leave every other row offline and
+// avoid switching the visible tab or carrying credentials across sites.
+priv fn connected_job(s: SolState, row: TransferRow) -> Option<SolJob> {
+    if s.connected && same_server(row, s.cfg) { return .Some(row_job(s, row)) }
+    for i in 0..s.tabs.len() {
+        let tab = s.tabs[i]
+        if i == s.tab || !tab.connected || !same_server(row, tab.cfg) { continue }
+        let job = row_job(s, row)
+        job.cfg = tab.cfg.clone()
+        apply_connection_limits(mut job.cfg, s.prefs)
+        job.tab_id = tab.id
+        job.quota = tab.quota
+        job.feat = tab.feat
+        job.save_secret = tab.save_secret
+        job.site_local = tab.directory.clone()
+        job.hidden = tab.hidden
+        if row.plan is .None {
+            job.local = tab.local.path.clone()
+            job.remote = tab.remote.path.clone()
+        }
+        return .Some(move job)
+    }
+    .None
+}
+
 // Coalesce a restored multi-selection so 100,000 files in one directory
 // still share a single listing and the same pool of authenticated workers.
 priv fn restore_connected_queue(mut s: SolState) {
-    if s.offline.is_empty() || !s.connected { return }
+    if s.offline.is_empty() { return }
     let rows = std.mem.replace(mut s.offline, [])
     let current: Option<SolJob> = .None
     for row in move rows {
-        if !same_server(row, s.cfg) { s.offline.push(move row); continue }
-        let next = row_job(s, row)
+        let .Some(next) = connected_job(s, row) else { s.offline.push(move row); continue }
         if std.mem.replace(mut current, .None) is .Some(job) {
-            if job.resume_tree is .None && next.resume_tree is .None && job.op == next.op && job.filters == next.filters && job.opts.conflict == next.opts.conflict && job.destination == next.destination && job.paused == next.paused &&
+            if job.tab_id == next.tab_id && job.resume_tree is .None && next.resume_tree is .None && job.op == next.op && job.filters == next.filters && job.opts.conflict == next.opts.conflict && job.destination == next.destination && job.paused == next.paused &&
                 job.stage_id == next.stage_id && job.opts.verify_sha256 == next.opts.verify_sha256 &&
                 job.guards.is_empty() == next.guards.is_empty() && job.folders_only == next.folders_only &&
                 job.local == next.local && job.remote == next.remote &&
