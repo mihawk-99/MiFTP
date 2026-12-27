@@ -13,6 +13,36 @@ import scale_test as scale
 
 
 class ScaleFixture(unittest.TestCase):
+    def test_interrupt_stops_as_soon_as_the_whole_transfer_finished(self):
+        with tempfile.TemporaryDirectory() as root:
+            journal = Path(root) / "queue.json"
+            journal.write_text("{}")
+            def finish(_):
+                scale.write_paged_queue(journal, (dict(outcome=1) for _ in range(513)))
+
+            with patch.object(scale.subprocess, "Popen") as launch, \
+                 patch.object(scale.time, "sleep", side_effect=finish), \
+                 patch.object(scale.time, "monotonic", side_effect=[0, 0, 2]):
+                launch.return_value.poll.return_value = None
+                with self.assertRaisesRegex(AssertionError, "completed before"):
+                    scale.interrupt_transfer([], {}, journal, True, 1)
+                launch.return_value.kill.assert_not_called()
+
+    def test_mixed_inline_and_paged_checkpoints(self):
+        with tempfile.TemporaryDirectory() as root:
+            journal = Path(root) / "queue.json"
+            pending, done = dict(outcome=0), dict(outcome=1)
+            self.assertTrue(scale.partial_checkpoint(journal, dict(rows=[done, pending]), True))
+            self.assertFalse(scale.partial_checkpoint(journal, dict(rows=[pending]), True))
+            folder = dict(outcome=0, children=[done, pending])
+            self.assertTrue(scale.partial_checkpoint(journal, dict(rows=[folder]), False))
+            folder["outcome"] = 1
+            with self.assertRaisesRegex(AssertionError, "completed before"):
+                scale.partial_checkpoint(journal, dict(rows=[folder]), False)
+            # The middle page can hold pending rows even when both ends are done.
+            scale.write_paged_queue(journal, [done] * 512 + [pending] + [done] * 512)
+            self.assertTrue(scale.partial_checkpoint(journal, json.loads(journal.read_bytes()), True))
+
     def test_flat_queue_respects_manifest_size_bound(self):
         row = dict(host="127.0.0.1", port=12345, user="anonymous", protocol="ftp", upload=True,
                    local="/bench/miftp-scale-12345678/local/tree", remote="/bench/miftp-scale-12345678/server/tree",

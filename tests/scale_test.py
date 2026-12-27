@@ -213,14 +213,38 @@ class Usage:
                 f"mean {100 * self.cpu / elapsed:.0f}%, peak {peak}")
 
 
+def partial_checkpoint(journal, metadata, flat):
+    # Avoid another full history scan on every progress update. The desktop
+    # normally puts live rows first and finished rows last. Small queues may
+    # span just one page or still use inline rows.
+    rows = metadata["rows"]
+    if flat:
+        keys = metadata.get("pages", [])
+        sample = rows + page(journal, keys[0]) if keys else rows
+        if len(keys) > 1:
+            sample.extend(page(journal, keys[-1]))
+        if not any(item["outcome"] for item in sample):
+            return False
+        if not all(item["outcome"] for item in sample):
+            return True
+        for key in keys[1:-1]:
+            if any(not item["outcome"] for item in page(journal, key)):
+                return True
+    elif not rows[0]["outcome"]:
+        keys = rows[0].get("parts", [])
+        sample = page(journal, keys[0]) if keys else rows[0].get("children", [])
+        return any(item["outcome"] for item in sample)
+    raise AssertionError("Transfer completed before a partial checkpoint was observed. Try a larger workload.")
+
+
 def interrupt_transfer(command, env, journal, flat, timeout):
     # Kill only this disposable client, after a checkpoint has real results
     # while other files remain pending. The timed run starts on relaunch.
     original = dict(env)
     original.pop("MIFTP_SCALE_FD", None)
+    last = journal.stat().st_mtime_ns
     child = subprocess.Popen(command, env=original)
     deadline = time.monotonic() + timeout
-    last = journal.stat().st_mtime_ns
     try:
         while time.monotonic() < deadline:
             assert child.poll() is None, child.returncode
@@ -230,19 +254,12 @@ def interrupt_transfer(command, env, journal, flat, timeout):
                 continue
             last = stamp
             metadata = json.loads(journal.read_bytes())
-            if metadata["version"] != 2:
-                continue
-            keys = metadata["pages"] if flat else metadata["rows"][0]["parts"]
-            if len(keys) < 2:
-                continue
             try:
-                if flat:
-                    if page(journal, keys[0])[0]["outcome"] or not page(journal, keys[-1])[0]["outcome"]:
-                        continue
-                elif metadata["rows"][0]["outcome"] or not any(item["outcome"] for item in page(journal, keys[0])):
+                if not partial_checkpoint(journal, metadata, flat):
                     continue
             except FileNotFoundError:
                 continue
+            keys = metadata.get("pages", []) if flat else metadata["rows"][0].get("parts", [])
             child.kill()
             assert child.wait(10) == -signal.SIGKILL
             print(f"Interrupted transfer after {len(keys):,} checkpoint pages")
