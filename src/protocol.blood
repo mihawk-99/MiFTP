@@ -14,6 +14,7 @@ pub linear struct FtpClient {
     priv ctrl_fd: std.os.Fd
     priv ssh: u64 = 0
     priv sftp: u64 = 0
+    priv small_sftp_reads: bool = false
     priv list_unsupported: bool = false
     priv epsv_unsupported: bool = false
     priv allo_unsupported: bool = false
@@ -668,7 +669,7 @@ priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
         cli.io_buf.clear()
         while cli.io_buf.len() < length {
             let left = length - cli.io_buf.len()
-            if sftp_read(h, mut cli.io_buf, left, FileMeter {}, cli.cfg.timeout)? == 0 { fail FtpError { msg: "Short SFTP probe" } }
+            if sftp_read(h, mut cli.io_buf, left, false, FileMeter {}, cli.cfg.timeout)? == 0 { fail FtpError { msg: "Short SFTP probe" } }
         }
         return
     }
@@ -830,6 +831,7 @@ priv struct Payload {
     offset: u64
     length: u64
     ranged: bool = false
+    small_sftp_reads: bool = false
 }
 
 priv fn pump_payload(
@@ -857,7 +859,7 @@ priv fn pump_payload(
         let space = DATA_CHUNK_BYTES - buf.len()
         let cap = if p.ranged { std.num.min(space, p.length - progress) } else { space }
         let want = io_chunk(slots.receive, cap)
-        let got = if h != 0 { sftp_read(h, mut buf, want, slot, timeout)? }
+        let got = if h != 0 { sftp_read(h, mut buf, want, p.small_sftp_reads, slot, timeout)? }
                   else { read_wire(data, tls, mut buf, want, slot, timeout)? }
         if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
         if got > p.length - progress { fail FtpError { msg: "Download exceeded the expected file size" } }
@@ -939,7 +941,7 @@ pub fn FtpClient.download_file_standard(
              catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
     defer { let _ = try std.sys.Fs.close(move fd) }
     created = true
-    let p = Payload { offset: start_off, length: expected - start_off, upload: false }
+    let p = Payload { offset: start_off, length: expected - start_off, upload: false, small_sftp_reads: cli.small_sftp_reads }
     transfer_payload(mut cli, fd, remote_path, p, slot, slots, current, mut created)?
 }
 

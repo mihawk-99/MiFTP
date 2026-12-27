@@ -349,17 +349,22 @@ priv fn sftp_entries(cli: FtpClient, h: u64, folder: str, mut folder_mode: str) 
     entries
 }
 
-priv fn sftp_read(h: u64, mut buf: std.bytes.Bytes, maximum: u64, slot: FileMeter, timeout: u64) -> u64
+priv fn sftp_read(h: u64, mut buf: std.bytes.Bytes, maximum: u64, small: bool, slot: FileMeter, timeout: u64) -> u64
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
     let at = buf.len()
-    let cap = std.num.min(maximum, 131072)
+    // libssh2 reads ahead up to four times this amount. Keep its
+    // retry requests within 8 KiB on servers with small read limits.
+    let cap = std.num.min(maximum, if small { 2048 } else { 131072 })
     buf.resize(at + cap, 0)
     errdefer buf.truncate(at)
     loop {
         let rc = SecureIO.sftp_read(h, mut buf.slice_mut(at, at + cap), cap)
         if rc >= 0 { buf.truncate(at + rc.to_u64()); return rc.to_u64() }
+        if rc == -31 && small {
+            fail FtpError { msg: "SFTP read failed (-31). The server refused a read or returned an unexpected response even with smaller requests." }
+        }
         if rc != -37 { fail FtpError { msg: "SFTP read failed ($rc)" } }
         wait_for_data(slot, start, timeout)?
     }
@@ -394,7 +399,8 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
         let size = 0u64
         loop {
             cli.io_buf.clear()
-            let got = sftp_read(h, mut cli.io_buf, io_chunk(slots.receive, DATA_CHUNK_BYTES), slot, cli.cfg.timeout)?
+            let want = io_chunk(slots.receive, DATA_CHUNK_BYTES)
+            let got = sftp_read(h, mut cli.io_buf, want, cli.small_sftp_reads, slot, cli.cfg.timeout)?
             if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
             if got == 0 { break }
             size += got

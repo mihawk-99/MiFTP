@@ -338,6 +338,33 @@ async def failed_sftp_close(port, args, root):
     print("PASS SFTP rejects incomplete readback and keeps the original after a failed close")
 
 
+async def short_sftp_reads(port, args, root):
+    folder = root / "server" / "short-reads"
+    folder.mkdir()
+    source = folder / "payload"
+    data = os.urandom(196613)
+    source.write_bytes(data)
+    target = root / "short-download"
+    target.mkdir()
+    local = target / source.name
+    local.write_bytes(data[:1001])
+    await client(port, args, "--retries", "1", "--resume", "download", "/short-reads/payload", target)
+    assert local.read_bytes() == data
+    replacement = os.urandom(135091)
+    local.write_bytes(replacement)
+    await client(port, args, "--retries", "1", "--verify", "upload", local, "/short-reads")
+    assert source.read_bytes() == replacement
+    (folder / "refused").write_bytes(data)
+    original = target / "refused"
+    original.write_bytes(b"original")
+    for retries in ("0", "1"):
+        result = await client(port, args, "--retries", retries, "download", "/short-reads/refused", target,
+                              failure="SFTP read failed")
+        assert ("smaller requests" in result) == (retries == "1")
+        assert original.read_bytes() == b"original"
+    print("PASS SFTP recovers short replies within the retry limit and preserves originals on refusal")
+
+
 async def ssh(root):
     server_root = root / "server"
     server_root.mkdir(parents=True)
@@ -368,6 +395,13 @@ async def ssh(root):
         def lstat(self, path):
             lookups.append(path)
             return super().lstat(path)
+
+        def read(self, file_obj, offset, size):
+            if b"/short-reads/" in os.fsencode(file_obj.name):
+                if os.fsencode(file_obj.name).endswith(b"/refused"):
+                    raise asyncssh.SFTPPermissionDenied("Read refused")
+                size = min(size, 8192)
+            return super().read(file_obj, offset, size)
 
         def close(self, file_obj):
             interrupt = not file_obj.writable() and b"/interrupted/" in os.fsencode(file_obj.name)
@@ -440,6 +474,7 @@ async def ssh(root):
         assert auth_attempts
         await mixed_sftp_entries(port, args, root, lookups)
         await failed_sftp_close(port, args, root)
+        await short_sftp_reads(port, args, root)
 
 
 async def main():
