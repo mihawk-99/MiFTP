@@ -293,6 +293,40 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual((self.local / "early").read_bytes(), b"newer edits")
         self.assertEqual(self.saved()["early"]["outcome"], 4)
 
+    def test_interrupted_selection_keeps_its_source_before_the_first_sample(self):
+        # Overwrite must still ask before replacing a destination. A missing
+        # destination must not allow a different file to resume the stage.
+        data = b"first" * 400000
+        self.put(self.remote / "early", data)
+        origin = dict(dir=False, modified=1_600_000_000_000_000_000)
+        self.save(self.item("early", size=len(data), policy="overwrite", origin=origin))
+        self.interrupt = True
+        self.start()
+        self.child.wait(timeout=10)
+        self.assertFalse(self.interrupt)
+        snapshot = self.saved()["early"]
+        self.assertTrue(snapshot["stage_id"])
+        self.assertFalse(snapshot["started"])
+        self.put(self.remote / "early", b"later" * 400000, 1_700_000_000)
+        self.finish()
+        self.assertFalse((self.local / "early").exists())
+        self.assertEqual(self.saved()["early"]["outcome"], 4)
+        self.assertIn("Recovery failed", self.saved()["early"]["reason"])
+
+    def test_unstarted_newer_upload_rechecks_only_a_journaled_source(self):
+        origin = dict(dir=False, modified=1_600_000_000_000_000_000)
+        jobs = []
+        for name, stage in (("interrupted", "123-456"), ("waiting", "")):
+            self.put(self.local / name, b"edit", 1_700_000_000)
+            self.put(self.remote / name, b"old", 1_500_000_000)
+            jobs.append(self.item(name, upload=True, size=4, policy="newer", origin=origin, stage_id=stage))
+        self.save(*jobs)
+        self.finish()
+        self.assertEqual((self.remote / "interrupted").read_bytes(), b"old")
+        self.assertEqual(self.saved()["interrupted"]["outcome"], 4)
+        self.assertEqual((self.remote / "waiting").read_bytes(), b"edit")
+        self.assertEqual(self.saved()["waiting"]["outcome"], 1)
+
     def test_previous_unstarted_stages_recheck_both_destinations(self):
         jobs = []
         destinations = []
