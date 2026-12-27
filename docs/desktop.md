@@ -6,7 +6,7 @@
 [Back to MiFTP](../README.md) · [Linux setup](linux.md) · [Command line](linux.md#terminal-and-command-line)
 
 - [Connect](#connect) · [Site Manager](#site-manager) · [Import and export sites](#import-and-export-sites) · [Proxies and passwords](#proxies-and-passwords)
-- [Files and shortcuts](#work-with-files) · [Move, copy and delete](#move-copy-and-delete) · [Permissions](#permissions) · [Find, compare and edit](#find-compare-and-edit)
+- [Files and shortcuts](#work-with-files) · [Language and accessibility](#language-and-accessibility) · [Move, copy and delete](#move-copy-and-delete) · [Permissions](#permissions) · [Find, compare and edit](#find-compare-and-edit)
 - [Transfer settings](#transfer-settings) · [Disk space](#disk-space) · [Exclusion filters](#exclusion-filters) · [Find optimized settings](#find-optimized-settings)
 - [The queue](#queue-conflicts-and-recovery) · [Manage transfers](#find-and-manage-transfers) · [Existing files](#when-a-file-already-exists) · [Recovery](#recover-unfinished-transfers)
 
@@ -28,6 +28,8 @@ Open [Site Manager](manager.png) with **Ctrl+S** to create, duplicate, edit or r
 | SFTP | 22 | Supply a username and choose a password, a private key or [Use SSH agent](agent.png). Agent mode uses keys loaded via `SSH_AUTH_SOCK` after host verification. For an encrypted key, enter its passphrase in the password field. Use a verified OpenSSH entry or confirm the server’s fingerprint when prompted. |
 
 Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/known_hosts`. Nonstandard ports use an entry for `[host]:port`. For a new host with the default key file, obtain the SHA-256 fingerprint independently from the administrator. Paste it into the prompt to confirm a match. MiFTP saves that fingerprint in its private configuration folder and leaves `known_hosts` alone. Changed keys, revoked entries and invalid TLS certificates stop the connection. A custom key file must already contain the verified key. The message log shows the verified TLS certificate fingerprint and expiry. MiFTP never retries an encrypted connection over plain FTP.
+
+If a server changes its certificate or SSH key, verify the change independently before updating your trust files. MiFTP uses the configured file again on the next connection. For an older or imported profile with relative certificate or key paths, open **Site Manager** and choose each file by its full path before connecting. The original profile remains editable.
 
 ### Filename encoding
 
@@ -66,12 +68,22 @@ The FileZilla-style layout puts the message log above the local and remote file 
 | View or edit a file | Ctrl+E |
 | Find files or toggle hidden files | Ctrl+F, Ctrl+H |
 | Open Site Manager or synchronize folders | Ctrl+S, Ctrl+Shift+S |
+| [Schedule the selection](scheduling.md) | Ctrl+J |
+| Switch between English and French | Ctrl+Shift+L |
 | New connection or disconnect | Ctrl+N, Ctrl+D |
 | Open or close a connection tab | Ctrl+T, Ctrl+W |
 | Switch connection tabs | Ctrl+Tab, Ctrl+Shift+Tab |
 | Refresh, show help, cancel or quit | F5, F1, Esc, Ctrl+Q |
 
 With a file list focused, pressing **D** selects the first name starting with D in the current sort order. Press D again for the next match. The selection wraps around. Typing alone never starts a transfer.
+
+### Language and accessibility
+
+Choose **View → Français** or **Affichage → English**. MiFTP remembers the language. Server messages, file names and saved site names keep their original text.
+
+To work without a mouse, use **F6** to change panels, **Tab** to move between controls, **Space** to toggle a checkbox and **Enter** to activate a button. **Esc** dismisses a menu or dialog. With the queue focused, the arrow keys follow the visible results even when you expand a folder or filter the list.
+
+On Linux, run `MIFTP_ATSPI=1 ./miftp` to try accessibility announcements. The focused panel reports names of controls, selected files, queue items, menus, dialog choices and basic status changes to AT-SPI. Other clients on the accessibility bus can read this summary, including file names. It omits text you type, credentials and raw server replies. This is a single focused panel. A full tree of controls and testing with a speech engine remain open work.
 
 ### Move, copy and delete
 
@@ -148,13 +160,13 @@ Use [**Search transfers**](queue-filter.png) or Ctrl+F with the queue focused. S
 
 With queued rows selected, press Ctrl+1 for high priority, Ctrl+2 for normal or Ctrl+3 for low. Press Ctrl+C or right-click and choose **Copy transfer details** for a report with filenames, protocol, port, direction, size, priority and status. The report includes short failure categories and omits full paths, account details and raw server messages. It stops at 200 lines or 64 KiB. Review filenames before sharing.
 
-Click a queue row, Ctrl-click to toggle other rows, Shift-click for a range or Ctrl+A to select all. Use the arrow keys with Shift to extend a range. Delete cancels selected transfers or removes history entries. Enter retries selected failures. Right-click a queued item to pause, resume, cancel, change priority or move it to the top or bottom. A paused item frees its slot. Expand [a transferring folder](child-controls.png) and use the pause, resume and × controls at the end of each file row to manage it independently. Paused files retain their staged data and remain paused on restart. **Transfer → Process queue** pauses and resumes the whole queue. Under **Failed transfers**, use the circular arrow to retry one item or **Retry all** for every failure. Open sites use their own connections. Other sites wait until the matching account reconnects. A completed folder scan lets MiFTP retry just the failed children.
+Click a queue row, Ctrl-click to toggle other rows, Shift-click for a range or Ctrl+A to select all. Use the arrow keys with Shift to extend a range. Delete cancels selected transfers or removes history entries. Enter retries selected failures. Right-click a queued item to pause, resume, cancel, change priority or move it to the top or bottom. A paused item frees its slot. Expand [a transferring folder](child-controls.png) and use the pause, resume and × controls at the end of each file row to manage it independently. Paused files retain their staged data and remain paused on restart. **Transfer → Process queue** pauses and resumes the whole queue. Under **Failed transfers**, use the circular arrow to retry one item or **Retry all** for every failure. Open sites use their own connections. Other sites wait until the matching account reconnects. If the folder scan finished, retry includes the failed files and any unfinished siblings. Completed files stay out of that retry. If discovery was interrupted, MiFTP checks the folder again to find the missing work. A retry of a cut always keeps the originals.
 
 ### When a file already exists
 
 When a name already exists, choose **Replace**, **Resume**, **Overwrite if newer**, **Rename / keep both** or **Skip existing**. Apply the decision to one conflict or all. **Rename / keep both** uses a numbered name. A folder decision applies to its contents.
 
-MiFTP writes a sibling `.miftp-…part` file, checks the transfer and then renames the completed file. This needs space for the new copy and server permission to rename. If the server refuses replacement, the original stays in place. Transient connection failures trigger retries. Resumed transfers always check SHA-256. A bad prefix triggers a fresh transfer. Reusing a pre-existing partial destination on an upload requires server-side copy support. Without it, MiFTP can upload a fresh copy.
+MiFTP writes a sibling `.miftp-…part` file, checks the transfer and then renames the completed file. This needs space for the new copy and server permission to rename. If the server refuses replacement, the original stays in place. Automatic retries check for changes to the original source and destination. If a new file appears after the directory was scanned, MiFTP stops before replacing it. Check **Failed transfers** and compare the two versions before retrying. Resumed transfers always check SHA-256. A bad prefix triggers a fresh transfer. Reusing a pre-existing partial destination on an upload requires server-side copy support. Without it, MiFTP can upload a fresh copy.
 
 ### Recover unfinished transfers
 
@@ -164,7 +176,7 @@ For selections made in a file pane, MiFTP remembers which items were files and w
 
 When a folder resumes, MiFTP checks the saved files on both sides and continues scanning unfinished subfolders. It can copy a missing file again. If a source has changed or MiFTP cannot safely replace a destination, check **Failed transfers** before retrying. Other files can still finish. For verified transfers, MiFTP compares SHA-256 checksums. This can require reading the remote file again. Without verification, changes that preserve both size and modification time can go undetected. Run a fresh comparison to find files added to folders that were already scanned.
 
-If the queue or desktop settings file is unreadable, MiFTP preserves it, logs the replacement path ending in `.new` and reopens that replacement on subsequent launches. Large queues use checksummed pages of up to 512 rows in `queue.json.parts/`. MiFTP writes changed pages before atomically replacing `queue.json`. Keep the manifest and its pages together when backing up the queue.
+If a queue, desktop settings file or list of edited files is unreadable, MiFTP preserves it, logs the replacement path ending in `.new` and reopens that replacement on subsequent launches. Large queues use checksummed pages of up to 512 rows in `queue.json.parts/`. MiFTP writes changed pages before atomically replacing `queue.json`. Keep the manifest and its pages together when backing up the queue. A missing or damaged page prevents a partial restore. If the original is unreadable, keep a copy of it and its pages for recovery.
 
 Connection tabs in one window share the same queue and transfer limits. Each additional window uses its own numbered queue and editor list, such as `queue-2.json` and `edited-files-2.json`. The status bar identifies the queue. MiFTP takes the lowest available number on launch. To recover Queue 2, open a second window while the first is running. Lock files can remain on disk after exit. The operating system releases ownership when a process ends. Use tabs to coordinate work on the same destinations.
 

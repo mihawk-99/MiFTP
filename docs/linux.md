@@ -17,7 +17,7 @@ For a new installation, build the app on your Linux PC. You only need to do this
 
 ### Libraries
 
-MiFTP uses SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, libxml2, XCB, wayland-client, libsystemd, OpenSSL and libssh2 1.11.1. The C compiler builds the native file picker and drag adapters. The libssh2 build must export `libssh2_sftp_posix_rename_ex`.
+MiFTP uses SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, libxml2, XCB, wayland-client, libsystemd, OpenSSL and libssh2 1.11.1. The C compiler builds the native file picker, drag adapters and optional [AT-SPI announcements](desktop.md#language-and-accessibility). The libssh2 build must export `libssh2_sftp_posix_rename_ex`.
 
 On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig libxml2 libxcb wayland systemd-libs openssl libssh2`. Install development packages where linker files are packaged separately.
 
@@ -44,6 +44,9 @@ Replace the sample server names, ports and paths with the ones for your account.
 # Upload a folder with 32 workers and up to 8 Turbo streams per large file
 ./miftp -H ftp.example.org -P 21 -j 32 -s 8 --verify upload ./my_folder /shared
 
+# Check both the incoming data and the existing file before replacing it
+./miftp --ftps -H files.example.org --verify-existing upload ./report.pdf /shared
+
 # Resume a download with a shared 20 MiB/s download cap
 ./miftp -H ftp.example.org -P 21 --resume --download-limit 20480 download /shared/my_folder ./local_dst
 
@@ -59,6 +62,10 @@ Replace the sample server names, ports and paths with the ones for your account.
 ```
 
 Run `./miftp --help` for all options. Use `--upload-workers` and `--download-workers` for direction caps or `--fixed-workers` to disable adaptive backoff. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
+
+Use `--verify` to compare SHA-256 values for transferred files. If the server offers XSHA256, MiFTP also compares the original remote file before and after a verified replacement. Otherwise a verified upload reads the staged file back. A verified download can use a second read of the source. The first complete download pins the expected contents for automatic retries.
+
+For command-line uploads and downloads, `--verify-existing` includes `--verify` and checks the original remote contents before replacing a file even without XSHA256. A strict upload can download the **old destination twice per attempt** in addition to the staged readback. A strict download reads the source before transferring the replacement. Consider the additional time and data charges on metered connections. Neither option can prevent another client from writing between the final check and an FTP rename.
 
 Use `--no-preserve-time` to skip modification time updates. With FTPS, `-v` shows the verified certificate fingerprint and expiry. SFTP in the terminal requires an existing verified OpenSSH host key.
 
@@ -82,12 +89,16 @@ blood test
 blood lint
 ```
 
-The integration tests use temporary files and loopback endpoints. For the FTP integration tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl`, `ssh-keygen`, `ssh-agent` and `ssh-add` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`.
+The integration tests use temporary files and loopback endpoints. For the FTP integration tests, point `FTPSRV_BIN` at a tuned `ftpsrv-posix.elf` build that **binds only to loopback**. These tests use absolute paths on the test host. The restart and secure suites use Python with `pyftpdlib`, `pyOpenSSL` and `asyncssh`, plus the `openssl`, `ssh-keygen`, `ssh-agent` and `ssh-add` commands. The desktop services test also needs `dbus-python`, PyGObject and `notify-send`. To exercise the desktop and accessibility bridge, install Xvfb, xauth, xdotool, Pillow, D-Bus, at-spi2-core, PyGObject and the Atspi 2.0 introspection bindings.
 
 ```bash
 export FTPSRV_BIN=/path/to/ftpsrv-posix.elf
 python3 tests/e2e_test.py --desktop
 python3 tests/terminal_test.py
+python3 tests/first_launch_test.py
+python3 tests/accessibility_test.py
+python3 tests/atspi_test.py
+python3 tests/localization_test.py
 python3 tests/recovery_test.py
 python3 tests/restart_test.py
 python3 tests/network_test.py --slow-greeting
