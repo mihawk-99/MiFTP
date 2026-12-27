@@ -198,7 +198,7 @@ priv fn pause_child(root: str, port: u16, name: str)
         }
         let download_stage = name.starts_with("download-")
         let cancel = name.starts_with("download-cancel")
-        if (download_stage && name != "download-cancel") || name == "upload-replaced" || name == "upload-replaced-edit" {
+        if (download_stage && name != "download-cancel") || name.starts_with("upload-replaced") {
             let item = FileJob {
                 local_path: "$root/local/$name/child", remote_path: "/$name/child", size: if prefix { 4194304 } else { 2097152 }, stage_id: "2-54",
             }
@@ -207,11 +207,18 @@ priv fn pause_child(root: str, port: u16, name: str)
             assert (try std.sys.Fs.exists(partial)).ok() == .Some(true)
             if name.ends_with("-edited") {
                 edit_paused_file(partial)
+            } else if name == "upload-replaced-same" {
+                let .Ok(st) = try std.sys.Fs.lstat(partial) else { assert false; return }
+                let .Some(data) = (try std.sys.Fs.read_text(partial)).ok() else { assert false; return }
+                assert (try std.sys.Fs.write_atomic(partial, data)).is_ok()
+                edit_paused_file(partial)
+                assert (try std.sys.Fs.set_times_nofollow(partial, .Omit, .At { value: st.modified })).is_ok()
+                assert (try std.sys.Fs.lstat(partial)).ok() is .Some(now) && now.mode == st.mode && now.inode != st.inode
             } else {
                 assert (try std.sys.Fs.write_atomic(partial, "unrelated")).is_ok()
             }
         }
-        if upload && name != "upload-unchanged" && name != "upload-replaced" {
+        if upload && name != "upload-unchanged" && name != "upload-replaced" && name != "upload-replaced-same" {
             let path = if name == "upload-source" { "$root/local/$name/child" } else { target.clone() }
             edit_paused_file(path)
         } else if !upload && !download_stage && name != "unchanged" { assert (try std.sys.Fs.write_atomic(target, "edited")).is_ok() }
@@ -229,7 +236,7 @@ priv fn pause_child(root: str, port: u16, name: str)
             assert (try compute_local_sha256("$root/remote/$name/child")).ok() ==
                    (try compute_local_sha256("$root/local/$name/child")).ok()
         } else {
-            if download_stage || name == "upload-source" || name == "upload-replaced" {
+            if download_stage || name == "upload-source" || name == "upload-replaced" || name == "upload-replaced-same" {
                 assert (try std.sys.Fs.read_text(target)).ok() == .Some("before")
             } else if name == "upload-compare" {
                 assert (try std.sys.Fs.read_text(target)).ok() is .Some(text) && text.ends_with("edited")
@@ -249,7 +256,7 @@ test "Paused child download and upload preserve the original files" {
             assert port > 0 && root.starts_with("/tmp/miftp-lifecycle-")
             for name in ["unchanged", "changed", "appeared", "download-cancel", "download-replaced", "download-edited",
                          "download-cancel-replaced", "download-cancel-edited", "upload-unchanged", "upload-target", "upload-source",
-                         "upload-compare", "upload-replaced", "upload-replaced-edit"] {
+                         "upload-compare", "upload-replaced", "upload-replaced-edit", "upload-replaced-same"] {
                 pause_child(root, port, name)
             }
         } else {

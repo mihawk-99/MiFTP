@@ -1082,6 +1082,161 @@ class PublicationTest(unittest.TestCase):
                 self.assertTrue(reads[0].exists(), result)
                 reads[0].unlink()
 
+    def test_retry_after_failed_verification_of_an_unchanged_stage(self):
+        for direction in ("upload", "download"):
+            with self.subTest(direction=direction):
+                write(self.target, b"original", EARLY)
+                write(self.client, b"client", MIDDLE)
+                reads = []
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        reads.append(path)
+                        if len(reads) == (1 if direction == "upload" else 2):
+                            return self.respond("451 Retry later.")
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    args = ("/report", self.local) if direction == "download" else (self.client, "/")
+                    result = run("--verify", "--retries", "1", direction, *args)
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(self.target.read_bytes(), self.client.read_bytes(), result)
+                self.assertEqual(list(self.local.iterdir()), [self.client])
+                self.assertEqual(list(self.remote.iterdir()), [self.target])
+
+    def test_failed_verification_keeps_changed_upload(self):
+        write(self.client, b"client", MIDDLE)
+        for reply in ("failed", "short", "mismatch", "target"):
+            with self.subTest(reply=reply):
+                target = self.target
+                write(target, b"original", EARLY)
+                stores = []
+                changed = []
+
+                class Handler(FTPHandler):
+                    def ftp_STOR(self, path, mode="w"):
+                        stores.append(Path(path))
+                        return super().ftp_STOR(path, mode)
+
+                    def ftp_RETR(self, path):
+                        if not stores or changed or (reply == "target") != (Path(path) == target):
+                            return super().ftp_RETR(path)
+                        # A save changes the temporary name during a failed
+                        # read of either the upload or the old destination.
+                        changed.append(stores[0])
+                        write(stores[0], b"other writer", LATE)
+                        if reply in ("failed", "target"):
+                            return self.respond("451 Retry later.")
+                        data = b"cli" if reply == "short" else b"edited"
+                        return self.push_dtp_data(data, isproducer=False, cmd="RETR")
+
+                with server(self.remote, Handler) as run:
+                    flag = "--verify-existing" if reply == "target" else "--verify"
+                    result = run(flag, "--retries", "1", "upload", self.client, "/")
+                self.assertTrue(changed, result)
+                self.assertTrue(changed[0].exists(), result)
+                self.assertEqual(changed[0].read_bytes(), b"other writer", result)
+                self.assertEqual(target.read_bytes(), b"original", result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(len(stores), 1)
+                changed[0].unlink()
+
+    def test_failed_verification_keeps_changed_download(self):
+        write(self.target, b"server", MIDDLE)
+        write(self.client, b"original", EARLY)
+        local = self.local
+        reads = []
+        changed = []
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                reads.append(path)
+                if len(reads) == 2:
+                    stage, = local.glob(".miftp-*.part")
+                    changed.append(stage)
+                    write(stage, b"other writer", LATE)
+                    return self.respond("451 Retry later.")
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("--verify", "--retries", "1", "download", "/report", self.local)
+        self.assertTrue(changed, result)
+        self.assertEqual(changed[0].read_bytes(), b"other writer", result)
+        self.assertEqual(self.client.read_bytes(), b"original", result)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(len(reads), 2)
+
+    def test_failed_readback_preserves_same_size_replacement(self):
+        write(self.client, b"client", MIDDLE)
+        for profile in ("unique", "mtime", "untimed", "size", "list", "unavailable"):
+            with self.subTest(profile=profile):
+                stages = []
+                self.target.unlink(missing_ok=True)
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        if profile == "untimed":
+                            return self.respond("211-Features\r\n MLST type*;size*;\r\n211 End")
+                        if profile == "size":
+                            return self.respond("211-Features\r\n SIZE\r\n211 End")
+                        if profile == "list":
+                            return self.respond("211 End")
+                        return super().ftp_FEAT(line)
+
+                    def ftp_SIZE(self, path):
+                        if profile == "list":
+                            return self.respond("502 SIZE unavailable.")
+                        return super().ftp_SIZE(path)
+
+                    def ftp_MLST(self, path):
+                        if profile == "untimed":
+                            self._current_facts = ["type", "size"]
+                        if profile == "unavailable" and stages and Path(path) == stages[0]:
+                            return self.respond("450 File busy.")
+                        return super().ftp_MLST(path)
+
+                    def ftp_RETR(self, path):
+                        if stages:
+                            return super().ftp_RETR(path)
+                        stage = Path(path)
+                        stages.append(stage)
+                        replacement = stage.with_name("replacement")
+                        write(replacement, b"edited", LATE if profile == "mtime" else MIDDLE)
+                        replacement.replace(stage)
+                        return self.respond("451 Retry later.")
+
+                with server(self.remote, Handler) as run:
+                    result = run("--verify", "--retries", "1", "upload", self.client, "/")
+                self.assertTrue(stages, result)
+                self.assertTrue(stages[0].exists(), result)
+                self.assertEqual(stages[0].read_bytes(), b"edited", result)
+                self.assertFalse(self.target.exists(), result)
+                self.assertEqual(result.returncode, 1, result)
+                stages[0].unlink()
+
+    def test_verified_upload_rechecks_mlst_unique(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"original", EARLY)
+        reads = []
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                stage = Path(path)
+                reads.append(stage)
+                original = stage.read_bytes()
+                replacement = stage.with_name("replacement")
+                write(replacement, b"edited", MIDDLE)
+                replacement.chmod(stage.stat().st_mode & 0o777)
+                replacement.replace(stage)
+                return self.push_dtp_data(original, isproducer=False, cmd="RETR")
+
+        with server(self.remote, Handler) as run:
+            result = run("--verify", "--retries", "1", "upload", self.client, "/")
+        self.assertEqual(len(reads), 1, result)
+        self.assertEqual(self.target.read_bytes(), b"original", result)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(reads[0].read_bytes(), b"edited")
+
     def test_verified_upload_checks_content_after_metadata_changes(self):
         write(self.client, b"client", MIDDLE)
         for change in ("MFMT", "CHMOD"):
@@ -1323,6 +1478,62 @@ class PublicationTest(unittest.TestCase):
                     self.assertEqual(result.returncode, int(not ok), result)
                     self.assertNotIn(target, commands)
                     self.assertEqual(list(self.remote.iterdir()), [target])
+
+    def test_interrupted_upload_cleanup_with_limited_metadata(self):
+        # Exercise the same error handling for sequential STOR and parallel
+        # PSTOR. Only a complete, repeatable observation permits cleanup.
+        data = b"a" * (3 * 1024 * 1024)
+        write(self.client, data, MIDDLE)
+        for turbo in (False, True):
+            for change in ("short", "swapped", "corrupt", "timed"):
+                with self.subTest(turbo=turbo, change=change):
+                    reads, ranges = [], []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            extra = " ALLOC\r\n PSTOR\r\n" if turbo else ""
+                            facts = " MLST type*;size*;modify*;unique*;\r\n" if change == "timed" else ""
+                            self.respond(f"211-Features\r\n SIZE\r\n{facts}{extra}211 End")
+
+                        def pre_process_command(self, line, cmd, arg):
+                            if self.authenticated and cmd == "ALLOC":
+                                size, path = arg.split(" ", 1)
+                                with self.fs.open(self.fs.ftp2fs(path), "wb") as out:
+                                    out.truncate(int(size))
+                                return self.respond("200 Allocated.")
+                            if self.authenticated and cmd == "PSTOR":
+                                start, length, path = arg.split(" ", 2)
+                                ranges.append((int(start), int(length)))
+                                self._restart_position = int(start)
+                                return self.ftp_STOR(self.fs.ftp2fs(path), mode="r+")
+                            return super().pre_process_command(line, cmd, arg)
+
+                        def ftp_RETR(self, path):
+                            stage = Path(path)
+                            reads.append(stage)
+                            if len(reads) == 1:
+                                if change == "corrupt":
+                                    stage.write_bytes(b"x" * len(data))
+                                else:
+                                    write(stage, b"z" * len(data), LATE)
+                                    if change == "timed":
+                                        return self.respond("451 Retry later.")
+                                    old = b"x" * (5 if change == "short" else len(data))
+                                    return self.push_dtp_data(old, isproducer=False, cmd="RETR")
+                            return super().ftp_RETR(path)
+
+                    with server(self.remote, Handler) as run:
+                        result = run("--verify", "-j", "2", "-s", "2", "-c", "1", "upload", self.client, "/")
+                    self.assertEqual(len(ranges), 2 if turbo else 0, result)
+                    self.assertTrue(reads, result)
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertFalse(self.target.exists())
+                    if change == "corrupt":
+                        self.assertFalse(reads[0].exists(), result)
+                    else:
+                        self.assertTrue(reads[0].exists(), result)
+                        self.assertEqual(reads[0].read_bytes(), b"z" * len(data))
+                        reads[0].unlink()
 
     def test_upload_private_permissions(self):
         for options in ([], ["--newer"], ["--resume"]):

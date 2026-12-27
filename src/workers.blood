@@ -272,7 +272,7 @@ priv fn file_worker(
                 let result = try {
                     if check_partial {
                         let stage = stage_job(job, pool.upload)
-                        if pool.upload && upload_info(mut cli, stage.remote_path)? != first.partial {
+                        if pool.upload && upload_snapshot(mut cli, stage.remote_path)? != first.partial {
                             fail FtpError { msg: "Partial upload changed while paused. Left unchanged: ${stage.remote_path}" }
                         }
                         if !pool.upload && local_snapshot(stage.local_path)? != first.local_partial {
@@ -305,8 +305,14 @@ priv fn file_worker(
                         if first.unconfirmed_target && !file_stopped(slot) {
                             error = "Cannot verify the original file. Left unchanged. $msg"
                         }
-                        if first.unconfirmed_target || file_stopped(slot) ||
-                           error.starts_with("Partial download changed") || error.starts_with("Partial upload changed") {
+                        if first.unconfirmed_partial {
+                            error = if pool.upload { "Partial upload changed or could not be verified. Left unchanged." }
+                                    else { "Partial download changed or could not be verified. Left unchanged." }
+                        }
+                        if error.starts_with("Partial download changed") || error.starts_with("Partial upload changed") {
+                            first.unconfirmed_partial = true
+                        }
+                        if first.unconfirmed_target || first.unconfirmed_partial || file_stopped(slot) {
                             FtpClient.close(move cli)
                             session = .None
                             break
@@ -324,7 +330,7 @@ priv fn file_worker(
             }
         }
         if child { settle_child(meter.rows[job.row], meter.controls[worker]) }
-        if !ok && deferred_file(slot) && !token.is_cancelled() {
+        if !ok && !first.unconfirmed_partial && deferred_file(slot) && !token.is_cancelled() {
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             if pool.upload && first.written {
@@ -355,7 +361,7 @@ priv fn file_worker(
         }
         // Cancellation or a failed check can stop a resumed file before
         // checked_file takes responsibility for its saved partial.
-        if !ok && resuming && !first.unconfirmed_target &&
+        if !ok && resuming && !first.unconfirmed_target && !first.unconfirmed_partial &&
            !job.stage_id.is_empty() && !slots.preserve.load(.Acquire) {
             let stage = stage_job(job, pool.upload)
             if pool.upload { discard_paused_upload(cfg, feat, stage.remote_path, first.partial) }

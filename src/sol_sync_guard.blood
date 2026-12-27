@@ -12,6 +12,14 @@ priv fn sync_identity(st: std.sys.Stat) -> str {
 priv fn sync_remote_entry(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
+    let ignored = ""
+    probe_remote_entry(mut cli, path, mut ignored)?
+}
+
+priv fn probe_remote_entry(mut cli: FtpClient, path: str, mut unique: str) -> Option<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    unique = ""
     if cli.sftp != 0 {
         let entries = scan_request(mut cli, .Inspect, path)?
         return .Some(entries[0].clone())
@@ -22,7 +30,7 @@ priv fn sync_remote_entry(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
             let result: Option<RemoteEntry> = .None
             for line in reply.text.split("\n") {
                 if !line.starts_with(" ") { continue }
-                let .Some(entry) = mlsd_row(line) else { fail FtpError { msg: "Invalid MLST response for $path" } }
+                let .Some(entry) = mlsd_facts(line, mut unique) else { fail FtpError { msg: "Invalid MLST response for $path" } }
                 if result is .Some(_) || entry.name != path {
                     fail FtpError { msg: "Ambiguous MLST response for $path" }
                 }
@@ -37,6 +45,7 @@ priv fn sync_remote_entry(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
             fail FtpError { msg: "MLST failed for $path: ${reply.text}" }
         }
     }
+    unique = ""
     let name = basename_of(path)
     for entry in move publication_entries(mut cli, path, "")? {
         if entry.name == name { return .Some(move entry) }

@@ -69,7 +69,8 @@ class DesktopQueue(unittest.TestCase):
             def ftp_RETR(self, path):
                 fixture.reads.append(Path(path))
                 if len(fixture.reads) == 1 and fixture.on_first_read:
-                    fixture.on_first_read(Path(path).name)
+                    if fixture.on_first_read(Path(path).name) is True:
+                        return self.respond('451 Retry later.')
                 if fixture.after_open and len(fixture.reads) == fixture.after_open[0]:
                     # A RETR already in progress can outlive the file name.
                     original = Path(path).read_bytes()
@@ -332,7 +333,7 @@ class DesktopQueue(unittest.TestCase):
     def test_paused_child_download_keeps_the_original_approval(self):
         for name in ("unchanged", "changed", "appeared", "download-cancel", "download-replaced", "download-edited",
                      "download-cancel-replaced", "download-cancel-edited", "upload-unchanged", "upload-target", "upload-source",
-                     "upload-compare", "upload-replaced", "upload-replaced-edit"):
+                     "upload-compare", "upload-replaced", "upload-replaced-edit", "upload-replaced-same"):
             (self.local / name).mkdir()
             (self.remote / name).mkdir()
             source, target = (self.local, self.remote) if name.startswith("upload-") else (self.remote, self.local)
@@ -353,6 +354,9 @@ class DesktopQueue(unittest.TestCase):
                 self.assertEqual(data, b"x" * (len(data) - 6) + b"edited")
             else:
                 self.assertEqual(data, b"unrelated")
+        same, = (self.remote / "upload-replaced-same").glob(".miftp-*.part")
+        self.assertTrue(same.read_bytes().endswith(b"edited"))
+        same.unlink()
         self.assertEqual(sorted((p.parent.name, p.read_bytes()) for p in self.remote.rglob(".miftp-*.part")),
                          [("upload-replaced", b"unrelated"), ("upload-replaced-edit", b"unrelated")])
 
@@ -388,6 +392,38 @@ class DesktopQueue(unittest.TestCase):
                          {"conflict": 4, "independent": 1})
         self.assertTrue((target / "conflict").is_dir())
         self.assertEqual((target / "independent").read_bytes(), b"source")
+
+
+    def check_interrupted_stage(self, upload):
+        name = "report"
+        source, dest = (self.local, self.remote) if upload else (self.remote, self.local)
+        self.put(source / name, b"source")
+        row = self.item(name, upload=upload, size=6, started=True, stage_id="123-456")
+        self.save(row)
+        key = f"123-456/{str(upload).lower()}\0{row['local']}\0{row['remote']}"
+        stage = dest / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        self.put(stage, b"source")
+        changed = []
+
+        def change(_):
+            if stage.exists():
+                changed.append(stage)
+                self.put(stage, b"another writer", 1_700_000_000)
+            return True
+
+        self.on_first_read = change
+        self.finish()
+        self.assertEqual(changed, [stage], self.reads)
+        self.assertTrue(stage.exists(), self.saved())
+        self.assertEqual(stage.read_bytes(), b"another writer")
+        self.assertFalse((dest / name).exists())
+        self.assertEqual(self.saved()[name]["outcome"], 4)
+
+    def test_changed_stage_during_restored_download_readback(self):
+        self.check_interrupted_stage(False)
+
+    def test_changed_stage_during_restored_upload_readback(self):
+        self.check_interrupted_stage(True)
 
     def test_changed_download_source_during_recovery(self):
         self.replace_source = self.remote / "restore"

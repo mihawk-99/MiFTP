@@ -216,6 +216,30 @@ priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload:
     0
 }
 
+// A failed read can leave a completion reply pending or another file
+// at the temporary name. Do not delete or retry unless the same session
+// can still confirm the upload. Length alone does not establish ownership.
+priv fn release_checked_upload(mut cli: FtpClient, stage: FileJob, proof: UploadCheck, keep: bool,
+                               observed: str, slots: TransferSlots, slot: FileMeter) -> bool
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks }
+{
+    let identified = match proof {
+        .Inspected(saved) => !saved.entry.modify.is_empty(),
+        .Legacy(entry) => !entry.modify.is_empty(),
+        .Ready | .Length | .Listed(_) => false,
+    }
+    // A SIZE-only server cannot distinguish a corrupt transfer from a
+    // replacement. Require a second complete read of the same bytes.
+    // Never adopt a new version after a short or interrupted first read.
+    if !identified {
+        if observed.is_empty() { return false }
+        let .Ok(current) = try hash_remote_size(mut cli, stage.remote_path, .Some(stage.size), slots, slot) else { return false }
+        if current != observed { return false }
+    }
+    if (try upload_still_matches(mut cli, stage, proof)).ok() != .Some(true) { return false }
+    keep || (try cli.remove_file(stage.remote_path)).is_ok()
+}
+
 priv fn discard_partial(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -239,29 +263,30 @@ priv struct AttemptGuard {
     local: Option<Option<std.sys.Stat>> = .None
     remote: str = ""
     unconfirmed_target: bool = false
+    unconfirmed_partial: bool = false
     written: bool = false
-    partial: Option<RemoteEntry> = .None
+    partial: Option<UploadSnapshot> = .None
     local_partial: Option<std.sys.Stat> = .None
 }
 
 // An interrupted data connection can still have a completion reply
 // pending. Inspect the partial on a fresh session after closing it.
-priv fn paused_upload_info(cfg: ServerConfig, feat: ServerFeatures, path: str) -> Option<RemoteEntry>
+priv fn paused_upload_info(cfg: ServerConfig, feat: ServerFeatures, path: str) -> Option<UploadSnapshot>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
 {
     let .Ok(cli) = try FtpClient.connect(cfg, feat) else { return .None }
     defer FtpClient.close(move cli)
-    (try upload_info(mut cli, path)).ok() ?? .None
+    (try upload_snapshot(mut cli, path)).ok() ?? .None
 }
 
-priv fn discard_paused_upload(cfg: ServerConfig, feat: ServerFeatures, path: str, saved: Option<RemoteEntry>)
+priv fn discard_paused_upload(cfg: ServerConfig, feat: ServerFeatures, path: str, saved: Option<UploadSnapshot>)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
 {
-    let .Some(entry) = saved else { return }
-    if entry.modify.is_empty() { return }
+    let .Some(snapshot) = saved else { return }
+    if snapshot.entry.modify.is_empty() { return }
     let .Ok(cli) = try FtpClient.connect(cfg, feat) else { return }
     defer FtpClient.close(move cli)
-    if (try upload_info(mut cli, path)) is .Ok(current) && current == saved {
+    if (try upload_snapshot(mut cli, path)) is .Ok(current) && current == saved {
         if (try cli.remove_file(path)).is_err() && cfg.verbose {
             std.sys.Stdio.eprintln("Could not discard paused upload: $path")
         }
@@ -410,9 +435,22 @@ priv fn checked_file(
     let pin_download = !upload && job.comparison.is_empty()
     let writing = offset > 0
     let downloaded: Option<std.sys.Stat> = .None
+    let pending = UploadCheck.Ready
+    let checked_upload = false
+    let observed = ""
     errdefer {
         let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
                    (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
+        if writing && checked_upload {
+            first.unconfirmed_partial = !release_checked_upload(mut cli, stage, pending, keep, observed, slots, slot)
+            writing = keep && !first.unconfirmed_partial
+        }
+        // A recovered job reuses this exact name on retry. Preserving
+        // the replacement on cleanup alone would let the retry erase it.
+        if writing && downloaded is .Some(_) && (try std.sys.Fs.lstat(stage.local_path)).ok() != downloaded {
+            first.unconfirmed_partial = true
+            writing = false
+        }
         if writing && keep {
             if upload { first.written = true }
             else if downloaded is .Some(_) { first.local_partial = downloaded }
@@ -490,10 +528,10 @@ priv fn checked_file(
     }
     errdefer { undo_bytes(slot, current, job.size - offset) }
     let verify = opts.verify_sha256 || offset > 0 || !job.expected_hash.is_empty() || !guard.source_digest.is_empty()
-    let pending = UploadCheck.Ready
     if upload {
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         pending = prepare_upload(mut cli, stage, job, before, guard, opts.preserve_mtime, verify)?
+        checked_upload = verify || !guard.digest.is_empty()
     }
     if verify {
         if !upload && (downloaded is .None || local_snapshot(stage.local_path)? != downloaded) {
@@ -511,6 +549,7 @@ priv fn checked_file(
         if guard.source_digest.is_empty() || cli.feat.xsha256 {
             let remote = hash_remote_size(mut cli, stage.remote_path, .Some(job.size), slots, slot)?
             if pin_download && first.remote.is_empty() { first.remote = remote.clone() }
+            if upload { observed = remote.clone() }
             if digest != remote || (pin_download && first.remote != digest) {
                 fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
             }
@@ -562,8 +601,15 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         defer FtpClient.close(move cli)
         let verify = opts.verify_sha256 || !job.expected_hash.is_empty()
         let pending = prepare_upload(mut cli, stage, job, before, guard, opts.preserve_mtime, verify)?
+        let observed = ""
+        errdefer {
+            if created && (verify || !guard.digest.is_empty()) {
+                let _ = release_checked_upload(mut cli, stage, pending, false, observed, slots, slot)
+                created = false
+            }
+        }
         if verify {
-            verify_sha256_parallel(mut cli, stage.local_path, stage.remote_path, job.size, job.expected_hash, slots, slot)?
+            verify_sha256_parallel(mut cli, stage.local_path, stage.remote_path, job.size, job.expected_hash, slots, slot, mut observed)?
         }
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         publish_upload(mut cli, stage, job, before, guard, pending, slots, slot, mut created)?

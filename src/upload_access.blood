@@ -8,6 +8,27 @@ namespace miftp
 priv fn upload_info(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
+    let ignored = ""
+    probe_upload_info(mut cli, path, mut ignored)?
+}
+
+@derive(Eq)
+priv struct UploadSnapshot {
+    entry: RemoteEntry
+    unique: str
+}
+
+priv fn upload_snapshot(mut cli: FtpClient, path: str) -> Option<UploadSnapshot>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let unique = ""
+    let .Some(entry) = probe_upload_info(mut cli, path, mut unique)? else { return .None }
+    .Some(UploadSnapshot { entry, unique })
+}
+
+priv fn probe_upload_info(mut cli: FtpClient, path: str, mut unique: str) -> Option<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
     if cli.sftp != 0 {
         match try sftp_info(cli.sftp, cli.cfg.timeout, path) {
             .Ok(attrs) => {
@@ -22,7 +43,7 @@ priv fn upload_info(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
             },
         }
     } else {
-        let entry = sync_remote_entry(mut cli, path)?
+        let entry = probe_remote_entry(mut cli, path, mut unique)?
         if entry is .None { return .None }
         if entry is .Some(e) && !e.is_dir && !e.is_symlink && e.size_known { return entry }
     }
@@ -37,10 +58,11 @@ priv fn access_bits(mode: str) -> Option<u32> {
 
 // A legacy editor may have learned the permissions from LIST even
 // when the server cannot supply UNIX.mode in a targeted MLST.
-priv fn staged_access(mut cli: FtpClient, stage: str, size: u64, expected_time: Option<i64>) -> (u32, RemoteEntry)
+priv fn staged_access(mut cli: FtpClient, stage: str, size: u64, expected_time: Option<i64>, mut unique: str)
+    -> (u32, RemoteEntry)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    let current = if cli.sftp != 0 || cli.feat.unix_mode { upload_info(mut cli, stage)? }
+    let current = if cli.sftp != 0 || cli.feat.unix_mode { probe_upload_info(mut cli, stage, mut unique)? }
                   else { remote_child(mut cli, stage, false)? }
     if current is .Some(entry) && !entry.is_symlink && !entry.is_dir && entry.size_known {
         if entry.size != size { fail FtpError { msg: "Incomplete upload. The original file was kept." } }
@@ -122,7 +144,7 @@ priv enum UploadCheck {
     Ready
     Listed(ListedStage)
     Length
-    Inspected(RemoteEntry)
+    Inspected(UploadSnapshot)
     Legacy(RemoteEntry)
 }
 
@@ -132,7 +154,7 @@ priv fn upload_still_matches(mut cli: FtpClient, stage: FileJob, proof: UploadCh
     match proof {
         .Ready | .Listed(_) => true,
         .Length => optional_size(mut cli, stage.remote_path)? == .Some(stage.size),
-        .Inspected(expected) => upload_info(mut cli, stage.remote_path)? is .Some(current) && current == expected,
+        .Inspected(expected) => upload_snapshot(mut cli, stage.remote_path)? is .Some(current) && current == expected,
         .Legacy(expected) => remote_child(mut cli, stage.remote_path, false)? is .Some(current) && current == expected,
     }
 }
@@ -158,18 +180,19 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
         let source = if before is .Some(st) { st.mode.to_u32() & 0o777 } else { 0o777u32 }
         let restrict = (source & 0o644) != 0o644
         if mode is .Some(_) || restrict || expected_time is .Some(_) {
-            let (current, entry) = staged_access(mut cli, stage.remote_path, job.size, expected_time)?
+            let unique = ""
+            let (current, entry) = staged_access(mut cli, stage.remote_path, job.size, expected_time, mut unique)?
             let desired = mode ?? (if restrict { current & source } else { current })
             if desired != current {
                 set_upload_access(mut cli, stage.remote_path, desired)?
-                let (updated, confirmed) = staged_access(mut cli, stage.remote_path, job.size, expected_time)?
+                let (updated, confirmed) = staged_access(mut cli, stage.remote_path, job.size, expected_time, mut unique)?
                 entry = move confirmed
                 if updated != desired {
                     fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
                 }
             }
             if !before_hash { return .Ready }
-            if cli.sftp != 0 || cli.feat.unix_mode { return .Inspected(move entry) }
+            if cli.sftp != 0 || cli.feat.unix_mode { return .Inspected(UploadSnapshot { entry, unique }) }
             return .Legacy(move entry)
         }
     }
@@ -177,8 +200,8 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
     // still precede the rename. Delay the single size check until then.
     if before_hash && cli.feat.size && cli.sftp == 0 && (!verify || !cli.feat.mlst) { return .Length }
     if before_hash && (cli.sftp != 0 || cli.feat.mlst) {
-        if upload_info(mut cli, stage.remote_path)? is .Some(entry) && entry.size == job.size {
-            return .Inspected(entry.clone())
+        if upload_snapshot(mut cli, stage.remote_path)? is .Some(saved) && saved.entry.size == job.size {
+            return .Inspected(saved.clone())
         }
         fail FtpError { msg: bad }
     }

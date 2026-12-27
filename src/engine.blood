@@ -395,7 +395,7 @@ priv fn verify_sha256_parallel(
     remote_path: str,
     size: u64,
     expected: str,
-    slots: TransferSlots, slot: FileMeter,
+    slots: TransferSlots, slot: FileMeter, mut observed: str,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
@@ -406,15 +406,15 @@ priv fn verify_sha256_parallel(
             .Ok(digest) => move digest,
             .Err(FtpError { msg }) => fail FtpError { msg },
         }
-        let remote_sha = match remote {
+        observed = match remote {
             .Ok(digest) => move digest,
             .Err(FtpError { msg }) => fail FtpError { msg },
         }
         if !expected.is_empty() && local_sha != expected {
             fail FtpError { msg: "SHA-256 differs from the approved source: $remote_path" }
         }
-        if local_sha != remote_sha {
-            fail FtpError { msg: "SHA-256 mismatch for $remote_path: local=$local_sha remote=$remote_sha" }
+        if local_sha != observed {
+            fail FtpError { msg: "SHA-256 mismatch for $remote_path: local=$local_sha remote=$observed" }
         }
     }
 }
@@ -596,7 +596,8 @@ priv fn download_single_turbo(
     } else if opts.verify_sha256 || !job.expected_hash.is_empty() {
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
-        verify_sha256_parallel(mut cli, job.local_path, job.remote_path, job.size, job.expected_hash, slots, slot)?
+        let observed = ""
+        verify_sha256_parallel(mut cli, job.local_path, job.remote_path, job.size, job.expected_hash, slots, slot, mut observed)?
         // Reuse this connection when the caller has no replacement
         // timestamp or sync comparison to recheck before publication.
         if job.comparison.is_empty() && download_guard(job, private_copy, opts.conflict).stamp is .None {
