@@ -1,0 +1,123 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn search_folder(s: SolState) -> TransferRow {
+    let job = queue_test_job(s, .Download, "/data/tree", "/tmp", 2)
+    let row = transfer_row(job, 0)
+    row.scanned = true
+    row.children.reserve(65536)
+    for i in 0..65536 {
+        let name = if i == 65535 { "受信/Été.txt" } else { "nested/other.bin" }
+        row.children.push(ChildFile { name, size: 3 })
+    }
+    move row
+}
+
+test "Folder searches publish complete parents, including errors, before selection" {
+    provide { Sol } {
+        for tab in [TransferTab.Failed, .Successful] {
+            let s = fixture()
+            s.chosen_tab = tab
+            let row = search_folder(s)
+            row.children[15].error = "Été.txt"
+            let outcome = if tab is .Failed { FILE_FAILED } else { FILE_SKIPPED }
+            row.children[15].outcome = outcome
+            row.children[65535].outcome = outcome
+            archive_row(mut s, move row, tab is .Failed, "")
+            apply_query(mut s, "", if tab is .Failed { .Errors } else { .Skipped })
+            edit(mut s, .QueueSearch)
+            insert_text(mut s, "*été.txt")
+            refresh_matches(mut s)
+            assert s.queue_search.scanning && queue_lines(s) == 0 && queue_marked(s) == 0
+            handle_key(mut s, 13, 0, false)
+            handle_key(mut s, 'a', 0xc0, false)
+            assert !s.queue_search.scanning && queue_marked(s) == 1 && queue_lines(s) == 3
+            assert s.queue_search.lines[1].child == .Some(15) && s.queue_search.lines[2].child == .Some(65535)
+            handle_key(mut s, 127, 0, false)
+            refresh_matches(mut s)
+            assert tab_count(s, tab) == 0 && queue_lines(s) == 0
+        }
+    }
+}
+
+test "Waiting folder searches follow discovery, removals and child state across frames" {
+    provide { Sol } {
+        let s = fixture()
+        let other = queue_test_job(s, .Download, "/data/other", "/tmp", 2)
+        s.running = [transfer_row(other, 0), search_folder(s), transfer_row(other, 0)]
+        sync_queue_rows(mut s)
+        s.prefs.french = true
+        apply_query(mut s, "", .Queued)
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.bin")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        assert s.running[1].search.names.len() > 0 && s.running[1].search.names.len() < 65536
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.txt")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_marked(s) == 0
+        s.running[0].outcome = FILE_OK
+        s.running[1].children[65535].active = true
+        s.running[1].children.push(ChildFile { name: "new.txt", size: 2 })
+        update_pending_rows(mut s, RowChanges { finished: [0u64] })
+        handle_key(mut s, KEY_DOWN, 0, false)
+        assert s.queue_caret == .Some(0) && queue_marked(s) == 1
+        assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(65536)
+        handle_key(mut s, 127, 0, false)
+        assert s.running[1].cancelled && !s.running[2].cancelled
+    }
+}
+
+test "Restored folder searches restart between tabs and after reconnect" {
+    provide { Sol } {
+        let s = fixture()
+        s.offline.push(search_folder(s))
+        s.offline[0].recovering = true
+        s.succeeded.push(search_folder(s))
+        s.paused = true
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.txt")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && s.offline[0].search.names.len() > 0
+        activate(mut s, .QueueTab(.Successful), false)
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && s.succeeded[0].search.names.len() > 0
+        activate(mut s, .QueueTab(.Waiting), false)
+        s.connected = true
+        restore_connected_queue(mut s)
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && s.queue.get(0) is .Some(job) && job.search.names.len() > 0
+        while s.queue_search.scanning { refresh_matches(mut s) }
+        assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(65535)
+        assert s.queue_search.lines[1].job == .Some(0) && !s.queue_search.lines[1].offline
+        activate(mut s, .ClearSearch, false)
+        assert !s.queue_search.scanning && queue_lines(s) == 1 && queue_marked(s) == 0
+    }
+}
+
+test "Waiting folders share one search budget and never expose old history targets" {
+    provide { Sol } {
+        let s = fixture()
+        let job = queue_test_job(s, .Download, "/data/tree", "/tmp", 2)
+        let row = transfer_row(job, 0)
+        for i in 0..256 { row.children.push(ChildFile { name: "part-$i.txt", size: 3 }) }
+        for _ in 0..256 { s.running.push(row.clone()) }
+        sync_queue_rows(mut s)
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.txt")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        assert s.running[0].search.names.len() == 256 && s.running[255].search.names.is_empty()
+        activate(mut s, .QueueTab(.Failed), false)
+        assert !s.queue_search.scanning && !s.queue_search.dirty && queue_lines(s) == 0
+        activate(mut s, .QueueTab(.Waiting), false)
+        assert queue_lines(s) == 65792
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.bin")
+        handle_key(mut s, 27, 0, false)
+        assert !s.queue_search.scanning && !filtering(s.queue_search) && queue_lines(s) == 256
+    }
+}

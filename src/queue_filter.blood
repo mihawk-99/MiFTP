@@ -57,7 +57,37 @@ priv fn reset_path_caches(mut job: SolJob) {
     job.search = PathMatches {}
 }
 
-priv const INTERACTIVE_HISTORY_ROWS: u64 = 65536
+priv const INTERACTIVE_SEARCH_ROWS: u64 = 65536
+
+// A single folder may hold more work than an entire flat history.
+priv fn large_search(s: SolState) -> bool {
+    let count = 0u64
+    if !(s.chosen_tab is .Waiting) {
+        let n = tab_count(s, s.chosen_tab)
+        if n >= INTERACTIVE_SEARCH_ROWS { return true }
+        count = n
+        for i in 0..n {
+            count += queue_parent(s, i).children.len()
+            if count >= INTERACTIVE_SEARCH_ROWS { return true }
+        }
+        return false
+    }
+    for i in s.pending_rows {
+        count += s.running[i].children.len()
+        if count >= INTERACTIVE_SEARCH_ROWS { return true }
+    }
+    for row in s.offline {
+        count += row.children.len()
+        if count >= INTERACTIVE_SEARCH_ROWS { return true }
+    }
+    for i in 0..s.queue.len() {
+        if s.queue.get(i) is .Some(job) && job.resume_tree is .Some(tree) {
+            count += tree.files.len()
+            if count >= INTERACTIVE_SEARCH_ROWS { return true }
+        }
+    }
+    false
+}
 
 // Logical parent indices are dense. During each progress update, keep
 // membership in one bit per possible parent instead of rebuilding a hash
@@ -240,6 +270,42 @@ priv fn match_parent(mut row: TransferRow, term: QueuePattern, revision: u64) ->
     queue_match(term, row.status)
 }
 
+// Only path matches survive a yield. A live folder may move, acquire more
+// children or change status while the user types. Recheck its membership,
+// errors and selection together when the full inventory is ready.
+priv struct NameSlice {
+    start: u64
+    examined: u64 = 0
+}
+
+priv fn yield_search(start: u64, count: u64) -> bool {
+    count != 0 && count%256 == 0 && (count >= 32768 || std.perf.now_ns()-start >= 4000000)
+}
+
+priv fn cache_names(mut cache: PathMatches, term: QueuePattern, files: Vec<ChildFile>, end: u64) {
+    for i in cache.names.len()..end { cache.names.push(queue_path_match(term, files[i].name)) }
+}
+
+priv fn scan_names(mut slice: NameSlice, mut cache: PathMatches, term: QueuePattern, files: Vec<ChildFile>) -> bool {
+    while cache.names.len() < files.len() {
+        if yield_search(slice.start, slice.examined) { return false }
+        let count = std.num.min(256 - slice.examined%256, files.len() - cache.names.len())
+        let end = cache.names.len() + count
+        cache_names(mut cache, term, files, end)
+        slice.examined += count
+    }
+    true
+}
+
+priv fn ready_folder(mut row: TransferRow, term: QueuePattern, revision: u64, mode: QueueScope, mut slice: NameSlice, offline: bool) -> bool {
+    if row.children.is_empty() || term.all ||
+       (row.search.revision == revision && row.search.names.len() == row.children.len()) { return true }
+    if !(mode is .Active | .Queued | .Paused | .Errors | .Skipped) &&
+       !scoped(mode, row.op, false, false, row.priority, offline, row.start_utc) { return true }
+    if match_parent(mut row, term, revision) { return true }
+    scan_names(mut slice, mut row.search, term, row.children)
+}
+
 priv fn match_transfer(mut out: QueueSearch, term: QueuePattern, mut row: TransferRow, index: u64, paused: bool) {
     let state = out.mode is .Active | .Queued | .Paused
     // A cancelling transfer stays in All until its worker acknowledges it.
@@ -258,9 +324,7 @@ priv fn match_transfer(mut out: QueueSearch, term: QueuePattern, mut row: Transf
     if !result && !row.expanded && (parent || (term.all && !state)) { return }
     // A live scan only appends children. Their ordinals remain stable.
     if !matched && !term.all {
-        for i in row.search.names.len()..row.children.len() {
-            row.search.names.push(queue_path_match(term, row.children[i].name))
-        }
+        cache_names(mut row.search, term, row.children, row.children.len())
     }
     for i in 0..row.children.len() {
         let file: view ChildFile = row.children[i]
@@ -286,7 +350,7 @@ priv fn match_inventory(mut out: QueueSearch, term: QueuePattern, hit: QueueHit,
         if !expanded { return }
     }
     if !matched {
-        for i in cache.names.len()..files.len() { cache.names.push(queue_path_match(term, files[i].name)) }
+        cache_names(mut cache, term, files, files.len())
     }
     let state = out.mode is .Paused | .Queued
     for i in 0..files.len() {
@@ -309,16 +373,51 @@ priv fn match_inventory(mut out: QueueSearch, term: QueuePattern, hit: QueueHit,
     }
 }
 
+priv fn inventory_parent(mut job: SolJob, term: QueuePattern, revision: u64) -> bool {
+    if !term.all && job.search.revision != revision {
+        let row = transfer_header(job, 0)
+        let _ = match_parent(mut row, term, revision)
+        job.search = move row.search
+    }
+    term.all || job.search.parent
+}
+
+priv fn waiting_names_ready(mut s: SolState) -> bool {
+    let slice = NameSlice { start: std.perf.now_ns() }
+    let term = queue_pattern(std.text.lower(s.queue_search.phrase.trim()))
+    if term.all { return true }
+    let revision = s.queue_search.revision
+    let mode = s.queue_search.mode
+    if !(mode is .Offline) {
+        for i in s.pending_rows {
+            if !ready_folder(mut s.running[i], term, revision, mode, mut slice, false) { return false }
+        }
+    }
+    if mode is .Active { return true }
+    for row in mut s.offline {
+        if !ready_folder(mut row, term, revision, mode, mut slice, true) { return false }
+    }
+    if mode is .Offline { return true }
+    let ready = true
+    let n = s.queue.len()
+    // Always restore dispatch order, including after a partial scan.
+    for _ in 0..n {
+        let .Some(job) = s.queue.pop_front() else { break }
+        if ready && job.resume_tree is .Some(tree) && !tree.files.is_empty() &&
+           (mode is .Paused || scoped(mode, job.op, false, s.paused || job.paused, job.priority, false, job.start_utc)) &&
+           !inventory_parent(mut job, term, revision) {
+            ready = scan_names(mut slice, mut job.search, term, tree.files)
+        }
+        s.queue.push_back(move job)
+    }
+    ready
+}
+
 priv fn match_waiting(mut out: QueueSearch, term: QueuePattern, mut job: SolJob, j: u64, base: u64, paused: bool) {
     let in_scope = scoped(out.mode, job.op, false, paused || job.paused, job.priority, false, job.start_utc)
     if !in_scope && !(out.mode is .Paused) { return }
     if job.resume_tree is .Some(tree) && !tree.files.is_empty() {
-        if !term.all && job.search.revision != out.revision {
-            let row = transfer_header(job, 0)
-            let _ = match_parent(mut row, term, out.revision)
-            job.search = move row.search
-        }
-        let matched = term.all || job.search.parent
+        let matched = inventory_parent(mut job, term, out.revision)
         match_inventory(mut out, term, QueueHit { index: base, job: .Some(j) }, in_scope, matched,
                         job.expanded, tree.files, mut job.search)
         return
@@ -352,7 +451,7 @@ priv fn append_history(mut search: QueueSearch, mut rows: Vec<TransferRow>) {
     let remaining = search.candidates.len()-search.cursor
     let total = remaining + (rows.len()-search.examined)
     if total > 0 {
-        let start = if search.scanning { std.perf.now_ns() } else { 0u64 }
+        let slice = NameSlice { start: if search.scanning { std.perf.now_ns() } else { 0u64 } }
         let term = queue_pattern(std.text.lower(search.phrase.trim()))
         if !term.all && total > 1 {
             let first = if remaining > 0 { search.candidates[search.cursor] } else { search.examined }
@@ -361,9 +460,9 @@ priv fn append_history(mut search: QueueSearch, mut rows: Vec<TransferRow>) {
         // Publish only complete parents in their final order. Appends go
         // after any candidates retained when narrowing a literal.
         for k in 0..total {
-            if search.scanning && k != 0 && k%256 == 0 &&
-               (k >= 32768 || std.perf.now_ns()-start >= 4000000) { return }
+            if search.scanning && yield_search(slice.start, k) { return }
             let i = if k < remaining { search.candidates[search.cursor] } else { search.examined }
+            if search.scanning && !ready_folder(mut rows[i], term, search.revision, search.mode, mut slice, false) { return }
             match_transfer(mut search, term, mut rows[i], i, false)
             if k < remaining { search.cursor += 1 } else { search.examined += 1 }
         }
@@ -376,7 +475,7 @@ priv fn append_history(mut search: QueueSearch, mut rows: Vec<TransferRow>) {
 
 // Commands that need the end of a result set must see every match,
 // even when key events arrived together before the next paint.
-priv fn finish_history_search(mut s: SolState) {
+priv fn finish_queue_search(mut s: SolState) {
     if !s.queue_search.scanning { return }
     s.queue_search.scanning = false
     refresh_matches(mut s)
@@ -435,7 +534,7 @@ priv fn refresh_matches(mut s: SolState) {
     defer refresh_queue_cursor(mut s)
     if !queue_scope_available(s.chosen_tab, s.queue_search.mode) { s.queue_search.mode = .All }
     if !filtering(s.queue_search) {
-        if s.queue_search.history is .Some(_) || !s.queue_search.lines.is_empty() {
+        if s.queue_search.scanning || s.queue_search.history is .Some(_) || !s.queue_search.lines.is_empty() {
             s.queue_search = QueueSearch { revision: s.queue_search.revision }
         }
         s.queue_search.dirty = false
@@ -448,13 +547,16 @@ priv fn refresh_matches(mut s: SolState) {
     }
     // Switching histories during a search starts a fresh prefix. The
     // original indices belong to the previous tab.
-    if s.queue_search.scanning && !(s.chosen_tab is .Waiting) &&
-       tab_count(s, s.chosen_tab) >= INTERACTIVE_HISTORY_ROWS {
-        s.queue_search = QueueSearch {
-            revision: s.queue_search.revision, phrase: s.queue_search.phrase.clone(), mode: s.queue_search.mode,
-            history: .Some(s.chosen_tab), dirty: true, scanning: true,
+    if s.queue_search.scanning {
+        let history: Option<TransferTab> = if s.chosen_tab is .Waiting { .None } else { .Some(s.chosen_tab) }
+        if s.queue_search.history != history && large_search(s) {
+            s.queue_search = QueueSearch {
+                revision: s.queue_search.revision, phrase: s.queue_search.phrase.clone(), mode: s.queue_search.mode,
+                history, dirty: true, scanning: true,
+            }
+            return
         }
-        return
+        if s.chosen_tab is .Waiting && s.queue_search.history is .None && !waiting_names_ready(mut s) { return }
     }
     let next = queue_projection(mut s)
     s.queue_search = move next
@@ -488,10 +590,10 @@ priv fn apply_query(mut s: SolState, text: str, mode: QueueScope) {
     if !(s.chosen_tab is .Waiting) && filtering(next) {
         let count = tab_count(s, s.chosen_tab)
         refine_history(mut next, mut s.queue_search, s.chosen_tab, count)
-        if s.field is .QueueSearch && count >= INTERACTIVE_HISTORY_ROWS {
-            next.scanning = true
-            next.history = .Some(s.chosen_tab)
-        }
+    }
+    if s.field is .QueueSearch && filtering(next) && large_search(s) {
+        next.scanning = true
+        if !(s.chosen_tab is .Waiting) { next.history = .Some(s.chosen_tab) }
     }
     s.queue_search = move next
     if !s.queue_search.scanning { refresh_matches(mut s) }
