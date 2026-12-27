@@ -265,3 +265,33 @@ test "Paused child download and upload preserve the original files" {
         }
     }
 }
+
+test "Local listing and queued metadata agree before the Unix epoch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-epoch") { dir =>
+            let path = "$dir/archive"
+            let modified = -500000000i64
+            assert (try std.sys.Fs.write_atomic(path, "old")).is_ok()
+            let time = std.time.Timestamp { ns: modified }
+            let result = try std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: time })
+            let .Ok(st) = try std.sys.Fs.lstat(path) else { assert false; return }
+            if result.is_err() || st.modified.ns != modified {
+                std.test.skip("This volume cannot represent a pre-epoch fraction")
+                return
+            }
+            let s = fixture()
+            s.local.path = dir.clone()
+            let .Ok(items) = try read_local_items(dir, false) else { assert false; return }
+            assert items.len() == 1 && items[0].modify == "19691231235959"
+            s.local.items = move items
+            let upload = selection_job(s, .Upload, [path.clone()], "/")
+            assert unchanged_source(upload, 0, 3, .Some(modified))
+            select_row(mut s.local, 0, s.local_rows)
+            assert (try std.sys.Fs.make_dir_all("$dir/folder")).is_ok()
+            request_move(mut s, .Local, "$dir/folder")
+            let .Some(job) = move s.pending else { assert false; return }
+            let reply = SolReply {}
+            assert (try move_selection(job, mut reply)).is_ok() && reply.moved == 1
+        }).is_ok()
+    }
+}
