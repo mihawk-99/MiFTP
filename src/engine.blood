@@ -517,32 +517,46 @@ priv fn upload_single_turbo(
     let _ = std.sync.Mutex.into_inner(move first_err)
 }
 
+// Capture an empty, exclusively created descriptor before truncating. A
+// failed allocation permits cleanup only if that initial state still holds.
+priv fn allocate_download(job: FileJob, private_copy: bool, mut saved: Option<std.sys.Stat>) -> std.os.Fd
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(job.local_path), .ReadWriteCreateNew, if private_copy { 0o600 } else { 0o644 })?
+    } catch {
+        e => fail FtpError { msg: "Prepare local ${job.local_path} failed: $e" }
+    }
+    errdefer { std.sys.Fs.close_quiet(move fd) }
+    let opened = (try std.sys.Fs.stat_fd(fd)).ok()
+    if !(opened is .Some(st) && st.kind is .File && st.nlink == 1 && st.len == 0) {
+        fail FtpError { msg: "Partial download changed before allocation. Left unchanged: ${job.local_path}" }
+    }
+    saved = opened
+    if (try std.sys.Fs.truncate(fd, job.size)) is .Err(e) {
+        fail FtpError { msg: "Prepare local ${job.local_path} failed: $e" }
+    }
+    if (try record_download_write(fd, job.size, mut saved)).is_err() {
+        fail FtpError { msg: "Partial download changed during allocation. Left unchanged: ${job.local_path}" }
+    }
+    move fd
+}
+
 /// Parallel multi-stream download of a single large file using N concurrent PRETR streams.
 priv fn download_single_turbo(
     cfg: ServerConfig, private_copy: bool, mut downloaded: Option<std.sys.Stat>,
     feat: ServerFeatures,
     opts: EngineOptions,
     job: FileJob,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
     let streams: u64 = std.num.min(opts.streams_per_file, opts.max_workers)
     let slices = plan_slices(job.size, streams, opts.chunk_threshold)
 
-    let local_fd = try {
-        let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(job.local_path), .ReadWriteCreateNew, if private_copy { 0o600 } else { 0o644 })?
-        created = true
-        let tr = try std.sys.Fs.truncate(f, job.size)
-        if tr is .Err(te) {
-            let _ = try std.sys.Fs.close(move f)
-            fail te
-        }
-        move f
-    } catch {
-        e => fail FtpError { msg: "Prepare local ${job.local_path} failed: $e" }
-    }
-
+    let local_fd = allocate_download(job, private_copy, mut downloaded)?
+    let ranges = std.sync.Mutex.new(downloaded)
     let failed = std.sync.Atomic.new<bool>(false)
     let first_err = std.sync.Mutex.new<str>("")
     let next_idx = std.sync.Atomic.new<u64>(0)
@@ -562,10 +576,14 @@ priv fn download_single_turbo(
                 let attempt: u64 = 0
                 while attempt <= max_retries {
                     if failed.load(std.sync.Ordering.Relaxed) || file_stopped(slot) { break }
+                    if attempt > 0 {
+                        let intact = ranges.with { saved => (try std.sys.Fs.stat_fd(local_fd)).ok() == saved }
+                        if !intact { break }
+                    }
                     let step = try {
                         let wcli = FtpClient.connect(cfg_ref, feat)?
                         defer FtpClient.close(move wcli)
-                        wcli.download_slice_pretr(remote_ref, local_fd, sl.offset, sl.length, slot, slots, current)?
+                        wcli.download_slice_pretr(remote_ref, local_fd, sl.offset, sl.length, slot, slots, current, ranges)?
                         true
                     } catch {
                         FtpError { msg } => {
@@ -593,8 +611,12 @@ priv fn download_single_turbo(
         }
     }
 
-    let closed = try finish_download(move local_fd, mut downloaded, mut created)
+    downloaded = std.sync.Mutex.into_inner(move ranges)
+    let closed = try finish_download(move local_fd)
     let em = std.sync.Mutex.into_inner(move first_err)
+    if (try std.sys.Fs.lstat(job.local_path)).ok() != downloaded {
+        fail FtpError { msg: "Partial download changed during transfer. Left unchanged: ${job.local_path}" }
+    }
     if failed.load(std.sync.Ordering.Relaxed) { fail FtpError { msg: em } }
     if closed is .Err(FtpError { msg }) { fail FtpError { msg } }
 

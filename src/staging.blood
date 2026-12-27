@@ -48,8 +48,36 @@ priv fn stage_job(job: FileJob, upload: bool) -> FileJob needs { std.sys.Fs } {
     stage
 }
 
+// Compare only the result of our own timestamp operation. A filesystem
+// may truncate to a coarser unit or round to the nearest tick. Do not
+// apply this tolerance to a later inspection or to a permission change.
+priv fn stored_download_time(wanted: i64, actual: i64) -> bool {
+    if wanted == actual { return true }
+    // Work with quotients to keep the endpoints of the timestamp range safe.
+    for unit in [100i64, 1000i64, 1000000i64, 10000000i64, 1000000000i64, 2000000000i64] {
+        if actual % unit != 0 { continue }
+        let remainder = wanted % unit
+        if remainder == 0 { continue }
+        let lower = if remainder < 0 { wanted / unit - 1 } else { wanted / unit }
+        let fraction = if remainder < 0 { remainder + unit } else { remainder }
+        if actual / unit == lower || (fraction >= unit / 2 && actual / unit == lower + 1) { return true }
+    }
+    false
+}
+
+priv fn updated_download(path: str, expected: std.sys.Stat, stamp: bool) -> std.sys.Stat
+    needs { std.sys.Fs } fails { FtpError }
+{
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.nlink == 1 && same_node(expected, st) &&
+       st.mode == expected.mode && st.len == expected.len &&
+       (st.modified == expected.modified || (stamp && stored_download_time(expected.modified.ns, st.modified.ns))) {
+        return st
+    }
+    fail FtpError { msg: "Partial download changed during publication. Left unchanged: $path" }
+}
+
 priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: Option<std.sys.Stat>,
-                         mut downloaded: Option<std.sys.Stat>)
+                         mut downloaded: Option<std.sys.Stat>, digest: str, slot: FileMeter)
     needs { std.sys.Fs, SecureIO } fails { FtpError }
 {
     try {
@@ -60,10 +88,41 @@ priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: O
         if !(st.kind is .File) || st.nlink != 1 || st.len != job.size {
             fail FtpError { msg: "Incomplete download of ${job.remote_path}" }
         }
-        // Our own time and permission updates can now change the file's ctime.
-        downloaded = .None
-        if preserve && job.source_ns is .Some(ns) {
-            std.sys.Fs.set_times_nofollow(stage.local_path, .Omit, .At { value: std.time.Timestamp { ns } })?
+        // Open before restoring permissions. The original mode can deny reads.
+        let check: Option<std.os.Fd> = if !digest.is_empty() {
+            .Some(std.sys.Fs.open(stage.local_path, .ReadNonBlockNoFollow)?)
+        } else { .None }
+        defer { if move check is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+        if preserve && job.source_ns is .Some(ns) && st.modified.ns != ns {
+            st.modified = std.time.Timestamp { ns }
+            std.sys.Fs.set_times_nofollow(stage.local_path, .Omit, .At { value: st.modified })?
+            st = updated_download(stage.local_path, st, true)?
+            // Both mtime and ctime may land on the original coarse tick,
+            // so even the prior snapshot can match an in-place edit.
+            if st.modified.ns != ns && downloaded == .Some(st) { downloaded = .None }
+        }
+        if before is .Some(old) && (st.mode & 0o777) != (old.mode & 0o777) {
+            let mode = old.mode.to_u32() & 0o777
+            if (try SecureIO.set_mode(terminated(stage.local_path), mode)) is .Err(e) {
+                fail FtpError { msg: "Cannot retain permissions on ${job.local_path} (${e.message()})" }
+            }
+            st.mode = (st.mode & 0o170000) | (old.mode & 0o777)
+            st = updated_download(stage.local_path, st, false)?
+        }
+        // A same-size edit can be hidden by our own timestamp operation.
+        // Keep the pre-metadata cleanup evidence until the bytes are proven.
+        if check is .Some(fd) {
+            if (try std.sys.Fs.stat_fd(fd)).ok() != .Some(st) ||
+               !((try hash_open_file(fd, slot, .None)) is .Ok(current) && current == digest) {
+                downloaded = .None
+                if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+                fail FtpError { msg: "Partial download changed during verification. Left unchanged: ${stage.local_path}" }
+            }
+            downloaded = .Some(st)
+        }
+        if before is .Some(_) { check_local_guard(job.local_path, before)? }
+        if (before is .Some(_) || check is .Some(_)) && (try std.sys.Fs.lstat(stage.local_path)).ok() != .Some(st) {
+            fail FtpError { msg: "Partial download changed during publication. Left unchanged: ${stage.local_path}" }
         }
         if before is .None {
             let from = terminated(stage.local_path)
@@ -72,13 +131,6 @@ priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: O
                 fail FtpError { msg: "Cannot publish ${job.local_path} (${err.message()})" }
             }
         } else {
-            if before is .Some(old) && (st.mode & 0o777) != (old.mode & 0o777) {
-                let mode = old.mode.to_u32() & 0o777
-                if (try SecureIO.set_mode(terminated(stage.local_path), mode)) is .Err(e) {
-                    fail FtpError { msg: "Cannot retain permissions on ${job.local_path} (${e.message()})" }
-                }
-            }
-            check_local_guard(job.local_path, before)?
             std.sys.Fs.rename(stage.local_path, job.local_path)?
         }
     } catch {
@@ -767,21 +819,17 @@ priv fn checked_file(
         }
         // A recovered job reuses this exact name on retry. Preserving
         // the replacement on cleanup alone would let the retry erase it.
-        if writing && downloaded is .Some(_) &&
-           ((try std.sys.Fs.lstat(stage.local_path)).ok() != downloaded ||
+        if writing && !upload &&
+           (downloaded is .None || (try std.sys.Fs.lstat(stage.local_path)).ok() != downloaded ||
             (!received.is_empty() && !keep && !matches_download(stage.local_path, received, slot))) {
             first.partial_error = "Partial download changed or could not be verified. Left unchanged: ${stage.local_path}"
             writing = false
         }
         if writing && keep {
             if upload { first.written = true }
-            else if downloaded is .Some(_) { first.local_partial = downloaded }
-            else { first.local_partial = (try local_snapshot(stage.local_path)).ok() ?? .None }
+            else { first.local_partial = downloaded }
         }
-        if writing && !keep {
-            if downloaded is .Some(_) { discard_owned_download(cli.cfg, stage.local_path, downloaded) }
-            else if !upload && stage.local_path != job.local_path { remove_local_partial(stage.local_path) }
-        }
+        if writing && !keep && !upload { discard_owned_download(cli.cfg, stage.local_path, downloaded) }
     }
     // A new destination has no approved bytes to reuse. A late file
     // must fail the live check at publication, even if its size matches.
@@ -907,15 +955,10 @@ priv fn checked_file(
         } else if verify { check_verified_source(mut cli, job, slots, slot)? }
         if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
         let _ = transfer_parent(job.local_path, first.local_parent)?
-        // Coarse timestamps can hide a same-size edit during readback.
-        // Compare the actual file with the received bytes after all
-        // network calls and keep any changed copy for the user.
-        if !received.is_empty() && !matches_download(stage.local_path, received, slot) {
-            if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
-            writing = false
-            fail FtpError { msg: "Partial download changed during verification. Left unchanged: ${stage.local_path}" }
-        }
-        publish_download(stage, job, opts.preserve_mtime, before, mut downloaded)?
+        // Resolve a conflict that already exists while the last write
+        // still proves ownership. Publication checks the name again.
+        check_local_guard(job.local_path, before)?
+        publish_download(stage, job, opts.preserve_mtime, before, mut downloaded, received, slot)?
     }
     false
 }
@@ -946,8 +989,8 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
     // A failed Turbo job may have finished several other slices. The failed
     // slices undid their own bytes. Remove the rest before rescheduling.
     errdefer { undo_bytes(slot, current, current.load(.Acquire)) }
-    let created = false
     if upload {
+        let created = false
         let allocation = ""
         errdefer {
             if created { let _ = discard_interrupted_upload(cfg, feat, stage, before, slots, slot, allocation) }
@@ -976,11 +1019,8 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, first, mut created)?
     } else {
         let downloaded: Option<std.sys.Stat> = .None
-        errdefer {
-            if downloaded is .Some(_) { discard_owned_download(cfg, stage.local_path, downloaded) }
-            else if created { remove_local_partial(stage.local_path) }
-        }
-        download_single_turbo(cfg, before is .Some(_), mut downloaded, feat, opts, stage, slot, slots, current, mut created)?
+        errdefer { discard_owned_download(cfg, stage.local_path, downloaded) }
+        download_single_turbo(cfg, before is .Some(_), mut downloaded, feat, opts, stage, slot, slots, current)?
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         if !job.comparison.is_empty() || guard.stamp is .Some(_) || !first.remote_parent.is_empty() {
             let cli = FtpClient.connect(cfg, feat)?
@@ -990,6 +1030,9 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
             if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
         }
         let _ = transfer_parent(job.local_path, first.local_parent)?
-        publish_download(stage, job, opts.preserve_mtime, before, mut downloaded)?
+        // Resolve a conflict that already exists while the last write
+        // still proves ownership. Publication checks the name again.
+        check_local_guard(job.local_path, before)?
+        publish_download(stage, job, opts.preserve_mtime, before, mut downloaded, "", slot)?
     }
 }

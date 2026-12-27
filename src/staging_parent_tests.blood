@@ -24,3 +24,299 @@ test "Transfer folder checks reject a replaced parent for later siblings" {
         assert (try transfer_parent("$folder/02.jpg", .Some(parent))).is_err()
     }
 }
+
+// An editor can save by replacing the file while we finish metadata.
+// Reproduce that at the service boundary, without a timing race.
+priv layer Fs.ReplaceAfterStamp: std.sys.Fs needs { std.sys.Fs } {
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        std.sys.Fs.set_times_nofollow(path, atime, mtime)?
+        std.sys.Fs.write_atomic(path, "edit")?
+        std.sys.Fs.set_times_nofollow(path, atime, mtime)?
+    }
+    ..
+}
+
+test "Download publication rejects a replaced temporary file after setting its timestamp" {
+    provide { std.sys.Host, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-publish") { root =>
+            let job = FileJob { local_path: "$root/name", remote_path: "/name", size: 4, source_ns: .Some(1000000000) }
+            let stage = stage_job(job, false)
+            assert (try std.sys.Fs.write_atomic(stage.local_path, "data")).is_ok()
+            let saved = (try std.sys.Fs.lstat(stage.local_path)).ok()
+            let original = saved
+            provide { Fs.ReplaceAfterStamp } {
+                assert (try publish_download(stage, job, true, .None, mut saved, "", FileMeter {})).is_err()
+            }
+            assert saved == original
+            assert (try std.sys.Fs.read_text(stage.local_path)).ok() == .Some("edit")
+            assert (try std.sys.Fs.exists(job.local_path)).ok() == .Some(false)
+        }).is_ok()
+    }
+}
+
+priv layer Fs.ChangedOnRenameFailure: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.write_atomic(from, "edit")?
+        fail std.sys.IoError { kind: .Denied, path: to.clone() }
+    }
+    ..
+}
+
+test "Download publication retains cleanup evidence after a final conflict" {
+    provide { std.sys.Host, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-conflict") { root =>
+            let job = FileJob { local_path: "$root/name", remote_path: "/name", size: 4, source_ns: .Some(1000000000) }
+            let stage = stage_job(job, false)
+            assert (try std.sys.Fs.write_atomic(stage.local_path, "data")).is_ok()
+            let saved = (try std.sys.Fs.lstat(stage.local_path)).ok()
+            assert (try std.sys.Fs.write_atomic(job.local_path, "late")).is_ok()
+            // A verified copy can still be cleaned up after a conflict.
+            let .Ok(digest) = try compute_local_sha256(stage.local_path) else { assert false; return }
+            assert (try publish_download(stage, job, true, .None, mut saved, digest, FileMeter {})).is_err()
+            assert saved == (try std.sys.Fs.lstat(stage.local_path)).ok()
+            let before = (try std.sys.Fs.lstat(job.local_path)).ok()
+            // This time an approved replacement fails, leaving an unrelated
+            // file at the temporary name. Keep the original proof for cleanup.
+            provide { Fs.ChangedOnRenameFailure } {
+                assert (try publish_download(stage, job, false, before, mut saved, "", FileMeter {})).is_err()
+            }
+            assert saved is .Some(_)
+            discard_owned_download(ServerConfig {}, stage.local_path, saved)
+            assert (try std.sys.Fs.read_text(stage.local_path)).ok() == .Some("edit")
+            assert (try std.sys.Fs.read_text(job.local_path)).ok() == .Some("late")
+        }).is_ok()
+    }
+}
+
+priv layer Fs.RoundDownloadTime: std.sys.Fs needs { std.sys.Fs } {
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        if mtime is .At { value } {
+            let ns = (value.ns + 1000000000) / 2000000000 * 2000000000
+            std.sys.Fs.set_times_nofollow(path, atime, .At { value: std.time.Timestamp { ns } })?
+        } else {
+            std.sys.Fs.set_times_nofollow(path, atime, mtime)?
+        }
+    }
+    ..
+}
+
+test "Download publication preserves rounded timestamps with destination permissions" {
+    provide { std.sys.Host, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-rounded") { root =>
+            for size in [0u64, 4u64, DATA_CHUNK_BYTES + 1] {
+                let job = FileJob { local_path: "$root/name", remote_path: "/name", size, source_ns: .Some(1700000001123456789) }
+                let stage = stage_job(job, false)
+                assert (try std.sys.Fs.write_atomic(job.local_path, "original")).is_ok()
+                assert (try SecureIO.set_mode(terminated(job.local_path), 0o751)).is_ok()
+                let before = (try std.sys.Fs.lstat(job.local_path)).ok()
+                {
+                    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage.local_path), .ReadWriteCreateNew, 0o600)
+                        else { assert false; return }
+                    defer std.sys.Fs.close_quiet(move fd)
+                    assert (try std.sys.Fs.truncate(fd, size)).is_ok()
+                }
+                let saved = (try std.sys.Fs.lstat(stage.local_path)).ok()
+                provide { Fs.RoundDownloadTime } {
+                    assert (try publish_download(stage, job, true, before, mut saved, "", FileMeter {})).is_ok()
+                }
+                let .Ok(st) = try std.sys.Fs.lstat(job.local_path) else { assert false; return }
+                assert st.len == size && st.modified.ns == 1700000002000000000 && st.mode & 0o777 == 0o751
+            }
+        }).is_ok()
+    }
+}
+
+priv layer Fs.EditBeforeStamp: std.sys.Fs needs { std.sys.Fs } {
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.write_at(fd, 0, "edit")?
+        std.sys.Fs.set_times_nofollow(path, atime, mtime)?
+    }
+    ..
+}
+
+test "Download publication does not adopt edits covered by the timestamp operation" {
+    provide { std.sys.Host, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-edited") { root =>
+            let job = FileJob { local_path: "$root/name", remote_path: "/name", size: 4, source_ns: .Some(1700000001000000000) }
+            for verify in [false, true] {
+                let stage = stage_job(job, false)
+                assert (try std.sys.Fs.write_atomic(stage.local_path, "data")).is_ok()
+                let saved = (try std.sys.Fs.lstat(stage.local_path)).ok()
+                assert (try std.sys.Fs.write_atomic(job.local_path, "late")).is_ok()
+                // Unverified transfers retain the pre-metadata evidence on a
+                // destination conflict. A verified copy must reject the edit
+                // even when replacing an approved target.
+                let before: Option<std.sys.Stat> = if verify { (try std.sys.Fs.lstat(job.local_path)).ok() } else { .None }
+                let digest = if verify { (try compute_local_sha256(stage.local_path)).ok() ?? "" } else { "" }
+                provide { Fs.EditBeforeStamp } {
+                    assert (try publish_download(stage, job, true, before, mut saved, digest, FileMeter {})).is_err()
+                }
+                discard_owned_download(ServerConfig {}, stage.local_path, saved)
+                assert (try std.sys.Fs.read_text(stage.local_path)).ok() == .Some("edit")
+                assert (try std.sys.Fs.read_text(job.local_path)).ok() == .Some("late")
+            }
+        }).is_ok()
+    }
+}
+
+test "Download publication verifies before closing a write-only replacement" {
+    provide { std.sys.Host, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-permissions") { root =>
+            let job = FileJob { local_path: "$root/name", remote_path: "/name", size: 4, source_ns: .Some(1700000001000000000) }
+            let stage = stage_job(job, false)
+            assert (try std.sys.Fs.write_atomic(stage.local_path, "data")).is_ok()
+            let saved = (try std.sys.Fs.lstat(stage.local_path)).ok()
+            let .Ok(digest) = try compute_local_sha256(stage.local_path) else { assert false; return }
+            assert (try std.sys.Fs.write_atomic(job.local_path, "original")).is_ok()
+            assert (try SecureIO.set_mode(terminated(job.local_path), 0o200)).is_ok()
+            let before = (try std.sys.Fs.lstat(job.local_path)).ok()
+            provide { Fs.RoundDownloadTime } {
+                assert (try publish_download(stage, job, true, before, mut saved, digest, FileMeter {})).is_ok()
+            }
+            let .Ok(st) = try std.sys.Fs.lstat(job.local_path) else { assert false; return }
+            assert st.mode & 0o777 == 0o200 && st.modified.ns == 1700000002000000000
+            assert (try SecureIO.set_mode(terminated(job.local_path), 0o600)).is_ok()
+            assert (try std.sys.Fs.read_text(job.local_path)).ok() == .Some("data")
+        }).is_ok()
+    }
+}
+
+test "Download publication accepts only timestamp boundaries" {
+    assert stored_download_time(123456789, 123456700)
+    assert stored_download_time(123456789, 123457000)
+    assert stored_download_time(1800000000, 0)
+    assert stored_download_time(1800000000, 2000000000)
+    assert stored_download_time(-1000000001, -2000000000)
+    assert !stored_download_time(123456789, 123456790)
+    assert !stored_download_time(100000000, 1000000000)
+    assert !stored_download_time(2000000000, 0)
+    assert !stored_download_time(2000000000, 4000000000)
+}
+
+priv layer Fs.RefusedAllocation: std.sys.Fs needs { std.sys.Fs } {
+    fn truncate(fd: std.os.Fd, size: u64) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    ..
+}
+
+priv layer Fs.EditedBeforeAllocation: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let _ = std.sys.Fs.write_at(fd, 0, "edit")?
+        std.sys.Fs.stat_fd(fd)?
+    }
+    ..
+}
+
+priv layer Fs.EditAfterAllocation: std.sys.Fs needs { std.sys.Fs } {
+    fn truncate(fd: std.os.Fd, size: u64) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, size)?
+        let _ = std.sys.Fs.write_at(fd, 0, "edited")?
+    }
+    ..
+}
+
+priv fn check_refused_allocation(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let job = FileJob { local_path: path.clone(), remote_path: "/name", size: 4 }
+    let saved: Option<std.sys.Stat> = .None
+    if move (try allocate_download(job, true, mut saved)) is .Ok(fd) {
+        std.sys.Fs.close_quiet(move fd)
+        assert false
+    }
+    discard_owned_download(ServerConfig {}, path, saved)
+}
+
+test "Download allocation only discards an unchanged empty file after failure" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-allocation") { root =>
+            provide { Fs.RefusedAllocation } {
+                check_refused_allocation("$root/empty")
+                provide { Fs.EditedBeforeAllocation } { check_refused_allocation("$root/before") }
+            }
+            provide { Fs.EditAfterAllocation } { check_refused_allocation("$root/after") }
+            assert (try std.sys.Fs.exists("$root/empty")).ok() == .Some(false)
+            assert (try std.sys.Fs.read_text("$root/before")).ok() == .Some("edit")
+            assert (try std.sys.Fs.read_text("$root/after")).ok() == .Some("edited")
+            assert (try std.sys.Fs.symlink("after", "$root/link")).is_ok()
+            check_refused_allocation("$root/link")
+            assert (try std.sys.Fs.read_text("$root/link")).ok() == .Some("edited")
+        }).is_ok()
+    }
+}
+
+priv layer Fs.EditAfterWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, offset: u64, buf: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.write_at(fd, offset, buf)?
+        let _ = std.sys.Fs.write_at(fd, 0, "edited")?
+        n
+    }
+    ..
+}
+
+test "Download writes refuse unexpected size changes before cleanup" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-write") { root =>
+            let path = "$root/stage"
+            let .Ok(fd) = try std.sys.Fs.open(path, .ReadWriteCreateNew) else { assert false; return }
+            defer std.sys.Fs.close_quiet(move fd)
+            let saved = (try std.sys.Fs.stat_fd(fd)).ok()
+            provide { Fs.EditAfterWrite } {
+                assert (try write_download(fd, 0, "data", mut saved)).is_err()
+            }
+            discard_owned_download(ServerConfig {}, path, saved)
+            assert (try std.sys.Fs.read_text(path)).ok() == .Some("edited")
+        }).is_ok()
+    }
+}
+
+test "Download writes accept sequential growth and out-of-order allocated ranges" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-ranges") { root =>
+            for size in [0u64, 8u64] {
+                let job = FileJob { local_path: "$root/stage-$size", remote_path: "/name", size }
+                let saved: Option<std.sys.Stat> = .None
+                let .Ok(fd) = try allocate_download(job, true, mut saved) else { assert false; return }
+                defer std.sys.Fs.close_quiet(move fd)
+                if size > 0 { assert (try write_download(fd, 4, "last", mut saved)).is_ok() }
+                assert (try write_download(fd, 0, "data", mut saved)).is_ok()
+                if size == 0 { assert (try write_download(fd, 4, "last", mut saved)).is_ok() }
+                assert saved == (try std.sys.Fs.lstat(job.local_path)).ok()
+                assert (try std.sys.Fs.read_text(job.local_path)).ok() == .Some("datalast")
+            }
+        }).is_ok()
+    }
+}
+
+priv layer Fs.CoarseChangedTime: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        st.changed = std.time.Timestamp { ns: 1700000002000000000 }
+        st
+    }
+    ..
+}
+
+test "Download publication retains edits when both timestamps land on the same tick" {
+    provide { std.sys.Host, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-coarse") { root =>
+            let job = FileJob { local_path: "$root/name", remote_path: "/name", size: 4, source_ns: .Some(1700000001000000000) }
+            let stage = stage_job(job, false)
+            assert (try std.sys.Fs.write_atomic(stage.local_path, "data")).is_ok()
+            let time = std.time.Timestamp { ns: 1700000002000000000 }
+            assert (try std.sys.Fs.set_times_nofollow(stage.local_path, .Omit, .At { value: time })).is_ok()
+            assert (try std.sys.Fs.write_atomic(job.local_path, "late")).is_ok()
+            provide { Fs.CoarseChangedTime } {
+                let saved = (try std.sys.Fs.lstat(stage.local_path)).ok()
+                provide { Fs.RoundDownloadTime } {
+                    provide { Fs.EditBeforeStamp } {
+                        assert (try publish_download(stage, job, true, .None, mut saved, "", FileMeter {})).is_err()
+                    }
+                }
+                discard_owned_download(ServerConfig {}, stage.local_path, saved)
+            }
+            assert (try std.sys.Fs.read_text(stage.local_path)).ok() == .Some("edit")
+        }).is_ok()
+    }
+}

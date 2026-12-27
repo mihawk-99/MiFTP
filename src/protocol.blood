@@ -835,11 +835,40 @@ priv struct Payload {
     length: u64
     ranged: bool = false
     small_sftp_reads: bool = false
-    // Keep the descriptor state after our most recent sequential write,
-    // before waiting for more data, a final FTP reply or an SFTP close.
+    // Keep the descriptor state after each write, before waiting for
+    // more data, a final FTP reply or an SFTP close. All PRETR streams
+    // of a file must see each other's writes, including on retries.
     written: Option<std.sys.Stat> = .None
+    ranges: Option<view std.sync.Mutex<Option<std.sys.Stat>>> = .None
     verify: bool = false
     digest: str = ""
+}
+
+// A write can change the timestamps and extend the file. Never adopt
+// another size, mode or link count as proof for cleanup or the next write.
+priv fn record_download_write(fd: std.os.Fd, end: u64, mut saved: Option<std.sys.Stat>)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    if saved is .Some(before) && (try std.sys.Fs.stat_fd(fd)) is .Ok(st) &&
+       same_node(before, st) && st.mode == before.mode && st.nlink == 1 &&
+       st.len == std.num.max(before.len, end) {
+        saved = .Some(st)
+    } else {
+        saved = .None
+        fail FtpError { msg: "Partial download changed while writing. Left unchanged." }
+    }
+}
+
+priv fn write_download(fd: std.os.Fd, at: u64, buf: [u8], mut saved: Option<std.sys.Stat>)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    if saved is .None || (try std.sys.Fs.stat_fd(fd)).ok() != saved {
+        fail FtpError { msg: "Partial download changed before writing. Left unchanged." }
+    }
+    let written = try { std.sys.Fs.write_at(fd, at, buf)? }
+                  catch { e => fail FtpError { msg: "Local write error: $e" } }
+    record_download_write(fd, at + written, mut saved)?
+    if written != buf.len() { fail FtpError { msg: "Incomplete local write" } }
 }
 
 priv fn pump_payload(
@@ -880,19 +909,15 @@ priv fn pump_payload(
         }
         let done = got == 0 || (p.ranged && progress == p.length)
         if (done || buf.len() == DATA_CHUNK_BYTES) && buf.len() != 0 {
-            // Turbo slices legitimately write the same descriptor in
-            // parallel. A sequential worker has exclusive ownership.
-            if !p.ranged && (try std.sys.Fs.stat_fd(local)).ok() != p.written {
-                fail FtpError { msg: "Partial download changed before writing. Left unchanged." }
-            }
-            let written = try { std.sys.Fs.write_at(local, at, buf)? }
-                          catch { e => fail FtpError { msg: "Local write error: $e" } }
-            if !p.ranged {
-                let .Ok(st) = try std.sys.Fs.stat_fd(local) else { fail FtpError { msg: "Cannot inspect the temporary download" } }
-                p.written = .Some(st)
+            // Only the local write and its two snapshots are serialized.
+            // Reads, network waits and rate limits remain parallel.
+            if p.ranges is .Some(ranges) {
+                ranges.with { mut saved => write_download(local, at, buf.view_of(), mut saved)? }
+            } else {
+                write_download(local, at, buf.view_of(), mut p.written)?
             }
             if p.verify { hash.update(buf.view_of()) }
-            at += written
+            at += buf.len()
             buf.clear()
         }
         if done { break }
@@ -955,20 +980,12 @@ pub fn FtpClient.upload_file_standard(
     transfer_payload(mut cli, fd, remote_path, mut p, slot, slots, current, mut created)?
 }
 
-// Record the actual file we wrote, even if its path has already been
-// replaced. An unidentifiable file must not be published or removed.
-priv fn finish_download(move fd: std.os.Fd, mut saved: Option<std.sys.Stat>, mut created: bool)
-    needs { std.sys.Fs } fails { FtpError }
-{
-    // A sequential worker already recorded its final write. Turbo
-    // snapshots once all its slices have finished using the descriptor.
-    if saved is .None { saved = (try std.sys.Fs.stat_fd(fd)).ok() }
-    let closed = try std.sys.Fs.close(move fd)
-    if saved is .None {
-        created = false
-        fail FtpError { msg: "Cannot inspect the temporary download" }
+// Never substitute a late observation for the last write checkpoint.
+// An editor could have saved while a completion reply was outstanding.
+priv fn finish_download(move fd: std.os.Fd) needs { std.sys.Fs } fails { FtpError } {
+    if (try std.sys.Fs.close(move fd)) is .Err(e) {
+        fail FtpError { msg: "Local write failed while closing the download ($e)" }
     }
-    if closed is .Err(e) { fail FtpError { msg: "Local write failed while closing the download ($e)" } }
 }
 
 pub fn FtpClient.download_file_standard(
@@ -992,7 +1009,7 @@ pub fn FtpClient.download_file_standard(
     let result = try transfer_payload(mut cli, fd, remote_path, mut p, slot, slots, current, mut created)
     saved = p.written
     received = move p.digest
-    let closed = try finish_download(move fd, mut saved, mut created)
+    let closed = try finish_download(move fd)
     if result is .Err(FtpError { msg }) { fail FtpError { msg } }
     if closed is .Err(FtpError { msg }) {
         undo_bytes(slot, current, p.length)
@@ -1012,8 +1029,9 @@ pub fn FtpClient.upload_slice_pstor(
 pub fn FtpClient.download_slice_pretr(
     mut cli: FtpClient, remote_path: str, local_fd: std.os.Fd, offset: u64, length: u64,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+    ranges: std.sync.Mutex<Option<std.sys.Stat>>,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    let p = Payload { upload: false, offset, length, ranged: true }
+    let p = Payload { upload: false, offset, length, ranged: true, ranges: .Some(ranges) }
     let allocated = true
     transfer_payload(mut cli, local_fd, remote_path, mut p, slot, slots, current, mut allocated)?
 }
@@ -1042,6 +1060,12 @@ priv fn hash_local_bytes(local_path: str, slot: FileMeter, limit: Option<u64>) -
     }
     defer { let _ = try std.sys.Fs.close(move fd) }
 
+    hash_open_file(fd, slot, limit)?
+}
+
+priv fn hash_open_file(fd: std.os.Fd, slot: FileMeter, limit: Option<u64>) -> str
+    needs { std.sys.Fs } fails { FtpError }
+{
     let hasher = std.crypto.Sha256.new()
     let buf = std.bytes.Bytes.with_capacity(DATA_CHUNK_BYTES)
     let off: u64 = 0

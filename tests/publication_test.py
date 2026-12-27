@@ -1808,6 +1808,76 @@ class PublicationTest(unittest.TestCase):
                         self.assertEqual(len(stores), 2)
                         self.assertEqual(list(self.remote.iterdir()), [self.target])
 
+    def test_turbo_download_keeps_edits_before_completion_reply(self):
+        data = b"a" * (3 * 1024 * 1024)
+        write(self.target, data, MIDDLE)
+        local = self.local
+        for case in ("before", "after", "verify", "abort", "retry", "intact"):
+            with self.subTest(case=case):
+                write(self.client, b"original", EARLY)
+                started, finished, edits = [], [], []
+
+                def edit(stage):
+                    with stage.open("r+b") as out:
+                        out.write(b"edited")
+                    os.utime(stage, (LATE, LATE))
+                    edits.append(stage)
+
+                class Handler(FTPHandler):
+                    waiting = False
+
+                    def on_connect(self):
+                        self._extra_feats = [*self._extra_feats, "PRETR"]
+
+                    def pre_process_command(self, line, cmd, arg):
+                        if self.authenticated and cmd == "PRETR":
+                            start, length, _ = arg.split(" ", 2)
+                            started.append(start)
+                            if case == "before" and not edits:
+                                edit(next(local.glob(".miftp-*.part")))
+                            self.waiting = True
+                            return self.push_dtp_data(data[int(start):int(start) + int(length)], cmd="RETR")
+                        return super().pre_process_command(line, cmd, arg)
+
+                    def respond(self, message, *args, **kwargs):
+                        if self.waiting and message.startswith("226"):
+                            self.waiting = False
+                            finished.append(True)
+                            if len(finished) == 2 and case != "before":
+                                if case != "intact":
+                                    # The last slice is waiting for its completion
+                                    # reply. Save in place on the open descriptor.
+                                    stage, = local.glob(".miftp-*.part")
+                                    deadline = time.monotonic() + 1
+                                    while stage.read_bytes() != data and time.monotonic() < deadline:
+                                        time.sleep(0.001)
+                                    if stage.read_bytes() == data:
+                                        time.sleep(0.01)
+                                        edit(stage)
+                                if case in ("abort", "retry", "intact"):
+                                    message = "426 Transfer aborted."
+                        return super().respond(message, *args, **kwargs)
+
+                with server(self.remote, Handler) as run:
+                    flags = ["--verify"] if case == "verify" else []
+                    if case in ("retry", "intact"):
+                        flags.extend(("--retries", "1"))
+                    result = run(*flags, "-j", "2", "-s", "2", "-c", "1", "download", "/report", local)
+                if case == "intact":
+                    self.assertEqual(len(started), 3, result)
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertEqual(self.client.read_bytes(), data)
+                    self.assertEqual(list(local.iterdir()), [self.client])
+                    continue
+                self.assertEqual(len(edits), 1, result)
+                self.assertLessEqual(len(started), 2, result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertTrue(edits[0].exists(), result)
+                self.assertEqual(edits[0].read_bytes()[:6], b"edited")
+                self.assertEqual(self.client.read_bytes(), b"original")
+                self.assertIn(edits[0].name, result.stderr)
+                edits[0].unlink()
+
     def test_turbo_failed_slice_retains_changed_stage(self):
         self.check_failed_slice(2, 1)
         self.check_failed_slice(3, 2)
