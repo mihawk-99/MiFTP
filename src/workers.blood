@@ -207,14 +207,17 @@ priv fn file_worker(
         let ok = false
         let skipped = false
         let error = ""
-        if file_cancelled(slot) {
+        if file_cancelled(slot) || first.unconfirmed_target {
             let _ = slots.streams.fetch_sub(extra, .Release)
-            if job.suspended && !job.stage_id.is_empty() {
+            // A pause during the first comparison left no completed
+            // digest and no stage to clean up. A later read of the same
+            // name cannot establish which version was originally seen.
+            if job.suspended && !first.unconfirmed_target && !job.stage_id.is_empty() {
                 let stage = stage_job(job, pool.upload)
                 if pool.upload { remove_staged_upload(cfg, feat, stage.remote_path) }
                 else { remove_local_partial(stage.local_path) }
             }
-            error = "Cancelled"
+            error = if file_cancelled(slot) { "Cancelled" } else { "Cannot verify the original file. Left unchanged." }
         } else if extra > 0 {
             defer { let _ = slots.streams.fetch_sub(extra, .Release) }
             let streams = 1 + extra
@@ -332,7 +335,8 @@ priv fn file_worker(
         }
         // A failed source or destination check can stop a resumed upload
         // before checked_file takes responsibility for the saved partial.
-        if !ok && resuming_upload && !file_cancelled(slot) && !job.stage_id.is_empty() && !slots.preserve.load(.Acquire) {
+        if !ok && resuming_upload && !first.unconfirmed_target && !file_cancelled(slot) &&
+           !job.stage_id.is_empty() && !slots.preserve.load(.Acquire) {
             remove_staged_upload(cfg, feat, stage_job(job, true).remote_path)
         }
         if child {

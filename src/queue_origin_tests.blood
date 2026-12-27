@@ -160,10 +160,17 @@ priv fn pause_child(root: str, port: u16, name: str)
     scope {
         let sending = fork { stream_selection(job, slots, meter, notices) }
         let start = std.perf.now_ns()
-        while row_reading(meter, 0).done < 50000 && std.perf.now_ns() - start < 4000000000 {
-            let _ = try std.tasks.sleep(std.time.millis(10))
+        if name == "upload-compare" {
+            while (try std.sys.Fs.exists("$root/comparing")).ok() != .Some(true) && std.perf.now_ns() - start < 4000000000 {
+                let _ = try std.tasks.sleep(std.time.millis(10))
+            }
+            assert (try std.sys.Fs.exists("$root/comparing")).ok() == .Some(true) && row_reading(meter, 0).done == 0
+        } else {
+            while row_reading(meter, 0).done < 50000 && std.perf.now_ns() - start < 4000000000 {
+                let _ = try std.tasks.sleep(std.time.millis(10))
+            }
+            assert row_reading(meter, 0).done > 0 && row_reading(meter, 0).outcome == 0
         }
-        assert row_reading(meter, 0).done > 0 && row_reading(meter, 0).outcome == 0
         notices.with { mut board =>
             set_child_command(mut board, meter.id, 0, 0, true, false)
             sync_child_controls(board, meter)
@@ -200,6 +207,8 @@ priv fn pause_child(root: str, port: u16, name: str)
         } else {
             if name == "upload-source" {
                 assert (try std.sys.Fs.read_text(target)).ok() == .Some("before")
+            } else if name == "upload-compare" {
+                assert (try std.sys.Fs.read_text(target)).ok() is .Some(text) && text.ends_with("edited")
             } else {
                 assert (try std.sys.Fs.read_text(target)).ok() == .Some("edited")
             }
@@ -214,7 +223,7 @@ test "Paused child download and upload preserve the original files" {
         if std.sys.Env.var("MIFTP_PAUSED_ROOT") is .Some(root) {
             let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_PAUSED_PORT") ?? "")).ok() ?? 0).to_u16()
             assert port > 0 && root.starts_with("/tmp/miftp-lifecycle-")
-            for name in ["unchanged", "changed", "appeared", "upload-unchanged", "upload-target", "upload-source"] {
+            for name in ["unchanged", "changed", "appeared", "upload-unchanged", "upload-target", "upload-source", "upload-compare"] {
                 pause_child(root, port, name)
             }
         } else {

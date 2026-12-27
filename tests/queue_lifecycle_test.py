@@ -51,6 +51,8 @@ class DesktopQueue(unittest.TestCase):
                 if Path(path) == fixture.replace_source:
                     fixture.put(Path(path), b"changed", 1_700_000_000)
                     fixture.replace_source = None
+                if Path(path).parent.name == "upload-compare":
+                    (fixture.local.parent / "comparing").touch()
                 result = super().ftp_RETR(path)
                 if fixture.interrupt:
                     fixture.interrupt = False
@@ -200,13 +202,13 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual(len(self.reads), 5, self.reads)
 
     def test_paused_child_download_keeps_the_original_approval(self):
-        for name in ("unchanged", "changed", "appeared", "upload-unchanged", "upload-target", "upload-source"):
+        for name in ("unchanged", "changed", "appeared", "upload-unchanged", "upload-target", "upload-source", "upload-compare"):
             (self.local / name).mkdir()
             (self.remote / name).mkdir()
             source, target = (self.local, self.remote) if name.startswith("upload-") else (self.remote, self.local)
             self.put(source / name / "child", b"x" * (2 * 1024 * 1024))
             if name != "appeared":
-                self.put(target / name / "child", b"before")
+                self.put(target / name / "child", b"before" * (262144 if name == "upload-compare" else 1))
         env = dict(os.environ, MIFTP_PAUSED_PORT=str(self.port),
                    MIFTP_PAUSED_ROOT=str(self.local.parent), BLOOD_NO_VERDICT_CACHE="1")
         subprocess.run(["blood", "test", "-k", "Paused child download"], env=env,
