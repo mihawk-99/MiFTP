@@ -25,6 +25,7 @@ priv struct Desktop {
     window: u64
     renderer: u64
     art: SolArt
+    sky_path: str = ""
     hand: u64
     beam: u64
     start: u64
@@ -105,6 +106,12 @@ priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
     if d.dirty {
         let base = canvas(d.base, d.art, scale)
         defer drop_canvas(base)
+        // Pango can initialize fonts and the queue worker can read saved
+        // transfers while Cairo decodes the backdrop on the main thread.
+        if d.art.sky == 0 && !s.prefs.light && v.log.h > 0.0 {
+            d.art.sky = Sol.png(terminated(d.sky_path))
+            base.art.sky = d.art.sky
+        }
         // Publish only while focused, visible and not minimized.
         let flags = if d.reader != 0 { Sol.flags(d.window) } else { 0u64 }
         let showing = (flags & 0x48) == 0
@@ -528,10 +535,14 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs,
     let flags = Sol.flags(d.window)
     let animate = !s.still && !s.prefs.light && s.prefs.log && (flags & 0x200) != 0 && (flags & 0x40) == 0
     if d.dirty || animate {
+        let unloaded = d.art.sky == 0
         if !present(mut d, s) {
             std.sys.Stdio.eprintln("Cannot draw MiFTP: ${native_string(Sol.error())}")
             s.quit = true
             return
+        }
+        if unloaded && d.art.sky != 0 && Sol.status(d.art.sky) != 0 && Sol.status(d.art.atlas) == 0 {
+            missing_art()
         }
     }
     let ev: SdlEvent = std.Default.default()
@@ -738,6 +749,10 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
     d.dirty = true
 }
 
+priv fn missing_art() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Missing MiFTP artwork. Keep assets/sol next to the executable.")
+}
+
 priv fn desktop_failure() -> u8 needs { Sol, std.sys.Stdio } {
     std.sys.Stdio.eprintln("MiFTP could not open a window: ${native_string(Sol.error())}. Try miftp tui.")
     2
@@ -805,10 +820,9 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     let renderer = Sol.renderer(window, 0)
     if renderer == 0 { return desktop_failure() }
     defer Sol.destroy_renderer(renderer)
-    let art = load_art()
-    defer drop_art(art)
-    if Sol.status(art.sky) != 0 || Sol.status(art.atlas) != 0 {
-        std.sys.Stdio.eprintln("Missing MiFTP artwork. Keep assets/sol next to the executable.")
+    let (art, sky_path) = startup_art()
+    if Sol.status(art.atlas) != 0 {
+        missing_art()
     } else {
         let _ = install_window_icon(window, art)
     }
@@ -825,7 +839,8 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
         Sol.atspi_open()
     } else { 0u64 }
     defer close_desktop_services(reader, source)
-    let d = Desktop { window, renderer, art, hand, beam, ew, ns, reader, drag_handle: source, start: std.perf.now_ns() }
+    let d = Desktop { window, renderer, art, sky_path, hand, beam, ew, ns, reader, drag_handle: source, start: std.perf.now_ns() }
+    defer drop_art(d.art)
     let s = SolState {
         default_hosts: std.path.join(home, ".ssh/known_hosts"),
         ssh_folder: config_file("ssh-trust"),

@@ -3,6 +3,13 @@
 
 namespace miftp
 
+// Offscreen previews draw directly, without the desktop presentation loop.
+priv fn load_art() -> SolArt needs { Sol, std.sys.Fs } {
+    let (art, sky_path) = startup_art()
+    art.sky = Sol.png(terminated(sky_path))
+    art
+}
+
 priv fn fixture() -> SolState {
     let s = SolState { local: Browser { path: "/home/mihawk", items: [
         RemoteEntry { name: "Desktop", is_dir: true },
@@ -568,12 +575,23 @@ test "Sol desktop window and file actions" {
         let renderer = Sol.renderer(win, 0)
         assert renderer != 0
         defer Sol.destroy_renderer(renderer)
-        let art = load_art()
-        defer drop_art(art)
-        let d = Desktop { window: win, renderer, art, hand: 0, beam: 0, start: std.perf.now_ns() }
+        let (art, sky_path) = startup_art()
+        let d = Desktop { window: win, renderer, art, sky_path, hand: 0, beam: 0, start: std.perf.now_ns() }
+        defer drop_art(d.art)
         let s = fixture()
+        s.prefs.light = true
         assert resize(mut d, mut s)
+        assert present(mut d, s) && d.art.sky == 0
+        click_action(mut d, mut s, .Toggle(.Log))
+        assert !s.prefs.log && present(mut d, s)
+        click_action(mut d, mut s, .MenuBar(.View))
         assert present(mut d, s)
+        click_action(mut d, mut s, .Toggle(.Classic))
+        assert !s.prefs.light && present(mut d, s) && d.art.sky == 0
+        click_action(mut d, mut s, .Toggle(.Log))
+        assert s.prefs.log && present(mut d, s)
+        assert d.art.sky != 0 && Sol.status(d.art.sky) == 0 && d.sky.image != 0
+        let sky = d.art.sky
         let lost_focus: SdlEvent = std.Default.default()
         lost_focus.kind = 0x20f
         handle_key(mut s, 'd', 0, false)
@@ -583,7 +601,7 @@ test "Sol desktop window and file actions" {
         select_row(mut s.local, 0, s.local_rows)
         assert SolTest.window_size(win, 920, 560)
         assert resize(mut d, mut s)
-        assert d.width == 920 && d.height == 560 && present(mut d, s)
+        assert d.width == 920 && d.height == 560 && present(mut d, s) && d.art.sky == sky
         // Compare full frames at two independent times, using the actual SDL layer.
         s.still = true
         assert present(mut d, s)
