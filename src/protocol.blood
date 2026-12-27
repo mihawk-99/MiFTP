@@ -728,7 +728,7 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
     move entries
 }
 
-priv enum ListingPolicy { Required, Optional, MissingCheckpoint }
+priv enum ListingPolicy { Required, Optional, ExistingCheckpoint, MissingCheckpoint }
 
 // An explicit refusal of a command is distinct from a successful empty
 // listing. Transport, completion, decoding and parser errors always fail.
@@ -812,7 +812,26 @@ priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: Listi
         mlsd_row(text[0..end]) is .Some(_) {
         return .Some(parse_directory_listing(text, true, mut folder_mode)?)
     }
-    .Some(parse_directory_listing(text, use_mlsd, mut folder_mode)?)
+    let rows = parse_directory_listing(text, use_mlsd, mut folder_mode)?
+    // A joined group/size field has no trustworthy split on its own.
+    // Check before any filtering or MLSD reconciliation can discard it.
+    if !use_mlsd {
+        let single = policy is .ExistingCheckpoint || policy is .MissingCheckpoint
+        for i in 0..rows.len() {
+            if !rows[i].joined_size { continue }
+            if single && rows[i].name != basename_of(path) {
+                fail FtpError { msg: "Unexpected file in directory listing for $path" }
+            }
+            let full = if single { "" } else { join_remote_path(path, rows[i].name) }
+            let file: view str = if single { path } else { full }
+            if cli.file_size(file)? != rows[i].size {
+                fail FtpError { msg: "Conflicting directory listing size for $file" }
+            }
+            rows[i].joined_size = false
+            rows[i].size_known = true
+        }
+    }
+    .Some(move rows)
 }
 
 priv fn sized_listing(mut cli: FtpClient, path: str, move entries: Vec<RemoteEntry>) -> Vec<RemoteEntry>

@@ -80,6 +80,7 @@ class ListingTest(unittest.TestCase):
                         SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
                         MIFTP_REDUCED_MOTION="1", DBUS_SESSION_BUS_ADDRESS="disabled:")
         self.listings = {}
+        self.mlsd_rows = {}
         self.sizes = {}
         self.mlsd = False
         self.events = []
@@ -116,7 +117,8 @@ class ListingTest(unittest.TestCase):
                 test.events.append(("MLSD", Path(path)))
                 if not test.mlsd:
                     return self.respond("502 MLSD unavailable")
-                self.push_dtp_data(test.listings[Path(path)], cmd="MLSD")
+                data = test.mlsd_rows.get(Path(path), test.listings[Path(path)])
+                self.push_dtp_data(data, cmd="MLSD")
 
             def ftp_STOR(self, path, mode="w"):
                 test.events.append(("STOR", Path(path)))
@@ -526,6 +528,68 @@ class ListingTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertFalse(any(cmd == "SIZE" for cmd, _ in self.events))
 
+    def test_joined_group_size(self):
+        name = " dépôt  de mars "
+        path = self.remote / name
+        row = f"-rw-r--r-- alice marketing123456 Feb 29 2024 {name}\r\n".encode()
+        for size in (None, 3456, 123457, 123456):
+            with self.subTest(size=size):
+                if size is not None:
+                    self.sizes[path] = size
+                result, rows = self.listing("LIST", UNIX + row)
+                self.assertIn(("SIZE", path), self.events)
+                if size == 123456:
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertEqual(rows, ["FILE  7  Jun 06 17:21  plain.txt",
+                                            f"FILE  123456  Feb 29 2024  {name}"])
+                else:
+                    self.assertEqual(result.returncode, 1, result)
+        for invalid in (b"alice marketing", b"alice marketing0123456", b"alice 123.456",
+                        b"alice -123456", b"alice marketing18446744073709551616", b"1 marketing123456"):
+            with self.subTest(invalid=invalid):
+                data = row.replace(b"alice marketing123456", invalid)
+                result, _ = self.listing("LIST", UNIX + data)
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(any(cmd == "SIZE" for cmd, _ in self.events))
+        for data in (row.replace(b"Feb 29 2024", b"Feb 29 2025"),
+                     row.replace(b"Feb 29 2024", b"Feb 29 2024 GMT"),
+                     row.replace(b"Feb 29 2024", b"Feb 29 2024 15:17"),
+                     row.replace(b"Feb 29 2024", b"Feb 29 2024 2026-05-21 15:17"),
+                     b"d" + row[1:], b"l" + row[1:], row + row, row + BROKEN):
+            with self.subTest(data=data):
+                result, _ = self.listing("LIST", UNIX + data)
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(any(cmd == "SIZE" for cmd, _ in self.events))
+
+    def test_joined_group_machine_listing(self):
+        self.mlsd = True
+        path = self.remote / "notes"
+        self.listings[self.remote] = b"-rw-r--r-- alice staff123456 May 3 12:34 notes\r\n"
+        for mlsd, size in ((123456, 123456), (123456, 123457), (123457, 123456)):
+            with self.subTest(mlsd=mlsd, size=size):
+                self.sizes[path] = size
+                self.mlsd_rows[self.remote] = f"type=file;size={mlsd}; notes\r\n".encode()
+                result = self.cli("ls", "/", "--bytes")
+                for event in (("MLSD", self.remote), ("LIST", self.remote), ("SIZE", path)):
+                    self.assertIn(event, self.events)
+                self.assertEqual(result.returncode, int(mlsd != size), result)
+                if mlsd != size:
+                    self.assertNotIn("FILE ", result.stdout)
+
+    def test_joined_group_download(self):
+        folder = self.remote / "reports"
+        folder.mkdir()
+        child = folder / "June  expenses"
+        child.write_bytes(b"x" * 123456)
+        self.listings[folder] = b"-rw-r--r-- alice marketing123456 Jun 6 17:21 June  expenses\r\n"
+        for size in (123455, 123456):
+            with self.subTest(size=size):
+                self.sizes[child] = size
+                result = self.cli("--verify", "download", "/reports", self.local)
+                self.assertIn(("SIZE", child), self.events)
+                self.assertEqual(result.returncode, int(size != 123456), result)
+                self.assertEqual(contents(self.local / "reports"), contents(folder) if size == 123456 else {})
+
     def test_confirms_rounded_or_missing_sizes(self):
         for proto, data, name in [
             ("MLSD", b"type=file; empty.txt", "empty.txt"),
@@ -555,8 +619,8 @@ class ListingTest(unittest.TestCase):
         self.assertEqual(Counter(row[0] for row in cases), {"LIST": 78, "MLSD": 10})
         # Pin the outcome of every fixture. A new safe refusal is still a
         # compatibility regression. Also exercise a server with precise SIZE.
-        needs_size = {8, *range(38, 45), 57, 61, 65, 67, 75, 76, 80, 83, 84}
-        unsupported = {33, 34, 35, 36, 47, 66, *range(68, 73), 74}
+        needs_size = {8, *range(38, 45), 47, 57, 61, 65, 67, 75, 76, 80, 83, 84}
+        unsupported = {33, 34, 35, 36, 66, *range(68, 73), 74}
         counts = Counter()
         for number, (command, data, expected) in enumerate(cases, 1):
             with self.subTest(number=number, expected=expected):

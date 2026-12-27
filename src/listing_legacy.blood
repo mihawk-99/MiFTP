@@ -117,6 +117,29 @@ priv fn listing_tail(line: str, end: u64, padded: bool) -> str {
     line[pos..].clone()
 }
 
+// Some Unix servers omit the separator when the group and byte count
+// fill their columns. Limit this fallback to alphabetic account names
+// and a canonical decimal suffix. SIZE must confirm the entire suffix.
+priv fn unix_account(word: str) -> bool {
+    if word.is_empty() { return false }
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') { return false }
+    }
+    true
+}
+
+priv fn unix_joined_size(f: Vec<str>) -> Option<u64> {
+    if !unix_account(f[1]) || f[3].len() != 3 || listing_month(f[3]) == 0 ||
+       f[4].len() > 2 || listing_uint(f[4]) is .None { return .None }
+    let word: view str = f[2]
+    let start = word.len()
+    while start > 0 && word.byte(start-1) >= '0' && word.byte(start-1) <= '9' { start -= 1 }
+    if start == word.len() || !unix_account(word[0..start]) ||
+       (word.byte(start) == '0' && start+1 < word.len()) { return .None }
+    listing_uint(word[start..])
+}
+
 priv fn unix_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
     let f = cols.fields
     if f.len() < 5 { return .None }
@@ -135,7 +158,13 @@ priv fn unix_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
         if netware && i != 3 { continue }
         let count = unix_date(f,i+1)
         if count == 0 || i+count+1 >= f.len() { continue }
-        if !listing_size(f[i],false,mut entry) { continue }
+        if !listing_size(f[i],false,mut entry) {
+            if i != 2 || count != 3 || flags.len() != 10 || !flags.starts_with("-") { continue }
+            let .Some(size) = unix_joined_size(f) else { continue }
+            entry.size = size
+            entry.size_known = false
+            entry.joined_size = true
+        }
         if found || ambiguous_time_tail(f,i+count) { return .None }
         found = true
         let end = cols.ends[i+count]
