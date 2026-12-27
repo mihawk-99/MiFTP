@@ -1467,6 +1467,94 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result)
                 stages[0].unlink()
 
+    def test_verified_upload_preserves_an_in_place_edit_during_publication_failure(self):
+        data = b"a" * (3 * 1024 * 1024)
+        write(self.client, data, MIDDLE)
+        target = self.target
+        for failure in ("read", "facts", "rename", "checksum"):
+            with self.subTest(failure=failure):
+                write(target, b"original", EARLY)
+                stores, edits, deletes = [], [], []
+
+                class Handler(ChecksumHandler if failure == "checksum" else FTPHandler):
+                    def ftp_STOR(self, path, mode="w"):
+                        stores.append(Path(path))
+                        return super().ftp_STOR(path, mode)
+
+                    def interrupt(self):
+                        # In-place saves can retain all MLST facts including
+                        # the upload's Unique, size, mode and exact timestamp.
+                        stage = stores[0]
+                        edits.append(stage)
+                        write(stage, b"b" * len(data), stage.stat().st_mtime)
+                        return self.respond("451 Verification interrupted.")
+
+                    def ftp_RETR(self, path):
+                        if failure == "read" and stores and not edits and Path(path) == target:
+                            return self.interrupt()
+                        return super().ftp_RETR(path)
+
+                    def ftp_XSHA256(self, path):
+                        if stores and not edits and Path(path) == target:
+                            return self.interrupt()
+                        return super().ftp_XSHA256(path)
+
+                    def ftp_MLST(self, path):
+                        if failure == "facts" and stores and not edits and Path(path) == target:
+                            return self.interrupt()
+                        return super().ftp_MLST(path)
+
+                    def ftp_RNTO(self, path):
+                        if failure == "rename" and not edits:
+                            self._rnfr = None
+                            return self.interrupt()
+                        return super().ftp_RNTO(path)
+
+                    def ftp_DELE(self, path):
+                        deletes.append(Path(path))
+                        return super().ftp_DELE(path)
+
+                with server(self.remote, Handler) as run:
+                    flag = "--verify-existing" if failure == "read" else "--verify"
+                    result = run(flag, "--retries", "1", "upload", self.client, "/")
+                self.assertTrue(edits, result)
+                self.assertEqual(deletes, [], result)
+                self.assertEqual(stores, edits, result)
+                self.assertEqual(edits[0].read_bytes(), b"b" * len(data))
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(result.returncode, 1, result)
+                edits[0].unlink()
+
+    def test_upload_preserves_a_replacement_during_permission_confirmation(self):
+        write(self.client, b"client", MIDDLE)
+        for flags in ([], ["--verify"], ["--verify-existing"]):
+            with self.subTest(flags=flags):
+                write(self.target, b"original", EARLY)
+                self.target.chmod(0o600)
+                changed = []
+
+                class Handler(FTPHandler):
+                    def on_file_received(self, path):
+                        Path(path).chmod(0o644)
+
+                    def ftp_SITE_CHMOD(self, path, mode):
+                        stage = Path(path)
+                        changed.append(stage)
+                        copy = stage.with_name("replacement")
+                        write(copy, b"edited", stage.stat().st_mtime)
+                        copy.replace(stage)
+                        return super().ftp_SITE_CHMOD(path, mode)
+
+                with server(self.remote, Handler) as run:
+                    result = run(*flags, "--retries", "1", "upload", self.client, "/")
+                self.assertTrue(changed, result)
+                self.assertEqual(len(changed), 1, result)
+                self.assertEqual(self.target.read_bytes(), b"original", result)
+                self.assertTrue(changed[0].exists(), result)
+                self.assertEqual(changed[0].read_bytes(), b"edited", result)
+                self.assertEqual(result.returncode, 1, result)
+                changed[0].unlink()
+
     def test_verified_upload_rechecks_mlst_unique(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"original", EARLY)

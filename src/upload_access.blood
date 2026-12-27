@@ -160,7 +160,7 @@ priv fn upload_still_matches(mut cli: FtpClient, stage: FileJob, proof: UploadCh
 }
 
 priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
-                             guard: RemoteGuard, verify: bool, expected_time: Option<i64>)
+                             guard: RemoteGuard, verify: bool, expected_time: Option<i64>, mut owned: bool)
     -> UploadCheck needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let bad = "Incomplete upload of ${job.remote_path}"
@@ -186,6 +186,12 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
             if desired != current {
                 set_upload_access(mut cli, stage.remote_path, desired)?
                 let (updated, confirmed) = staged_access(mut cli, stage.remote_path, job.size, expected_time, mut unique)?
+                // CHMOD can finish on a replacement with the same size,
+                // permissions and timestamp. Keep the first MLST identity.
+                if entry.stamp is .Remote(_) && confirmed.stamp != entry.stamp {
+                    owned = false
+                    fail FtpError { msg: "Partial upload changed while setting permissions. Left unchanged: ${stage.remote_path}" }
+                }
                 entry = move confirmed
                 if updated != desired {
                     fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
