@@ -136,6 +136,33 @@ test "Sync metadata and worker guards reject edits, replaced folders and late ar
     }
 }
 
+test "Sync keeps permissions and local change times across queue restore and accepts older metadata" {
+    let text = "{\"path\":\"notes\",\"size\":4,\"modified\":\"20261224000000\",\"dir\":false}"
+    let .Ok(old) = try std.json.decode<TreeItem>(text) else { assert false; return }
+    let entry = RemoteEntry { name: "notes", size: 4, modify: old.modified.clone() }
+    assert old.mode is .None && old.changed_ns is .None && same_metadata(.Some(old.clone()), .Some(entry.clone()))
+    let s = SolState { connected: true }
+    let report = TreeReport { differences: [Difference {
+        path: "notes", direction: .Upload,
+        local: .Some(TreeItem { changed_ns: .Some(121), ..old.clone() }),
+        remote: .Some(TreeItem { mode: .Some(0o600), ..old }),
+    }] }
+    assert enqueue_sync(mut s, "/local", "/remote", move report, false) == 1
+    let restored = SolState { connected: true }
+    assert restore_queue(mut restored, queue_text(s))
+    restore_connected_queue(mut restored)
+    let .Some(job) = restored.queue.get(0) else { assert false; return }
+    let .Some(pair) = job.guards.get_cloned_str("notes") else { assert false; return }
+    assert pair.local is .Some(local) && local.changed_ns == .Some(121)
+    assert !same_metadata(pair.remote, .Some(entry.clone()))
+    entry.mode = "-rw-r--r--"
+    assert !same_metadata(pair.remote, .Some(entry.clone()))
+    entry.mode = "-rw-------"
+    assert same_metadata(pair.remote, .Some(entry))
+    let file = FileJob { local_path: "/local/notes", remote_path: "/remote/notes", size: 4, comparison: [pair] }
+    assert remote_guard(file).mode == .Some(0o600)
+}
+
 test "Sync editor recovery keeps the original and any intervening remote copy" {
     let names = std.Set.new<str>()
     assert names.insert("notes.txt")

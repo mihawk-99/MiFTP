@@ -50,8 +50,14 @@ def races(root):
     reads = []
 
     class Handler(FTPHandler):
+        def ftp_FEAT(self, line):
+            # Report permissions via LIST alone on the preview server.
+            if (root / "remote/preview").exists():
+                return self.respond("211-Features\r\n MLST type*;size*;modify*;\r\n MDTM\r\n MFMT\r\n SIZE\r\n211 End")
+            return super().ftp_FEAT(line)
+
         def on_file_received(self, path):
-            if Path(path).parent.name in ("editor-clean", "editor-ignored", "editor-corrupt"):
+            if Path(path).parent.name in ("editor-clean", "editor-ignored", "editor-corrupt", "preview"):
                 Path(path).chmod(0o644)
 
         def ftp_SITE_CHMOD(self, path, mode):
@@ -129,6 +135,7 @@ def desktop(root, port):
         file.write_text(contents)
         stamp = 1767225600 if name == "update.txt" and folder == local else 1577836800
         os.utime(file, (stamp, stamp))
+    (remote / "update.txt").chmod(0o600)
     (local / "type").mkdir()
     (remote / "type").write_text("keep")
     (local / "type/hidden").write_text("ignored descendant")
@@ -158,6 +165,8 @@ def desktop(root, port):
         if down:
             assert (local / "remote.txt").read_text() == "away"
         assert (remote / "update.txt").read_text() == ("new edition" if update else "older")
+        mode = (remote / "update.txt").stat().st_mode & 0o777
+        assert mode == 0o600, oct(mode)
         assert (remote / "conflict").read_text() == "there" and (local / "conflict").read_text() == "here"
         assert (remote / "type").read_text() == "keep" and not (remote / ".secret").exists()
 
