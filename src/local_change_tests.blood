@@ -162,6 +162,8 @@ test "Local change preflight keeps files added to a selected folder after the pr
             let s = fixture()
             s.local.path = root.clone()
             assert (try std.sys.Fs.make_dir_all("$root/item")).is_ok()
+            let original = std.time.Timestamp { ns: 1600000000000000000i64 }
+            assert (try std.sys.Fs.set_times_nofollow("$root/item", .Omit, .At { value: original })).is_ok()
             let .Ok(items) = move (try read_local_items(root, false)) else { assert false; return }
             s.local.items = move items
             select_row(mut s.local, 0, s.local_rows)
@@ -169,8 +171,11 @@ test "Local change preflight keeps files added to a selected folder after the pr
             let .Some(job) = move s.held else { assert false; return }
             job.approved = true
             job.change.permanent = true
-            let _ = try std.tasks.sleep(std.time.millis(20))
             assert (try std.sys.Fs.write_atomic("$root/item/.hidden", "keep")).is_ok()
+            // Model a coarse filesystem clock. The directory's old mtime
+            // advanced, but both operations can share one change-time tick.
+            let .Ok(now) = try std.sys.Fs.lstat("$root/item") else { assert false; return }
+            job.change.stamps[0].changed = now.changed.ns
             let reply = SolReply {}
             assert (try change_local(job, mut reply)).is_err() && reply.changed == 0
             assert (try std.sys.Fs.read_text("$root/item/.hidden")).ok() == .Some("keep")
