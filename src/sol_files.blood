@@ -93,7 +93,6 @@ priv struct FileNode {
     path: str
     dir: bool
     link: bool = false
-    visited: bool = false
 }
 
 priv fn check_entry(job: SolJob, path: str, dir: bool) fails { FtpError } {
@@ -102,8 +101,10 @@ priv fn check_entry(job: SolJob, path: str, dir: bool) fails { FtpError } {
     }
 }
 
-priv fn descend(job: SolJob, node: FileNode) -> bool {
-    node.dir && !node.link && !node.visited && (job.op is .Delete || !(job.change.apply_to is .Selected))
+priv struct LocalChangeNode {
+    path: str
+    dir: bool
+    before: std.sys.Stat
 }
 
 priv fn trash_local(path: str, mut reply: SolReply) needs { LocalFiles } fails { FtpError } {
@@ -122,34 +123,52 @@ priv fn change_local(job: SolJob, mut reply: SolReply)
     needs { LocalFiles, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     let bits = parse_mode(job.change.mode) ?? 0u32
-    let pending: Vec<FileNode> = []
+    let pending: Vec<LocalChangeNode> = []
+    let recursive = if job.op is .Delete { job.change.permanent } else { !(job.change.apply_to is .Selected) }
     walk_local_folder(job.local, false)?
     try {
         for path in job.paths {
             let st = std.sys.Fs.lstat(path)?
             check_entry(job, path, st.kind is .Dir)?
-            pending.push(FileNode { path: path.clone(), dir: st.kind is .Dir })
+            pending.push(LocalChangeNode { path: path.clone(), dir: st.kind is .Dir, before: st })
         }
         scope {
+            // Inventory every selected tree before the first deletion or
+            // chmod. Trash moves each root intact, even if it is unreadable.
+            let index = 0u64
+            while recursive && index < pending.len() {
+                if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+                index += 1
+                if !pending[index-1].dir { continue }
+                let node = pending[index-1].clone()
+                walk_local_folder(node.path, false)?
+                if !same_node(node.before, std.sys.Fs.lstat(node.path)?) {
+                    fail FtpError { msg: "Folder changed: ${node.path}" }
+                }
+                for entry in std.sys.Fs.list(node.path)? {
+                    if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+                    let path = std.path.join(node.path, entry.name)
+                    let st = std.sys.Fs.lstat(path)?
+                    if (entry.kind is .Dir) != (st.kind is .Dir) || (entry.kind is .Symlink) != (st.kind is .Symlink) {
+                        fail FtpError { msg: "Item changed: $path" }
+                    }
+                    if st.dev != node.before.dev { fail FtpError { msg: "Cannot change a nested mount: $path" } }
+                    pending.push(LocalChangeNode { path: move path, dir: st.kind is .Dir, before: st })
+                }
+            }
+            // Reverse order keeps parents accessible until all children
+            // are finished. Only operate on the original filesystem nodes.
             while (try pending.pop()) is .Ok(node) {
                 if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+                walk_local_folder(parent_remote_dir(node.path), false)?
                 let st = std.sys.Fs.lstat(node.path)?
-                if node.dir != (st.kind is .Dir) {
-                    fail FtpError { msg: "The type of ${node.path} has changed." }
+                if !same_node(node.before, st) || (!node.dir && (node.before.len != st.len ||
+                    node.before.modified.ns != st.modified.ns || (node.before.nlink == 1 && node.before.changed.ns != st.changed.ns))) {
+                    fail FtpError { msg: "Item changed: ${node.path}" }
                 }
                 if st.kind is .Symlink && job.op is .Permissions { reply.skipped_links += 1; continue }
                 if job.op is .Delete && !job.change.permanent {
                     trash_local(node.path, mut reply)?
-                    continue
-                }
-                if descend(job, node) {
-                    // Postorder keeps a directory accessible until all children
-                    // have been handled, including hidden files.
-                    pending.push(FileNode { path: node.path.clone(), dir: true, visited: true })
-                    for entry in std.sys.Fs.list(node.path)? {
-                        let path = std.path.join(node.path, entry.name)
-                        pending.push(FileNode { path: move path, dir: entry.kind is .Dir })
-                    }
                     continue
                 }
                 if job.op is .Delete {

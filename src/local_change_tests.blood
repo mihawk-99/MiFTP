@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn unreadable_selection(op: Operation)
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, LocalFiles, std.test.Asserts }
+{
+    assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-local-change") { root =>
+        let job = new_job(fixture(), op)
+        job.approved = true
+        job.local = root.clone()
+        job.side = .Local
+        job.paths = ["$root/blocked", "$root/.hidden"]
+        job.change.mode = "700"
+        job.change.permanent = true
+        job.change.apply_to = .All
+        let _ = job.change.folders.insert(job.paths[0].clone())
+        assert (try std.sys.Fs.write_atomic(job.paths[1], "keep")).is_ok()
+        let .Ok(original) = try std.sys.Fs.lstat(job.paths[1]) else { assert false; return }
+        assert (try std.sys.Fs.create_dir_mode(job.paths[0], 0o000)).is_ok()
+        let blocked = (try std.sys.Fs.list(job.paths[0])).is_err()
+        let reply = SolReply {}
+        let failed = blocked && (try change_local(job, mut reply)).is_err()
+        // Restore traversal before the temporary directory is removed.
+        job.paths = ["$root/blocked"]
+        job.op = .Permissions
+        job.change.apply_to = .Selected
+        let cleanup = SolReply {}
+        assert (try change_local(job, mut cleanup)).is_ok()
+        if !blocked { std.test.skip("This account can read mode 000 directories"); return }
+        assert failed && reply.changed == 0
+        assert (try std.sys.Fs.lstat("$root/.hidden")).ok() == .Some(original)
+    }).is_ok()
+}
+
+test "Local change preflight keeps all selected items when a subtree cannot be listed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles } { unreadable_selection(.Delete) }
+}
+
+test "Local change preflight keeps permissions when a subtree cannot be listed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles } { unreadable_selection(.Permissions) }
+}
+
+test "Local change preflight includes hidden files and leaves link targets alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-local-links") { root =>
+            let job = new_job(fixture(), .Permissions)
+            job.approved = true
+            job.local = root.clone()
+            job.side = .Local
+            job.paths = ["$root/tree"]
+            job.change.mode = "700"
+            job.change.apply_to = .All
+            let _ = job.change.folders.insert(job.paths[0].clone())
+            assert (try std.sys.Fs.make_dir_all("$root/tree/dir")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/tree/dir/.hidden", "keep")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/outside", "outside")).is_ok()
+            assert (try std.sys.Fs.symlink("../outside", "$root/tree/link")).is_ok()
+            let .Ok(original) = try std.sys.Fs.lstat("$root/outside") else { assert false; return }
+            let chmod = SolReply {}
+            assert (try change_local(job, mut chmod)).is_ok() && chmod.changed == 3 && chmod.skipped_links == 1
+            assert (try std.sys.Fs.lstat("$root/tree/dir/.hidden")).ok() is .Some(file) && file.mode & 0o777 == 0o700
+            job.op = .Delete
+            job.change.permanent = true
+            let deletion = SolReply {}
+            assert (try change_local(job, mut deletion)).is_ok() && deletion.changed == 4
+            assert (try std.sys.Fs.lstat("$root/tree")).is_err()
+            assert (try std.sys.Fs.lstat("$root/outside")).ok() == .Some(original)
+        }).is_ok()
+    }
+}
