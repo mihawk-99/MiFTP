@@ -47,6 +47,8 @@ class DesktopTest(unittest.TestCase):
                         DISPLAY=display, XAUTHORITY=str(auth), DBUS_SESSION_BUS_ADDRESS="disabled:",
                         LC_ALL="C.UTF-8", SDL_VIDEO_DRIVER="x11", SDL_RENDER_DRIVER="software",
                         SDL_VIDEO_X11_SCALING_FACTOR=str(scale), MIFTP_REDUCED_MOTION="1")
+        # Xvfb has no GPU. Avoid probing a host EGL driver during SDL startup.
+        self.env.update(LIBGL_ALWAYS_SOFTWARE="1", __EGL_VENDOR_LIBRARY_DIRS=tmp.name)
         subprocess.run(["xauth", "-f", auth, "add", display, ".", secrets.token_hex(16)],
                        env=self.env, check=True)
         server = subprocess.Popen(["Xvfb", display, "-auth", auth, "-nolisten", "tcp",
