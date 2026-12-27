@@ -15,14 +15,26 @@ Evidence and reproduction steps are in [compatibility checks](compatibility.md),
 - [x] Support configurable legacy FTP filename encodings and reject unrepresentable names.
 - [x] Revalidate recovered files and preserve changed copies.
 - [x] Verify cut inventories and recheck each source and destination before removal. Review the [remaining race window](desktop.md#move-copy-and-delete).
-- [ ] Preserve the original overwrite decision across retries and concurrent edits.
+- [x] Keep overwrite approval tied to the reviewed files. Recheck paused copies, saved sync plans, verified downloads and uploads before replacement.
+- [x] Recheck temporary files after failed verification and reject parent folder changes before retry.
+- [x] Preserve redirected local folders and remote edits made during recursive file operations.
+- [x] Verify selection identity through a local replacement that keeps both size and modification time.
+- [x] Reject partial server-side copies and check every copied file when SHA-256 is enabled.
+- [x] Exercise standard and Turbo upload interruptions, including a replacement at a temporary name.
+- [x] Check each restored FTP partial name and recheck local files after sequential and parallel writes.
+- [x] Preserve child pause and cancel decisions across a failed folder scan and Retry all.
 
 ## 2. Scale and transfer quality
 
 - [x] Measure queue and transfer costs, remove bottlenecks and retest.
 - [x] Test flat and nested batches of 100,000 files and a million-file workload where resources permit.
 - [x] Exercise latency, failures and limited bandwidth. Compare comparable workloads on the same server.
-- [x] Adapt tuning to the workload and validate responsiveness during transfers.
+- [x] Adapt tuning to the workload and measure responsiveness during transfers.
+- [x] Verify separate million-file selections and nested jobs in both directions, including recovery after an interrupted checkpoint.
+- [x] Reduce saved history size and keep the window available while preparing large queues.
+- [x] Move large history saves off the UI thread and time selection, progress and completion with a million rows.
+- [x] Recheck million-file transfers end to end and measure upload overhead on delayed connections.
+- [x] Test connection reuse during discovery with a failed server login and repeat the desktop comparison.
 
 ## 3. Connections
 
@@ -33,15 +45,21 @@ Evidence and reproduction steps are in [compatibility checks](compatibility.md),
 
 ## 4. Desktop
 
+- [x] Load older saved sites, retain significant whitespace and preserve independent changes across eight windows.
 - [x] Improve [Site Manager](site-manager.md) organization, queue controls and diagnostics.
 - [x] Add [scheduled transfers and completion actions](scheduling.md) and [recurring synchronization](sync.md#repeat-a-sync) with conflict safeguards.
 - [x] Review editing, two-way X11 Dolphin drags, keyboard navigation, accessibility, scaling and English and French UI.
 - [x] Exercise the application in isolated desktop sessions and review rendered screens.
+- [x] Verify type-to-select, menu handling and file transfers by dragging in both directions on KDE X11 and Wayland.
+- [x] Test the read-only AT-SPI hierarchy and focused controls with a live accessibility client in English and French.
+- [x] Announce the selected deletion target and put keyboard focus on Cancel before asking to remove originals.
 
 ## 5. Distribution
 
 - [x] Add CI, build instructions, Linux packages, verified updates and platform checks.
+- [x] Exercise the optimized CLI and terminal, large-queue startup and desktop services in the Linux workflow.
 - [ ] Review the English and French introductions and desktop documentation.
+- [x] Check Win64 SSH and socket layouts, exclude Linux-only imports from other builds and exercise a Windows Blood settings program under Wine.
 - [ ] Record release and reproduction steps, including platform limits.
 
 ## 6. Verification

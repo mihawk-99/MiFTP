@@ -13,14 +13,16 @@ On CachyOS or Arch Linux, install FileZilla, Bubblewrap, Xvfb, xvfb-run, xauth, 
 
 ```sh
 mkdir -p build
-blood build --opt 2 -o build/candidate
+blood --frozen build --opt 3 -o build/candidate
 python tests/performance_test.py build/candidate --case smoke --runs 1
 python tests/performance_test.py build/candidate --runs 3 --workers 2
 python tests/performance_test.py build/candidate --case delay --runs 3 --workers 8
 python tests/performance_test.py build/candidate --case epsv --runs 3
+python tests/performance_test.py build/candidate --no-filezilla --direction upload --case delay --case mixed --wait-refresh --workers 2 --runs 3
 python tests/performance_test.py build/candidate --case allo --direction upload --runs 3
 python tests/performance_test.py build/candidate --cli --case delay --case epsv --case private --runs 3
 python tests/performance_test.py build/candidate --cli --case small --runs 10
+python tests/performance_test.py build/candidate --case ftps --no-filezilla --workers 2 --runs 4
 python tests/performance_test.py build/candidate --cli --case delay --direction upload --policy resume --workers 2 --runs 3
 python tests/performance_test.py build/candidate --cli --case listonly --direction upload --workers 2 --runs 3
 ```
@@ -35,8 +37,10 @@ Use `--cli` to time whole MiFTP commands with the same private filesystem and lo
 | --- | --- |
 | `seconds` | First RETR or STOR through the last completed data channel. Includes commands between files. The rates use this interval. |
 | `publish_s` | First STOR through the last successful MFMT or RNTO response. Includes final timestamp and rename work. |
+| `cpu_s` | User and system CPU seconds of the MiFTP process, including shutdown and the desktop harness grace interval. |
 | `wall_s` | MiFTP CLI launch through process exit, including login, scanning, all transfers and publication. |
 | `queue_s` | MiFTP desktop launch until the harness observes the destination sizes, timestamps and saved successful queue outcome. Polling runs about every 20 ms. |
+| `refresh_s` | With `--wait-refresh`, time from the last successful rename through the desktop’s final free-space request on the loopback test server. |
 | `before_data_s` and `after_data_s` | Portions of the MiFTP CLI or desktop interval before the first RETR or STOR and after the last completed data channel. |
 
 Only the first two timers apply to both desktop clients. FileZilla starts a transfer from the file pane after login. MiFTP restores a folder job on launch. Comparing startup or queue completion across those workflows would include the test driver's interaction delay.
@@ -47,13 +51,87 @@ Client order rotates across runs. All clients use passive FTP, binary files, equ
 | --- | ---: | --- |
 | Small files | 300 × 8 KiB | Local loopback |
 | Control delay | 16 × 8 KiB | Each FTP command waits 40 ms in its own session thread |
+| Mixed folder (`mixed`) | 3 folders each containing files of 0 B, 8 KiB, 128 KiB and 2 MiB | Each FTP command waits 40 ms |
 | EPSV refusal (`epsv`) | 16 × 8 KiB | Same delay, with EPSV advertised in FEAT and refused with 502 |
 | Unnecessary allocation (`allo`) | 16 × 8 KiB | Same delay, with ALLO advertised in FEAT and answered with 202 |
 | Private replacement (`private`, CLI only) | 16 × 8 KiB | Same delay, replacing existing files and checking each retains mode 0600 |
 | Legacy FTP (`listonly`, CLI uploads) | 16 × 8 KiB | Same delay, only MFMT advertised and SIZE refused with 502 |
+| Explicit FTPS (`ftps`, MiFTP only) | 300 × 8 KiB | Temporary test CA, encrypted control and data connections required |
 | Bandwidth limit | 1 × 9 MiB | pyftpdlib throttles the single data channel at 4 MiB/s |
 
 The delay models command overhead only. It does not model packet loss, congestion or a particular WAN. The bandwidth limiter allows bursts, so a short sample may exceed the nominal cap.
+
+## Desktop comparison with connection reuse
+
+On December 27, 2026, MiFTP `76b121b` (optimized binary `bd4710a55fa7`) and FileZilla 3.72.1 completed 60 more loopback trials using pyftpdlib 2.2.0. The harness checked 7,596 files. Each number is the median elapsed time in seconds over three trials per client. Upload time includes the final timestamp or rename. Download time ends when the last data channel completes.
+
+| Workload | Workers | MiFTP download | FileZilla download | MiFTP upload | FileZilla upload |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 300 small files | 2 | 0.109 | 0.235 | 0.212 | 0.175 |
+| 300 small files | 8 | 0.074 | 0.128 | 0.218 | 0.177 |
+| 16 files with 40 ms command delay | 2 | 0.607 | 0.615 | 2.217 | 0.970 |
+| 16 files with 40 ms command delay | 8 | 0.125 | 0.132 | 0.532 | 0.565 |
+| One file with a bandwidth cap | 2 | 2.012 | 2.008 | 2.016 | 2.013 |
+
+MiFTP finished small downloads sooner and FileZilla finished small uploads sooner at both worker limits. With two workers, FileZilla finished the delayed upload in less than half the time. Eight workers narrowed that difference. The bandwidth cap left very little separation. These results include normal run-to-run variation. The most meaningful comparison is between clients in the same set of trials.
+
+With two workers the MiFTP desktop took 0.889 s for the small download, 0.725 s for the small upload and 3.969 s for the delayed upload from launch through saved queue results. The harness does not measure an equivalent launch interval for FileZilla.
+
+## Starting a folder upload
+
+When uploading one flat folder with 2 to 4,095 files on a direct, passive FTP connection, MiFTP can reuse the scanner connection for the first file. It starts other permitted logins while checking the remote folder. No worker writes a file until the checks finish. This applies to ordinary overwrite jobs on servers with MLSD and MLST. Cut, synchronization, recovery, Turbo and encrypted transfers use their existing setup.
+
+Four pairs in each interface compared `9e88cae` (binary `bd36485b108f`) with `76b121b` (`bd4710a55fa7`). The server delayed each command by 40 ms. All 256 files passed the content and timestamp checks. Each run sent 16 files of 8 KiB using two workers.
+
+| Median interval | Earlier | With reuse |
+| --- | ---: | ---: |
+| Desktop launch to saved successful result | 4.239 s | 3.943 s |
+| Desktop first upload to final rename | 2.221 s | 2.220 s |
+| CLI launch to exit | 2.952 s | 2.748 s |
+| CLI first upload to final rename | 2.219 s | 2.217 s |
+
+Each run saved one login. File-by-file size checks, timestamp setting, verification of the temporary name and final renames were unchanged. The savings are in setup. On loopback without added delay the earlier prototype had almost identical median launch-to-exit times over ten pairs of 300 files, about 0.238 seconds. The client closes unused logins after a failed listing or a cancelled job. An in-flight directory command can still take up to the configured timeout.
+
+~~~bash
+python3 tests/performance_test.py before after --direction upload --case delay --workers 2 --runs 4 --cli
+python3 tests/performance_test.py before after --direction upload --case delay --workers 2 --runs 4 --no-filezilla --wait-refresh
+~~~
+
+## Refreshing the remote folder after an upload
+
+A successful desktop upload on plain FTP can reuse the last worker’s connection to read the remote folder. The client still asks the server for a fresh listing and available space. A temporary connection failure during the refresh allows a new login to repeat the read. MiFTP keeps the completed upload.
+
+Four pairs per workload alternated the order of `095ac93` (binary `767f4d4758da`) and `8fc2c46` (`7c799dd95dee`). Both optimized clients used two workers and a 40 ms command delay. All 224 uploaded files passed the contents and timestamp checks. Times are medians in seconds.
+
+| Workload | First upload to last rename | Last rename to refresh | Launch to saved queue result |
+| --- | ---: | ---: | ---: |
+| 16 small files | 2.220 → 2.220 | 0.403 → 0.202 | 4.430 → 4.191 |
+| 12 mixed files | 1.658 → 1.658 | 0.403 → 0.202 | 3.876 → 3.694 |
+
+The client saved five login and configuration commands after publication. The upload itself took about the same time. The refresh timer ends when the test server answers the space request. It excludes the final redraw.
+
+## Faster small transfers over explicit FTPS
+
+On December 27, 2026, two versions of MiFTP used the same loopback FTPS server and two workers. The first was `0aaec91` (executable SHA-256 prefix `20f7606cd1e7`). The second added the TLS socket wait change in `fdc0c57` alone (`b695750007c3`). Both used Blood 0.0.23 at `--opt 3`, pyftpdlib 2.2.0 and pyOpenSSL 26.5.1. Install OpenSSL and pyOpenSSL for this test. The harness generates a new certificate for each server and gives only the corresponding client a copy to trust.
+
+Each entry is a median in seconds. Desktop trials ran in four pairs per direction and command-line trials in six, alternating the order. The first interval runs from the first data command through the last download or published upload. The second includes startup and runs through the saved queue result or command-line exit.
+
+| Client | Direction | Transfer before → after | From launch before → after | CPU before → after |
+| --- | --- | ---: | ---: | ---: |
+| Desktop | Download | 0.747 → 0.259 | 1.431 → 0.902 | 1.442 → 1.295 |
+| Desktop | Upload | 1.871 → 0.582 | 2.608 → 1.284 | 1.522 → 1.287 |
+| Command line | Download | 0.821 → 0.279 | 0.895 → 0.318 | 0.204 → 0.191 |
+| Command line | Upload | 1.537 → 0.409 | 1.589 → 0.434 | 0.214 → 0.193 |
+
+The client checks the socket in the direction requested by OpenSSL and continues as soon as data is available. A stalled connection still has an inactivity deadline. A missing TLS shutdown acknowledgement prevents publication.
+
+All 40 FTPS trials and 32 plain FTP controls passed, covering 17,056 files. Each pair had identical command counts. The transfer interval improved in every FTPS pair. Plain FTP results varied. With 40 ms command delays the plain upload median stayed at about 2.216 s. On small plain uploads, CPU time rose from 0.069 to 0.077 s in the median and was higher in all four pairs. The cause is unclear. These results are specific to this Linux loopback test.
+
+```sh
+python tests/performance_test.py before after --cli --case ftps --runs 6 --workers 2
+python tests/performance_test.py before after --no-filezilla --case ftps --runs 4 --workers 2
+python tests/performance_test.py before after --cli --case small --case delay --runs 4 --workers 2
+```
 
 ## Desktop comparison after the replacement checks
 
