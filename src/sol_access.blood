@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// SDL reports display scale in pixels and pointer events in window units.
+// High-density buffers already supply part or all of the requested scale.
+priv fn window_units(scale: f64, density: f64) -> f64 {
+    if density <= 0.0 || scale <= 0.0 { return 1.0 }
+    std.f64.clamp(scale/density, 1.0, 4.0)
+}
+
+priv fn initial_window() -> (i32, i32) needs { Sol } {
+    let display = Sol.primary_display()
+    let area: DisplayBounds = std.Default.default()
+    if display == 0 || !Sol.work_area(display, mut area) || area.width <= 0 || area.height <= 0 {
+        return (1360, 810)
+    }
+    let scale = window_units(Sol.content_scale(display).to_f64(), 1.0)
+    let w = std.num.max(1, area.width - 16)
+    let h = std.num.max(1, area.height - 48)
+    (std.num.min(w, (1360.0*scale).to_i32()), std.num.min(h, (810.0*scale).to_i32()))
+}
+
+priv fn modal_open(s: SolState) -> bool {
+    !(s.page is .None) || !(s.confirm is .Idle) || !(s.naming is .Idle)
+}
+
+priv fn wants_text(s: SolState) -> bool {
+    !(s.field is .None) && s.dialog_focus is .None
+}
+
+// Tab across the existing input order before visiting buttons. Only live,
+// visible targets from this dialog can receive keyboard focus.
+priv fn dialog_order(hits: Vec<Target>) -> Vec<Action> {
+    let controls: Vec<Action> = []
+    for fields in [true, false] {
+        for item in hits {
+            let action = item.action
+            if (action is .Edit(_)) != fields || action is .None { continue }
+            if !controls.contains(action) { controls.push(action) }
+        }
+    }
+    controls
+}
+
+priv fn dialog_key(mut s: SolState, hits: Vec<Target>, key: u32, mods: u32, repeated: bool) -> bool needs { Sol } {
+    if !modal_open(s) || s.measuring || (s.page is .Manager && (s.manager.charset is .Some(_) || s.manager.files.waiting)) {
+        s.dialog_focus = .None
+        return false
+    }
+    if key == 27 {
+        s.dialog_focus = .None
+        return false
+    }
+    let button = !(s.dialog_focus is .None)
+    if (mods & 0xfc0) != 0 {
+        // A modifier press alone must never change which button Enter
+        // invokes, or redirect input to a pending name or fingerprint.
+        return button && key != 'q' && !(s.page is .Manager && (key == 's' || key == 'e'))
+    }
+    let arrow = button && (key == KEY_LEFT || key == KEY_RIGHT || key == KEY_UP || key == KEY_DOWN)
+    if key == 9 || arrow {
+        let order = dialog_order(hits)
+        let n = order.len()
+        if n == 0 { return true }
+        let back = key == KEY_LEFT || key == KEY_UP || (key == 9 && (mods & 3) != 0)
+        let current = if button { s.dialog_focus } else { Action.Edit(s.field) }
+        let next = if back { n - 1 } else { 0u64 }
+        for i in 0..n {
+            if order[i] == current {
+                next = if back { (i+n-1)%n } else { (i+1)%n }
+                break
+            }
+        }
+        if order[next] is .Edit(field) {
+            s.dialog_focus = .None
+            if s.field != field { edit(mut s, field) }
+        } else {
+            // These dialogs read a pending value directly on confirmation.
+            if !(s.field is .ItemName | .Mode | .Fingerprint) { blur(mut s) }
+            s.dialog_focus = order[next]
+        }
+        return true
+    }
+    if !button { return false }
+    if (key == 13 || key == 0x40000058 || key == 32) && !repeated {
+        let action = s.dialog_focus
+        if dialog_order(hits).contains(action) { activate(mut s, action, false) }
+        else { s.dialog_focus = .None }
+    }
+    true
+}
+
+priv fn draw_dialog_focus(c: Canvas, s: SolState, hits: Vec<Target>) needs { Sol } {
+    if s.dialog_focus is .None { return }
+    for item in hits {
+        if item.action == s.dialog_focus {
+            let r = inset(item.bounds, -2.0)
+            outline(c.cr, r, 5.0, if s.prefs.light { WHITE } else { INK }, 4.0)
+            outline(c.cr, r, 5.0, if s.prefs.light { 0x0058ac } else { WHITE }, 2.0)
+            return
+        }
+    }
+}

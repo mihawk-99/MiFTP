@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Check actual window geometry, modal focus and keyboard actions on private X displays."""
+
+from pathlib import Path
+import os
+import secrets
+import subprocess
+import tempfile
+import time
+import unittest
+
+from PIL import ImageChops, ImageGrab
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = Path(os.environ.get("MIFTP_BIN", ROOT / "miftp")).resolve()
+OUTPUT = os.environ.get("MIFTP_SCREENSHOTS")
+
+
+class AccessibilityTest(unittest.TestCase):
+    def tool(self, *args):
+        result = subprocess.run(["xdotool", *args], env=self.env, text=True, timeout=5,
+                                capture_output=True)
+        if result.returncode and args[0] != "search":
+            self.fail(result.stderr)
+        return result.stdout.strip()
+
+    def stop(self, child):
+        child.terminate()
+        try:
+            child.wait(5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+    def start(self, width, height, scale):
+        tmp = tempfile.TemporaryDirectory(prefix="miftp-access-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        auth = self.home / ".Xauthority"
+        auth.touch(mode=0o600)
+        display = f":{1000 + secrets.randbelow(30000)}"
+        self.env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH") if k in os.environ}
+        self.env.update(HOME=tmp.name, XDG_RUNTIME_DIR=tmp.name, XDG_CONFIG_HOME=tmp.name + "/cfg",
+                        XDG_DATA_HOME=tmp.name + "/data", XDG_CACHE_HOME=tmp.name + "/cache",
+                        DISPLAY=display, XAUTHORITY=str(auth), DBUS_SESSION_BUS_ADDRESS="disabled:",
+                        LC_ALL="C.UTF-8", SDL_VIDEO_DRIVER="x11", SDL_RENDER_DRIVER="software",
+                        SDL_VIDEO_X11_SCALING_FACTOR=str(scale), MIFTP_REDUCED_MOTION="1")
+        subprocess.run(["xauth", "-f", auth, "add", display, ".", secrets.token_hex(16)],
+                       env=self.env, check=True)
+        server = subprocess.Popen(["Xvfb", display, "-auth", auth, "-nolisten", "tcp",
+                                   "-screen", "0", f"{width}x{height}x24"], env=self.env)
+        self.addCleanup(self.stop, server)
+        for _ in range(60):
+            time.sleep(.05)
+            self.assertIsNone(server.poll())
+            if self.tool("search", "--name", "^$"):
+                break
+        self.app = subprocess.Popen([BINARY, "gui"], cwd=ROOT, env=self.env)
+        self.addCleanup(self.stop, self.app)
+        for _ in range(100):
+            time.sleep(.05)
+            self.assertIsNone(self.app.poll())
+            self.window = self.tool("search", "--onlyvisible", "--pid", str(self.app.pid),
+                                    "--name", "^MiFTP$").splitlines()
+            if self.window:
+                break
+        self.assertTrue(self.window, "No MiFTP window on the isolated display")
+        self.window = self.window[-1]
+        self.tool("windowfocus", "--sync", self.window)
+        time.sleep(.3)
+        geometry = self.tool("getwindowgeometry", "--shell", self.window)
+        g = dict(line.split("=", 1) for line in geometry.splitlines())
+        x, y, w, h = [int(g[key]) for key in ("X", "Y", "WIDTH", "HEIGHT")]
+        self.bounds = (x, y, x + w, y + h)
+        return w, h
+
+    def capture(self, name):
+        time.sleep(.2)
+        previous = os.environ.get("XAUTHORITY")
+        try:
+            os.environ["XAUTHORITY"] = self.env["XAUTHORITY"]
+            image = ImageGrab.grab(bbox=self.bounds, xdisplay=self.env["DISPLAY"]).convert("RGB")
+        finally:
+            if previous is None:
+                del os.environ["XAUTHORITY"]
+            else:
+                os.environ["XAUTHORITY"] = previous
+        if OUTPUT:
+            Path(OUTPUT).mkdir(parents=True, exist_ok=True)
+            image.save(Path(OUTPUT) / f"{name}.png")
+        return image
+
+    def test_small_display(self):
+        w, h = self.start(1024, 640, 1)
+        self.tool("key", "ctrl+s")
+        image = self.capture("small-manager")
+        self.assertLessEqual(w, 1024)
+        self.assertLessEqual(h, 640)
+        self.check_manager(image, min(w/960, h/636))
+
+    def test_large_display(self):
+        w, h = self.start(2560, 1440, 1.5)
+        self.tool("key", "ctrl+s")
+        image = self.capture("large-manager")
+        self.assertGreaterEqual(w, 1980)
+        self.assertGreaterEqual(h, 1180)
+        self.check_manager(image, 1.5)
+
+    def check_manager(self, image, scale):
+        # Both visible edges of the Site Manager must follow the same scale
+        # as its hit targets. Click Cancel at the physical pixel coordinate.
+        left = (image.width - 876 * scale) / 2
+        top = (image.height - 565 * scale) / 2
+        self.assertGreater(min(left, top), 2)
+        color = (12, 33, 81)
+        point = (round(left + 10 * scale), round(top + 10 * scale))
+        self.assertEqual(image.getpixel(point), color)
+        self.assertEqual(image.getpixel((image.width - point[0], image.height - point[1])), color)
+        x, y = round(left + 584 * scale), round(top + 530 * scale)
+        self.tool("mousemove", "--window", self.window, str(x), str(y), "click", "1")
+        closed = self.capture(f"closed-{image.width}")
+        self.assertNotEqual(closed.getpixel(point), color, "Cancel missed the visible button")
+
+    def test_name_dialog_buttons(self):
+        self.start(1600, 1000, 1)
+        self.tool("key", "Escape", "Left", "ctrl+shift+n")
+        self.tool("type", "cancelled")
+        text = self.capture("name-text")
+        self.tool("key", "Tab")
+        cancel = self.capture("name-cancel")
+        self.tool("key", "Return")
+        time.sleep(.3)
+        self.assertFalse((self.home / "cancelled").exists(), "Enter ignored the focused Cancel button")
+        diff = ImageChops.difference(text, cancel).getbbox()
+        self.assertIsNotNone(diff, "Keyboard focus must be visible")
+        self.assertGreater(diff[3], text.height // 2 + 80, "Missing button focus indicator")
+        self.tool("key", "ctrl+shift+n")
+        self.tool("type", "created")
+        self.tool("key", "shift+Tab")
+        self.capture("name-create")
+        self.tool("key", "space")
+        for _ in range(60):
+            if (self.home / "created").is_dir():
+                break
+            time.sleep(.05)
+        self.assertTrue((self.home / "created").is_dir())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

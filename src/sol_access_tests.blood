@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Display scale is independent of high density framebuffer scaling" {
+    assert window_units(1.5, 1.0) == 1.5
+    assert window_units(2.0, 2.0) == 1.0
+    assert window_units(0.0, 0.0) == 1.0
+    let a = scaled_layout(2040, 1215, Preferences {}, false, 1.5)
+    let b = layout_for(1360, 810)
+    assert a.scale == 1.5 && a.local.w == b.local.w && a.queue.y == b.queue.y
+    let compact = scaled_layout(800, 480, Preferences {}, true, 2.0)
+    assert compact.w > 875.0 && compact.h > 565.0
+    assert list_rows(compact.local) > 0 && compact.queue.y < compact.h
+}
+
+test "Dialog keyboard focus preserves text and activates only visible buttons" {
+    provide { Sol } {
+        let s = SolState { naming: .Create, field: .ItemName, input: "résumé" }
+        let hits: Vec<Target> = []
+        let r = box(0.0, 0.0, 64.0, 32.0)
+        target(mut hits, r, .Edit(.ItemName))
+        target(mut hits, r, .Cancel)
+        target(mut hits, r, .Cancel)
+        target(mut hits, r, .ApplyName)
+        assert dialog_key(mut s, hits, 9, 0, false)
+        assert s.dialog_focus is .Cancel && !wants_text(s)
+        assert dialog_key(mut s, hits, 13, 0, true)
+        assert s.naming is .Create && s.input == "résumé"
+        assert dialog_key(mut s, hits, KEY_RIGHT, 0, false)
+        assert s.dialog_focus is .ApplyName
+        assert dialog_key(mut s, hits, 9, 0, false)
+        assert wants_text(s) && s.input == "résumé"
+        assert dialog_key(mut s, hits, 9, 1, false)
+        assert s.dialog_focus is .ApplyName
+        hits.clear()
+        assert dialog_key(mut s, hits, 32, 0, false)
+        assert s.pending is .None && s.dialog_focus is .None
+        s.naming = .Idle
+        assert !dialog_key(mut s, hits, 'a', 0, false)
+    }
+}
+
+test "Settings buttons can be reached by keyboard after their fields" {
+    provide { Sol } {
+        let s = SolState { page: .Settings, field: .MaxTransfers, input: "7" }
+        let hits: Vec<Target> = []
+        let r = box(10.0, 10.0, 120.0, 32.0)
+        target(mut hits, r, .SettingsTab(.Connection))
+        target(mut hits, r, .Edit(.MaxTransfers))
+        target(mut hits, r, .Notify)
+        assert dialog_key(mut s, hits, 9, 0, false)
+        assert s.opts.max_workers == 7 && s.dialog_focus is .SettingsTab(.Connection)
+        assert dialog_key(mut s, hits, 13, 0, false)
+        assert s.settings_tab is .Connection
+        assert dialog_key(mut s, hits, 9, 0, false)
+        assert dialog_key(mut s, hits, 32, 0, false)
+        assert s.prefs.notify
+    }
+}
