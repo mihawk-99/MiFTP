@@ -103,6 +103,26 @@ def passive_fallback(root):
     print("PASS EPSV fallback distinguishes permanent and temporary refusals")
 
 
+def reuse_login(tmp, root):
+    local = tmp / "batch"
+    local.mkdir()
+    (local / "test.bin").write_bytes(b"session test")
+    target = tmp / "target"
+    target.mkdir()
+    with ftp(root, "127.0.0.1") as (port, events):
+        for allowed, command in [(2, ("upload", local, "/")),
+                                 (2, ("download", "/batch", target)),
+                                 (1, ("sha256", "/batch/test.bin")),
+                                 (1, ("mkdir", "/empty")),
+                                 (1, ("rm", "/empty"))]:
+            events.clear()
+            run("127.0.0.1", port, "-j", "1", *command)
+            # At most one scan/control connection plus a single file worker.
+            assert events.count("USER") <= allowed and events.count("FEAT") == 1, (command, events)
+    assert (target / "batch/test.bin").read_bytes() == (local / "test.bin").read_bytes()
+    print("PASS CLI reuses its initial login for scans and single-session commands")
+
+
 def slow_login(tmp, root):
     # A previously hard-coded desktop timer aborted every login after 15s.
     env = dict(os.environ, HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "cfg"),
@@ -136,6 +156,7 @@ def main():
         root = tmp / "server"
         root.mkdir()
         passive_fallback(root)
+        reuse_login(tmp, root)
         if "--slow-greeting" in sys.argv:
             slow_login(tmp, root)
         with ftp(root, "127.0.0.1") as (port, events):

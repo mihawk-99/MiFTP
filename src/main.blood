@@ -388,35 +388,34 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
             return 0u8
         }
 
-        FtpClient.close(move first)
         if cmd == "mkdir" {
+            let ctrl = move first
+            defer FtpClient.close(move ctrl)
             if pos.len() < 2 {
                 fail FtpError { msg: "Usage: miftp mkdir <remote_path>" }
             }
-            let ctrl = FtpClient.connect(cfg, feat)?
-            defer FtpClient.close(move ctrl)
             ctrl.mkdir_recursive(pos[1])?
             println_out("Created ${pos[1]}")
             return 0u8
         }
 
         if cmd == "rm" {
+            let ctrl = move first
+            defer FtpClient.close(move ctrl)
             if pos.len() < 2 {
                 fail FtpError { msg: "Usage: miftp rm <remote_path>" }
             }
-            let ctrl = FtpClient.connect(cfg, feat)?
-            defer FtpClient.close(move ctrl)
             ctrl.remove_recursive(pos[1])?
             println_out("Deleted ${pos[1]}")
             return 0u8
         }
 
         if cmd == "sha256" {
+            let ctrl = move first
+            defer FtpClient.close(move ctrl)
             if pos.len() < 2 {
                 fail FtpError { msg: "Usage: miftp sha256 <remote_path>" }
             }
-            let ctrl = FtpClient.connect(cfg, feat)?
-            defer FtpClient.close(move ctrl)
             let hex = ctrl.remote_sha256(pos[1])?
             println_out("$hex  ${pos[1]}")
             return 0u8
@@ -425,6 +424,7 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
         if cmd == "upload" || cmd == "download" {
             let upload = cmd == "upload"
             if pos.len() < 3 {
+                FtpClient.close(move first)
                 fail FtpError { msg: if upload { "Usage: miftp upload <local_path> <remote_dir>" }
                     else { "Usage: miftp download <remote_path> <local_dir>" } }
             }
@@ -438,12 +438,13 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
             update_limits(slots, opts)
             let meter = TransferMeter {}
             let notices = std.sync.Mutex.new(ChildBoard {})
-            let sum = stream_selection(job, slots, meter, notices)
+            let sum = stream_with_session(job, slots, meter, notices, .Some(move first))
             let _ = std.sync.Mutex.into_inner(move notices)
             print_summary(if upload { "Upload" } else { "Download" }, sum)
             return if sum.failed_files == 0 { 0u8 } else { 1u8 }
         }
 
+        FtpClient.close(move first)
         if cmd == "bench" {
             if pos.len() < 2 {
                 fail FtpError { msg: "Usage: miftp bench <remote_dir> [size_mb]" }
