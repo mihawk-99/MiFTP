@@ -139,7 +139,7 @@ priv fn start_file(slot: FileMeter, now: u64) {
 
 priv fn finish_file(slot: FileMeter, ok: bool, skipped: bool) {
     let code = if !ok { FILE_FAILED } else if skipped { FILE_SKIPPED } else { FILE_OK }
-    let _ = slot.results.fetch_or(code, .Relaxed)
+    let _ = slot.results.fetch_or(code, .Release)
     let _ = slot.remaining.fetch_sub(1, .Release)
 }
 
@@ -157,13 +157,24 @@ priv struct FileReading {
     scanning: bool = false
 }
 
-priv fn read_meter(slot: FileMeter) -> FileReading {
-    let remaining = slot.remaining.load(.Acquire)
+// The counter starts at zero before discovery. Observe a published
+// result first so the counter cannot still read that initial zero while
+// the scanner holds the parent open. The last release of the counter
+// covers every worker's result, including a failure arriving last.
+priv fn file_settled(slot: FileMeter) -> bool {
+    slot.results.load(.Acquire) != 0 && slot.remaining.load(.Acquire) == 0
+}
+
+priv fn sampled_outcome(slot: FileMeter, settled: bool) -> u8 {
+    if !settled { return 0 }
     let codes = slot.results.load(.Relaxed)
-    let outcome = if remaining != 0 { 0u8 }
-                  else if (codes & FILE_FAILED) != 0 { FILE_FAILED }
-                  else if (codes & FILE_OK) != 0 { FILE_OK }
-                  else { codes }
+    if (codes & FILE_FAILED) != 0 { FILE_FAILED }
+    else if (codes & FILE_OK) != 0 { FILE_OK }
+    else { codes }
+}
+
+priv fn read_meter(slot: FileMeter) -> FileReading {
+    let outcome = sampled_outcome(slot, file_settled(slot))
     FileReading {
         incomplete_scan: slot.incomplete_scan.load(.Acquire),
         started: slot.started.load(.Acquire),

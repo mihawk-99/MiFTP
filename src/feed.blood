@@ -246,7 +246,7 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
     let complete = false
     // The scan sentinel keeps the parent open. It must not turn a folder
     // of skipped files into a successful copy. Empty folders still count.
-    defer { if !meter.rows.is_empty() { finish_file(slot, complete, first > 0) } }
+    defer { if !meter.rows.is_empty() { finish_discovery(slot, complete, first) } }
     let checked = std.Set.new<str>()
     if job.resume_tree is .Some(saved) {
         recovery_folder(mut cli, queue, root, root.local, upload, mut checked)?
@@ -314,7 +314,13 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
     complete = true
 }
 
-priv fn mark_incomplete(slot: FileMeter) { slot.incomplete_scan.store(true, .Release) }
+priv fn discovery_failed(slot: FileMeter) -> bool { slot.incomplete_scan.load(.Acquire) }
+
+priv fn finish_discovery(slot: FileMeter, complete: bool, files: u64) {
+    // Publish the retry scope before the directory can appear finished.
+    if !complete { slot.incomplete_scan.store(true, .Release) }
+    finish_file(slot, complete, files > 0)
+}
 
 priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots,
                       notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport, move initial: Option<FtpClient>)
@@ -368,10 +374,10 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
         if (try scan_source(mut cli, job, i, entries, queue, meter, slots, notices, mut report)) is .Err(FtpError { msg }) {
             // One inaccessible or cancelled folder must not discard the
             // other top-level files selected in the same drag.
-            if !meter.rows.is_empty() {
-                mark_incomplete(slot)
+            // A failed scan already released its directory sentinel.
+            if !meter.rows.is_empty() && !discovery_failed(slot) {
                 expect_file(slot, 0)
-                finish_file(slot, false, false)
+                finish_discovery(slot, false, 0)
             }
             report.issues.push("${job.paths[i]}: $msg")
         }

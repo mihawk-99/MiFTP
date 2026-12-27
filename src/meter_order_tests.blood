@@ -1,0 +1,32 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Queue meter cannot publish the first child while discovery is starting" {
+    let slot = FileMeter {}
+    // Pause the reader after its first check. The producer starts a
+    // directory and one worker finishes while the directory remains open.
+    let settled = file_settled(slot)
+    expect_file(slot, 0)
+    expect_file(slot, 50)
+    finish_file(slot, true, false)
+    assert sampled_outcome(slot, settled) == 0
+    assert read_meter(slot).outcome == 0
+    expect_file(slot, 12)
+    finish_discovery(slot, true, 2)
+    assert read_meter(slot).outcome == 0
+    finish_file(slot, false, false)
+    assert read_meter(slot).outcome == FILE_FAILED
+}
+
+test "Queue meter tags an interrupted directory before the parent leaves discovery" {
+    let slot = FileMeter {}
+    expect_file(slot, 0)
+    expect_file(slot, 40)
+    finish_file(slot, true, false)
+    finish_discovery(slot, false, 1)
+    // The desktop can sample here, before produce_files handles the error.
+    let part = read_meter(slot)
+    assert part.outcome == FILE_FAILED && part.incomplete_scan
+}
