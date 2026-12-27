@@ -67,7 +67,23 @@ class AnnouncementTest(DesktopTest):
         (config / "queue.json").write_text(json.dumps(dict(version=1, rows=[row])))
         (self.home / "AAA").mkdir()
         (self.home / "BBB").mkdir()
+        for name in ("_meta", "meta", "2clair", "éclair"):
+            (self.home / name).touch()
         return super().launch()
+
+    def check_prefixes(self):
+        # SDL can normalize the AZERTY key for é to 2 in shortcut events.
+        # Switch only the isolated Xvfb keyboard, and query the real caret.
+        for layout, cases in (("us", (("underscore", "_meta"),)),
+                              ("fr", (("eacute", "éclair"), ("2", "2clair")))):
+            subprocess.run(["setxkbmap", "-layout", layout], check=True, env=self.env, timeout=5)
+            for key, filename in cases:
+                self.tool("key", "Home")
+                self.expect("AAA")
+                self.tool("key", key)
+                self.expect(filename)
+                self.assertEqual(self.active("local_item").get_name(), filename)
+        subprocess.run(["setxkbmap", "-layout", "us"], check=True, env=self.env, timeout=5)
 
     def check_private(self, text):
         for forbidden in ("NeverReadThis", "127.0.0.1", str(self.home)):
@@ -325,6 +341,10 @@ class AnnouncementTest(DesktopTest):
         self.assertEqual(item.get_parent().get_role(), roles.LIST)
         self.assertIn("BBB", item.get_name())
         self.assertTrue(item.get_state_set().contains(state.SELECTED))
+        self.check_prefixes()
+        self.tool("key", "Home", "Down")
+        self.expect("BBB")
+        self.assertTrue(self.active("local_item").get_state_set().contains(state.SELECTED))
         # The caret can move to AAA without changing the selected folder.
         self.tool("key", "ctrl+Up")
         self.expect("AAA")
