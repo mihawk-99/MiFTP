@@ -508,7 +508,7 @@ priv fn upload_single_turbo(
 
 /// Parallel multi-stream download of a single large file using N concurrent PRETR streams.
 priv fn download_single_turbo(
-    cfg: ServerConfig, private_copy: bool,
+    cfg: ServerConfig, private_copy: bool, mut downloaded: Option<std.sys.Stat>,
     feat: ServerFeatures,
     opts: EngineOptions,
     job: FileJob,
@@ -582,13 +582,10 @@ priv fn download_single_turbo(
         }
     }
 
-    let _ = try std.sys.Fs.close(move local_fd)
-
-    if failed.load(std.sync.Ordering.Relaxed) {
-        let em = std.sync.Mutex.into_inner(move first_err)
-        fail FtpError { msg: em }
-    }
-    let _ = std.sync.Mutex.into_inner(move first_err)
+    let closed = try finish_download(move local_fd, mut downloaded, mut created)
+    let em = std.sync.Mutex.into_inner(move first_err)
+    if failed.load(std.sync.Ordering.Relaxed) { fail FtpError { msg: em } }
+    if closed is .Err(FtpError { msg }) { fail FtpError { msg } }
 
     if !feat.xsha256 && !job.expected_hash.is_empty() && job.comparison.is_empty() {
         // The remote source was streamed into a hash before this download.

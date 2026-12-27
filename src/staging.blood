@@ -48,14 +48,20 @@ priv fn stage_job(job: FileJob, upload: bool) -> FileJob needs { std.sys.Fs } {
     stage
 }
 
-priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: Option<std.sys.Stat>)
+priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: Option<std.sys.Stat>,
+                         mut downloaded: Option<std.sys.Stat>)
     needs { std.sys.Fs, SecureIO } fails { FtpError }
 {
     try {
         let st = std.sys.Fs.lstat(stage.local_path)?
+        if !(downloaded is .Some(saved) && intact_copy(saved, st)) {
+            fail FtpError { msg: "Partial download changed during verification. Left unchanged: ${stage.local_path}" }
+        }
         if !(st.kind is .File) || st.nlink != 1 || st.len != job.size {
             fail FtpError { msg: "Incomplete download of ${job.remote_path}" }
         }
+        // Our own time and permission updates can now change the file's ctime.
+        downloaded = .None
         if preserve && job.source_ns is .Some(ns) {
             std.sys.Fs.set_times_nofollow(stage.local_path, .Omit, .At { value: std.time.Timestamp { ns } })?
         }
@@ -255,10 +261,10 @@ priv fn discard_paused_upload(cfg: ServerConfig, feat: ServerFeatures, path: str
 
 // A different file can now occupy the old partial's name. Compare the
 // inode and change time too, even when the size and mtime still match.
-priv fn discard_paused_download(cfg: ServerConfig, path: str, saved: Option<std.sys.Stat>) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn discard_owned_download(cfg: ServerConfig, path: str, saved: Option<std.sys.Stat>) needs { std.sys.Fs, std.sys.Stdio } {
     if saved is .Some(st) && st.kind is .File && st.nlink == 1 && (try std.sys.Fs.lstat(path)).ok() == saved {
         if (try std.sys.Fs.remove(path)).is_err() && cfg.verbose {
-            std.sys.Stdio.eprintln("Could not discard paused download: $path")
+            std.sys.Stdio.eprintln("Could not discard temporary download: $path")
         }
     }
 }
@@ -394,14 +400,19 @@ priv fn checked_file(
     // triggers verification even without --verify. Sync pins its own version.
     let pin_download = !upload && job.comparison.is_empty()
     let writing = offset > 0
+    let downloaded: Option<std.sys.Stat> = .None
     errdefer {
         let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
                    (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
         if writing && keep {
             if upload { first.written = true }
+            else if downloaded is .Some(_) { first.local_partial = downloaded }
             else { first.local_partial = (try local_snapshot(stage.local_path)).ok() ?? .None }
         }
-        if writing && !keep { discard_partial(mut cli, job, stage, upload) }
+        if writing && !keep {
+            if downloaded is .Some(_) { discard_owned_download(cli.cfg, stage.local_path, downloaded) }
+            else { discard_partial(mut cli, job, stage, upload) }
+        }
     }
     // A new destination has no approved bytes to reuse. A late file
     // must fail the live check at publication, even if its size matches.
@@ -454,10 +465,12 @@ priv fn checked_file(
     }
     if offset == job.size && offset > 0 {
         // The previous process may have stopped between verification and publication.
+        if !upload { downloaded = local_snapshot(stage.local_path)? }
     } else if upload {
         cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot, slots, current, mut writing)?
     } else {
-        cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, before is .Some(_), slot, slots, current, mut writing)?
+        cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, before is .Some(_),
+                                   slot, slots, current, mut writing, mut downloaded)?
     }
     errdefer { undo_bytes(slot, current, job.size - offset) }
     let verify = opts.verify_sha256 || offset > 0 || !job.expected_hash.is_empty() || !guard.source_digest.is_empty()
@@ -467,6 +480,9 @@ priv fn checked_file(
         pending = prepare_upload(mut cli, stage, job, before, guard, opts.preserve_mtime, verify)?
     }
     if verify {
+        if !upload && (downloaded is .None || local_snapshot(stage.local_path)? != downloaded) {
+            fail FtpError { msg: "Partial download changed during transfer. Left unchanged: ${stage.local_path}" }
+        }
         let digest = hash_local(stage.local_path, slot)?
         if (!job.expected_hash.is_empty() && digest != job.expected_hash) ||
            (!guard.source_digest.is_empty() && digest != guard.source_digest) {
@@ -492,7 +508,7 @@ priv fn checked_file(
         else if guard.size is .Some(_) || guard.stamp is .Some(_) {
             check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)?
         } else if verify { check_verified_source(mut cli, job, slots, slot)? }
-        publish_download(stage, job, opts.preserve_mtime, before)?
+        publish_download(stage, job, opts.preserve_mtime, before, mut downloaded)?
     }
     false
 }
@@ -536,8 +552,12 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         publish_upload(mut cli, stage, job, before, guard, pending, slots, slot)?
     } else {
-        errdefer { if created { remove_local_partial(stage.local_path) } }
-        download_single_turbo(cfg, before is .Some(_), feat, opts, stage, slot, slots, current, mut created)?
+        let downloaded: Option<std.sys.Stat> = .None
+        errdefer {
+            if downloaded is .Some(_) { discard_owned_download(cfg, stage.local_path, downloaded) }
+            else if created { remove_local_partial(stage.local_path) }
+        }
+        download_single_turbo(cfg, before is .Some(_), mut downloaded, feat, opts, stage, slot, slots, current, mut created)?
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         if !job.comparison.is_empty() || guard.stamp is .Some(_) {
             let cli = FtpClient.connect(cfg, feat)?
@@ -545,6 +565,6 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
             if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
             else { check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)? }
         }
-        publish_download(stage, job, opts.preserve_mtime, before)?
+        publish_download(stage, job, opts.preserve_mtime, before, mut downloaded)?
     }
 }

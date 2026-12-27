@@ -932,17 +932,36 @@ pub fn FtpClient.upload_file_standard(
     transfer_payload(mut cli, fd, remote_path, p, slot, slots, current, mut created)?
 }
 
+// Record the actual file we wrote, even if its path has already been
+// replaced. An unidentifiable file must not be published or removed.
+priv fn finish_download(move fd: std.os.Fd, mut saved: Option<std.sys.Stat>, mut created: bool)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    saved = (try std.sys.Fs.stat_fd(fd)).ok()
+    let closed = try std.sys.Fs.close(move fd)
+    if saved is .None {
+        created = false
+        fail FtpError { msg: "Cannot inspect the temporary download" }
+    }
+    if closed is .Err(e) { fail FtpError { msg: "Local write failed while closing the download ($e)" } }
+}
+
 pub fn FtpClient.download_file_standard(
     mut cli: FtpClient, remote_path: str, local_path: str, start_off: u64, expected: u64, private_copy: bool,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool, mut saved: Option<std.sys.Stat>,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(local_path), how, if private_copy { 0o600 } else { 0o644 })? }
              catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
-    defer { let _ = try std.sys.Fs.close(move fd) }
     created = true
     let p = Payload { offset: start_off, length: expected - start_off, upload: false, small_sftp_reads: cli.small_sftp_reads }
-    transfer_payload(mut cli, fd, remote_path, p, slot, slots, current, mut created)?
+    let result = try transfer_payload(mut cli, fd, remote_path, p, slot, slots, current, mut created)
+    let closed = try finish_download(move fd, mut saved, mut created)
+    if result is .Err(FtpError { msg }) { fail FtpError { msg } }
+    if closed is .Err(FtpError { msg }) {
+        undo_bytes(slot, current, p.length)
+        fail FtpError { msg }
+    }
 }
 
 pub fn FtpClient.upload_slice_pstor(

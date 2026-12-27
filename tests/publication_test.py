@@ -967,6 +967,40 @@ class PublicationTest(unittest.TestCase):
                     self.assertEqual(list(self.remote.iterdir()), [self.target] if replace else [], result)
                     self.assertEqual(result.returncode, 1, result)
 
+    def test_verified_download_keeps_a_stage_edited_during_readback(self):
+        for change in ("replace", "edit", "open"):
+            with self.subTest(change=change):
+                write(self.client, b"original", EARLY)
+                write(self.target, b"server", MIDDLE)
+                local = self.local
+                reads = []
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        reads.append(path)
+                        if len(reads) == (1 if change == "open" else 2):
+                            # A save can replace the name while its descriptor
+                            # is open or after the local checksum has finished.
+                            stage, = local.glob(".miftp-*.part")
+                            stamp = stage.stat().st_mtime_ns
+                            if change != "edit":
+                                replacement = local / "next"
+                                replacement.write_bytes(b"edited")
+                                replacement.replace(stage)
+                            else:
+                                stage.write_bytes(b"edited")
+                            os.utime(stage, ns=(stamp, stamp))
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--verify", "--retries", "1", "download", "/report", self.local)
+                self.assertGreaterEqual(len(reads), 1 if change == "open" else 2, result)
+                self.assertEqual(self.client.read_bytes(), b"original", result)
+                self.assertEqual(result.returncode, 1, result)
+                stage, = self.local.glob(".miftp-*.part")
+                self.assertEqual(stage.read_bytes(), b"edited")
+                stage.unlink()
+
     def test_verified_upload_checks_content_after_metadata_changes(self):
         write(self.client, b"client", MIDDLE)
         for change in ("MFMT", "CHMOD"):
