@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// One guarded transfer on the second page must keep its original
+// comparison even after a neighboring cancellation moves it to another page.
+priv fn check_guarded_page(root: str) needs { std.sys.Fs } {
+    let s = fixture()
+    s.queue_path = "$root/queue.json"
+    s.paused = true
+    s.local.path = "/local"
+    s.remote.path = "/remote"
+    let job = new_job(s, .Upload)
+    job.destination = "/remote"
+    job.opts.verify_existing = true
+    job.opts.verify_sha256 = true
+    job.opts.preserve_mtime = false
+    for i in 0..PAGE_ROWS+2 { job.paths.push("/local/étoile-$i") }
+    let name = "étoile-$PAGE_ROWS"
+    job.guards.insert_str_view(name, Difference {
+        path: name.clone(),
+        local: .Some(TreeItem { path: name.clone(), dir: false, size: 12, modified: "20261225000000" }),
+        remote: .Some(TreeItem { path: name.clone(), dir: false, size: 3, modified: "20261224000000" }),
+    })
+    s.queue.push_back(move job)
+    queue_changed(mut s)
+    for pass in 0..3 {
+        if pass == 1 { s.paused = false; queue_changed(mut s) }
+        if pass == 2 { adjust_waiting(mut s, PAGE_ROWS-1, .Cancel) }
+        checkpoint_queue(mut s, true)
+        assert !s.queue_dirty && s.queue_parts.len() == 2
+        let restored = fixture()
+        load_queue(mut restored, s.queue_path)
+        restored.connected = true
+        restore_connected_queue(mut restored)
+        assert queue_text(restored) == queue_text(s)
+        let .Some(guarded) = restored.queue.get(1) else { assert false; return }
+        assert guarded.approved && guarded.opts.verify_existing && !guarded.opts.preserve_mtime
+        assert guarded.guards.get_cloned_str(name) is .Some(pair) && pair.remote is .Some(dest) && dest.size == 3
+    }
+}
+
+test "A guarded row keeps both comparisons across reused and shifted waiting pages" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => check_guarded_page(root) }).is_ok()
+    }
+}

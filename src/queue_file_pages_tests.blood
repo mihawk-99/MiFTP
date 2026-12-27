@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Compare every field through the existing decoder, including optionals
+// whose defaults may change in later versions of the queue format.
+priv fn compare_file_page(mut writer: QueueWriter, page: Vec<SavedTransfer>, compact: bool) needs { std.sys.Fs } {
+    let .Ok(key) = try write_file_page(mut writer, page) else { assert false; return }
+    let .Some(data) = read_part(writer.path, key) else { assert false; return }
+    let expected = std.json.encode(page)
+    if compact { assert data.len() < expected.len() }
+    let .Ok(decoded) = move (try std.json.decode<Vec<SavedTransfer>>(data)) else { assert false; return }
+    assert std.json.encode(decoded) == expected
+}
+
+priv fn check_file_pages(root: str) needs { std.sys.Fs } {
+    let writer = QueueWriter {
+        path: "$root/queue.json", paged: true, available: std.Map.new<str, std.sys.Stat>(),
+        manifest: SavedQueue { rows: [] },
+    }
+    let row = TransferRow {
+        host: "test.example", user: "test\\\"user", port: 21, op: .Download,
+        local: "/local/élément\t\"1\"", remote: "/files/\\正", size: std.u64.MAX,
+    }
+    for strict in [false, true] {
+        row.verify_existing = strict
+        row.verify = strict
+        row.preserve_time = !strict
+        row.encoding = if strict { "WINDOWS-1252" } else { "UTF-8" }
+        row.policy = if strict { .SkipSameSize } else { .Overwrite }
+        row.stage_id = if strict { "123-456" } else { "" }
+        let page: Vec<SavedTransfer> = [saved_row(row, 0), saved_row(row, 0), saved_row(row, 0)]
+        page[0].origin = .Some(QueueOrigin { dir: false, modified: .Some(-100) })
+        page[1].origin = .Some(QueueOrigin { dir: false, size_known: false })
+        page[1].size = 0
+        page[1].priority = 3
+        page[1].paused = true
+        page[2].started = true
+        compare_file_page(mut writer, page, true)
+        page[2].verify_existing = !strict
+        compare_file_page(mut writer, page, false)
+        page[2].verify_existing = strict
+        page[2].host = "other.example"
+        compare_file_page(mut writer, page, false)
+    }
+    let mixed: Vec<SavedTransfer> = [saved_row(row, 0), saved_row(row, 0)]
+    mixed[1].filters = .Some(TransferFilters { files: "*.log" })
+    mixed[1].schedule = .Some(SavedSchedule { start_utc: 123, paused: false })
+    mixed[1].paused = true
+    compare_file_page(mut writer, mixed, false)
+    mixed[1] = saved_row(row, FILE_FAILED)
+    mixed[1].children = [ChildFile { name: "part", size: 32 }]
+    compare_file_page(mut writer, mixed, false)
+}
+
+test "Flat file pages preserve escaping, verification modes and all mixed recovery metadata" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => check_file_pages(root) }).is_ok()
+    }
+}

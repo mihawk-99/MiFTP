@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn measure_flat_checkpoint(root: str, count: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let s = SolState { queue_path: "$root/queue.json", queue_dirty: true }
+    s.running.reserve(count)
+    for i in 0..count {
+        s.running.push(TransferRow {
+            local: "/local/data/item-$i.txt", remote: "/archive/files/item-$i.txt", op: .Upload,
+            host: "127.0.0.1", user: "anonymous", port: 21, size: 25,
+            stage_id: "12345-123456789", policy: .Resume, verify: true,
+            origin: .Some(QueueOrigin { dir: false, modified: .Some(1700000000000000000) }),
+        })
+    }
+    let start = std.perf.now_ns()
+    checkpoint_queue(mut s, true)
+    let first = std.perf.now_ns()
+    assert !s.queue_dirty
+    let bytes = 0u64
+    assert s.queue_parts.len() == (if count > PAGE_ROWS { (count + PAGE_ROWS - 1)/PAGE_ROWS } else { 0u64 })
+    for key in s.queue_parts.keys_view() {
+        if s.queue_parts.get_cloned_str(key) is .Some(st) { bytes += st.len }
+    }
+    let same = std.perf.now_ns()
+    for i in 0..3 {
+        s.paused = !s.paused
+        queue_changed(mut s)
+        checkpoint_queue(mut s, true)
+        assert !s.queue_dirty
+    }
+    let single = std.perf.now_ns()
+    for i in 0..3 {
+        s.running[count-1-i].paused = true
+        queue_changed(mut s)
+        checkpoint_queue(mut s, true)
+        assert !s.queue_dirty
+    }
+    let changed = std.perf.now_ns()
+    // Cross page boundaries and then finish individual files in the
+    // remaining range. Measure the saves separately from meter updates.
+    for i in 0..count/2 {
+        s.running[i].outcome = FILE_OK
+        s.running[i].started = true
+    }
+    sync_queue_rows(mut s)
+    let half = std.perf.now_ns()
+    checkpoint_queue(mut s, true)
+    let history = std.perf.now_ns()
+    let repeats = 0u64
+    assert !s.queue_dirty
+    for i in 0..3 {
+        s.running[count/2+i].outcome = FILE_OK
+        s.running[count/2+i].started = true
+        sync_queue_rows(mut s)
+        let t = std.perf.now_ns()
+        checkpoint_queue(mut s, true)
+        repeats += std.perf.now_ns() - t
+        assert !s.queue_dirty
+    }
+    let end = std.perf.now_ns()
+    let next = SolState {}
+    load_queue(mut next, s.queue_path)
+    let loaded = std.perf.now_ns()
+    assert next.succeeded.len() == count/2 + 3 && next.offline.len() == count - count/2 - 3
+    assert next.offline[0].local == "/local/data/item-${count/2+3}.txt"
+    assert next.offline[0].recovering && next.offline[0].verify
+    assert next.offline[next.offline.len()-1].paused
+    assert next.succeeded[0].local == "/local/data/item-0.txt"
+    assert next.succeeded[count/2+2].local == "/local/data/item-${count/2+2}.txt"
+    assert next.offline[0].origin == s.running[count/2+3].origin
+    if count <= 10000 { return }
+    std.sys.Stdio.eprintln("Flat $count files, $bytes page bytes, first ${(first-start)/1000} us, three unchanged ${(single-same)/1000} us, three one-row ${(changed-single)/1000} us")
+    std.sys.Stdio.eprintln("Half finished ${(history-half)/1000} us, three completions ${repeats/1000} us, load ${(loaded-end)/1000} us")
+}
+
+test "Flat running checkpoint preserves paged history and pending rows" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1500u64 }
+        for count in [50u64, n] {
+            assert (try std.test.with_temp_dir_in(root, "miftp-checkpoint") { path => measure_flat_checkpoint(path, count) }).is_ok()
+        }
+    }
+}

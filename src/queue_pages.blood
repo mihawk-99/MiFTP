@@ -43,14 +43,14 @@ priv fn dirty_children(mut row: TransferRow, index: u64) {
     if n < row.checkpoint.children.len() { row.checkpoint.children[n] = "" }
 }
 
-priv fn page_hash(data: str) -> str {
+priv fn page_hash(data: [u8]) -> str {
     let hash = std.crypto.Sha256.new()
     hash.update(data)
     hex_of_digest(hash.finish())
 }
 
-priv fn write_part(mut out: QueueWriter, data: str) -> str needs { std.sys.Fs } fails { FtpError } {
-    if data.len() > PAGE_LIMIT { fail FtpError { msg: "Queue page too large" } }
+priv fn write_part(mut out: QueueWriter, data: [u8]) -> str needs { std.sys.Fs } fails { FtpError } {
+    if data.len > PAGE_LIMIT { fail FtpError { msg: "Queue page too large" } }
     let key = page_hash(data)
     if out.parts.insert(key.clone()) && !out.available.contains_str(key) {
         let folder = "${out.path}.parts"
@@ -73,10 +73,94 @@ priv fn write_part(mut out: QueueWriter, data: str) -> str needs { std.sys.Fs } 
             },
         }
         let .Ok(st) = try std.sys.Fs.lstat(path) else { fail FtpError { msg: "Missing queue page" } }
-        if !(st.kind is .File) || st.len != data.len() { fail FtpError { msg: "Unexpected queue page" } }
+        if !(st.kind is .File) || st.len != data.len { fail FtpError { msg: "Unexpected queue page" } }
         out.available.insert_str_view(key, st)
     }
     key
+}
+
+// Every v2 page remains an array of SavedTransfer objects. Ordinary files
+// share account and policy fields, so encode these only once per page.
+// Mixed batches and rows with additional recovery data use the full codec.
+@derive(std.Json)
+priv struct FilePageHeader {
+    protocol: str
+    @std.Json(omit_empty)
+    encoding: Option<str>
+    host: str
+    port: u16
+    user: str
+    upload: bool
+    @std.Json(omit_empty)
+    verify: Option<bool>
+    @std.Json(omit_empty)
+    verify_existing: Option<bool>
+    @std.Json(omit_empty)
+    preserve_time: Option<bool>
+    @std.Json(omit_empty)
+    stage_id: str
+    @std.Json(omit_empty)
+    policy: Option<str>
+}
+
+priv fn shares_file_header(row: SavedTransfer, base: SavedTransfer) -> bool {
+    row.protocol == base.protocol && row.encoding == base.encoding && row.host == base.host &&
+    row.port == base.port && row.user == base.user && row.upload == base.upload &&
+    row.verify == base.verify && row.verify_existing == base.verify_existing &&
+    row.preserve_time == base.preserve_time && row.stage_id == base.stage_id && row.policy == base.policy &&
+    row.filters is .None && row.schedule is .None && row.plan is .None &&
+    row.reason.is_empty() && !row.incomplete_scan && !row.scanned &&
+    row.parts.is_empty() && row.children.is_empty() && row.remaining_dirs.is_empty()
+}
+
+priv fn write_file_page(mut out: QueueWriter, page: Vec<SavedTransfer>) -> str
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let base: view SavedTransfer = page[0]
+    for r in page {
+        if !shares_file_header(r, base) { return write_part(mut out, std.json.encode(page))? }
+    }
+    let header = std.json.encode(FilePageHeader {
+        protocol: base.protocol.clone(), host: base.host.clone(),
+        encoding: if base.encoding == "UTF-8" { .None } else { .Some(base.encoding.clone()) },
+        port: base.port, user: base.user.clone(), upload: base.upload,
+        verify: if base.verify { .Some(true) } else { .None },
+        verify_existing: if base.verify_existing { .Some(true) } else { .None },
+        preserve_time: if base.preserve_time { .None } else { .Some(false) },
+        stage_id: base.stage_id.clone(),
+        policy: if base.policy == "overwrite" { .None } else { .Some(base.policy.clone()) },
+    })
+    // Leave the object open for each file's fields. Only std.json writes
+    // string values, including paths that contain quotes or backslashes.
+    let prefix: view str = header[..header.len()-1]
+    let origin = std.json.encode(base.origin)
+    // Size this growable buffer for typical names and scalar fields.
+    let estimate = prefix.len() + origin.len() + base.local.len() + base.remote.len() + 128
+    let bytes = std.bytes.Bytes.with_capacity(std.num.min(PAGE_LIMIT, page.len() * estimate))
+    bytes.push_byte('[')
+    for r in page {
+        if bytes.len() > 1 { bytes.push_byte(',') }
+        bytes.push_str(prefix)
+        bytes.push_str(",\"local\":")
+        std.json.push_str(mut bytes, r.local)
+        bytes.push_str(",\"remote\":")
+        std.json.push_str(mut bytes, r.remote)
+        bytes.push_str(",\"size\":")
+        bytes.push_u64(r.size)
+        bytes.push_str(",\"outcome\":")
+        bytes.push_u64(r.outcome.to_u64())
+        bytes.push_str(",\"priority\":")
+        bytes.push_u64(r.priority.to_u64())
+        bytes.push_str(if r.paused { ",\"paused\":true" } else { ",\"paused\":false" })
+        bytes.push_str(if r.started { ",\"started\":true" } else { ",\"started\":false" })
+        if r.origin is .Some(_) {
+            bytes.push_str(",\"origin\":")
+            if r.origin == base.origin { bytes.push_str(origin) } else { bytes.push_str(std.json.encode(r.origin)) }
+        }
+        bytes.push_byte('}')
+    }
+    bytes.push_byte(']')
+    write_part(mut out, bytes.view_of())?
 }
 
 priv fn save_large_row(mut out: QueueWriter, mut row: TransferRow, outcome: u8) -> SavedTransfer
@@ -118,6 +202,15 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
     let first = 0u64
     while first < rows.len() {
         let end = std.num.min(first + PAGE_ROWS, rows.len())
+        // Fully archived ranges no longer need a page or per-row tags.
+        // Check every slot, since files finish out of order.
+        if section == 1 && rows[first].archived {
+            let empty = true
+            for i in first+1..end {
+                if !rows[i].archived { empty = false; break }
+            }
+            if empty { first = end; continue }
+        }
         let key = rows[first].checkpoint.page.clone()
         let same = out.paged && out.available.contains_str(key) && rows[first].checkpoint.count == end - first
         if same {
@@ -131,7 +224,7 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             out.manifest.pages.push(move key)
         } else {
             rows[first].checkpoint.page = ""
-            let page: Vec<SavedTransfer> = []
+            let page = Vec.with_capacity<SavedTransfer>(if out.paged { end-first } else { 0u64 })
             for i in first..end {
                 let tag = row_tag(rows[i], i, section)
                 if !tag.omitted {
@@ -141,7 +234,7 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
                 rows[i].checkpoint.tag = .Some(tag)
             }
             if out.paged && !page.is_empty() {
-                let id = write_part(mut out, std.json.encode(page))?
+                let id = write_file_page(mut out, page)?
                 rows[first].checkpoint.page = id.clone()
                 rows[first].checkpoint.count = end - first
                 out.manifest.pages.push(move id)
@@ -199,14 +292,14 @@ priv fn store_waiting(mut out: QueueWriter, mut small: Vec<TransferRow>, mut job
         return
     }
     let cache = WaitingPages { start_utc: job.start_utc, count: job.paths.len(), priority: job.priority, paused: job.paused }
-    let page: Vec<SavedTransfer> = []
+    let page = Vec.with_capacity<SavedTransfer>(std.num.min(job.paths.len(), PAGE_ROWS))
     for i in 0..job.paths.len() {
         let row = transfer_row(job, i)
         let item = save_large_row(mut out, mut row, 0)?
         for id in item.parts { cache.children.push(id.clone()) }
         page.push(move item)
         if page.len() == PAGE_ROWS || i + 1 == job.paths.len() {
-            let id = write_part(mut out, std.json.encode(page))?
+            let id = write_file_page(mut out, page)?
             cache.headers.push(id.clone())
             out.manifest.pages.push(move id)
             page.clear()
