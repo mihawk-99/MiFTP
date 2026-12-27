@@ -57,6 +57,25 @@ class ReleaseTest(unittest.TestCase):
     def test_bundle_in_directory_with_spaces(self):
         self.check()
 
+    def test_refuse_dependency_with_absolute_filename(self):
+        # A local shared object with no SONAME records its full path in the
+        # executable. Both --help and ldd succeed until the build tree moves.
+        helper = self.work / "local.so"
+        binary = self.work / "consumer"
+        subprocess.run(["cc", "-o", helper, "-shared", "-fPIC", "-x", "c", "-"],
+                       input="int value(void) {return 1;}", text=True, check=True)
+        subprocess.run(["cc", "-o", binary, "-x", "c", "-", "-x", "none", helper],
+                       input="int value(void); int main(void) {return value() != 1;}",
+                       text=True, check=True)
+        subprocess.run([binary], check=True)
+        with self.assertRaisesRegex(RuntimeError, "local.so"):
+            dict(build.libraries(binary))
+
+    def test_refuse_unbundled_library_without_lib_prefix(self):
+        self.loader += "codec.so.1 => /usr/lib/codec.so.1 (0x0789)\n"
+        with self.assertRaisesRegex(RuntimeError, "host library: codec"):
+            self.check()
+
     def test_dependencies_with_private_search_paths_stay_inside_appimage(self):
         # Reproduce Debian's libpulse -> private libpulsecommon lookup. The
         # system libraries remain available, so checking --help alone passes.

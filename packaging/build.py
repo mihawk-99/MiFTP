@@ -62,9 +62,18 @@ def libraries(binary, env=None):
     # Inspect a trusted local build. Keep the loader and its glibc family on
     # the target system, where they match the host's DNS and account modules.
     listing = subprocess.check_output(["ldd", binary], text=True, env=env, timeout=60)
-    if "not found" in listing:
-        raise SystemExit(listing)
-    for name, path in re.findall(r"^\s*(lib[\w.+-]+) => (/.+) \(0x[0-9a-f]+\)$", listing, re.M):
+    for line in listing.splitlines():
+        # A DT_NEEDED pathname bypasses RPATH and ldd can show it without
+        # "=>". Never silently skip a dependency the build host supplied.
+        entry = re.fullmatch(r"(.+) \(0x[0-9a-fA-F]+\)", line.strip())
+        if not entry:
+            raise RuntimeError(f"Unresolved library: {line.strip()}")
+        name, _, path = entry[1].partition(" => ")
+        if name == "linux-vdso.so.1" or re.fullmatch(
+                r"(?:/usr)?/lib(?:64|/x86_64-linux-gnu)?/ld-linux-x86-64\.so\.2", name):
+            continue
+        if not re.fullmatch(r"[\w.+-]+", name) or name in (".", "..") or not path.startswith("/"):
+            raise RuntimeError(f"Cannot relocate dependency: {entry[1]}")
         if not re.fullmatch(r"lib(c|dl|m|mvec|pthread|resolv|rt|util|anl)\.so\.\d+", name):
             yield name, Path(path)
 
