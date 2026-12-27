@@ -21,6 +21,8 @@ priv struct TreeItem {
     size: u64
     modified: str
     link: bool = false
+    digest: str = ""
+    identity: str = ""
 }
 
 priv struct Difference {
@@ -129,9 +131,27 @@ priv fn scan_local_tree(root: str, q: FileQuery, comparing: bool) -> Vec<TreeIte
     scope {
         while (try pending.pop()).ok() is .Some(dir) {
             if std.tasks.scope_cancelled() { fail FtpError { msg: "Scan cancelled" } }
-            let entries = if dir.is_empty() { read_local_items(root, q.hidden)? }
-                          else { read_local_items(std.path.join(root, dir), q.hidden)? }
+            let entries = if dir.is_empty() {
+                if comparing { check_tree_path(root, root)? }
+                read_local_items(root, q.hidden)?
+            } else {
+                let parent = std.path.join(root, dir)
+                if comparing { check_tree_path(root, parent)? }
+                read_local_items(parent, q.hidden)?
+            }
+            let start = out.len()
             visit_entries(entries, dir, q, comparing, mut pending, mut out)
+            if comparing {
+                for i in start..out.len() {
+                    if out[i].link || out[i].dir { continue }
+                    let path = std.path.join(root, out[i].path)
+                    let .Ok(st) = try std.sys.Fs.lstat(path) else { fail FtpError { msg: "Cannot inspect $path" } }
+                    if !(st.kind is .File) { out[i].link = true; continue }
+                    out[i].identity = sync_identity(st)
+                    out[i].size = st.len
+                    out[i].modified = epoch_to_mfmt_utc(whole_seconds(st.modified.ns))
+                }
+            }
         }
     }
     out
@@ -161,8 +181,8 @@ priv fn choose_difference(mut item: Difference, checked: bool, identical: bool) 
             return true
         }
         if a.dir { return false }
-        let first = utc_stamp(a.modified)
-        let second = utc_stamp(b.modified)
+        let first = remote_time_ns(a.modified)
+        let second = remote_time_ns(b.modified)
         if (checked && identical) || (!checked && a.size == b.size && first is .Some(_) && first == second) { return false }
         if first is .Some(left) && second is .Some(right) && left != right {
             item.reason = if left > right { "Local newer" } else { "Remote newer" }
@@ -213,10 +233,20 @@ priv fn compare_trees(job: SolJob, mut cli: FtpClient, move local: Vec<TreeItem>
             }
             if skip { report.ignored += 1; continue }
             let same = false
-            if job.query.checksum && pair.local is .Some(a) && pair.remote is .Some(b) &&
-               !a.link && !b.link && !a.dir && !b.dir && a.size == b.size {
-                same = compute_local_sha256(std.path.join(job.local, pair.path))? ==
-                       cli.remote_sha256(join_remote_path(job.remote, pair.path))?
+            // Retain both digests even when the sizes differ or one file is
+            // missing. The queue needs them to enforce this exact preview.
+            if job.query.checksum {
+                let left = ""
+                let right = ""
+                if pair.local is .Some(a) && !a.link && !a.dir {
+                    left = compute_local_sha256(std.path.join(job.local, pair.path))?
+                    pair.local = .Some(TreeItem { digest: left.clone(), ..a.clone() })
+                }
+                if pair.remote is .Some(b) && !b.link && !b.dir {
+                    right = cli.remote_sha256(join_remote_path(job.remote, pair.path))?
+                    pair.remote = .Some(TreeItem { digest: right.clone(), ..b.clone() })
+                }
+                same = !left.is_empty() && left == right
             }
             if choose_difference(mut pair, job.query.checksum, same) { report.differences.push(move pair) }
         }

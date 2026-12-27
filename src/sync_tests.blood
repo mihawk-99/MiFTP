@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Sync rejects impossible timestamps instead of selecting the invalid date" {
+    let item = TreeItem { path: "notes", size: 1, modified: "20250101120000", dir: false }
+    let pair = Difference { path: "notes", local: .Some(item.clone()),
+                            remote: .Some(TreeItem { modified: "20251301120000", ..item }) }
+    assert choose_difference(mut pair, false, false) && pair.direction is .Idle
+}
+
+test "Sync editing an unchanged working copy does not report an unverified success" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-unverified-edit") { root =>
+            let local = "$root/notes"
+            assert (try std.sys.Fs.write_atomic(local, "base")).is_ok()
+            let cfg = ServerConfig { port: 0 }
+            let item = EditedFile {
+                local, remote: "/notes", host: cfg.host.clone(), user: cfg.user.clone(), port: 0,
+                protocol: "ftp", base: (try compute_local_sha256(local)).ok() ?? "", size: 4, stamp: 1,
+            }
+            let job = new_job(SolState { cfg }, .UploadEdit)
+            job.edit = .Some(item)
+            assert (try upload_edit(job, transfer_slots(1), TransferMeter {})).is_err()
+        }).is_ok()
+    }
+}
+
+// tests/sync_test.py supplies a private FTP root. Split the batch preflight
+// from dispatch so a racing write is deterministic without timing sleeps.
+priv fn sync_race(root: str, port: u16, name: str)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let local = "$root/local/$name"
+    let remote = "/$name"
+    let file = "$local/notes"
+    let target = "$root/remote/$name/notes"
+    let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
+    let s = SolState { cfg, connected: true, feat: ServerFeatures { probed: true, mlsd: true, size: true, mdtm: true } }
+    s.opts.max_retries = 0
+    s.local.path = local.clone()
+    s.remote.path = remote.clone()
+    open_scan(mut s, true)
+    let job = new_job(s, .CompareTree)
+    job.query.checksum = true
+    s.scan.query.checksum = true
+    let .Ok(report) = try tree_report(job) else { assert false; return }
+    finish_scan(mut s, SolReply { report })
+    let up = !name.starts_with("download")
+    sync_choices(mut s.scan, if up { .Upload } else { .Download })
+    assert s.scan.selected == 1
+    schedule_sync(mut s)
+    let text = queue_text(s)
+    s.queue = std.VecDeque.new<SolJob>()
+    assert restore_queue(mut s, text)
+    restore_connected_queue(mut s)
+    let .Some(copy) = s.queue.get(0) else { assert false; return }
+    assert (try check_sync_plan(copy)).is_ok()
+    if name == "folder" {
+        assert (try std.sys.Fs.remove(file)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(file)).is_ok()
+        assert (try std.sys.Fs.write_atomic("$file/extra", "private")).is_ok()
+    } else if name == "appeared" {
+        assert (try std.sys.Fs.write_atomic(target, "late")).is_ok()
+    } else if name != "inflight" {
+        let path = if name == "download-source" || name == "upload-target" { target.clone() } else { file.clone() }
+        let .Ok(st) = try std.sys.Fs.lstat(path) else { assert false; return }
+        assert (try std.sys.Fs.write_atomic(path, "edit")).is_ok()
+        assert (try std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: st.modified })).is_ok()
+    }
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    let result = stream_selection(copy, transfer_slots(1), TransferMeter {}, notices)
+    let _ = std.sync.Mutex.into_inner(move notices)
+    if name == "folder" { assert (try std.sys.Fs.exists(target)).ok() == .Some(false) }
+    else {
+        let expected = if name == "appeared" { "late" } else if name == "upload-source" { "away" }
+                       else if name == "download-source" { "home" } else { "edit" }
+        assert (try std.sys.Fs.read_text(if up { target } else { file })).ok() == .Some(expected)
+    }
+    assert result.completed_files == 0 && !result.errors.is_empty()
+}
+
+test "Sync metadata and worker guards reject edits, replaced folders and late arrivals" {
+    let state = TreeItem { path: "notes", dir: false, size: 4, modified: "20200101000000" }
+    let entry = RemoteEntry { name: "notes", size: 4, modify: state.modified.clone() }
+    assert same_metadata(.Some(state.clone()), .Some(entry.clone()))
+    assert !same_metadata(.None, .Some(entry.clone()))
+    assert !same_metadata(.Some(state.clone()), .Some(RemoteEntry { is_dir: true, ..entry.clone() }))
+    assert !same_metadata(.Some(state), .Some(RemoteEntry { size_known: false, ..entry }))
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_SYNC_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
+            assert port > 0 && root.starts_with("/tmp/miftp-sync-")
+            for name in ["upload-source","upload-target","download-source","download-target","folder","appeared","inflight"] {
+                sync_race(root, port, name)
+            }
+        }
+    }
+}
+
+test "Sync editor recovery keeps the original and any intervening remote copy" {
+    let names = std.Set.new<str>()
+    assert names.insert("notes.txt")
+    assert copy_name(mut names, "notes.txt") == "notes (1).txt"
+    assert copy_name(mut names, "notes.txt") == "notes (2).txt"
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_SYNC_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
+            assert port > 0 && root.starts_with("/tmp/miftp-sync-")
+            let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
+            let s = SolState { cfg, connected: true, feat: ServerFeatures { probed: true, mlsd: true, size: true } }
+            let local = "$root/notes.txt"
+            let target = "$root/remote/notes.txt"
+            assert (try std.sys.Fs.write_atomic(target, "base")).is_ok()
+            assert (try std.sys.Fs.write_atomic(local, "work")).is_ok()
+            let item = EditedFile {
+                local: local.clone(), remote: "/notes.txt", host: s.cfg.host.clone(), user: s.cfg.user.clone(), port,
+                protocol: "ftp", base: (try compute_local_sha256(target)).ok() ?? "", size: 4, stamp: 1, changed: true,
+            }
+            let job = new_job(s, .UploadEdit)
+            job.edit = .Some(item.clone())
+            assert (try std.sys.Fs.write_atomic(target, "other")).is_ok()
+            assert (try upload_edit(job, transfer_slots(1), TransferMeter {})).is_err()
+            assert (try std.sys.Fs.write_atomic("$root/remote/notes (1).txt", "busy")).is_ok()
+            job.target_name = numbered_copy("notes.txt", 1)
+            assert (try upload_edit(job, transfer_slots(1), TransferMeter {})).is_ok()
+            assert (try std.sys.Fs.read_text("$root/remote/notes (1).txt")).ok() == .Some("busy")
+            assert (try std.sys.Fs.read_text("$root/remote/notes (2).txt")).ok() == .Some("work")
+            assert (try std.sys.Fs.read_text(target)).ok() == .Some("other")
+            assert (try std.sys.Fs.read_text(local)).ok() == .Some("work")
+            // Trigger a late name collision after the FTP directory read.
+            assert (try std.sys.Fs.write_atomic("$root/remote/create-late", "")).is_ok()
+            assert (try upload_edit(job, transfer_slots(1), TransferMeter {})).is_err()
+            assert (try std.sys.Fs.read_text("$root/remote/notes (3).txt")).ok() == .Some("late")
+        }
+    }
+}
+
+test "Sync direction and view filters preserve explicit choices and byte totals" {
+    let local = TreeItem { path: "up", size: 11, dir: false, modified: "20251201010000" }
+    let remote = TreeItem { path: "down", size: 7, dir: false, modified: "20251201000000" }
+    let folder = TreeItem { path: "dir", size: 781, dir: true, modified: "" }
+    let s = SolState { connected: true }
+    open_scan(mut s, true)
+    let report = TreeReport { differences: [
+        Difference { path: "up", local: .Some(local.clone()), suggested: .Upload },
+        Difference { path: "down", remote: .Some(remote.clone()), suggested: .Download },
+        Difference { path: "update", local: .Some(local.clone()), remote: .Some(remote.clone()), suggested: .Upload },
+        Difference { path: "dir", local: .Some(folder.clone()), suggested: .Upload },
+        Difference { path: "ambiguous", local: .Some(local.clone()), remote: .Some(remote.clone()) },
+        Difference { path: "blocked", local: .Some(folder), remote: .Some(remote), blocked: true },
+    ] }
+    finish_scan(mut s, SolReply { report })
+    assert s.scan.selected == 4 && s.scan.totals.bytes_up == 22 && s.scan.totals.bytes_down == 7
+    assert s.scan.totals.folders == 1 && s.scan.totals.overwrites == 1
+    scan_action(mut s, .Scan(.UpdateLocal))
+    assert s.scan.selected == 1 && s.scan.totals.bytes_down == 7 && s.scan.totals.bytes_up == 0
+    scan_action(mut s, .Scan(.UpdateRemote))
+    assert s.scan.selected == 3 && s.scan.totals.bytes_down == 0 && s.scan.totals.bytes_up == 22
+    scan_action(mut s, .Scan(.NewOnly))
+    assert s.scan.selected == 2 && s.scan.totals.bytes_up == 11 && s.scan.totals.overwrites == 0
+    scan_action(mut s, .Scan(.ShowUpdates))
+    assert scan_count(s) == 1 && sync_index(s.scan, 0) == 2
+    scan_action(mut s, .Scan(.ShowConflicts))
+    assert scan_count(s) == 2 && s.scan.selected == 2
+    open_result(mut s, 1)
+    assert s.scan.selected == 2
+    open_result(mut s, 0)
+    assert s.scan.selected == 3 && s.scan.totals.bytes_up == 22 && s.scan.totals.overwrites == 1
+    open_result(mut s, 0)
+    assert s.scan.selected == 3 && s.scan.totals.bytes_down == 7 && s.scan.totals.bytes_up == 11
+    open_result(mut s, 0)
+    assert s.scan.selected == 2 && s.scan.totals.bytes_down == 0 && s.scan.totals.bytes_up == 11
+    scan_action(mut s, .Scan(.Clear))
+    assert s.scan.selected == 0 && s.scan.totals.folders == 0 && s.scan.totals.overwrites == 0
+    scan_action(mut s, .Scan(.ShowNew))
+    assert scan_count(s) == 3
+    scan_action(mut s, .Scan(.ShowAll))
+    assert scan_count(s) == 6
+}

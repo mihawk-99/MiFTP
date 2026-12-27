@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn sync_identity(st: std.sys.Stat) -> str {
+    "${st.dev}/${st.inode_hi}/${st.inode}/${st.modified.ns}"
+}
+
+// Query a single object on modern servers. Older LIST implementations
+// need a complete directory read to distinguish links and missing files.
+priv fn sync_remote_entry(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.sftp != 0 {
+        let entries = scan_request(mut cli, .Inspect, path)?
+        return .Some(entries[0].clone())
+    }
+    if cli.feat.mlsd && cli.cfg.encoding == "UTF-8" {
+        let reply = cli.send_command("MLST $path")?
+        if reply.code == 250 {
+            for line in reply.text.split("\n") {
+                if line.starts_with(" ") && mlsd_row(line) is .Some(entry) && entry.name == path &&
+                   (entry.size_known || entry.is_dir || entry.is_symlink) { return .Some(move entry) }
+            }
+        }
+    }
+    let name = basename_of(path)
+    for entry in move cli.list_dir(parent_remote_dir(path))? {
+        if entry.name == name { return .Some(move entry) }
+    }
+    .None
+}
+
+priv fn check_sync_file(mut cli: FtpClient, job: FileJob, upload: bool, publishing: bool, slots: TransferSlots, slot: FileMeter)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if job.comparison.is_empty() { return }
+    let pair = job.comparison[0]
+    let error = "${pair.path} changed since comparison. Compare again before copying."
+    if pair.blocked || !permits_direction(pair, if upload { .Upload } else { .Download }) {
+        fail FtpError { msg: error }
+    }
+    // Recheck each selected ancestor below the chosen root. A rename to
+    // a symlink must not redirect a worker that waited in the queue.
+    let relative = pair.path.clone()
+    let local = job.local_path.clone()
+    let remote = job.remote_path.clone()
+    while relative.contains("/") {
+        relative = parent_remote_dir(relative)
+        local = parent_remote_dir(local)
+        remote = parent_remote_dir(remote)
+        let .Some(dir) = sync_remote_entry(mut cli, remote)? else { fail FtpError { msg: error } }
+        if !dir.is_dir || dir.is_symlink { fail FtpError { msg: error } }
+    }
+    check_tree_path(parent_remote_dir(local), parent_remote_dir(job.local_path))?
+    let current = local_snapshot(job.local_path)?
+    if pair.local is .Some(expected) && current is .Some(st) {
+        if expected.link || expected.dir || expected.size != st.len ||
+           (!expected.identity.is_empty() && expected.identity != sync_identity(st)) ||
+           expected.modified != epoch_to_mfmt_utc(whole_seconds(st.modified.ns)) {
+            fail FtpError { msg: error }
+        }
+        if !expected.digest.is_empty() && hash_local(job.local_path, slot)? != expected.digest {
+            fail FtpError { msg: error }
+        }
+    } else if !(pair.local is .None && current is .None) { fail FtpError { msg: error } }
+    if pair.remote is .Some(expected) {
+        if !same_metadata(pair.remote, sync_remote_entry(mut cli, job.remote_path)?) {
+            fail FtpError { msg: error }
+        }
+        if publishing && !expected.digest.is_empty() &&
+           hash_remote(mut cli, job.remote_path, slots, slot)? != expected.digest {
+            fail FtpError { msg: error }
+        }
+    } else if publishing { require_remote_absent(mut cli, job.remote_path)? }
+}

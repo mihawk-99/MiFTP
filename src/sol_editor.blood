@@ -43,10 +43,11 @@ priv struct EditedFile {
     notified: bool = false
     automatic: bool = false
     since: u64 = 0
+    saved_copy: str = ""
 }
 
 @derive(Copy, Eq)
-priv enum EditorAction { Reopen, Upload, Automatic, Stop, Copy, Previous, Next }
+priv enum EditorAction { Reopen, Upload, SaveCopy, Automatic, Stop, Copy, Previous, Next }
 
 priv struct EditWatch {
     root: str = ""
@@ -200,17 +201,41 @@ priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
     let .Ok(st) = try std.sys.Fs.lstat(saved.local) else { fail FtpError { msg: "Cannot read the working copy." } }
     if !(st.kind is .File) { fail FtpError { msg: "Working copy is no longer a regular file." } }
     let digest = compute_local_sha256(saved.local)?
-    if saved.base != digest {
-        let cli = FtpClient.connect(job.cfg, job.feat)?
-        defer FtpClient.close(move cli)
+    let cli = FtpClient.connect(job.cfg, job.feat)?
+    defer FtpClient.close(move cli)
+    if !job.target_name.is_empty() {
+        // A collision after this listing still fails at publication. Never
+        // convert a failed recovery save into an overwrite on retry.
+        let parent = parent_remote_dir(saved.remote)
+        let names = std.Set.new<str>()
+        for e in move cli.list_dir(parent)? { let _ = names.insert(move e.name) }
+        let name = copy_name(mut names, basename_of(saved.remote))
+        let target = join_remote_path(parent, name)
+        let file = FileJob {
+            local_path: saved.local.clone(), remote_path: target.clone(), size: st.len,
+            expected_hash: digest.clone(), must_create: true,
+        }
+        let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
+        let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, true, opts)?
+        return EditedFile { saved_copy: target, stamp: st.modified.ns, size: st.len,
+                            automatic: false, changed: digest != saved.base, notified: true, since: 0, ..saved.clone() }
+    }
+    if saved.base == digest {
+        let .Some(entry) = sync_remote_entry(mut cli, saved.remote)? else {
+            fail FtpError { msg: "The original remote file was moved or removed. Your local copy is safe." }
+        }
+        if entry.is_symlink || entry.is_dir || cli.remote_sha256(saved.remote)? != digest {
+            fail FtpError { msg: "The remote file changed. Your local copy was kept. Neither version was overwritten." }
+        }
+    } else {
         let file = FileJob {
             local_path: saved.local.clone(), remote_path: saved.remote.clone(), size: st.len,
-            previous_hash: saved.base.clone(),
+            previous_hash: saved.base.clone(), expected_hash: digest.clone(),
         }
         let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
         let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, true, opts)?
     }
-    EditedFile { base: digest, stamp: st.modified.ns, size: st.len, changed: false, notified: false, since: 0, ..saved.clone() }
+    EditedFile { base: digest, saved_copy: "", stamp: st.modified.ns, size: st.len, changed: false, notified: false, since: 0, ..saved.clone() }
 }
 
 priv fn edit_worker(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> SolReply
@@ -247,7 +272,9 @@ priv fn show_edits(mut s: SolState) {
 
 priv fn finish_edit(mut s: SolState, op: Operation, move reply: SolReply) {
     let uploaded = op is .UploadEdit
+    let copy = ""
     if move reply.edit is .Some(file) {
+        if uploaded { copy = file.saved_copy.clone() }
         if uploaded && s.editor.selected < s.editor.files.len() {
             s.editor.files[s.editor.selected] = move file
         } else {
@@ -263,11 +290,17 @@ priv fn finish_edit(mut s: SolState, op: Operation, move reply: SolReply) {
     if !reply.error.is_empty() {
         problem(mut s, reply.error)
         if uploaded && s.editor.selected < s.editor.files.len() {
+            s.editor.dirty = true
             s.editor.files[s.editor.selected].automatic = false
             s.editor.files[s.editor.selected].notified = true
             show_edits(mut s)
             s.editor.note = reply.error.clone()
         }
+    } else if !copy.is_empty() {
+        show_edits(mut s)
+        s.editor.note = "Verified a separate copy. The original is unchanged."
+        s.status = "Saved and verified $copy"
+        log_line(mut s, false, s.status.clone())
     } else {
         s.status = if uploaded { "Saved changes verified on the server" } else { "Opened in the default text editor" }
         log_line(mut s, false, s.status.clone())
@@ -327,6 +360,9 @@ priv fn editor_action(mut s: SolState, action: Action) needs { Sol } {
     let job = new_job(s, .UploadEdit)
     job.side = .Remote
     job.paths = [file.remote.clone()]
+    if command is .SaveCopy {
+        job.target_name = numbered_copy(basename_of(file.remote), 1)
+    }
     if paths_in_use(s, job) { s.editor.note = "A queued transfer is using this file."; return }
     job.edit = .Some(move file)
     s.editor.files[i].notified = true
@@ -406,10 +442,14 @@ priv fn draw_edits(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) nee
         button(c, s, mut hits, box(x + 271.0, y + 205.0, 134.0, 32.0), "Copy local path", .Editor(.Copy), false)
         button(c, s, mut hits, box(x + 412.0, y + 205.0, 122.0, 32.0), "Open in editor", .Editor(.Reopen), false)
         button(c, s, mut hits, box(x + 541.0, y + 205.0, 187.0, 32.0), "Stop watching", .Editor(.Stop), false)
+        if !f.saved_copy.is_empty() {
+            ui_text(c, "Server copy   ${f.saved_copy}", box(x, y + 282.0, 728.0, 25.0), p.muted, .Path)
+        }
+        button(c, s, mut hits, box(x, y + 320.0, 214.0, 34.0), "Save a copy on server", .Editor(.SaveCopy), false)
         button(c, s, mut hits, box(x + 547.0, y + 320.0, 181.0, 34.0), "Upload changes", .Editor(.Upload), true)
     }
     let note = if !s.editor.note.is_empty() { s.editor.note.clone() }
                else { "Upload checks the server copy first. Stopping keeps your local working copy." }
-    ui_text(c, note, box(x, y + 248.0, 728.0, 43.0), p.accent, .Left)
+    ui_text(c, note, box(x, y + 248.0, 728.0, 32.0), p.accent, .Left)
     button(c, s, mut hits, box(x + if n == 0 { 610.0 } else { 416.0 }, y + 320.0, 118.0, 34.0), "Close", .Cancel, false)
 }

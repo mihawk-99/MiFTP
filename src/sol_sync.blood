@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn sync_label(n: u64, word: str) -> str {
+    if n == 1 { "1 $word" } else { "$n ${word}s" }
+}
+
+priv fn sync_evidence(item: Option<TreeItem>) -> str {
+    let .Some(e) = item else { return "Missing" }
+    if e.link { return "Link or unsupported file" }
+    if e.dir { return "Folder" }
+    let t = e.modified
+    let when = if remote_time_ns(t) is .Some(_) {
+        "${t[0..4]}-${t[4..6]}-${t[6..8]} ${t[8..10]}:${t[10..12]}:${t[12..14]} UTC"
+    } else { "Time unknown" }
+    "${e.size} B  ·  $when"
+}
+
+priv fn draw_sync(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    let busy = s.busy is .CompareTree
+    let p = palette(s)
+    let r = tool_surface(c, v, s, "Synchronize folders", 922.0, 608.0)
+    let x = r.x + 20.0
+    let y = r.y + 53.0
+    let a = s.scan
+    let filter = a.scope_filter
+    let count = scan_count(s)
+    let end = std.num.min(count, a.top + SCAN_ROWS)
+    ui_text(c, "No deletions", box(x + 550.0, r.y + 8.0, 268.0, 32.0), p.muted, .Right)
+    ui_text(c, "Local", box(x, y, 64.0, 22.0), p.muted, .Left)
+    ui_text(c, a.local, box(x + 72.0, y, 642.0, 22.0), p.text, .Path)
+    ui_text(c, "Remote", box(x, y + 22.0, 64.0, 22.0), p.muted, .Left)
+    ui_text(c, a.remote, box(x + 72.0, y + 22.0, 642.0, 22.0), p.text, .Path)
+    button(c, s, mut hits, box(x + 728.0, y + 4.0, 154.0, 34.0), "Compare", .Scan(.Start), true)
+    y += 50.0
+    button(c, s, mut hits, box(x, y, 104.0, 30.0), "Two-way", .Scan(.Both), !a.custom && a.mode is .TwoWay)
+    button(c, s, mut hits, box(x + 110.0, y, 146.0, 30.0), "Update remote", .Scan(.UpdateRemote), !a.custom && a.mode is .UpdateRemote)
+    button(c, s, mut hits, box(x + 262.0, y, 132.0, 30.0), "Update local", .Scan(.UpdateLocal), !a.custom && a.mode is .UpdateLocal)
+    button(c, s, mut hits, box(x + 400.0, y, 106.0, 30.0), "New only", .Scan(.NewOnly), a.new_only)
+    button(c, s, mut hits, box(x + 527.0, y, 126.0, 30.0), "Show hidden", .Scan(.Hidden), a.query.hidden)
+    button(c, s, mut hits, box(x + 659.0, y, 223.0, 30.0),
+           if s.feat.xsha256 { "Compare SHA-256" } else { "SHA-256 via full readback" }, .Scan(.Checksum), a.query.checksum)
+    y += 39.0
+    ui_text(c, "View", box(x, y, 48.0, 28.0), p.muted, .Left)
+    button(c, s, mut hits, box(x + 52.0, y, 58.0, 28.0), "All", .Scan(.ShowAll), filter is .All)
+    button(c, s, mut hits, box(x + 116.0, y, 66.0, 28.0), "New", .Scan(.ShowNew), filter is .New)
+    button(c, s, mut hits, box(x + 188.0, y, 96.0, 28.0), "Updates", .Scan(.ShowUpdates), filter is .Updates)
+    button(c, s, mut hits, box(x + 290.0, y, 104.0, 28.0), "Conflicts", .Scan(.ShowConflicts), filter is .Conflicts)
+    if !a.report.differences.is_empty() {
+        button(c, s, mut hits, box(x + 527.0, y, 109.0, 28.0), "Upload all", .Scan(.Upload), false)
+        button(c, s, mut hits, box(x + 642.0, y, 129.0, 28.0), "Download all", .Scan(.Download), false)
+        button(c, s, mut hits, box(x + 777.0, y, 105.0, 28.0), "Clear all", .Scan(.Clear), false)
+    }
+    y += 36.0
+    fill(c.cr, box(x, y, 882.0, 27.0), 2.0, p.header, 1.0)
+    cell(c, box(x, y, 337.0, 27.0), "Relative path", p.text, .Left)
+    cell(c, box(x + 337.0, y, 112.0, 27.0), "Local", p.text, .Right)
+    cell(c, box(x + 449.0, y, 112.0, 27.0), "Remote", p.text, .Right)
+    cell(c, box(x + 577.0, y, 167.0, 27.0), "Difference", p.text, .Left)
+    cell(c, box(x + 744.0, y, 138.0, 27.0), "Action", p.text, .Left)
+    y += 27.0
+    fill(c.cr, box(x, y, 882.0, 224.0), 0.0, p.body, 1.0)
+    let focus = a.cursor
+    if s.hover is .Result(i) && i < count { focus = i }
+    for i in a.top..end {
+        let area = box(x, y, 882.0, 28.0)
+        if i == focus { fill(c.cr, area, 0.0, p.hovered, 1.0) }
+        target(mut hits, area, .Result(i))
+        let row = a.report.differences[sync_index(a, i)]
+        let op = row.direction
+        let name = if row.blocked { "Blocked" } else if op is .Upload { "→ Upload" }
+                   else if op is .Download { "← Download" } else { "Skip" }
+        cell(c, box(x, y, 337.0, 28.0), row.path, p.text, .Path)
+        cell(c, box(x + 337.0, y, 112.0, 28.0), hint_size(row.local), p.muted, .Right)
+        cell(c, box(x + 449.0, y, 112.0, 28.0), hint_size(row.remote), p.muted, .Right)
+        cell(c, box(x + 577.0, y, 167.0, 28.0), row.reason, if sync_scope(row) is .Conflicts { p.error } else { p.text }, .Left)
+        cell(c, box(x + 744.0, y, 138.0, 28.0), name, if op is .Idle { p.muted } else { p.accent }, .Left)
+        y += 28.0
+    }
+    if count == 0 {
+        let message = if !a.report.differences.is_empty() { "No differences in this view" }
+                      else if busy { "Comparing folders…" }
+                      else if a.report.compared > 0 { "No differences found" }
+                      else { "Choose how to compare, then press Enter." }
+        ui_text(c, message, box(x, y + 85.0, 882.0, 42.0), p.muted, .Center)
+    }
+    y = r.y + 435.0
+    if focus < count {
+        let row = a.report.differences[sync_index(a, focus)]
+        ui_text(c, "Local   ${sync_evidence(row.local)}", box(x, y, 434.0, 24.0), p.muted, .Left)
+        ui_text(c, "Remote   ${sync_evidence(row.remote)}", box(x + 440.0, y, 442.0, 24.0), p.muted, .Left)
+    }
+    y += 26.0
+    ui_text(c, a.note, box(x, y, 882.0, 24.0), p.muted, .Left)
+    y += 29.0
+    segment(c.cr, x, y, x + 882.0, y, p.border, 1.0)
+    let n = a.totals
+    let up = sync_label(n.uploads, "file")
+    let down = sync_label(n.downloads, "file")
+    let folders = sync_label(n.folders, "folder")
+    let overwrites = sync_label(n.overwrites, "replacement")
+    let totals = "↑ $up  ·  ${n.bytes_up} B       ↓ $down  ·  ${n.bytes_down} B       $folders       $overwrites"
+    ui_text(c, totals, box(x, y + 3.0, 882.0, 27.0), p.text, .Left)
+    let help = if !a.report.differences.is_empty() { "Click a row or press Space to change its action. Selections apply across all views." }
+               else { "1–3  Direction      4  New only      Enter  Compare      Ctrl+Enter  Queue" }
+    ui_text(c, help, box(x, y + 30.0, 882.0, 24.0), p.muted, .Left)
+    y += 64.0
+    if count > 0 {
+        if count > SCAN_ROWS {
+            button(c, s, mut hits, box(x, y, 36.0, 32.0), "‹", .Scan(.Prev), false)
+            button(c, s, mut hits, box(x + 42.0, y, 36.0, 32.0), "›", .Scan(.Next), false)
+        }
+        ui_text(c, "${a.top+1}–$end of $count", box(x + if count > SCAN_ROWS { 92.0 } else { 0.0 }, y, 300.0, 32.0), p.muted, .Left)
+    }
+    if busy { hits.clear() }
+    if !busy && a.selected > 0 {
+        button(c, s, mut hits, box(x + 458.0, y, 274.0, 34.0), "Queue selected (${a.selected})", .Scan(.Apply), true)
+    }
+    button(c, s, mut hits, box(x + 742.0, y, 140.0, 34.0), if busy { "Stop" } else { "Close" }, .Cancel, false)
+}

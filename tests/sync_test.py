@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise selective sync with private FTP data and deterministic races."""
+
+import logging
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import time
+import tempfile
+from threading import Thread
+
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.ioloop import IOLoop
+from pyftpdlib.log import config_logging
+from pyftpdlib.servers import FTPServer
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def races(root):
+    for name in ("upload-source", "upload-target", "download-source", "download-target",
+                 "folder", "appeared", "inflight"):
+        for side in ("local", "remote"):
+            folder = root / side / name
+            folder.mkdir(parents=True)
+            if side == "remote" and name in ("folder", "appeared"):
+                continue
+            (folder / "notes").write_text("home" if side == "local" else "away")
+
+    class Handler(FTPHandler):
+        def ftp_STOR(self, path, mode="w"):
+            folder = Path(path).parent
+            if (folder / "create-late").exists():
+                (folder / "notes (3).txt").write_text("late")
+            if Path(path).parent.name == "inflight":
+                target = Path(path).parent / "notes"
+                stamp = target.stat().st_mtime_ns
+                target.write_text("edit")
+                os.utime(target, ns=(stamp, stamp))
+            return super().ftp_STOR(path, mode)
+
+    Handler.authorizer = DummyAuthorizer()
+    Handler.authorizer.add_user("sync", "loopback", str(root / "remote"), perm="elradfmwMT")
+    server = FTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
+    port = server.socket.getsockname()[1]
+    worker = Thread(target=server.serve_forever, args=(.025,), daemon=True)
+    worker.start()
+    try:
+        env = dict(os.environ, MIFTP_SYNC_ROOT=str(root), MIFTP_SYNC_PORT=str(port), BLOOD_NO_VERDICT_CACHE="1")
+        if "--gui-only" not in sys.argv:
+            subprocess.run(["blood", "test", "--slot", "sync", "-k", "Sync "], check=True, cwd=ROOT, env=env, timeout=180)
+        if "--gui" in sys.argv or "--gui-only" in sys.argv:
+            desktop(root, port)
+    finally:
+        server.close_all()
+        worker.join(2)
+        assert not worker.is_alive()
+
+
+def wait_for(test, seconds=8):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        if test():
+            return
+        time.sleep(.05)
+    raise AssertionError("Desktop did not reach the expected state")
+
+
+def desktop(root, port):
+    (root / "assets").symlink_to(ROOT / "assets", target_is_directory=True)
+    local, remote = root / "home", root / "remote/preview"
+    local.mkdir()
+    remote.mkdir()
+    for folder, name, contents in [
+            (local, "local.txt", "from home"), (remote, "remote.txt", "away"),
+            (local, "conflict", "here"), (remote, "conflict", "there"),
+            (local, "update.txt", "new edition"), (remote, "update.txt", "older")]:
+        file = folder / name
+        file.write_text(contents)
+        stamp = 1767225600 if name == "update.txt" and folder == local else 1577836800
+        os.utime(file, (stamp, stamp))
+    (local / "type").mkdir()
+    (remote / "type").write_text("keep")
+    (local / "type/hidden").write_text("ignored descendant")
+    (local / ".secret").write_text("ignore")
+    binary = Path(os.environ.get("MIFTP_BIN", ROOT / "miftp")).resolve()
+    (root / "runtime").mkdir(mode=0o700)
+    auth = root / "xauth"
+    auth.touch(mode=0o600)
+    display = f":{1000 + secrets.randbelow(20000)}"
+    env = dict(HOME=str(local), XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),
+               XDG_RUNTIME_DIR=str(root / "runtime"), XDG_DATA_HOME=str(root / "data"),
+               DISPLAY=display, XAUTHORITY=str(auth), DBUS_SESSION_BUS_ADDRESS="disabled:",
+               LANG="C.UTF-8", SDL_VIDEO_DRIVER="x11", LIBGL_ALWAYS_SOFTWARE="1", SDL_RENDER_DRIVER="software",
+               MIFTP_REDUCED_MOTION="1", NO_AT_BRIDGE="1", PATH=os.environ["PATH"],
+               LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH", ""))
+    subprocess.run(["xauth", "-f", auth, "add", display, ".", secrets.token_hex(16)], env=env, check=True)
+
+    def mouse(*args, check=True):
+        return subprocess.run(["xdotool", *args], env=env, check=check, capture_output=True, timeout=4)
+
+    def check_copy(up, down, update):
+        assert (remote / "local.txt").exists() == up
+        assert (local / "remote.txt").exists() == down
+        if up:
+            assert (remote / "local.txt").read_text() == "from home"
+        if down:
+            assert (local / "remote.txt").read_text() == "away"
+        assert (remote / "update.txt").read_text() == ("new edition" if update else "older")
+        assert (remote / "conflict").read_text() == "there" and (local / "conflict").read_text() == "here"
+        assert (remote / "type").read_text() == "keep" and not (remote / ".secret").exists()
+
+    def preview(*keys):
+        mouse("key", "--delay", "100", "ctrl+shift+s", *keys, "Return")
+        time.sleep(.75)
+        if os.environ.get("MIFTP_SYNC_SCREEN"):
+            subprocess.run(["magick", "import", "-window", "root", os.environ["MIFTP_SYNC_SCREEN"]],
+                           env=env, check=True, timeout=4)
+        mouse("key", "ctrl+Return")
+
+    with subprocess.Popen(["Xvfb", display, "-auth", auth, "-nolisten", "tcp",
+                           "-screen", "0", "1400x900x24"], env=env, cwd=root) as xvfb:
+        try:
+            time.sleep(.5)
+            assert xvfb.poll() is None
+            with subprocess.Popen([binary, "-H", "127.0.0.1", "-P", str(port), "-u", "sync", "-p", "loopback",
+                                   "--retries", "0", "gui", "/preview"], env=env, cwd=root) as child:
+                try:
+                    wait_for(lambda: mouse("search", "--onlyvisible", "--name", "^MiFTP$", "windowfocus",
+                                           check=False).returncode == 0)
+                    time.sleep(.8)
+                    preview("2", "4")
+                    wait_for(lambda: (remote / "local.txt").exists())
+                    time.sleep(.5)
+                    check_copy(True, False, False)
+                    preview("3")
+                    wait_for(lambda: (local / "remote.txt").exists())
+                    time.sleep(.5)
+                    check_copy(True, True, False)
+                    preview("1")
+                    wait_for(lambda: (remote / "update.txt").read_text() == "new edition")
+                    time.sleep(.5)
+                    check_copy(True, True, True)
+                    mouse("key", "ctrl+q")
+                    assert child.wait(timeout=4) == 0
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+        finally:
+            xvfb.terminate()
+    print("PASS desktop new-only, update remote, update local, two-way, conflicts and hidden files")
+
+
+if __name__ == "__main__":
+    config_logging(level=logging.ERROR)
+    with tempfile.TemporaryDirectory(prefix="miftp-sync-", dir="/tmp") as tmp:
+        races(Path(tmp))

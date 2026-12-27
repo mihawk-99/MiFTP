@@ -4,7 +4,8 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum ScanAction { Start, Local, Remote, Subfolders, Hidden, Kind, Checksum, Both, Upload, Download, Clear, Apply, Prev, Next }
+priv enum ScanAction { Start, Local, Remote, Subfolders, Hidden, Kind, Checksum, Both, UpdateRemote, UpdateLocal,
+                       NewOnly, Upload, Download, Clear, Apply, Prev, Next, ShowAll, ShowNew, ShowUpdates, ShowConflicts, Reset }
 
 priv struct ScanPanel {
     query: FileQuery = FileQuery {}
@@ -15,6 +16,13 @@ priv struct ScanPanel {
     side: ActivePane = .Local
     report: TreeReport = TreeReport {}
     selected: u64 = 0
+    mode: SyncMode = .TwoWay
+    scope_filter: SyncScope = .All
+    new_only: bool = false
+    custom: bool = false
+    totals: SyncTotals = SyncTotals {}
+    visible: Vec<u64> = []
+    cursor: u64 = 0
     top: u64 = 0
     note: str = ""
 }
@@ -54,6 +62,8 @@ priv fn start_scan(mut s: SolState) {
         return
     }
     s.scan.report = TreeReport {}
+    s.scan.totals = SyncTotals {}
+    set_sync_scope(mut s.scan, .All)
     s.scan.selected = 0
     s.scan.top = 0
     s.scan.note = if sync { "Comparing folders…" } else { "Searching…" }
@@ -69,8 +79,10 @@ priv fn finish_scan(mut s: SolState, move reply: SolReply) {
         return
     }
     if s.page is .Synchronize {
-        sync_choices(mut s.scan, .Both)
-        s.scan.note = "${s.scan.report.compared} compared   ·   ${s.scan.report.differences.len()} differences   ·   Click a row to change its direction."
+        sync_choices(mut s.scan, .Reset)
+        let differences = sync_label(s.scan.report.differences.len(), "difference")
+        let blocked = sync_label(s.scan.report.ignored, "blocked descendant")
+        s.scan.note = "${s.scan.report.compared} compared   ·   $differences   ·   $blocked"
     } else {
         s.scan.note = "${s.scan.report.results.len()} results. Select a row to show the item in its folder."
     }
@@ -78,13 +90,15 @@ priv fn finish_scan(mut s: SolState, move reply: SolReply) {
 }
 
 priv fn scan_count(s: SolState) -> u64 {
-    if s.page is .Search { s.scan.report.results.len() } else { s.scan.report.differences.len() }
+    if s.page is .Search { return s.scan.report.results.len() }
+    if s.scan.scope_filter is .All { s.scan.report.differences.len() } else { s.scan.visible.len() }
 }
 
 priv fn scroll_scan(mut s: SolState, delta: f64) {
     let count = scan_count(s)
     let end = count - std.num.min(count, SCAN_ROWS)
     s.scan.top = std.f64.clamp(s.scan.top.to_f64() + delta, 0.0, end.to_f64()).to_u64()
+    if s.scan.cursor < s.scan.top || s.scan.cursor >= s.scan.top + SCAN_ROWS { s.scan.cursor = s.scan.top }
 }
 
 priv fn select_result(mut pane: Browser, full: str, count: u64) {
@@ -98,10 +112,7 @@ priv fn select_result(mut pane: Browser, full: str, count: u64) {
 priv fn open_result(mut s: SolState, index: u64) {
     if index >= scan_count(s) { return }
     if s.page is .Synchronize {
-        let op = next_direction(s.scan.report.differences[index])
-        if !(s.scan.report.differences[index].direction is .Idle) { s.scan.selected -= 1 }
-        if !(op is .Idle) { s.scan.selected += 1 }
-        s.scan.report.differences[index].direction = op
+        toggle_sync(mut s.scan, index)
         return
     }
     let local = s.scan.side is .Local
@@ -129,9 +140,15 @@ priv fn scan_action(mut s: SolState, action: Action) {
         .Prev => scroll_scan(mut s, -8.0),
         .Next => scroll_scan(mut s, 8.0),
         .Apply => schedule_sync(mut s),
-        .Both | .Upload | .Download | .Clear => sync_choices(mut s.scan, cmd),
+        .Both | .UpdateRemote | .UpdateLocal | .NewOnly | .Upload | .Download | .Clear => sync_choices(mut s.scan, cmd),
+        .ShowAll => set_sync_scope(mut s.scan, .All),
+        .ShowNew => set_sync_scope(mut s.scan, .New),
+        .ShowUpdates => set_sync_scope(mut s.scan, .Updates),
+        .ShowConflicts => set_sync_scope(mut s.scan, .Conflicts),
         _ => {
             s.scan.report = TreeReport {}
+            s.scan.totals = SyncTotals {}
+            set_sync_scope(mut s.scan, .All)
             s.scan.selected = 0
             s.scan.top = 0
             s.scan.note = ""
@@ -148,6 +165,21 @@ priv fn scan_action(mut s: SolState, action: Action) {
 priv fn scan_field(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: bool) needs { Sol } {
     if key == 27 { scan_action(mut s, .Cancel); return }
     if s.busy is .FindTree | .CompareTree { return }
+    if s.page is .Synchronize {
+        if ctrl && enter { schedule_sync(mut s); return }
+        if key == ' ' { open_result(mut s, s.scan.cursor); return }
+        if key == '1' { sync_choices(mut s.scan, .Both); return }
+        if key == '2' { sync_choices(mut s.scan, .UpdateRemote); return }
+        if key == '3' { sync_choices(mut s.scan, .UpdateLocal); return }
+        if key == '4' { sync_choices(mut s.scan, .NewOnly); return }
+        if key == KEY_DOWN || key == KEY_UP {
+            if key == KEY_DOWN && s.scan.cursor + 1 < scan_count(s) { s.scan.cursor += 1 }
+            if key == KEY_UP && s.scan.cursor > 0 { s.scan.cursor -= 1 }
+            if s.scan.cursor < s.scan.top { s.scan.top = s.scan.cursor }
+            if s.scan.cursor >= s.scan.top + SCAN_ROWS { s.scan.top = s.scan.cursor + 1 - SCAN_ROWS }
+            return
+        }
+    }
     if enter { scan_action(mut s, .Scan(.Start)); return }
     if key == KEY_DOWN { scroll_scan(mut s, 1.0); return }
     if key == KEY_UP { scroll_scan(mut s, -1.0); return }
@@ -180,54 +212,33 @@ priv fn hint_size(entry: Option<TreeItem>) -> str {
 }
 
 priv fn draw_scan(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
-    let sync = s.page is .Synchronize
+    if s.page is .Synchronize { draw_sync(c,v,s,mut hits); return }
     let busy = s.busy is .FindTree | .CompareTree
     let p = palette(s)
-    let r = tool_surface(c, v, s, if sync { "Synchronize folders" } else { "Find files and folders" }, 846.0, 526.0)
+    let r = tool_surface(c, v, s, "Find files and folders", 846.0, 526.0)
     let x = r.x + 20.0
     let y = r.y + 58.0
     let q = s.scan.query
-    if sync {
-        ui_text(c, "Local", box(x, y, 65.0, 22.0), p.muted, .Left)
-        ui_text(c, s.scan.local, box(x + 72.0, y, 572.0, 22.0), p.text, .Path)
-        ui_text(c, "Remote", box(x, y + 23.0, 65.0, 22.0), p.muted, .Left)
-        ui_text(c, s.scan.remote, box(x + 72.0, y + 23.0, 572.0, 22.0), p.text, .Path)
-        button(c, s, mut hits, box(x + 658.0, y + 4.0, 148.0, 33.0), "Compare", .Scan(.Start), true)
-        button(c, s, mut hits, box(x, y + 54.0, 98.0, 30.0), "Suggested", .Scan(.Both), false)
-        button(c, s, mut hits, box(x + 104.0, y + 54.0, 104.0, 30.0), "Upload all", .Scan(.Upload), false)
-        button(c, s, mut hits, box(x + 214.0, y + 54.0, 120.0, 30.0), "Download all", .Scan(.Download), false)
-        button(c, s, mut hits, box(x + 340.0, y + 54.0, 74.0, 30.0), "Clear", .Scan(.Clear), false)
-        button(c, s, mut hits, box(x + 428.0, y + 54.0, 134.0, 30.0), "Include hidden", .Scan(.Hidden), q.hidden)
-        button(c, s, mut hits, box(x + 568.0, y + 54.0, 238.0, 30.0), if s.feat.xsha256 { "Compare SHA-256" } else { "SHA-256 via full readback" }, .Scan(.Checksum), q.checksum)
-    } else {
-        text_field(c, s, mut hits, box(x, y, 381.0, 34.0), .Search, "")
-        button(c, s, mut hits, box(x + 392.0, y, 94.0, 34.0), "Local", .Scan(.Local), s.scan.side is .Local)
-        if s.connected {
-            button(c, s, mut hits, box(x + 491.0, y, 104.0, 34.0), "Remote", .Scan(.Remote), s.scan.side is .Remote)
-        }
-        button(c, s, mut hits, box(x + 657.0, y, 149.0, 34.0), "Search", .Scan(.Start), true)
-        button(c, s, mut hits, box(x, y + 46.0, 124.0, 31.0), "Subfolders", .Scan(.Subfolders), q.recursive)
-        button(c, s, mut hits, box(x + 130.0, y + 46.0, 129.0, 31.0), "Include hidden", .Scan(.Hidden), q.hidden)
-        let kind = if q.kind == 1 { "Files only" } else if q.kind == 2 { "Folders only" } else { "All types" }
-        button(c, s, mut hits, box(x + 265.0, y + 46.0, 117.0, 31.0), kind, .Scan(.Kind), false)
-        ui_text(c, "Min KiB", box(x + 400.0, y + 46.0, 73.0, 31.0), p.muted, .Left)
-        text_field(c, s, mut hits, box(x + 474.0, y + 46.0, 114.0, 31.0), .MinSize, "")
-        ui_text(c, "Max KiB", box(x + 609.0, y + 46.0, 74.0, 31.0), p.muted, .Left)
-        text_field(c, s, mut hits, box(x + 690.0, y + 46.0, 116.0, 31.0), .MaxSize, "")
+    text_field(c, s, mut hits, box(x, y, 381.0, 34.0), .Search, "")
+    button(c, s, mut hits, box(x + 392.0, y, 94.0, 34.0), "Local", .Scan(.Local), s.scan.side is .Local)
+    if s.connected {
+        button(c, s, mut hits, box(x + 491.0, y, 104.0, 34.0), "Remote", .Scan(.Remote), s.scan.side is .Remote)
     }
+    button(c, s, mut hits, box(x + 657.0, y, 149.0, 34.0), "Search", .Scan(.Start), true)
+    button(c, s, mut hits, box(x, y + 46.0, 124.0, 31.0), "Subfolders", .Scan(.Subfolders), q.recursive)
+    button(c, s, mut hits, box(x + 130.0, y + 46.0, 129.0, 31.0), "Include hidden", .Scan(.Hidden), q.hidden)
+    let kind = if q.kind == 1 { "Files only" } else if q.kind == 2 { "Folders only" } else { "All types" }
+    button(c, s, mut hits, box(x + 265.0, y + 46.0, 117.0, 31.0), kind, .Scan(.Kind), false)
+    ui_text(c, "Min KiB", box(x + 400.0, y + 46.0, 73.0, 31.0), p.muted, .Left)
+    text_field(c, s, mut hits, box(x + 474.0, y + 46.0, 114.0, 31.0), .MinSize, "")
+    ui_text(c, "Max KiB", box(x + 609.0, y + 46.0, 74.0, 31.0), p.muted, .Left)
+    text_field(c, s, mut hits, box(x + 690.0, y + 46.0, 116.0, 31.0), .MaxSize, "")
     y += 94.0
     let header = box(x, y, 806.0, 29.0)
     fill(c.cr, header, 2.0, p.header, 1.0)
-    cell(c, box(x, y, 371.0, 29.0), if sync { "Relative path" } else { "Name and location" }, p.text, .Left)
-    if sync {
-        cell(c, box(x + 340.0, y, 99.0, 29.0), "Local", p.text, .Right)
-        cell(c, box(x + 440.0, y, 99.0, 29.0), "Remote", p.text, .Right)
-        cell(c, box(x + 553.0, y, 136.0, 29.0), "Difference", p.text, .Left)
-        cell(c, box(x + 696.0, y, 106.0, 29.0), "Action", p.text, .Left)
-    } else {
-        cell(c, box(x + 475.0, y, 124.0, 29.0), "Size", p.text, .Right)
-        cell(c, box(x + 622.0, y, 182.0, 29.0), "Last modified", p.text, .Left)
-    }
+    cell(c, box(x, y, 371.0, 29.0), "Name and location", p.text, .Left)
+    cell(c, box(x + 475.0, y, 124.0, 29.0), "Size", p.text, .Right)
+    cell(c, box(x + 622.0, y, 182.0, 29.0), "Last modified", p.text, .Left)
     y += 29.0
     fill(c.cr, box(x, y, 806.0, 224.0), 0.0, p.body, 1.0)
     let count = scan_count(s)
@@ -235,21 +246,10 @@ priv fn draw_scan(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) need
         let area = box(x, y, 806.0, 28.0)
         if s.hover == .Result(i) { fill(c.cr, area, 0.0, p.hovered, 1.0) }
         target(mut hits, area, .Result(i))
-        if sync {
-            let row = s.scan.report.differences[i]
-            let op = row.direction
-            let name = if op is .Upload { "→ Upload" } else if op is .Download { "← Download" } else { "Skip" }
-            cell(c, box(x, y, 336.0, 28.0), row.path, p.text, .Path)
-            cell(c, box(x + 340.0, y, 99.0, 28.0), hint_size(row.local), p.muted, .Right)
-            cell(c, box(x + 440.0, y, 99.0, 28.0), hint_size(row.remote), p.muted, .Right)
-            cell(c, box(x + 553.0, y, 141.0, 28.0), row.reason, if row.blocked { p.error } else { p.text }, .Left)
-            cell(c, box(x + 696.0, y, 109.0, 28.0), name, if op is .Idle { p.muted } else { p.accent }, .Left)
-        } else {
-            let entry = s.scan.report.results[i]
-            cell(c, box(x, y, 473.0, 28.0), entry.path, if entry.dir { p.accent } else { p.text }, .Path)
-            cell(c, box(x + 475.0, y, 124.0, 28.0), if entry.dir { "Folder" } else { fmt_bytes(entry.size) }, p.muted, .Right)
-            cell(c, box(x + 622.0, y, 182.0, 28.0), display_time(entry.modified), p.muted, .Left)
-        }
+        let entry = s.scan.report.results[i]
+        cell(c, box(x, y, 473.0, 28.0), entry.path, if entry.dir { p.accent } else { p.text }, .Path)
+        cell(c, box(x + 475.0, y, 124.0, 28.0), if entry.dir { "Folder" } else { fmt_bytes(entry.size) }, p.muted, .Right)
+        cell(c, box(x + 622.0, y, 182.0, 28.0), display_time(entry.modified), p.muted, .Left)
         y += 28.0
     }
     y = r.y + 416.0
@@ -261,8 +261,5 @@ priv fn draw_scan(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) need
         ui_text(c, "${s.scan.top+1}–${std.num.min(count, s.scan.top+SCAN_ROWS)} of $count", box(x + 92.0, y, 230.0, 32.0), p.muted, .Left)
     }
     if busy { hits.clear() }
-    if sync && !busy && s.scan.selected > 0 {
-        button(c, s, mut hits, box(x + 390.0, y, 263.0, 34.0), "Queue selected (${s.scan.selected})", .Scan(.Apply), true)
-    }
     button(c, s, mut hits, box(x + 669.0, y, 137.0, 34.0), if busy { "Stop" } else { "Close" }, .Cancel, false)
 }

@@ -20,18 +20,112 @@ priv fn next_direction(pair: Difference) -> Operation {
     .Idle
 }
 
+@derive(Copy, Eq)
+priv enum SyncMode { TwoWay, UpdateRemote, UpdateLocal }
+
+@derive(Copy, Eq)
+priv enum SyncScope { All, New, Updates, Conflicts }
+
+@derive(Copy)
+priv struct SyncTotals {
+    uploads: u64 = 0
+    downloads: u64 = 0
+    folders: u64 = 0
+    overwrites: u64 = 0
+    bytes_up: u64 = 0
+    bytes_down: u64 = 0
+}
+
+priv fn sync_scope(pair: Difference) -> SyncScope {
+    if pair.blocked || pair.suggested is .Idle { return .Conflicts }
+    if pair.local is .None || pair.remote is .None { return .New }
+    .Updates
+}
+
+// This pure policy is shared by interactive previews and schedulers.
+// It never authorizes deletions, reverses a suggestion or resolves ties.
+priv fn sync_suggestion(pair: Difference, mode: SyncMode, new_only: bool) -> Operation {
+    if !permits_direction(pair, pair.suggested) { return .Idle }
+    if new_only && pair.local is .Some(_) && pair.remote is .Some(_) { return .Idle }
+    if mode is .UpdateRemote && !(pair.suggested is .Upload) { return .Idle }
+    if mode is .UpdateLocal && !(pair.suggested is .Download) { return .Idle }
+    pair.suggested
+}
+
+priv fn sync_tally(mut totals: SyncTotals, pair: Difference, add: bool) {
+    let upload = pair.direction is .Upload
+    if !(upload || pair.direction is .Download) { return }
+    let item = if upload { pair.local.clone() } else { pair.remote.clone() }
+    let .Some(source) = move item else { return }
+    if source.dir {
+        if add { totals.folders += 1 } else { totals.folders -= 1 }
+        return
+    }
+    if pair.local is .Some(_) && pair.remote is .Some(_) {
+        if add { totals.overwrites += 1 } else { totals.overwrites -= 1 }
+    }
+    if upload {
+        if add { totals.uploads += 1; totals.bytes_up = add_size(totals.bytes_up, source.size) }
+        else { totals.uploads -= 1; totals.bytes_up -= source.size }
+    } else {
+        if add { totals.downloads += 1; totals.bytes_down = add_size(totals.bytes_down, source.size) }
+        else { totals.downloads -= 1; totals.bytes_down -= source.size }
+    }
+}
+
 priv fn sync_choices(mut panel: ScanPanel, choice: ScanAction) {
+    if choice is .Both { panel.mode = .TwoWay }
+    if choice is .UpdateRemote { panel.mode = .UpdateRemote }
+    if choice is .UpdateLocal { panel.mode = .UpdateLocal }
+    panel.custom = choice is .Upload | .Download | .Clear
+    if choice is .NewOnly { panel.new_only = !panel.new_only }
+    if panel.custom { panel.new_only = false }
     panel.selected = 0
+    panel.totals = SyncTotals {}
     for i in 0..panel.report.differences.len() {
-        let op = if choice is .Both { panel.report.differences[i].suggested }
-                 else if choice is .Upload { Operation.Upload }
+        let op = if choice is .Upload { Operation.Upload }
                  else if choice is .Download { Operation.Download }
-                 else { Operation.Idle }
+                 else if choice is .Clear { Operation.Idle }
+                 else { sync_suggestion(panel.report.differences[i], panel.mode, panel.new_only) }
         if permits_direction(panel.report.differences[i], op) {
             panel.report.differences[i].direction = op
             panel.selected += 1
+            sync_tally(mut panel.totals, panel.report.differences[i], true)
         } else { panel.report.differences[i].direction = .Idle }
     }
+}
+
+priv fn set_sync_scope(mut panel: ScanPanel, scope_filter: SyncScope) {
+    panel.scope_filter = scope_filter
+    panel.top = 0
+    panel.cursor = 0
+    panel.visible = []
+    if scope_filter is .All { return }
+    for i in 0..panel.report.differences.len() {
+        if sync_scope(panel.report.differences[i]) == scope_filter { panel.visible.push(i) }
+    }
+}
+
+priv fn sync_index(panel: ScanPanel, position: u64) -> u64 {
+    if panel.scope_filter is .All { position } else { panel.visible[position] }
+}
+
+priv fn toggle_sync(mut panel: ScanPanel, position: u64) {
+    let i = sync_index(panel, position)
+    panel.cursor = position
+    if panel.report.differences[i].blocked { return }
+    let op = next_direction(panel.report.differences[i])
+    if !(panel.report.differences[i].direction is .Idle) {
+        panel.selected -= 1
+        sync_tally(mut panel.totals, panel.report.differences[i], false)
+    }
+    panel.report.differences[i].direction = op
+    if !(op is .Idle) {
+        panel.selected += 1
+        sync_tally(mut panel.totals, panel.report.differences[i], true)
+    }
+    panel.custom = true
+    panel.new_only = false
 }
 
 priv fn schedule_sync(mut s: SolState) {
@@ -54,6 +148,7 @@ priv fn schedule_sync(mut s: SolState) {
             job.destination = folder.clone()
             job.source_parent = parent_remote_dir(source)
             job.opts.conflict = .Overwrite
+            job.opts.verify_sha256 = job.opts.verify_sha256 || s.scan.query.checksum
             groups.insert_str_view(key, jobs.len())
             jobs.push(move job)
         }
@@ -72,7 +167,7 @@ priv fn schedule_sync(mut s: SolState) {
 priv fn same_metadata(item: Option<TreeItem>, current: Option<RemoteEntry>) -> bool {
     if item is .Some(expected) && current is .Some(actual) {
         return !actual.is_symlink && !expected.link && actual.is_dir == expected.dir &&
-               (actual.is_dir || (actual.size == expected.size && actual.modify == expected.modified))
+               (actual.is_dir || (actual.size_known && actual.size == expected.size && actual.modify == expected.modified))
     }
     item is .None && current is .None
 }
@@ -109,6 +204,7 @@ priv fn check_sync_plan(job: SolJob)
     let upload = job.op is .Upload
     let cli = FtpClient.connect(job.cfg, job.feat)?
     defer FtpClient.close(move cli)
+    check_tree_path(job.local, if upload { job.source_parent } else { job.local })?
     ensure_plan_parent(mut cli, if upload { job.remote } else { job.local }, job.destination, upload)?
     let local_parent = if upload { job.source_parent.clone() } else { job.destination.clone() }
     let remote_parent = if upload { job.destination.clone() } else { job.source_parent.clone() }
@@ -124,7 +220,9 @@ priv fn check_sync_plan(job: SolJob)
             // another selected item. Creating an existing folder is harmless.
             if job.folders_only {
                 let target = if upload { remote.get_cloned_str(name) } else { local.get_cloned_str(name) }
-                if target is .Some(dir) && dir.is_dir && !dir.is_symlink { continue }
+                let source_ok = if upload { same_metadata(pair.local, local.get_cloned_str(name)) }
+                                else { same_metadata(pair.remote, remote.get_cloned_str(name)) }
+                if source_ok && target is .Some(dir) && dir.is_dir && !dir.is_symlink { continue }
             }
             fail FtpError { msg: "$name changed since comparison. Compare again before copying." }
         }

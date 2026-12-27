@@ -327,6 +327,11 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         size = probe[0].size
         if !probe[0].modify.is_empty() { listed = .Some(probe[0].modify.clone()) }
     }
+    if !job.guards.is_empty() {
+        if dir != job.folders_only || !job.guards.contains_str(basename_of(path)) || job.resume_tree is .Some(_) {
+            fail FtpError { msg: "$path changed since comparison. Compare again." }
+        }
+    }
     if job.resume_tree is .None && excluded(report.exclude, basename_of(path), dir) {
         report.ignored += 1
         if !meter.rows.is_empty() {
@@ -356,6 +361,10 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }
         let item = FileJob { local_path: local, remote_path: remote, size, remote_ns, row: i }
+        if job.guards.get_cloned_str(basename_of(path)) is .Some(pair) {
+            item.must_create = if upload { pair.remote is .None } else { pair.local is .None }
+            item.comparison.push(move pair)
+        }
         if job.recovering && job.guards.is_empty() {
             // Earlier queue versions used zero for an unknown top-level size.
             let expected = if i < job.sizes.len() && job.sizes[i] > 0 { job.sizes[i] } else { size }
