@@ -140,9 +140,11 @@ The target check also inspects the SFTP records passed to libssh2. On 64-bit Win
 
 Run `python3 tests/platform_test.py` to exercise the native file and socket functions locally. On Linux, `python3 tests/platform_test.py --wine` also builds the Windows probe using MinGW-w64 and runs it in a temporary prefix. It requires `x86_64-w64-mingw32-gcc`, Wine, wineserver, Bubblewrap and unprivileged user namespaces. The probe has a private home and no external network. It checks Unicode names, exclusive rename, volume space, permission support and socket timeouts.
 
+For a separate Windows Blood runtime check, run `python3 tests/platform_test.py --wine-paths`. This also needs Blood 0.0.23, Clang and LLD. It builds a small program with MiFTP’s [local path functions](../src/local_paths.blood) and no desktop libraries. Clang compiles Blood’s Windows LLVM modules for MinGW and LLD links the executable. In a disposable Wine profile it checks profile lookup, Unicode paths, atomic settings replacement, directory listing, bounded reads and lock contention. This checks the standalone program only. The full client still needs the target SDK, runtime and library integration.
+
 | Target | Verified on the Linux build host | Remaining work |
 |---|---|---|
-| Windows x86-64 | AMD64 COFF objects and a MinGW adapter test under Wine | Native desktop link, Windows path handling, permissions and ACLs, shell integration, signing and installer |
+| Windows x86-64 | AMD64 COFF objects, MinGW adapter and Blood profile tests under Wine | Native desktop link, Windows path handling, permissions and ACLs, shell integration, signing and installer |
 | macOS Apple silicon | arm64 Mach-O objects | Apple SDK, native adapter compilation and testing, desktop link, Finder integration, app bundle, signing and notarization |
 
 The Windows adapter reports unsupported POSIX permission changes. Both ports still need the native desktop libraries, file dialogs, secure storage, notifications and drag integration. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
