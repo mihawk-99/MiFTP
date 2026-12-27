@@ -423,6 +423,18 @@ async def short_sftp_reads(port, args, root):
     local.write_bytes(replacement)
     await client(port, args, "--retries", "1", "--verify", "upload", local, "/short-reads")
     assert source.read_bytes() == replacement
+
+    # A single short reply followed by a pipelined EOF can look like
+    # a clean end of file instead of a libssh2 protocol error.
+    small = folder / "one-more"
+    small.write_bytes(data[:8193])
+    copy = target / small.name
+    await client(port, args, "--retries", "1", "download", "/short-reads/one-more", target)
+    assert copy.read_bytes() == data[:8193]
+    copy.write_bytes(replacement[:8193])
+    await client(port, args, "--retries", "1", "--verify", "upload", copy, "/short-reads")
+    assert small.read_bytes() == replacement[:8193]
+
     (folder / "refused").write_bytes(data)
     original = target / "refused"
     original.write_bytes(b"original")
