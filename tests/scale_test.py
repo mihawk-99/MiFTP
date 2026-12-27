@@ -125,14 +125,20 @@ def check_history(journal, count, flat):
     return check_pages(journal, rows)
 
 
-def ui_metrics(path):
+def ui_metrics(path, launch_ns):
     result = []
+    first = None
     for line in path.read_text().splitlines():
+        if line.startswith("first "):
+            assert first is None
+            first = (int(line.split()[1]) - launch_ns) / 1e6
+            continue
         queued, dispatched, drawn = map(int, line.split())
         assert queued <= dispatched <= drawn
         result.append(((dispatched - queued) / 1e6, (drawn - queued) / 1e6))
     assert result, "No completed UI samples. Try a longer run."
-    pairs = []
+    assert first is not None and first >= 0, "No first frame"
+    pairs = [f"first frame {first:.1f} ms"]
     for i, title in enumerate(("dispatch", "frame")):
         values = sorted(x[i] for x in result)
         median, tail = [values[math.ceil(len(values) * p) - 1] for p in (.5, .95)]
@@ -219,6 +225,7 @@ def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=60
         with trace.open("w") as log, samples.open("w") as events:
             if ui:
                 env["MIFTP_SCALE_FD"] = str(events.fileno())
+            launch_ns = time.monotonic_ns()
             child = subprocess.Popen([binary, "-H", "127.0.0.1", "-P", str(port),
                                       "-j", str(workers), *(["-v"] if verbose else []),
                                       "--no-turbo", "gui", remote], env=env, stderr=log,
@@ -265,7 +272,7 @@ def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=60
               f" {count / elapsed:,.0f} files/s, " + usage.metrics(elapsed) +
               f", history {storage / 1024**2:.1f} MiB in {pages} pages")
         if ui:
-            print(direction, ui_metrics(samples))
+            print(direction, ui_metrics(samples, launch_ns))
 
 
 def isolated(options):

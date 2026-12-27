@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static SDL_WindowID window_id;
 static int output = -1;
@@ -52,6 +53,7 @@ bool SDLCALL SDL_WaitEventTimeout(SDL_Event *event, Sint32 ms) {
 
 bool SDLCALL SDL_RenderPresent(SDL_Renderer *renderer) {
     static bool (SDLCALL *present)(SDL_Renderer *);
+    static bool first_frame;
     if (!present) {
         present = dlsym(RTLD_NEXT, "SDL_RenderPresent");
         const char *fd = getenv("MIFTP_SCALE_FD");
@@ -63,6 +65,13 @@ bool SDLCALL SDL_RenderPresent(SDL_Renderer *renderer) {
         }
     }
     bool ok = present(renderer);
+    if (ok && output >= 0 && !first_frame) {
+        // Share Linux's monotonic clock with the launching Python process.
+        struct timespec stamp;
+        if (clock_gettime(CLOCK_MONOTONIC, &stamp)) abort();
+        dprintf(output, "first %lld%09ld\n", (long long)stamp.tv_sec, stamp.tv_nsec);
+        first_frame = true;
+    }
     Uint64 now = SDL_GetTicksNS();
     for (unsigned i = 0; i < pending; i++)
         dprintf(output, "%llu %llu %llu\n", (unsigned long long)queued[i],
