@@ -27,7 +27,7 @@ def races(root):
     # the comparison's root directory while it reconciles MLSD and LIST.
     (root / "remote/editor").mkdir(parents=True)
     for name in ("upload-source", "upload-target", "download-source", "download-target",
-                 "folder", "appeared", "inflight", "upload-link", "download-link"):
+                 "folder", "appeared", "inflight", "download-reverted", "upload-link", "download-link"):
         for side in ("local", "remote"):
             folder = root / side / name
             folder.mkdir(parents=True)
@@ -35,7 +35,21 @@ def races(root):
                 continue
             (folder / "notes").write_text("home" if side == "local" else "away")
 
+    reads = []
+
     class Handler(FTPHandler):
+        def ftp_RETR(self, path):
+            target = Path(path)
+            if target.parent.name == "download-reverted":
+                # Compare version A, transfer and verify version B, then
+                # restore A just in time for the final source check.
+                reads.append(path)
+                if len(reads) in (2, 4):
+                    stamp = target.stat().st_mtime_ns
+                    target.write_text("edit" if len(reads) == 2 else "away")
+                    os.utime(target, ns=(stamp, stamp))
+            return super().ftp_RETR(path)
+
         def ftp_STOR(self, path, mode="w"):
             folder = Path(path).parent
             if (folder / "create-late").exists():
