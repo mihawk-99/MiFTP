@@ -164,3 +164,54 @@ test "A translated connection notice never replaces server text" {
     assert s.error && s.status == raw
     assert s.log[s.log.len()-1].text.contains("Impossible d’enregistrer")
 }
+
+// Compare the actual status cell to a label drawn with the same font and
+// theme. Keep server diagnostics and file names out of the translation table.
+priv fn check_child_label(art: SolArt, s: SolState, file: ChildFile, expected: str) needs { Sol, SolTest } {
+    let parent = transfer_header(queue_test_job(s, .Download, "/remote/folder", "/target", 2), 0)
+    let cols = QueueColumns { local: 200.0, arrow: 80.0, remote: 300.0, size: 120.0, priority: 100.0, status: 320.0 }
+    let actual = Sol.surface(0, 320, 26)
+    defer Sol.drop_surface(actual)
+    let c = canvas(actual, art, 1.0)
+    defer drop_canvas(c)
+    Sol.translate(c.cr, -800.0, 0.0)
+    let hits: Vec<Target> = []
+    child_line(c, s, mut hits, parent, file, 0, 0, 0.0, cols)
+    let reference = Sol.surface(0, 320, 26)
+    defer Sol.drop_surface(reference)
+    let label = canvas(reference, art, 1.0)
+    defer drop_canvas(label)
+    let fg = if file.outcome == FILE_FAILED { palette(s).error } else { palette(s).muted }
+    cell(label, box(0.0, 0.0, 315.0, LINE_H), expected, fg, .Left)
+    Sol.flush(actual)
+    Sol.flush(reference)
+    assert SolTest.compare(Sol.pixels(actual), Sol.pixels(reference), Sol.stride(actual).to_u64()*26) == 0
+}
+
+test "Queue child status cells localize results and preserve server diagnostics" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        for fr in [false, true] {
+            let s = fixture()
+            s.prefs.french = fr
+            let file = ChildFile { name: "Delete", size: 20, outcome: FILE_OK }
+            check_child_label(art, s, file, if fr { "Réussi" } else { "Successful" })
+            file.outcome = FILE_SKIPPED
+            check_child_label(art, s, file, if fr { "Ignoré" } else { "Skipped" })
+            file.outcome = 0
+            file.cancelled = true
+            check_child_label(art, s, file, if fr { "Annulation…" } else { "Cancelling…" })
+            file.outcome = FILE_FAILED
+            check_child_label(art, s, file, if fr { "Annulé" } else { "Cancelled" })
+            file.cancelled = false
+            file.error = "Cancelled"
+            check_child_label(art, s, file, if fr { "Annulé" } else { "Cancelled" })
+            for error in ["550 Cannot read Delete", "Delete"] {
+                file.error = error.clone()
+                check_child_label(art, s, file, file.error)
+            }
+            assert file.name == "Delete"
+        }
+    }
+}
