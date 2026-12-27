@@ -40,18 +40,36 @@ priv fn reconcile_listing(path: str, mut entries: Vec<RemoteEntry>, legacy: Vec<
 priv fn ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str) -> Option<Vec<RemoteEntry>>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
+    named_ftp_views(mut cli, folder, direct, mut mode, "")?
+}
+
+// Parse and validate both complete replies even for a single lookup.
+// A concurrent STOR can change an unrelated sibling in between them.
+// Only a complete listing needs agreement about every sibling.
+priv fn lookup_view(move entries: Vec<RemoteEntry>, name: str) -> Vec<RemoteEntry> {
+    if name.is_empty() { return move entries }
+    for item in move entries {
+        if item.name == name { return [move item] }
+    }
+    []
+}
+
+priv fn named_ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str, name: str) -> Option<Vec<RemoteEntry>>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
     if cli.feat.mlsd {
-        if move ftp_listing(mut cli, folder, true, direct, mut mode)? is .Some(entries) {
+        if move ftp_listing(mut cli, folder, true, direct, mut mode)? is .Some(primary) {
+            let entries = lookup_view(move primary, name)
             let legacy_mode = ""
             if move ftp_listing(mut cli, folder, false, false, mut legacy_mode)? is .Some(legacy) {
-                reconcile_listing(folder, mut entries, legacy)?
+                reconcile_listing(folder, mut entries, lookup_view(move legacy, name))?
                 if mode.is_empty() { mode = move legacy_mode }
             }
             return .Some(sized_listing(mut cli, folder, move entries)?)
         }
     }
     if move ftp_listing(mut cli, folder, false, direct, mut mode)? is .Some(entries) {
-        return .Some(sized_listing(mut cli, folder, move entries)?)
+        return .Some(sized_listing(mut cli, folder, lookup_view(move entries, name))?)
     }
     .None
 }
@@ -84,7 +102,7 @@ priv fn remote_child(mut cli: FtpClient, path: str, direct: bool) -> Option<Remo
     let parent = parent_remote_dir(path)
     let name = basename_of(path)
     let mode = ""
-    let .Some(items) = move ftp_views(mut cli, parent, direct && parent == "/", mut mode)? else {
+    let .Some(items) = move named_ftp_views(mut cli, parent, direct && parent == "/", mut mode, name)? else {
         if direct && parent == "/" { return .Some(RemoteEntry { name, size: cli.file_size(path)? }) }
         fail FtpError { msg: "Cannot verify directory listing: $parent" }
     }

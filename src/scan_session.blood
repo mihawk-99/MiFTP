@@ -62,12 +62,14 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
         let parent = parent_remote_dir(path)
         let name = basename_of(path)
         let mode = ""
-        if move ftp_views(mut cli, parent, true, mut mode)? is .Some(entries) {
-            for entry in entries {
-                if entry.name == name && entry.is_symlink { fail FtpError { msg: "Destination is a link: $path" } }
-            }
+        if move named_ftp_views(mut cli, parent, true, mut mode, name)? is .Some(entries) {
+            if !entries.is_empty() && entries[0].is_symlink { fail FtpError { msg: "Destination is a link: $path" } }
+            return move entries
         }
-        return []
+        // A write-only server may forbid listing. Preserve that distinction
+        // instead of reporting that the requested name is freely available.
+        if (try cli.file_size(path)) is .Ok(size) { return [RemoteEntry { name, size }] }
+        return [RemoteEntry { name, size_known: false }]
     }
     let absolute = server_path(mut cli, path)?
     if absolute == "/" { return [RemoteEntry { name: "", is_dir: true }] }

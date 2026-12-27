@@ -245,6 +245,55 @@ class IntegrityTest(unittest.TestCase):
                     self.assertEqual(kept.read_bytes(), b"outside", result)
                     self.assertEqual(result.returncode, 1, result)
 
+    def test_single_download_during_an_unrelated_upload(self):
+        self.target.write_bytes(b"stable")
+        changing = self.remote / ".miftp-concurrent.part"
+        attempts = []
+
+        class Handler(FTPHandler):
+            def ftp_LIST(self, path):
+                # The other STOR may create a name or grow between MLSD and
+                # LIST. The requested child still agrees in both views.
+                with changing.open("ab") as output:
+                    output.write(b"x")
+                return super().ftp_LIST(path)
+
+            def ftp_RETR(self, path):
+                attempts.append(Path(path))
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            for _ in range(2):
+                result = run("download", "/report", self.local)
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(self.client.read_bytes(), b"stable")
+                self.client.unlink()
+            # Scanning the complete directory still requires agreement.
+            full = run("ls", "/")
+            self.assertEqual(full.returncode, 1, full)
+        self.assertEqual(attempts, [self.target, self.target])
+
+    def test_single_download_requires_agreement_on_requested_entry(self):
+        self.target.write_bytes(b"stable")
+        attempts = []
+        target = self.target
+
+        class Handler(FTPHandler):
+            def ftp_LIST(self, path):
+                with target.open("ab") as output:
+                    output.write(b"!")
+                return super().ftp_LIST(path)
+
+            def ftp_RETR(self, path):
+                attempts.append(path)
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("download", "/report", self.local)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertFalse(attempts)
+            self.assertFalse(self.client.exists())
+
     def test_different_views_block_delete(self):
         tree = self.remote / "tree"
         tree.mkdir()
