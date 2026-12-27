@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Check publication and removal when metadata or command replies change."""
 
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -23,6 +24,16 @@ def incomplete_reply(command, code, commands):
             return super().process_command(cmd, *args, **kwargs)
 
     return Handler
+
+
+class ChecksumHandler(FTPHandler):
+    proto_cmds = {**FTPHandler.proto_cmds, "XSHA256": FTPHandler.proto_cmds["SIZE"]}
+
+    def on_connect(self):
+        self._extra_feats = [*self._extra_feats, "XSHA256"]
+
+    def ftp_XSHA256(self, path):
+        self.respond("213 " + hashlib.sha256(Path(path).read_bytes()).hexdigest())
 
 
 class PublicationTest(unittest.TestCase):
@@ -255,6 +266,47 @@ class PublicationTest(unittest.TestCase):
         with server(self.remote, Handler) as run:
             result = run("--newer", "download", "/report", self.local)
         self.assertEqual(self.client.read_bytes(), b"client", result)
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_xsha256_requires_a_valid_digest(self):
+        write(self.target, b"server", MIDDLE)
+        digest = hashlib.sha256(b"server").hexdigest()
+        for value in (digest.upper(), "z" * 64, digest[:60]):
+            class Handler(ChecksumHandler):
+                def ftp_XSHA256(self, path):
+                    self.respond("213 " + value)
+
+            with self.subTest(value=value), server(self.remote, Handler) as run:
+                result = run("sha256", "/report")
+                if value == digest.upper():
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertIn(digest, result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 1, result)
+
+    def test_short_verification_read_cannot_authorize_replacement(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"server", EARLY)
+        target = self.target
+        stores = []
+
+        class Handler(FTPHandler):
+            def ftp_MDTM(self, path):
+                self.respond("502 Unsupported command.")
+
+            def ftp_RETR(self, path):
+                if Path(path) == target:
+                    return self.push_dtp_data(b"s", isproducer=False, cmd="RETR")
+                return super().ftp_RETR(path)
+
+            def ftp_STOR(self, path, mode="w"):
+                stores.append(path)
+                return super().ftp_STOR(path, mode)
+
+        with server(self.remote, Handler) as run:
+            result = run("--newer", "upload", self.client, "/")
+        self.assertFalse(stores, result)
+        self.assertEqual(target.read_bytes(), b"server", result)
         self.assertEqual(result.returncode, 1, result)
 
     def test_newer_download_source_replaced(self):
