@@ -152,13 +152,17 @@ priv fn check_move(source: str, target: str, entries: Vec<MoveEntry>)
 }
 
 priv fn remove_copied_sources(source: str, target: str, entries: Vec<MoveEntry>)
-    needs { std.sys.Fs } fails { FtpError, std.sys.IoError }
+    needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError, std.sys.IoError }
 {
     // Remove only inventoried entries. A new file makes rmdir fail safely.
     for n in 0..entries.len() {
         let entry: view MoveEntry = entries[entries.len()-1-n]
         let src = move_path(source, entry.relative)
         let dst = move_path(target, entry.relative)
+        // A renamed parent replaced by a link can still resolve to the
+        // exact child inode we checked. Do not unlink through that alias.
+        walk_local_folder(parent_remote_dir(src), false)?
+        walk_local_folder(parent_remote_dir(dst), false)?
         let current = std.sys.Fs.lstat(src)?
         let result = std.sys.Fs.lstat(dst)?
         if !same_node(entry.before, current) || (!(current.kind is .Dir) && !intact_node(entry.before, current)) ||
@@ -170,9 +174,12 @@ priv fn remove_copied_sources(source: str, target: str, entries: Vec<MoveEntry>)
             if current.nlink >= entry.before.nlink || compute_local_sha256(src)? != entry.digest {
                 fail FtpError { msg: "File changed after copying. Kept $src" }
             }
+            walk_local_folder(parent_remote_dir(src), false)?
+            walk_local_folder(parent_remote_dir(dst), false)?
             check_local_guard(src, .Some(current))?
             check_local_guard(dst, .Some(result))?
         }
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled. Check the remaining source files." } }
         std.sys.Fs.remove(src)?
     }
 }

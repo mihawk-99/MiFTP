@@ -76,3 +76,53 @@ test "Local moves between filesystems keep originals after a same-size destinati
 test "Local moves between filesystems keep edited hard links after a preserved-time save" {
     provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { late_move_edit(true) }
 }
+
+priv fn redirected_move_cleanup(change_source: bool)
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, SecureIO, LocalFiles, std.test.Asserts }
+{
+    assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-redirect") { root =>
+        let src = "$root/source"
+        let dst = "$root/copy"
+        assert (try std.sys.Fs.make_dir_all("$src/nested")).is_ok()
+        assert (try std.sys.Fs.write_atomic("$src/nested/.hidden", "keep")).is_ok()
+        let result: Option<Vec<MoveEntry>> = try copy_for_move(src, dst)
+        let .Some(entries) = result else { assert false; return }
+        let checked: Option<()> = try check_move(src, dst, entries)
+        assert checked is .Some(_)
+        // Keep the child inode identical behind a newly redirected parent.
+        let folder = if change_source { "$src/nested" } else { "$dst/nested" }
+        assert (try move_local(folder, "$root/other")).is_ok()
+        assert (try std.sys.Fs.symlink("$root/other", folder)).is_ok()
+        let removed: Option<()> = try remove_copied_sources(src, dst, entries)
+        assert removed is .None
+        assert (try std.sys.Fs.read_text("$src/nested/.hidden")).ok() == .Some("keep")
+        assert (try std.sys.Fs.read_text("$dst/nested/.hidden")).ok() == .Some("keep")
+    }).is_ok()
+}
+
+test "Local moves between filesystems keep originals after a source folder becomes a link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { redirected_move_cleanup(true) }
+}
+
+test "Local moves between filesystems keep originals after a destination folder becomes a link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { redirected_move_cleanup(false) }
+}
+
+test "Local moves between filesystems honor cancellation before removing sources" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-move-cancel") { root =>
+            let src = "$root/source"
+            let dst = "$root/copy"
+            assert (try std.sys.Fs.write_atomic(src, "keep")).is_ok()
+            let result: Option<Vec<MoveEntry>> = try copy_for_move(src, dst)
+            let .Some(entries) = result else { assert false; return }
+            scope {
+                std.tasks.scope_token().cancel()
+                let removed: Option<()> = try remove_copied_sources(src, dst, entries)
+                assert removed is .None
+            }
+            assert (try std.sys.Fs.read_text(src)).ok() == .Some("keep")
+            assert (try std.sys.Fs.read_text(dst)).ok() == .Some("keep")
+        }).is_ok()
+    }
+}
