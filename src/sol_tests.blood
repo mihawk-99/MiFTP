@@ -62,6 +62,34 @@ priv fn sample_frame(art: SolArt, w: i32, h: i32, state: SolState, name: str) ->
     hits
 }
 
+// Render documentation from the same dashboard and sample files in both
+// languages. User paths and server names stay exactly as entered.
+priv fn french_preview(state: SolState) -> SolState {
+    let s = state.clone()
+    s.prefs.french = true
+    if s.connected {
+        s.log.clear()
+        log_line(mut s, false, tr_value(s, "Connecting to %1…", endpoint(s.cfg.host, s.cfg.port)))
+        preview_listing(mut s)
+    }
+    move s
+}
+
+priv fn french_frame(art: SolArt, w: i32, h: i32, state: SolState, name: str)
+    needs { Sol, std.sys.Env, std.sys.Fs }
+{
+    if std.sys.Env.var("MIFTP_TEST_DIR") is .None { return }
+    let s = french_preview(state)
+    if name == "child-controls" {
+        s.status = "Transfert en cours  ·  1/16 actifs  ·  1/3 fichiers  ·  Reste : 227.20 MiB"
+    } else if name == "queue-filter" {
+        s.status = tr_value(s, "Uploading %1", "archive.bin")
+    } else if name == "settings" {
+        s.status = tr(s, "Ready to transfer")
+    }
+    let _ = sample_frame(art, w, h, s, "$name-fr")
+}
+
 test "Sol loads the blue butterfly and renders the desktop offscreen" {
     provide { Sol, std.sys.Host } {
         assert std.mem.size_of<SdlEvent>() == 128
@@ -108,6 +136,7 @@ test "Sol loads the blue butterfly and renders the desktop offscreen" {
         count_items(mut light.local)
         populate_tree(mut light.local_tree, light.local, true)
         let _ = sample_frame(art, 2102, 1279, light, "classic")
+        french_frame(art, 2102, 1279, light, "classic")
         assert s.field is .Host && s.input.is_empty() && s.port.is_empty()
         insert_text(mut s, "ftp.example.org")
         connect_server(mut s)
@@ -136,6 +165,7 @@ test "Sol loads the blue butterfly and renders the desktop offscreen" {
         sync_rows(mut s, desktop)
         select_row(mut s.remote, 4, s.remote_rows)
         let remote_hits = sample_frame(art, 1360, 810, s, "connected")
+        french_frame(art, 1360, 810, s, "connected")
         select_row(mut s.local, 4, s.local_rows)
         choose(mut s.local, 6, s.local_rows, false, true)
         select_row(mut s.remote, 2, s.remote_rows)
@@ -179,6 +209,7 @@ test "Sol loads the blue butterfly and renders the desktop offscreen" {
         apply_query(mut s, "archive", .Uploads)
         if !s.queue_search.order.is_empty() { select_queue(mut s, s.queue_search.order[0], false, false) }
         let _ = sample_frame(art, 1440, 900, s, "queue-filter")
+        french_frame(art, 1440, 900, s, "queue-filter")
         apply_query(mut s, "", .All)
         s.queue_focus = false
         s.running[0].local = "/home/mihawk/Documents"
@@ -204,6 +235,7 @@ test "Sol loads the blue butterfly and renders the desktop offscreen" {
                          done: 30200210, left: 104017518, recent: s.recent_rate },
         ]
         let controls = sample_frame(art, 1440, 900, s, "child-controls")
+        french_frame(art, 1440, 900, s, "child-controls")
         s.active_rates.clear()
         s.prefs.live_speed = false
         let found = false
@@ -217,6 +249,7 @@ test "Sol loads the blue butterfly and renders the desktop offscreen" {
         s.speed = ""
         s.page = .Settings
         let settings = sample_frame(art, 1360, 810, s, "settings")
+        french_frame(art, 1360, 810, s, "settings")
         assert hit(settings, 492.0, 631.0).action == .Optimize
         s.settings_tab = .Parallel
         let _ = sample_frame(art, 1360, 810, s, "concurrency")
@@ -1311,6 +1344,11 @@ test "Sol shows independent file progress when the whole queue reaches 26 percen
         defer { let _ = std.sync.Mutex.into_inner(move notices) }
         report_batches(mut s, mut live, slots, TransferTotals {}, 0, 5500000000, notices)
         assert s.active_rates.len() == 3 && s.active_rates[0].left == 195*mib
+        if std.sys.Env.var("MIFTP_TEST_DIR") is .Some(_) {
+            let french = french_preview(s)
+            report_batches(mut french, mut live, slots, TransferTotals {}, 0, 5500000000, notices)
+            let _ = sample_frame(art, 1620, 1000, french, "progress-fr")
+        }
         for batch in move live { release_monitor(move batch) }
         assert s.status.contains("0.36 files/s") && (s.progress*100.0).to_u64() == 39
         let _ = sample_frame(art, 1620, 1000, s, "progress")
@@ -1990,9 +2028,9 @@ priv fn preview_listing(mut s: SolState) {
     count_items(mut s.remote)
     populate_tree(mut s.remote_tree, s.remote, true)
     s.port = "${s.cfg.port}"
-    s.status = "Connected to ${s.cfg.host}:${s.port}"
+    s.status = tr_value(s, "Connected to %1", endpoint(s.cfg.host, s.cfg.port))
     log_line(mut s, false, s.status.clone())
-    log_line(mut s, false, "Directory listing of ${s.remote.path} successful")
+    log_line(mut s, false, tr_value(s, "Directory listing of %1 successful", s.remote.path))
 }
 
 test "Desktop explorer previews" {
@@ -2027,6 +2065,7 @@ test "Desktop explorer previews" {
         s.scan.selected = 2
         s.scan.note = "3 differences"
         let _ = sample_frame(art, 1280, 720, s, "synchronize")
+        french_frame(art, 1280, 720, s, "synchronize")
     }
 }
 
@@ -2076,6 +2115,7 @@ test "Site management migrates legacy profiles, isolates credentials and follows
         let art = load_art()
         defer drop_art(art)
         let _ = sample_frame(art, 920, 560, t, "manager")
+        french_frame(art, 920, 560, t, "manager")
         manager_action(mut t, .Manage(.Connect))
         assert t.cfg.protocol == "sftp" && t.cfg.identity == "/keys/ed25519" && t.cfg.port == 22
         assert t.pending is .Some(job) && job.save_secret && job.quota.maximum == 5 && job.cfg.pass == "private-sample"
