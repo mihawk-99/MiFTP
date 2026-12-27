@@ -86,9 +86,7 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
                        guard: RemoteGuard, preserve: bool, slots: TransferSlots, slot: FileMeter)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio, std.sys.Fs } fails { FtpError }
 {
-    if cli.feat.size && cli.file_size(stage.remote_path)? != job.size {
-        fail FtpError { msg: "Incomplete upload of ${job.remote_path}" }
-    }
+    verify_staged_upload(mut cli, stage, job, before, guard)?
     // Apply the captured source time to the private file. This includes
     // the Unix epoch, and reuses the publishing session for Turbo uploads.
     if preserve && cli.feat.mfmt && before is .Some(source) {
@@ -215,6 +213,11 @@ priv fn batch_file(
         }
         credit_existing(slot, job.size)
         return true
+    }
+    // Share the directory inventory for fresh trees. Only existing
+    // targets need another lookup for their current access bits.
+    if upload && cli.feat.unix_mode && !guard.missing && guard.stamp is .None && !job.child.is_empty() {
+        guard.inspect_mode = cached_entry(mut cli, queue, job.remote_path)? is .Some(_)
     }
     checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard)?
 }

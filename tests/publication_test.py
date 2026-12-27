@@ -81,6 +81,38 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result)
 
 
+    def test_upload_private_permissions(self):
+        for options in ([], ["--newer"], ["--resume"]):
+            with self.subTest(options=options):
+                self.check_permissions(options, deny=False)
+
+    def test_upload_permission_refusal(self):
+        self.check_permissions([], deny=True)
+
+    def check_permissions(self, options, *, deny):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"server", EARLY)
+        self.target.chmod(0o600)
+        changes = []
+
+        class Handler(FTPHandler):
+            def ftp_SITE_CHMOD(self, path, mode):
+                changes.append((Path(path), mode))
+                if deny:
+                    self.respond("550 Permission denied.")
+                    return
+                return super().ftp_SITE_CHMOD(path, mode)
+
+        with server(self.remote, Handler) as run:
+            result = run(*options, "upload", self.client, "/")
+        self.assertEqual(self.target.stat().st_mode & 0o777, 0o600, result)
+        self.assertEqual(self.target.read_bytes(), b"server" if deny else b"client", result)
+        self.assertEqual(list(self.remote.iterdir()), [self.target])
+        self.assertEqual(result.returncode, 1 if deny else 0, result)
+        self.assertTrue(changes)
+        self.assertTrue(all(path != self.target for path, _ in changes))
+
+
 if __name__ == "__main__":
     config_logging(level=logging.ERROR)
     unittest.main(verbosity=2)

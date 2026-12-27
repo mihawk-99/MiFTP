@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Read access bits from a live file, not a directory cache that may
+// predate a permissions change. Do not carry special bits to new data.
+priv fn upload_info(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if cli.sftp != 0 {
+        match try sftp_info(cli.sftp, cli.cfg.timeout, path) {
+            .Ok(attrs) => {
+                if (attrs.flags & 5) == 5 && (attrs.permissions & 0o170000) == 0o100000 {
+                    return .Some(RemoteEntry { name: path.clone(), size: attrs.filesize, mode: sftp_mode(attrs) })
+                }
+            },
+            .Err(FtpError { msg }) => {
+                if SecureIO.sftp_error(cli.sftp) == 2 { return .None }
+                fail FtpError { msg }
+            },
+        }
+    } else {
+        let entry = sync_remote_entry(mut cli, path)?
+        if entry is .None { return .None }
+        if entry is .Some(e) && !e.is_dir && !e.is_symlink && e.size_known { return entry }
+    }
+    fail FtpError { msg: "Cannot verify file details for $path" }
+}
+
+priv fn access_bits(mode: str) -> Option<u32> {
+    if mode.len() > 4 && listing_octal(mode) { return parse_mode(mode[(mode.len()-3)..]) }
+    if parse_mode(entry_mode(mode)) is .Some(bits) { return .Some(bits & 0o777) }
+    .None
+}
+
+priv fn set_upload_access(mut cli: FtpClient, stage: str, bits: u32)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let mode = mode_text(bits)
+    let problem = "Cannot retain remote permissions ($mode). The original file was kept."
+    if cli.sftp != 0 {
+        let attrs = SftpAttrs { flags: 4, permissions: bits.to_u64() }
+        sftp_stat(cli.sftp, cli.cfg.timeout, stage, 2, mut attrs)?
+    } else if !cli.send_command("SITE CHMOD $mode $stage")?.ok() {
+        fail FtpError { msg: problem }
+    }
+    // Some servers acknowledge a change but ignore it.
+    if !(upload_info(mut cli, stage)? is .Some(entry) && access_bits(entry.mode) == .Some(bits)) {
+        fail FtpError { msg: problem }
+    }
+}
+
+priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>, guard: RemoteGuard)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let bad = "Incomplete upload of ${job.remote_path}"
+    if cli.sftp != 0 || cli.feat.unix_mode {
+        let mode: Option<u32> = .None
+        if guard.inspect_mode && !guard.missing && upload_info(mut cli, job.remote_path)? is .Some(target) {
+            mode = access_bits(target.mode)
+            if mode is .None { fail FtpError { msg: "Cannot verify remote permissions for ${job.remote_path}" } }
+        }
+        // For a newly created file respect the server's creation mode
+        // while also retaining restrictions on private source files.
+        let source = if before is .Some(st) { st.mode.to_u32() & 0o777 } else { 0o777u32 }
+        if mode is .Some(_) || (source & 0o644) != 0o644 {
+            let .Some(entry) = upload_info(mut cli, stage.remote_path)? else { fail FtpError { msg: bad } }
+            if entry.size != job.size { fail FtpError { msg: bad } }
+            let .Some(current) = access_bits(entry.mode) else {
+                fail FtpError { msg: "Cannot verify permissions on the temporary upload" }
+            }
+            let desired = mode ?? (current & source)
+            if desired != current { set_upload_access(mut cli, stage.remote_path, desired)? }
+            return
+        }
+    }
+    if cli.feat.size && cli.file_size(stage.remote_path)? != job.size {
+        fail FtpError { msg: bad }
+    }
+}
+
+test "Remote replacement preserves ordinary permissions without copying special bits" {
+    let f = parse_feat("211-Features\n MLST type*;size*;modify*;unix.mode;\n211 End")
+    assert f.mlst && f.unix_mode && f.request_mode
+    assert !parse_feat(" MLST type*;unix.mode*;").request_mode
+    assert !parse_feat(" MLST type*;otherunix.mode;").unix_mode
+    assert parse_mlsd_line("type=file;unix.mode=0o600; report") is .Some(e) && access_bits(e.mode) == .Some(0o600)
+    assert access_bits("100640") == .Some(0o640)
+    assert access_bits("-rw-r-----") == .Some(0o640)
+    assert access_bits("4755") == .Some(0o755)
+    assert access_bits("0648") is .None
+}

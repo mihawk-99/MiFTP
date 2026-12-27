@@ -67,7 +67,9 @@ async def roundtrip(port, args, root):
     sha = await client(port, args, "sha256", "/dir/test files/héllo.bin")
     assert hashlib.sha256(payload).hexdigest() in sha
     (remote / "héllo.bin").write_bytes(b"X" * len(payload))
+    (remote / "héllo.bin").chmod(0o600)
     await client(port, args, "--resume", "--verify", "upload", source, "/dir")
+    assert (remote / "héllo.bin").stat().st_mode & 0o777 == 0o600, "Widened private file permissions"
     assert (remote / "héllo.bin").read_bytes() == payload
     os.utime(remote / "héllo.bin", (1612325106,) * 2)
     partial = target / source.name / "héllo.bin"
