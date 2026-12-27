@@ -67,3 +67,71 @@ test "Local paste refuses late links and edited selections but can still move a 
         }).is_ok()
     }
 }
+
+priv fn paste_reply(job: SolJob) -> SolReply
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
+{
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    execute_job(job, TransferMeter {}, transfer_slots(1), notices)
+}
+
+test "Local paste distinguishes a completed copy from a move when the view cannot refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        for french in [false, true] {
+            for op in [Operation.CopyItems, .Move] {
+                assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-refresh") { root =>
+                    let s = fixture()
+                    s.prefs.french = french
+                    let job = new_job(s, op)
+                    job.side = .Local
+                    job.local = "$root/missing"
+                    job.source_parent = root.clone()
+                    job.destination = "$root/destination"
+                    job.paths = ["$root/file"]
+                    assert (try std.sys.Fs.make_dir_all(job.destination)).is_ok()
+                    assert (try std.sys.Fs.write_atomic("$root/file", "keep")).is_ok()
+                    let reply = paste_reply(job)
+                    assert reply.moved == 1 && !reply.error.is_empty()
+                    s.busy = op
+                    s.destination = job.destination.clone()
+                    finish_job(mut s, move reply)
+                    let verb = if op is .CopyItems { tr(s, "Copied") } else { tr(s, "Moved") }
+                    let item = tr(s, "item")
+                    assert s.error && s.status.starts_with(verb) && s.status.contains("1 $item")
+                    assert s.status.contains(tr(s, "  ·  Refresh failed"))
+                    assert s.log.len() > 0 && s.log[s.log.len()-1].error
+                    assert (try std.sys.Fs.read_text("$root/destination/file")).ok() == .Some("keep")
+                    assert (try std.sys.Fs.exists("$root/file")).ok() == .Some(op is .CopyItems)
+                }).is_ok()
+            }
+        }
+    }
+}
+
+test "Local paste collision tells the user no files were copied in either language" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-collision-copy") { root =>
+            assert (try std.sys.Fs.make_dir_all("$root/dest")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/a", "new")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/été", "new")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/dest/été", "old")).is_ok()
+            for french in [false, true] {
+                let s = fixture()
+                s.prefs.french = french
+                let job = new_job(s, .CopyItems)
+                job.side = .Local
+                job.local = root.clone()
+                job.destination = "$root/dest"
+                job.paths = ["$root/a", "$root/été"]
+                let reply = paste_reply(job)
+                s.busy = .CopyItems
+                finish_job(mut s, move reply)
+                let message = if french { "Aucun élément copié" } else { "Nothing was copied" }
+                assert s.error && s.status.contains("été") && s.status.contains(message)
+                assert (try std.sys.Fs.exists("$root/dest/a")).ok() == .Some(false)
+                assert (try std.sys.Fs.read_text("$root/dest/été")).ok() == .Some("old")
+            }
+        }).is_ok()
+    }
+}

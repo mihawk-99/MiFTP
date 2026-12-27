@@ -172,6 +172,13 @@ priv fn check_server_copy(mut cli: FtpClient, source: str, target: str, original
     if !tree.entries.is_empty() { fail FtpError { msg: error } }
 }
 
+priv fn paste_collision(mut reply: SolReply, name: str) -> FtpError {
+    // Keep the filename separate from the UI label, including punctuation
+    // and placeholders that are valid parts of a filename.
+    reply.paste_collision = name.clone()
+    FtpError { msg: "Already exists: $name" }
+}
+
 // Validate the entire selection before the first rename. RNFR and RNTO
 // must be adjacent on the same authenticated FTP control connection.
 priv fn move_selection(job: SolJob, mut reply: SolReply)
@@ -180,17 +187,18 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
 {
     let source = if !job.source_parent.is_empty() { job.source_parent.clone() }
                  else if job.side is .Local { job.local.clone() } else { job.remote.clone() }
-    let duplicate = job.op is .CopyItems && job.destination == source
+    let copying = job.op is .CopyItems
+    let duplicate = copying && job.destination == source
     let names = std.Map.new<str, str>()
     if (!duplicate && job.destination == source) || !job.destination.starts_with("/") || !valid_setting(job.destination) {
         fail FtpError { msg: "Choose a different destination folder." }
     }
     for path in job.paths {
         if !listing_name(basename_of(path)) || parent_remote_dir(path) != source || !valid_setting(path) {
-            fail FtpError { msg: "Invalid move source." }
+            fail FtpError { msg: "Invalid source path." }
         }
         if path.len() <= job.destination.len() && overlapping_path(path, job.destination) {
-            fail FtpError { msg: "A folder cannot be moved into itself." }
+            fail FtpError { msg: if copying { "A folder cannot be copied into itself." } else { "A folder cannot be moved into itself." } }
         }
     }
     if job.side is .Local {
@@ -212,7 +220,7 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
                 }
                 let name = basename_of(path)
                 if std.sys.Fs.exists(std.path.join(job.destination, name))? {
-                    fail FtpError { msg: "Already exists: $name. Nothing was moved." }
+                    fail paste_collision(mut reply, name)
                 }
             }
         } catch {
@@ -222,14 +230,14 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         scope {
             for i in 0..job.paths.len() {
                 let path: view str = job.paths[i]
-                if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+                if std.tasks.scope_cancelled() { fail FtpError { msg: if copying { "Copy cancelled." } else { "Move cancelled." } } }
                 walk_local_folder(source, false)?
                 walk_local_folder(job.destination, false)?
                 if !((try std.sys.Fs.lstat(path)) is .Ok(now) && intact_node(originals[i], now)) {
                     fail FtpError { msg: "The selection changed. Refresh and try again." }
                 }
                 let target = std.path.join(job.destination, names.get_cloned_str(path) ?? basename_of(path))
-                if job.op is .CopyItems { copy_local_tree(path, target)? }
+                if copying { copy_local_tree(path, target)? }
                 else { move_local(path, target)? }
                 reply.moved += 1
             }
@@ -242,7 +250,6 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         let existing = std.Set.new<str>()
         let selected = std.Map.new<str, u64>()
         for i in 0..job.paths.len() { selected.insert(basename_of(job.paths[i]), i) }
-        let copying = job.op is .CopyItems
         let originals = std.Map.new<str, RemoteEntry>()
         let pending: Vec<FileNode> = []
         for item in move cli.list_dir(source)? {
@@ -270,7 +277,7 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         for path in job.paths {
             let name = basename_of(path)
             if duplicate { names.insert_str_view(path, copy_name(mut existing, name)); continue }
-            if existing.contains_str(name) { fail FtpError { msg: "Already exists: $name. Nothing was moved." } }
+            if existing.contains_str(name) { fail paste_collision(mut reply, name) }
         }
         let slots = TransferSlots { limit: std.sync.Atomic.new<u64>(1) }
         update_limits(slots, job.opts)
@@ -279,7 +286,7 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
             // Earlier items can take minutes. Verify both parents and
             // the original source before the adjacent RNFR/RNTO or
             // CPFR/CPTO commands. The relay also checks publication.
-            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+            if std.tasks.scope_cancelled() { fail FtpError { msg: if copying { "Copy cancelled." } else { "Move cancelled." } } }
             let .Some(entry) = originals.remove(basename_of(path)) else { fail FtpError { msg: "Missing source: $path" } }
             require_remote_folder(mut cli, source)?
             if !remote_item_unchanged(mut cli, path, entry, false)? {
@@ -287,8 +294,8 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
             }
             if !duplicate { require_remote_folder(mut cli, job.destination)? }
             if !copying || cli.feat.site_copy { require_remote_absent(mut cli, target)? }
-            if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
-            if job.op is .CopyItems {
+            if std.tasks.scope_cancelled() { fail FtpError { msg: if copying { "Copy cancelled." } else { "Move cancelled." } } }
+            if copying {
                 if cli.feat.site_copy {
                     let tree = if entry.is_dir {
                         let .Some(found) = inventories.remove(path.clone()) else {
