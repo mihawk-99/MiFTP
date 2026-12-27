@@ -108,7 +108,8 @@ class ListingTest(unittest.TestCase):
                 folder = Path(path)
                 test.events.append(("LIST", folder))
                 if folder in test.listings:
-                    return self.push_dtp_data(test.listings[folder], cmd="LIST")
+                    data = test.listings[folder]
+                    return self.push_dtp_data(data() if callable(data) else data, cmd="LIST")
                 return super().ftp_LIST(path)
 
             def ftp_MLSD(self, path):
@@ -184,6 +185,46 @@ class ListingTest(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 1)
             self.assertRegex(result.stderr, "(?i)modification time|unchanged|timestamp")
+
+    def test_newer_rejects_ambiguous_unix_time_columns(self):
+        remote = self.remote / "report.txt"
+        local = self.local / remote.name
+        local.write_bytes(b"old local")
+        os.utime(local, (1577836800, 1577836800))  # 2020
+        unix = b"-rw-r--r-- 1 test test "
+        connect = b"-C--E-----FTP B INBOX42 712 "
+        for prefix, stamp in (
+                (unix, b"2026-05-21 15:17:00.000000000 -0400"),
+                (unix, b"2026-05-21 15:17  +05:30"),
+                (unix, b"2026-05-21 15:17 GMT"),
+                (unix, b"May 21 03:17 PM"),
+                (unix, b"21-May-2026 15:17"),
+                (unix, b"2026.05.21 15:17"),
+                (unix, b"May 21 2026 15:17"),
+                (connect, b"May 21 2026 15:17"),
+                (connect, b"May 21 15:17 UTC")):
+            with self.subTest(prefix=prefix, stamp=stamp):
+                remote.write_bytes(b"new server version")
+                os.utime(remote, (1779405420, 1779405420))
+
+                # Include any temporary upload in the server's final inventory.
+                def listing():
+                    return b"".join(prefix + b"%d %s %s\r\n" %
+                                    (p.stat().st_size, stamp if p == remote else b"Dec 26 15:17",
+                                     p.name.encode()) for p in self.remote.iterdir())
+
+                self.listings[self.remote] = listing
+                result = self.cli("--newer", "upload", local, "/")
+                self.assertIn(("LIST", self.remote), self.events)
+                self.assertEqual(contents(self.remote), {remote.name: b"new server version"}, result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertFalse(any(cmd == "STOR" for cmd, _ in self.events))
+
+    def test_unix_date_like_names(self):
+        for name in (" 2014 invoices ", "2026-05-21 report", " 15:17 notes ", "UTC.txt", "-0400.txt"):
+            with self.subTest(name=name):
+                data = UNIX.replace(b"plain.txt", name.encode())
+                self.assertEqual(self.classify("LIST", data, ("FILE", 7, name)), ("matched", ""))
 
     def test_cli_newer(self):
         self.newer(False)
