@@ -38,7 +38,7 @@ def run(host, port, *args, failure=None, env=None):
 
 
 @contextmanager
-def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, sessions=None):
+def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=None, sessions=None):
     events = []
 
     class Handler(FTPHandler):
@@ -47,6 +47,8 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, sessions=N
         def on_connect(self):
             if delay:
                 time.sleep(delay)
+            if allo_code:
+                self._extra_feats = [*self._extra_feats, "ALLO"]
 
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
@@ -57,7 +59,7 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, sessions=N
             super().pre_process_command(line, cmd, arg)
 
         def ftp_FEAT(self, line):
-            if epsv_error:
+            if epsv_error or allo_code:
                 return super().ftp_FEAT(line)
             self.respond("502 Features unavailable")
 
@@ -65,6 +67,13 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, sessions=N
             if epsv_error and events.count("EPSV") == 1:
                 return self.respond(f"{epsv_error} Cannot use EPSV")
             return super().ftp_EPSV(line)
+
+        def ftp_ALLO(self, line):
+            if allo_code == "broken":
+                return self.push("Missing reply code\r\n")
+            if allo_code:
+                return self.respond(f"{allo_code} Allocation reply")
+            return super().ftp_ALLO(line)
 
     Handler.authorizer.add_user("client", "loopback-test", str(root), perm="elradfmwMT")
     loop = IOLoop()
@@ -105,6 +114,29 @@ def passive_fallback(root):
             methods = [cmd for cmd in events if cmd in ("EPSV", "PASV")]
             assert methods == ["EPSV", "PASV", "EPSV" if code == 425 else "PASV"], (code, events)
     print("PASS EPSV fallback distinguishes permanent and temporary refusals")
+
+
+def allocation(tmp, root):
+    # A malformed reply may leave the control channel out of sync.
+    source = tmp / "bad-reply"
+    source.write_bytes(b"content")
+    with ftp(root, "127.0.0.1", allo_code="broken") as (port, events):
+        run("127.0.0.1", port, "upload", source, "/", failure="Malformed FTP reply")
+        assert "ALLO" in events and "STOR" not in events, events
+        assert not (root / source.name).exists()
+
+    for code in (202, 500, 502, 504, 200, 450, 501, 550):
+        local = tmp / f"alloc-{code}"
+        local.mkdir()
+        for i in range(3):
+            (local / str(i)).write_bytes(bytes([i]) * 1024)
+        with ftp(root, "127.0.0.1", allo_code=code) as (port, events):
+            run("127.0.0.1", port, "-j", "1", "upload", local, "/")
+            expected = 1 if code in (202, 500, 502, 504) else 3
+            assert events.count("ALLO") == expected, (code, events)
+            for path in local.iterdir():
+                assert (root / local.name / path.name).read_bytes() == path.read_bytes()
+    print("PASS ALLO remembered only when unnecessary or unsupported")
 
 
 def reuse_login(tmp, root):
@@ -200,6 +232,7 @@ def main():
         root = tmp / "server"
         root.mkdir()
         passive_fallback(root)
+        allocation(tmp, root)
         reuse_login(tmp, root)
         desktop_login(tmp / "desktop", root)
         if "--slow-greeting" in sys.argv:

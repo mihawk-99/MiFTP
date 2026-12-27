@@ -16,6 +16,7 @@ python tests/performance_test.py build/candidate --case smoke --runs 1
 python tests/performance_test.py build/candidate --runs 3 --workers 2
 python tests/performance_test.py build/candidate --case delay --runs 3 --workers 8
 python tests/performance_test.py build/candidate --case epsv --runs 3
+python tests/performance_test.py build/candidate --case allo --direction upload --runs 3
 python tests/performance_test.py build/candidate --cli --case delay --case epsv --case private --runs 3
 python tests/performance_test.py build/candidate --cli --case small --runs 10
 ```
@@ -43,6 +44,7 @@ Client order rotates across runs. All clients use passive FTP, binary files, equ
 | Small files | 300 × 8 KiB | Local loopback |
 | Control delay | 16 × 8 KiB | Each FTP command waits 40 ms in its own session thread |
 | EPSV refusal (`epsv`) | 16 × 8 KiB | Same delay, with EPSV advertised in FEAT and refused with 502 |
+| Unnecessary allocation (`allo`) | 16 × 8 KiB | Same delay, with ALLO advertised in FEAT and answered with 202 |
 | Private replacement (`private`, CLI only) | 16 × 8 KiB | Same delay, replacing existing files and checking each retains mode 0600 |
 | Bandwidth limit | 1 × 9 MiB | pyftpdlib throttles the single data channel at 4 MiB/s |
 
@@ -94,6 +96,20 @@ The following separate runs used the same Xvfb display settings and server for F
 | Bandwidth limit | 2 | 2.013 | 2.013 | 2.019 | 2.014 |
 
 All 48 trials passed, covering 3,996 files. MiFTP finished the small-file download interval sooner. Small-file upload times varied between runs. FileZilla was faster on delayed uploads with two workers. MiFTP was faster with eight, even counting the last rename. The server saw eight transfer sessions for both clients in those trials. Each MiFTP upload retained the SIZE check and temporary-file rename. The result depends on worker limits, server behavior and batch size. The shared timers do not establish which desktop finishes an entire user action first.
+
+### Unnecessary storage allocation
+
+Some FTP servers advertise ALLO and then reply that allocation is unnecessary. In three trials of 16 uploads with a 40 ms command delay, MiFTP reduced ALLO requests from 16 per batch to one per transfer session. The two-worker CLI median from launch to exit fell from 2.963 to 2.684 seconds.
+
+These desktop medians in seconds compare MiFTP builds `c92236fecfc9` and `5dc79a540394` with FileZilla 3.72.1. Publication starts at the first STOR. Queue time starts at MiFTP launch and ends at the saved outcome.
+
+| Server | Workers | Publication before | After | FileZilla publication | Queue before | After |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ALLO returns 202 | 2 | 2.183 | 1.898 | 0.973 | 4.577 | 4.082 |
+| ALLO returns 202 | 8 | 0.488 | 0.448 | 0.565 | 2.492 | 2.472 |
+| No ALLO advertised | 2 | 1.898 | 1.898 | 0.970 | 4.088 | 4.086 |
+
+With two workers the first STOR occurred at 1.915 and 1.917 seconds on the ALLO server. The saving came after the first request on each session. The ordinary server showed no measurable improvement. Both MiFTP builds retained the SIZE check, timestamp and two-step rename on every upload.
 
 ### Individual uploads to ftpsrv
 

@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 # Number of files, bytes each, delay for each control command, per-connection bytes/s.
 CASES = {"small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
-         "epsv": (16, 8192, .04, 0), "private": (16, 8192, .04, 0),
+         "epsv": (16, 8192, .04, 0), "allo": (16, 8192, .04, 0), "private": (16, 8192, .04, 0),
          "limited": (1, 9 * MIB, 0, 4 * MIB), "smoke": (8, 4096, 0, 0)}
 
 
@@ -48,7 +48,7 @@ def wait(child, predicate, timeout=20):
 
 
 @contextmanager
-def endpoint(remote, stats, delay, rate, reject_epsv=False):
+def endpoint(remote, stats, delay, rate, case):
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import FTPHandler, ThrottledDTPHandler
     from pyftpdlib.ioloop import IOLoop
@@ -64,6 +64,11 @@ def endpoint(remote, stats, delay, rate, reject_epsv=False):
         if rate:
             dtp_handler = Limited
 
+        def on_connect(self):
+            if case == "allo":
+                # pyftpdlib implements ALLO with a 202 (unnecessary) reply.
+                self._extra_feats = [*self._extra_feats, "ALLO"]
+
         def ftp_CWD(self, path):
             # pyftpdlib briefly changes the process working directory for
             # this permission check. Concurrent CWDs must restore it in order.
@@ -71,7 +76,7 @@ def endpoint(remote, stats, delay, rate, reject_epsv=False):
                 return super().ftp_CWD(path)
 
         def ftp_EPSV(self, line):
-            if reject_epsv:
+            if case == "epsv":
                 # Advertise EPSV in FEAT, then reject it on every session.
                 self.respond("502 Extended passive mode unsupported.")
             else:
@@ -182,7 +187,7 @@ def trial(root, client, case, workers, upload, cli):
             existing.chmod(0o600)
     stats = dict(commands=Counter(), finished=0, connections=set())
     timing = {}
-    with endpoint(remote, stats, delay, rate, case == "epsv") as port:
+    with endpoint(remote, stats, delay, rate, case) as port:
         fz = client == "FileZilla"
         cmd = filezilla(home, local, port, workers) if fz else miftp(client, home, local, port, workers, upload, cli)
         started = time.perf_counter()

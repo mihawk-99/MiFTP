@@ -16,6 +16,7 @@ pub linear struct FtpClient {
     priv sftp: u64 = 0
     priv list_unsupported: bool = false
     priv epsv_unsupported: bool = false
+    priv allo_unsupported: bool = false
     priv tls_ctx: u64 = 0
     priv control_tls: u64 = 0
     priv rx_buf: std.bytes.Bytes
@@ -835,8 +836,13 @@ priv fn transfer_payload(
         sftp_close(h, cli.cfg.timeout)?
         return
     }
-    if !p.ranged && p.offset == 0 && p.upload && cli.feat.allo && p.length > 0 {
-        let _ = try cli.send_command("ALLO ${p.length}")
+    if !p.ranged && p.offset == 0 && p.upload && cli.feat.allo && !cli.allo_unsupported && p.length > 0 {
+        // 202 explicitly says storage allocation is unnecessary. Only
+        // remember that or an unsupported command for this connection.
+        let reply = cli.send_command("ALLO ${p.length}")?
+        if reply.code == 202 || reply.code == 500 || reply.code == 502 || reply.code == 504 {
+            cli.allo_unsupported = true
+        }
     }
     let cmd = if p.upload { "STOR" } else { "RETR" }
     let request = if p.ranged { "P$cmd ${p.offset} ${p.length} $path" } else { "$cmd $path" }
