@@ -226,3 +226,42 @@ test "Queue sampling retains suspended rows through rollback, reorder and cancel
     assert s.succeeded.len() == 1 && s.succeeded[0].transferred == 60 && s.failed.len() == 1
     for batch in move live { release_monitor(move batch) }
 }
+
+test "Reordered queues keep filtered rows until membership or child activity changes" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/data/a", "/data/tree", "/data/c", "/data/d", "/data/e"], "/tmp")
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    for i in 0..5 { expect_file(meter.rows[i], 10) }
+    start_file(meter.rows[1], 1)
+    s.running[1].children = [ChildFile { name: "file", size: 10 }]
+    s.running[1].expanded = true
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count: 5, children: [ChildSlot {}], meter: std.sync.Shared.new(move meter) })
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let slots = transfer_slots(1)
+    adjust_waiting(mut s, 4, .First)
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
+    assert s.pending_rows == [4u64, 0, 1, 2, 3]
+    apply_query(mut s, "", .Active)
+    assert s.queue_search.order == [2u64] && queue_lines(s) == 1
+    live[0].meter.with { m => test_bytes(m.rows[1], 4) }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 2000000000, notices)
+    assert !s.queue_search.dirty && s.running[1].transferred == 4
+    post_notice(notices, ChildNotice { batch: 0, row: 1, worker: 0, index: 0, name: "file", size: 10 })
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 3000000000, notices)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(0)
+    post_notice(notices, ChildNotice { batch: 0, row: 1, worker: 0, suspended: true })
+    live[0].meter.with { m =>
+        finish_file(m.rows[4], true, false)
+        finish_file(m.rows[0], true, false)
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 4000000000, notices)
+    refresh_matches(mut s)
+    assert s.pending_rows == [1u64, 2, 3] && s.queue_search.order == [0u64] && queue_lines(s) == 1
+    assert s.succeeded.len() == 2 && s.succeeded[0].remote == "/data/a" && s.succeeded[1].remote == "/data/e"
+    for batch in move live { release_monitor(move batch) }
+}

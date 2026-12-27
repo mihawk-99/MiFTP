@@ -62,8 +62,9 @@ priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
     // A folder can finish discovery after its last child was saved.
     // Checkpoint its result even while the children keep it in the queue.
     if changes.started || !changes.finished.is_empty() { queue_changed(mut s) }
-    if s.queue_sorted { sync_queue_rows(mut s); return }
-    s.queue_search.dirty = true
+    // A byte-only sample leaves the current order and filter intact.
+    // Rebuild ranks only after a user reorder or a structural batch edit.
+    if s.queue_order_dirty { sync_queue_rows(mut s); return }
     if changes.finished.is_empty() { return }
     // Batches can finish out of order. Preserve the same stable history
     // order as a full walk, including two drops completing on one tick.
@@ -80,6 +81,13 @@ priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
         n += 1
     }
     if n == 0 { return }
+    if s.queue_sorted {
+        // Keep the user's order. Only inspect slots in the changed range.
+        let first = finished[0]
+        let last = finished[n-1]
+        s.pending_rows.retain { i => i < first || i > last || !s.running[i].archived }
+        return
+    }
     let j = 0u64
     s.pending_rows.retain { i =>
         if j < n && finished[j] == i { j += 1; false } else { true }
