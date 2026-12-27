@@ -70,7 +70,14 @@ def run(root):
         saved_file(name).write_bytes(b"data")
         saved_file(name).chmod(0o640)
         os.utime(saved_file(name), (1600000000,) * 2)
-    for name in ("dos-view", "legacy-view", "mixed-view"):
+    machine_views = ("mixed-view", "incomplete-view")
+    targeted = set()
+    contradiction = remote / "contradiction/file"
+    contradiction.parent.mkdir()
+    contradiction.write_bytes(b"keep")
+    contradiction.chmod(0o640)
+    os.utime(contradiction, (1600000000,) * 2)
+    for name in ("dos-view", "legacy-view", *machine_views):
         (remote / name).mkdir()
         (remote / name / ".work").write_bytes(b"keep")
         (remote / name / ".work").chmod(0o640)
@@ -123,6 +130,19 @@ def run(root):
                 leaf.rename(leaf.with_name("original"))
                 leaf.symlink_to("original")
                 edited.add("late-link")
+            if file == contradiction:
+                reply = super().ftp_MLST(path)
+                file.chmod(0o600)
+                return reply
+            if file.parent.name in machine_views and file.name == ".work":
+                # A single-file lookup may omit mode, time or both.
+                targeted.add(file.parent.name)
+                line = self.fs.fs2ftp(path)
+                stamp = "modify=20200913122640.000;" if file.parent.name == "mixed-view" else ""
+                self.push(f'250-Listing "{line}":\r\n')
+                self.push(f" type=file;size=4;{stamp} {line}\r\n")
+                self.respond("250 End MLST.")
+                return path
             if file.parent == remote / "machine-facts" and file.is_file():
                 # A direct lookup can omit UNIX.mode and use a full path.
                 line = self.fs.fs2ftp(path)
@@ -133,7 +153,7 @@ def run(root):
             return super().ftp_MLST(path)
 
         def ftp_MLSD(self, path):
-            if Path(path) == remote / "mixed-view":
+            if Path(path).name in machine_views:
                 stamp = "20200913122640.000;" if getattr(self, "checked", False) else "20200913122640;unix.mode=0640;"
                 self.checked = True
                 row = f"type=file;size=4;modify={stamp} .work\r\n"
@@ -154,7 +174,7 @@ def run(root):
         def ftp_LIST(self, path):
             if Path(path) == remote / "dos-view":
                 return self.push_dtp_data(b"09-13-20  12:26PM  4 .work\r\n", cmd="LIST")
-            if Path(path) in (remote / "legacy-view", remote / "mixed-view"):
+            if Path(path) == remote / "legacy-view" or Path(path).name in machine_views:
                 return self.push_dtp_data(b"-rw-r----- 1 user group 4 Sep 13 2020 .work\r\n", cmd="LIST")
             for name in saved:
                 if Path(path) == remote / name / "tree":
@@ -318,7 +338,10 @@ def run(root):
         assert (remote / "rename/changed").read_bytes() == b"replacement"
         assert not (remote / "rename/result").exists()
         assert (remote / "rename/renamed").read_bytes() == b"data"
-        for name in ("dos-view", "legacy-view", "mixed-view"):
+        assert contradiction.read_bytes() == b"keep"
+        assert contradiction.stat().st_mode & 0o777 == 0o600
+        assert targeted == set(machine_views), targeted
+        for name in ("dos-view", "legacy-view", *machine_views):
             assert (remote / name / ".work").stat().st_mode & 0o777 == 0o600, name
         for name in ("clean-delete", "clean-cli"):
             assert not (remote / name / "tree").exists()

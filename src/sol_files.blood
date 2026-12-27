@@ -244,18 +244,46 @@ priv fn change_mode(text: str) -> str {
     if mode.is_empty() { text.clone() } else { mode }
 }
 
-// A direct MLST may omit the mode or describe the target of a link.
-// Re-read the same views as the inventory. Only deleting children can
-// legitimately change a folder timestamp during the operation.
+// Use targeted machine facts for a regular file where possible, but
+// retain the parent's LIST. Both MLST and LIST of the file itself can
+// follow a link. Legacy dates and incomplete facts need the original views.
+priv fn current_change_item(mut cli: FtpClient, path: str, original: RemoteEntry) -> Option<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.sftp != 0 { return remote_child(mut cli, path, false)? }
+    let name = basename_of(path)
+    if cli.feat.mlst && cli.feat.mlsd && cli.cfg.encoding == "UTF-8" &&
+       !original.is_dir && !original.is_symlink && remote_time_ns(original.modify) is .Some(_) {
+        let .Some(item) = move sync_remote_entry(mut cli, path)? else { return .None }
+        if item.is_symlink || item.is_dir { return .None }
+        if item.size_known && !item.modify.is_empty() {
+            item.name = name.clone()
+            if cli.list_unsupported { return .Some(move item) }
+            let folder = parent_remote_dir(path)
+            let mode = ""
+            let .Some(listed) = move ftp_listing(mut cli, folder, false, false, mut mode)? else { return .None }
+            let legacy = lookup_view(move listed, name, "")
+            if legacy.len() != 1 { return .None }
+            // A chmod can land between MLST and LIST. A known, different
+            // second mode invalidates the first even when size is unchanged.
+            if !item.mode.is_empty() && !legacy[0].mode.is_empty() &&
+               change_mode(item.mode) != change_mode(legacy[0].mode) { return .None }
+            let rows: Vec<RemoteEntry> = [move item]
+            reconcile_listing(folder, mut rows, legacy)?
+            return (try rows.pop()).ok()
+        }
+    }
+    let rows = publication_entries(mut cli, path, "")?
+    if rows.len() != 1 || rows[0].name != name { return .None }
+    (try rows.pop()).ok()
+}
+
+// Only deleting children can legitimately change a folder timestamp
+// during the operation.
 priv fn remote_item_unchanged(mut cli: FtpClient, path: str, original: RemoteEntry, removed_children: bool) -> bool
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    let current = if cli.sftp != 0 { remote_child(mut cli, path, false)? } else {
-        let rows = publication_entries(mut cli, path, "")?
-        if rows.len() != 1 || rows[0].name != basename_of(path) { return false }
-        (try rows.pop()).ok()
-    }
-    let .Some(now) = move current else { return false }
+    let .Some(now) = move current_change_item(mut cli, path, original)? else { return false }
     if now.is_dir != original.is_dir || now.is_symlink != original.is_symlink ||
        change_mode(now.mode) != change_mode(original.mode) { return false }
     if !now.is_dir && !now.is_symlink && (!now.size_known || !original.size_known || now.size != original.size) {

@@ -411,9 +411,10 @@ test "Cut review changes unchanged dotfiles with DOS LIST and equivalent MLSD fa
         }
         let s = fixture()
         s.cfg = cut_review_config(root)
-        for name in ["dos-view", "legacy-view", "mixed-view"] {
+        for name in ["dos-view", "legacy-view", "mixed-view", "incomplete-view"] {
             let job = new_job(s, .Permissions)
-            job.feat = ServerFeatures { probed: true, mlsd: name == "mixed-view" }
+            let machine = name == "mixed-view" || name == "incomplete-view"
+            job.feat = ServerFeatures { probed: true, mlsd: machine, mlst: machine }
             job.approved = true
             job.side = .Remote
             job.remote = "/$name"
@@ -450,5 +451,25 @@ test "Cut review checks remote move and copy sources again after the first paste
             else if failed && reply.moved == 1 { blocked += 1 }
         }
         assert blocked == 3
+    }
+}
+
+test "Cut review rejects contradictory permissions from a direct lookup and a live listing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else {
+            assert std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") is .None
+            std.test.skip("Requires tests/cut_review_test.py")
+            return
+        }
+        let s = fixture()
+        s.cfg = cut_review_config(root)
+        let job = new_job(s, .Delete)
+        job.feat = ServerFeatures { probed: true, mlsd: true, mlst: true, request_mode: true }
+        job.approved = true
+        job.side = .Remote
+        job.remote = "/contradiction"
+        job.paths = ["/contradiction/file"]
+        let reply = SolReply {}
+        assert (try change_files(job, mut reply)).is_err() && reply.changed == 0
     }
 }
