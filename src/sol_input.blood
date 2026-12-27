@@ -277,35 +277,24 @@ priv const KEY_DOWN: u32 = 0x40000051
 priv const KEY_UP: u32 = 0x40000052
 
 priv fn edit_key(mut s: SolState, key: u32, ctrl: bool) needs { Sol } {
-    let i = s.cursor
     if ctrl && key == 'a' {
+        s.cursor = s.input.len()
         s.all_selected = true
+        s.edit_anchor = .None
     } else if ctrl && key == 'v' {
         let p = Sol.clipboard()
         defer Sol.free(p)
         let text = native_string(p)
         if !text.is_empty() { insert_text(mut s, text) }
-    } else if ctrl && (key == 'c' || key == 'x') && s.all_selected && !(s.field is .Password | .Site(.Secret) | .Site(.ProxySecret)) {
-        let _ = Sol.set_clipboard(terminated(s.input))
-        if key == 'x' { insert_text(mut s, "") }
-    } else if key == 8 || key == 127 {
-        if s.all_selected { insert_text(mut s, ""); return }
-        if key == 8 && i > 0 {
-            let prev = std.text.prev_grapheme(s.input, i)
-            s.input = "${s.input[0..prev]}${s.input[i..]}"
-            s.cursor = prev
-        } else if key == 127 && i < s.input.len() {
-            let next = std.text.next_grapheme(s.input, i)
-            s.input = "${s.input[0..i]}${s.input[next..]}"
+    } else if ctrl && (key == 'c' || key == 'x') && !secret_field(s.field) {
+        let (first, last) = edit_range(s)
+        if first != last && Sol.set_clipboard(terminated(s.input[first..last])) && key == 'x' {
+            insert_text(mut s, "")
         }
-    } else if key == KEY_LEFT || key == KEY_HOME {
-        if key == KEY_HOME || s.all_selected { s.cursor = 0 }
-        else if i > 0 { s.cursor = std.text.prev_grapheme(s.input, i) }
-        s.all_selected = false
-    } else if key == KEY_RIGHT || key == KEY_END {
-        if key == KEY_END || s.all_selected { s.cursor = s.input.len() }
-        else if i < s.input.len() { s.cursor = std.text.next_grapheme(s.input, i) }
-        s.all_selected = false
+    } else if key == 8 || key == 127 {
+        erase_text(mut s, key == 127, ctrl)
+    } else if key == KEY_LEFT || key == KEY_RIGHT || key == KEY_HOME || key == KEY_END {
+        move_caret(mut s, key, ctrl, false)
     }
 }
 
@@ -357,6 +346,10 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
         }
         s.menu = .None
         if key == 27 || enter { return }
+    }
+    if shift && wants_text(s) && (key == KEY_LEFT || key == KEY_RIGHT || key == KEY_HOME || key == KEY_END) {
+        move_caret(mut s, key, ctrl, true)
+        return
     }
     if s.measuring { if key == 27 { s.stop_test = true }; return }
     if s.page is .Schedule {

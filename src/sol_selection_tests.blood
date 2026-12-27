@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Keyboard text selection respects combining marks, emoji and file separators" {
+    provide { Sol } {
+        let s = SolState { field: .LocalPath }
+        let prefix = "/Archives/été-"
+        insert_text(mut s, "${prefix}Résumé")
+        handle_key(mut s, KEY_LEFT, 0x41, false)
+        let (start, end) = edit_range(s)
+        assert start == prefix.len() && end == s.input.len()
+        insert_text(mut s, "👩‍💻")
+        assert s.input == "${prefix}👩‍💻"
+        handle_key(mut s, KEY_LEFT, 1, false)
+        assert s.cursor == prefix.len()
+        edit_key(mut s, 8, false)
+        assert s.input == prefix && s.edit_anchor is .None
+        edit_key(mut s, 8, true)
+        assert s.input == "/Archives/"
+        handle_key(mut s, KEY_HOME, 1, false)
+        insert_text(mut s, "/new path")
+        assert s.input == "/new path"
+        handle_key(mut s, KEY_HOME, 0, false)
+        edit_key(mut s, 127, true)
+        assert s.input == " path"
+    }
+}
+
+test "Field ranges enforce the final length and do not expose masked word boundaries" {
+    provide { Sol } {
+        let s = SolState { field: .Port }
+        insert_text(mut s, "12345")
+        handle_key(mut s, KEY_LEFT, 1, false)
+        insert_text(mut s, "two")
+        insert_text(mut s, "00")
+        assert s.input == "12345" && s.cursor == 4
+        insert_text(mut s, "9")
+        assert s.input == "12349" && s.cursor == 5
+        for field in [Field.Password, Field.Site(.Secret), Field.Site(.ProxySecret)] {
+            edit(mut s, field)
+            insert_text(mut s, "one.two/three")
+            handle_key(mut s, KEY_LEFT, 0x41, false)
+            assert s.cursor == 0
+            edit_key(mut s, 'x', true)
+            assert s.input == "one.two/three"
+            blur(mut s)
+            assert s.edit_anchor is .None
+        }
+    }
+}

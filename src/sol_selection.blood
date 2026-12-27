@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn secret_field(field: Field) -> bool {
+    field is .Password | .Site(.Secret) | .Site(.ProxySecret)
+}
+
+// The cursor and optional selection anchor are UTF-8 byte offsets, as used
+// by Pango. Keep a whole-field selection distinct from a keyboard range.
+priv fn edit_range(s: SolState) -> (u64, u64) {
+    if s.all_selected { return (0u64, s.input.len()) }
+    let anchor = s.edit_anchor ?? s.cursor
+    (std.num.min(anchor, s.cursor), std.num.max(anchor, s.cursor))
+}
+
+priv fn word_separator(c: str) -> bool {
+    match c {
+        " " | " " | "/" | "\\" | "-" | "." | "_" | ":" | "@" | "," | ";" | "=" | "?" | "&" => true,
+        _ => false,
+    }
+}
+
+priv fn text_boundary(s: SolState, forward: bool, word: bool) -> u64 {
+    let text = s.input
+    let i = s.cursor
+    // A masked field should not reveal word or punctuation boundaries.
+    if word && secret_field(s.field) { return if forward { text.len() } else { 0u64 } }
+    let passed_word = false
+    if forward {
+        while i < text.len() {
+            let next = std.text.next_grapheme(text, i)
+            if !word { return next }
+            if word_separator(text[i..next]) {
+                if passed_word { break }
+            } else { passed_word = true }
+            i = next
+        }
+    } else {
+        while i > 0 {
+            let prev = std.text.prev_grapheme(text, i)
+            if !word { return prev }
+            if word_separator(text[prev..i]) {
+                if passed_word { break }
+            } else { passed_word = true }
+            i = prev
+        }
+    }
+    i
+}
+
+priv fn move_caret(mut s: SolState, key: u32, ctrl: bool, shift: bool) {
+    let (first, last) = edit_range(s)
+    let forward = key == KEY_END || key == KEY_RIGHT
+    let next = if key == KEY_HOME { 0u64 }
+               else if key == KEY_END { s.input.len() }
+               else if !shift && first != last { if forward { last } else { first } }
+               else { text_boundary(s, forward, ctrl) }
+    if shift {
+        if s.all_selected { s.edit_anchor = .Some(0) }
+        else if s.edit_anchor is .None { s.edit_anchor = .Some(s.cursor) }
+        if s.edit_anchor == .Some(next) { s.edit_anchor = .None }
+    } else { s.edit_anchor = .None }
+    s.cursor = next
+    s.all_selected = false
+}
+
+priv fn erase_text(mut s: SolState, forward: bool, word: bool) {
+    let (first, last) = edit_range(s)
+    if first == last {
+        let next = text_boundary(s, forward, word)
+        if next == s.cursor { return }
+        s.edit_anchor = .Some(next)
+    }
+    insert_text(mut s, "")
+}

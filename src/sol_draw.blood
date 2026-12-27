@@ -195,7 +195,7 @@ priv fn type_line(c: Canvas, text: str, rect: Rect, size: f64, font: u64, col: u
 // Pango indexes UTF-8 bytes. Use the same layout and horizontal offset for
 // drawing and hit testing, even when the visible line is scrolled.
 priv fn editor_layout(c: Canvas, s: SolState, r: Rect) -> (f64, f64, f64) needs { Sol } {
-    let masked = s.field is .Password | .Site(.Secret) | .Site(.ProxySecret)
+    let masked = secret_field(s.field)
     let value = if masked { std.text.repeat("•", std.text.grapheme_count(s.input)) } else { s.input.clone() }
     let cursor = if masked { std.text.grapheme_count(s.input[0..s.cursor])*"•".len() } else { s.cursor }
     Sol.font_size(c.art.regular, 14.3*1024.0)
@@ -220,6 +220,15 @@ priv fn editor_line(c: Canvas, s: SolState, r: Rect) needs { Sol } {
     Sol.rect(c.cr, r.x, r.y, r.w, r.h)
     Sol.clip(c.cr)
     let (x, y, caret) = editor_layout(c, s, r)
+    if !s.all_selected && s.dialog_focus is .None && s.edit_anchor is .Some(anchor) && anchor != s.cursor {
+        let i = if secret_field(s.field) { std.text.grapheme_count(s.input[0..anchor])*"•".len() } else { anchor }
+        let pos: PangoRect = std.Default.default()
+        Sol.caret(c.layout, i.to_i32(), mut pos, 0)
+        let other = x + pos.x.to_f64()/1024.0
+        let left = std.f64.min(caret, other)
+        let width = std.f64.max(caret, other) - left
+        fill(c.cr, box(left, r.y + 3.0, width, r.h - 6.0), 0.0, palette(s).selected, 1.0)
+    }
     tint(c.cr, if s.all_selected && s.dialog_focus is .None { WHITE } else { palette(s).text }, 1.0)
     Sol.start(c.cr, x, y)
     Sol.draw_text(c.cr, c.layout)
@@ -231,12 +240,13 @@ priv fn editor_line(c: Canvas, s: SolState, r: Rect) needs { Sol } {
 
 priv fn place_cursor(c: Canvas, mut s: SolState, r: Rect, pointer_x: f64) needs { Sol } {
     s.all_selected = false
+    s.edit_anchor = .None
     if s.input.is_empty() { return }
     let (x, _, _) = editor_layout(c, s, r)
     let index = 0i32
     let trailing = 0i32
     let _ = Sol.text_hit(c.layout, ((pointer_x - x)*1024.0).to_i32(), 0, mut index, mut trailing)
-    if s.field is .Password | .Site(.Secret) | .Site(.ProxySecret) {
+    if secret_field(s.field) {
         let n = index.to_u64()/"•".len() + trailing.to_u64()
         let byte = 0u64
         for _ in 0..n {
