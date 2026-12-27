@@ -510,6 +510,15 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         }
         if job.guards.get_cloned_str(basename_of(path)) is .Some(pair) {
             item.must_create = if upload { pair.remote is .None } else { pair.local is .None }
+            // Older sync plans lack permissions. Capture them once before
+            // dispatch so a retry cannot adopt a later mode change.
+            if upload && pair.remote is .Some(target) && target.mode is .None {
+                let observed = cached_entry(mut cli, queue, item.remote_path)?
+                if !same_metadata(pair.remote, observed) { fail FtpError { msg: "$path changed since comparison. Compare again." } }
+                if observed is .Some(entry) {
+                    pair.remote = .Some(TreeItem { mode: access_bits(entry.mode), ..target.clone() })
+                }
+            }
             // The bytes in the stage must match the version shown in
             // the preview, even if both endpoints change and change back.
             if upload && pair.local is .Some(source) { item.expected_hash = source.digest.clone() }

@@ -38,11 +38,30 @@ class DesktopQueue(unittest.TestCase):
         self.reads = []
         self.replace_source = None
         self.on_first_read = None
+        self.legacy_modes = False
+        self.no_list = False
+        self.late_mode = False
         self.workers = 2
         fixture = self
 
         class Handler(FTPHandler):
             authorizer = auth
+
+            def ftp_FEAT(self, line):
+                if fixture.legacy_modes:
+                    return self.respond("211-Features\r\n MLST type*;size*;modify*;\r\n SIZE\r\n211 End")
+                return super().ftp_FEAT(line)
+
+            def on_file_received(self, path):
+                if fixture.legacy_modes:
+                    Path(path).chmod(0o644)
+
+            def ftp_LIST(self, path):
+                if fixture.late_mode and not fixture.reads:
+                    return self.push_dtp_data(b"01-01-15  12:00AM                    4 notes\r\n", cmd="LIST")
+                if fixture.no_list:
+                    return self.respond("502 LIST unavailable")
+                return super().ftp_LIST(path)
 
             def ftp_RETR(self, path):
                 fixture.reads.append(Path(path))
@@ -97,6 +116,56 @@ class DesktopQueue(unittest.TestCase):
     def put(self, path, data, modified=1_600_000_000):
         path.write_bytes(data)
         os.utime(path, (modified, modified))
+
+    def legacy_sync(self, mode, compared=None):
+        self.legacy_modes = True
+        self.put(self.local / "notes", b"home", 1_577_836_800)
+        target = self.remote / "notes"
+        self.put(target, b"away", 1_420_070_400)
+        target.chmod(mode)
+        local = dict(path="notes", size=4, dir=False, modified="20200101000000")
+        plan = dict(path="notes", local_root=str(self.local), remote_root="/", folders_only=False,
+                    local=local, remote=dict(local, modified="20150101000000"))
+        if compared is not None:
+            plan["remote"]["mode"] = compared
+        self.save(self.item("notes", upload=True, size=4, policy="overwrite", plan=plan))
+        self.finish()
+        return target
+
+    def test_legacy_sync_replacement_keeps_live_permissions(self):
+        target = self.legacy_sync(0o600)
+        self.assertEqual(self.saved()["notes"]["outcome"], 1)
+        self.assertEqual(target.read_bytes(), b"home")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_legacy_sync_permission_change_during_readback(self):
+        self.on_first_read = lambda _: (self.remote / "notes").chmod(0o600)
+        target = self.legacy_sync(0o644)
+        self.assertTrue(self.reads)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(target.read_bytes(), b"away")
+        self.assertEqual(self.saved()["notes"]["outcome"], 4)
+
+    def test_legacy_sync_unreported_permissions_are_optional(self):
+        self.no_list = True
+        target = self.legacy_sync(0o644)
+        self.assertEqual(self.saved()["notes"]["outcome"], 1)
+        self.assertEqual(target.read_bytes(), b"home")
+
+    def test_legacy_sync_permissions_appear_after_dispatch(self):
+        self.late_mode = True
+        target = self.legacy_sync(0o600)
+        self.assertTrue(self.reads)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(target.read_bytes(), b"away")
+        self.assertEqual(self.saved()["notes"]["outcome"], 4)
+
+    def test_legacy_sync_does_not_refresh_a_known_mode(self):
+        target = self.legacy_sync(0o600, compared=0o644)
+        self.assertEqual(self.saved()["notes"]["outcome"], 4)
+        self.assertEqual(target.read_bytes(), b"away")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.reads)
 
     def quit_on_frame(self, message, count):
         root = self.local.parent

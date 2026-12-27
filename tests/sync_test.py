@@ -188,6 +188,7 @@ def desktop(root, port):
                 try:
                     wait_for(lambda: mouse("search", "--onlyvisible", "--name", "^MiFTP$", "windowfocus",
                                            check=False).returncode == 0)
+                    wait_for(lambda: (root / "config/miftp/quickconnect.json").is_file())
                     time.sleep(.8)
                     preview("2", "4")
                     wait_for(lambda: (remote / "local.txt").exists())
