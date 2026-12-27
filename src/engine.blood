@@ -373,31 +373,34 @@ priv fn print_progress(meter: TransferMeter, started_ns: u64, active: u64, done_
     let _ = try std.sys.Stdio.write_err_bytes(line)
 }
 
-/// Run local SHA-256 and remote XSHA256 concurrently via Blood structured `all {}`.
+/// Hash locally in parallel with the remote check on the publishing session.
 priv fn verify_sha256_parallel(
-    cfg: ServerConfig,
-    feat: ServerFeatures,
+    mut cli: FtpClient,
     local_path: str,
     remote_path: str,
     size: u64,
     expected: str,
     slots: TransferSlots, slot: FileMeter,
-) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
-    let (local_sha, remote_sha) = all {
-        hash_local(local_path, slot)?,
-        {
-            let vcli = FtpClient.connect(cfg, feat)?
-            defer FtpClient.close(move vcli)
-            hash_remote_size(mut vcli, remote_path, .Some(size), slots, slot)?
-        },
-    }
-    if !expected.is_empty() && local_sha != expected {
-        fail FtpError { msg: "SHA-256 differs from the approved source: $remote_path" }
-    }
-    if local_sha != remote_sha {
-        fail FtpError { msg: "SHA-256 mismatch for $remote_path: local=$local_sha remote=$remote_sha" }
+    scope {
+        let worker = fork { try hash_local(local_path, slot) }
+        let remote = try hash_remote_size(mut cli, remote_path, .Some(size), slots, slot)
+        let local_sha = match std.tasks.Task.join_ok(move worker) {
+            .Ok(digest) => move digest,
+            .Err(FtpError { msg }) => fail FtpError { msg },
+        }
+        let remote_sha = match remote {
+            .Ok(digest) => move digest,
+            .Err(FtpError { msg }) => fail FtpError { msg },
+        }
+        if !expected.is_empty() && local_sha != expected {
+            fail FtpError { msg: "SHA-256 differs from the approved source: $remote_path" }
+        }
+        if local_sha != remote_sha {
+            fail FtpError { msg: "SHA-256 mismatch for $remote_path: local=$local_sha remote=$remote_sha" }
+        }
     }
 }
 
@@ -487,10 +490,6 @@ priv fn upload_single_turbo(
         fail FtpError { msg: em }
     }
     let _ = std.sync.Mutex.into_inner(move first_err)
-
-    if opts.verify_sha256 || !job.expected_hash.is_empty() {
-        verify_sha256_parallel(cfg, feat, job.local_path, job.remote_path, job.size, job.expected_hash, slots, slot)?
-    }
 }
 
 /// Parallel multi-stream download of a single large file using N concurrent PRETR streams.
@@ -583,6 +582,8 @@ priv fn download_single_turbo(
             fail FtpError { msg: "SHA-256 differs from the approved source: ${job.remote_path}" }
         }
     } else if opts.verify_sha256 || !job.expected_hash.is_empty() {
-        verify_sha256_parallel(cfg, feat, job.local_path, job.remote_path, job.size, job.expected_hash, slots, slot)?
+        let cli = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move cli)
+        verify_sha256_parallel(mut cli, job.local_path, job.remote_path, job.size, job.expected_hash, slots, slot)?
     }
 }

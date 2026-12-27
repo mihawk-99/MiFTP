@@ -573,6 +573,76 @@ class PublicationTest(unittest.TestCase):
                     copy.unlink()
                 (self.remote / self.local.name).rmdir()
 
+    def test_upload_rechecks_staged_size_after_timestamp_change(self):
+        write(self.client, b"client", MIDDLE)
+        for profile in ("size", "mlst", "mode"):
+            for replace in (False, True):
+                with self.subTest(profile=profile, replace=replace):
+                    self.target.unlink(missing_ok=True)
+                    if replace:
+                        write(self.target, b"original", EARLY)
+                    commands = []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            if profile == "mode":
+                                return super().ftp_FEAT(line)
+                            fact = "SIZE" if profile == "size" else "MLST type*;size*;modify*;"
+                            self.respond(f"211-Features\r\n MFMT\r\n {fact}\r\n211 End")
+
+                        def ftp_MFMT(self, path, timeval):
+                            commands.append(Path(path))
+                            Path(path).write_bytes(b"cli")
+                            return super().ftp_MFMT(path, timeval)
+
+                    with server(self.remote, Handler) as run:
+                        result = run("upload", self.client, "/")
+                    self.assertTrue(commands)
+                    self.assertTrue(all(path.name.endswith(".part") for path in commands))
+                    if replace:
+                        self.assertEqual(self.target.read_bytes(), b"original", result)
+                        self.assertEqual(self.target.stat().st_mtime, EARLY)
+                    self.assertEqual(list(self.remote.iterdir()), [self.target] if replace else [], result)
+                    self.assertEqual(result.returncode, 1, result)
+
+    def test_verified_upload_checks_content_after_metadata_changes(self):
+        write(self.client, b"client", MIDDLE)
+        for change in ("MFMT", "CHMOD"):
+            with self.subTest(change=change):
+                write(self.target, b"original", EARLY)
+                self.target.chmod(0o600)
+                commands = []
+
+                class Handler(FTPHandler):
+                    def on_file_received(self, path):
+                        Path(path).chmod(0o644)
+
+                    def ftp_MFMT(self, path, timeval):
+                        commands.append("MFMT")
+                        if change == "MFMT":
+                            Path(path).write_bytes(b"edited")
+                        return super().ftp_MFMT(path, timeval)
+
+                    def ftp_SITE_CHMOD(self, path, mode):
+                        commands.append("CHMOD")
+                        if change == "CHMOD":
+                            Path(path).write_bytes(b"edited")
+                        return super().ftp_SITE_CHMOD(path, mode)
+
+                    def ftp_RETR(self, path):
+                        commands.append("RETR")
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--verify", "upload", self.client, "/")
+                self.assertEqual(commands.count("RETR"), 1, commands)
+                self.assertIn(change, commands)
+                self.assertEqual(self.target.read_bytes(), b"original", result)
+                self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(self.target.stat().st_mtime, EARLY)
+                self.assertEqual(list(self.remote.iterdir()), [self.target])
+                self.assertEqual(result.returncode, 1, result)
+
     def test_legacy_upload_keeps_file_changed_during_timestamp_update(self):
         write(self.client, b"client", MIDDLE)
         target = self.target
