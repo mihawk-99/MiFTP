@@ -1,0 +1,101 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Retain the local identity across the data channel. A changed source can
+// make an upload internally inconsistent even if the length still matches.
+priv fn local_snapshot(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { FtpError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if !(st.kind is .File) { fail FtpError { msg: "Not a regular file: $path" } }
+            .Some(st)
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail FtpError { msg: "Cannot inspect $path ($e)" } }
+            .None
+        },
+    }
+}
+
+priv fn local_guard(job: FileJob, upload: bool) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { FtpError } {
+    let before = local_snapshot(job.local_path)?
+    if upload {
+        if !(before is .Some(st) && st.len == job.size) {
+            fail FtpError { msg: "Upload source changed: ${job.local_path}" }
+        }
+    } else if job.must_create && before is .Some(_) {
+        fail FtpError { msg: "Recovered destination already exists: ${job.local_path}" }
+    }
+    before
+}
+
+priv fn check_local_guard(path: str, before: Option<std.sys.Stat>) needs { std.sys.Fs } fails { FtpError } {
+    if local_snapshot(path)? != before {
+        fail FtpError { msg: "Local file changed during transfer. Left unchanged: $path" }
+    }
+}
+
+// Only replacement decisions require a second metadata check. A normal
+// transfer to a new name can still use a single listing for the batch.
+priv struct RemoteGuard {
+    missing: bool = false
+    stamp: Option<i64> = .None
+    digest: str = ""
+}
+
+priv fn remote_modified(mut cli: FtpClient, path: str) -> Option<i64>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if cli.sftp != 0 {
+        if (try sftp_info(cli.sftp, cli.cfg.timeout, path)) is .Ok(attrs) {
+            if (attrs.permissions & 0o170000) != 0o100000 {
+                fail FtpError { msg: "Not a regular file: $path" }
+            }
+            return remote_time_ns(sftp_time(attrs))
+        }
+    } else if cli.feat.mdtm {
+        let r = cli.send_command("MDTM $path")?
+        if r.code == 213 {
+            if r.text.len() > 4 && remote_time_ns(r.text[4..]) is .Some(ns) { return .Some(ns) }
+            fail FtpError { msg: "Invalid modification time for $path. Destination left unchanged." }
+        }
+        if r.code != 550 && r.code != 500 && r.code != 502 && r.code != 504 {
+            fail FtpError { msg: "Cannot check modification time for $path (${r.text})" }
+        }
+    }
+    .None
+}
+
+priv fn require_remote_absent(mut cli: FtpClient, path: str)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if cli.sftp != 0 {
+        if (try sftp_info(cli.sftp, cli.cfg.timeout, path)).is_err() && SecureIO.sftp_error(cli.sftp) == 2 { return }
+    } else {
+        let r = cli.send_command("SIZE $path")?
+        if r.code == 550 { return }
+        if !cli.feat.size && (r.code == 500 || r.code == 502 || r.code == 504) {
+            let leaf = basename_of(path)
+            for entry in cli.list_dir(parent_remote_dir(path))? {
+                if entry.name == leaf {
+                    fail FtpError { msg: "Remote file appeared since listing: $path" }
+                }
+            }
+            return
+        }
+    }
+    fail FtpError { msg: "Cannot confirm a new remote destination. Left unchanged: $path" }
+}
+
+priv fn check_remote_guard(mut cli: FtpClient, path: str, guard: RemoteGuard, slots: TransferSlots, slot: FileMeter)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if guard.missing { require_remote_absent(mut cli, path)?; return }
+    if guard.stamp is .Some(_) && remote_modified(mut cli, path)? != guard.stamp {
+        fail FtpError { msg: "Remote modification time changed during transfer: $path" }
+    }
+    if !guard.digest.is_empty() && hash_remote(mut cli, path, slots, slot)? != guard.digest {
+        fail FtpError { msg: "Remote contents changed during transfer: $path" }
+    }
+}

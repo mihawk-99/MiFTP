@@ -54,42 +54,40 @@ priv fn cached_entry(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path
     found
 }
 
-priv fn source_is_newer(mut cli: FtpClient, job: FileJob, upload: bool, queue: std.sync.Mutex<ReadyFiles>) -> bool
+priv fn source_is_newer(mut cli: FtpClient, job: FileJob, upload: bool, queue: std.sync.Mutex<ReadyFiles>,
+                         before: Option<std.sys.Stat>, mut guard: RemoteGuard, slots: TransferSlots, slot: FileMeter) -> bool
     needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    if !upload && (try std.sys.Fs.exists(job.local_path)).ok() == .Some(false) { return true }
-    let st = try { std.sys.Fs.lstat(job.local_path)? }
-             catch { e => fail FtpError { msg: "Cannot check local modification time: $e" } }
-    if !(st.kind is .File) { fail FtpError { msg: "Not a regular file: ${job.local_path}" } }
-    let local = utc_stamp(epoch_to_mfmt_utc(st.modified.ns/1000000000))
-    let remote: Option<u64> = .None
-    if !upload && job.remote_ns is .Some(ns) { remote = utc_stamp(epoch_to_mfmt_utc(ns/1000000000)) }
-    else if cli.sftp != 0 {
-        if (try sftp_info(cli.sftp, cli.cfg.timeout, job.remote_path)) is .Ok(attrs) { remote = utc_stamp(sftp_time(attrs)) }
-    } else if cli.feat.mdtm {
-        let r = cli.send_command("MDTM ${job.remote_path}")?
-        if r.code == 213 && r.text.len() > 4 { remote = utc_stamp(r.text[4..]) }
-    }
+    let .Some(st) = before else { return !upload }
+    let direct = if !upload && job.remote_ns is .Some(_) { job.remote_ns }
+                 else { remote_modified(mut cli, job.remote_path)? }
+    let remote = direct
     if remote is .None {
         let found = cached_entry(mut cli, queue, job.remote_path)?
         if found is .Some(e) {
             if e.is_symlink || e.is_dir { fail FtpError { msg: "Not a regular file: ${e.name}" } }
-            if remote_time_ns(e.modify) is .Some(_) { remote = utc_stamp(e.modify) }
-            if upload && cli.feat.size && local is .Some(a) && remote is .Some(b) && a > b &&
-               cli.file_size(job.remote_path)? != e.size {
-                fail FtpError { msg: "Remote file changed since listing: ${job.remote_path}" }
-            }
-        } else if upload {
-            if cli.feat.size && (try cli.file_size(job.remote_path)).is_ok() {
-                fail FtpError { msg: "Remote file appeared since listing: ${job.remote_path}" }
-            }
+            remote = remote_time_ns(e.modify)
+        } else if upload && !job.revalidate {
+            guard.missing = true
             return true
         }
     }
-    if local is .Some(a) && remote is .Some(b) {
-        return if upload { a > b } else { b > a }
+    let .Some(ns) = remote else {
+        fail FtpError { msg: "Reliable modification times are unavailable. Destination left unchanged." }
     }
-    fail FtpError { msg: "Reliable modification times are unavailable. Destination left unchanged." }
+    // FTP servers commonly report only seconds. Preserve the conservative
+    // same-second policy even if the local filesystem has nanoseconds.
+    let newer = if upload { st.modified.ns/1000000000 > ns/1000000000 }
+                else { ns/1000000000 > st.modified.ns/1000000000 }
+    if upload && newer {
+        if direct is .Some(_) { guard.stamp = direct }
+        else {
+            // When only MLSD gives the date, a readback protects the old
+            // bytes without an extra directory listing for every change.
+            guard.digest = hash_remote(mut cli, job.remote_path, slots, slot)?
+        }
+    }
+    newer
 }
 
 priv fn resolve_conflict(mut s: SolState, action: Action) {
