@@ -17,6 +17,7 @@ pub linear struct FtpClient {
     priv list_unsupported: bool = false
     priv epsv_unsupported: bool = false
     priv allo_unsupported: bool = false
+    priv size_unsupported: bool = false
     priv tls_ctx: u64 = 0
     priv control_tls: u64 = 0
     priv rx_buf: std.bytes.Bytes
@@ -511,7 +512,10 @@ pub fn FtpClient.file_size(mut cli: FtpClient, path: str) -> u64
         }
         return attrs.filesize
     }
-    let r = cli.send_command("SIZE $path")?
+    size_reply(cli.send_command("SIZE $path")?)?
+}
+
+priv fn size_reply(r: FtpReply) -> u64 fails { FtpError } {
     if r.code != 213 {
         fail FtpError { msg: "SIZE failed: ${r.text}" }
     }
@@ -523,6 +527,21 @@ pub fn FtpClient.file_size(mut cli: FtpClient, path: str) -> u64
         fail FtpError { msg: "Bad SIZE number: ${r.text}" }
     }
     sz
+}
+
+// An omitted FEAT entry does not prove SIZE is unavailable. Remember
+// definite refusals only on this connection. A 550 applies to one name.
+priv fn optional_size(mut cli: FtpClient, path: str) -> Option<u64>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if cli.size_unsupported { return .None }
+    let r = cli.optional_command("SIZE $path")?
+    if r.code == 550 { return .None }
+    if !cli.feat.size && (r.code == 500 || r.code == 502 || r.code == 504) {
+        cli.size_unsupported = true
+        return .None
+    }
+    .Some(size_reply(r)?)
 }
 
 pub fn FtpClient.available_space(mut cli: FtpClient, path: str) -> (u64, u64)

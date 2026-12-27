@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 # Number of files, bytes each, delay for each control command, per-connection bytes/s.
 CASES = {"small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
+         "listonly": (16, 8192, .04, 0),
          "epsv": (16, 8192, .04, 0), "allo": (16, 8192, .04, 0), "private": (16, 8192, .04, 0),
          "limited": (1, 9 * MIB, 0, 4 * MIB), "smoke": (8, 4096, 0, 0)}
 
@@ -81,6 +82,16 @@ def endpoint(remote, stats, delay, rate, case):
                 self.respond("502 Extended passive mode unsupported.")
             else:
                 super().ftp_EPSV(line)
+
+        def ftp_FEAT(self, line):
+            if case == "listonly":
+                return self.respond("211-Features\r\n MFMT\r\n211 End")
+            return super().ftp_FEAT(line)
+
+        def ftp_SIZE(self, path):
+            if case == "listonly":
+                return self.respond("502 SIZE unsupported.")
+            return super().ftp_SIZE(path)
 
         def pre_process_command(self, line, cmd, arg):
             with lock:
@@ -312,6 +323,8 @@ def main():
         args.error("Alternate conflict policies require --cli")
     if not opts.cli and "private" in (opts.case or []):
         args.error("Private replacement trials require --cli to avoid desktop conflict prompts")
+    if "listonly" in (opts.case or []) and (not opts.cli or opts.direction != ["upload"]):
+        args.error("LIST-only trials require --cli --direction upload to check timestamps")
     import pyftpdlib
     tools = ["bwrap"]
     if not opts.cli:

@@ -470,6 +470,134 @@ class PublicationTest(unittest.TestCase):
     def test_newer_upload_mlsd_only_timestamp_changed(self):
         self.check_touch(mlst=False)
 
+    def test_staged_size_without_size_command(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"original", EARLY)
+        for short in (True, False):
+            with self.subTest(short=short):
+                commands = []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        self.respond("211-Features\r\n MLST type*;size*;modify*;\r\n211 End")
+
+                    def ftp_SIZE(self, path):
+                        self.respond("502 SIZE unavailable.")
+
+                    def on_file_received(self, path):
+                        if short:
+                            Path(path).write_bytes(b"cli")
+
+                    def ftp_MLST(self, path):
+                        commands.append(Path(path).name)
+                        return super().ftp_MLST(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("upload", self.client, "/")
+                self.assertEqual(result.returncode, int(short), result)
+                self.assertEqual(self.target.read_bytes(), b"original" if short else b"client")
+                self.assertTrue(any(path.endswith(".part") for path in commands), commands)
+                self.assertEqual(list(self.remote.iterdir()), [self.target])
+
+    def test_upload_without_advertised_size_or_mlst(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for reply in (213, 502, 550, 450, 350, "malformed", "hidden"):
+            for short in (False, True):
+                with self.subTest(reply=reply, short=short):
+                    write(target, b"original", EARLY)
+                    commands = []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            self.respond("211 End")
+
+                        def ftp_SIZE(self, path):
+                            commands.append("SIZE")
+                            if reply == 213:
+                                return super().ftp_SIZE(path)
+                            if reply == "malformed":
+                                return self.respond("213 incomplete")
+                            self.respond(f"{502 if reply == 'hidden' else reply} Unavailable.")
+
+                        def ftp_LIST(self, path):
+                            commands.append("LIST")
+                            if reply == "hidden":
+                                line = b"-rw-r--r-- 1 owner group 8 Jun 06 17:21 report\r\n"
+                                return self.push_dtp_data(line, cmd="LIST")
+                            return super().ftp_LIST(path)
+
+                        def on_file_received(self, path):
+                            if short:
+                                Path(path).write_bytes(b"cli")
+
+                    with server(self.remote, Handler) as run:
+                        result = run("upload", self.client, "/")
+                    ok = not short and reply in (213, 502, 550)
+                    self.assertEqual(result.returncode, int(not ok), result)
+                    self.assertEqual(target.read_bytes(), b"client" if ok else b"original")
+                    self.assertEqual(list(self.remote.iterdir()), [target])
+                    self.assertIn("SIZE", commands)
+                    if reply in (502, "hidden"):
+                        self.assertEqual(commands.count("LIST"), 2, commands)
+
+    def test_legacy_upload_checks_temporary_and_final_name_together(self):
+        for i in range(3):
+            write(self.local / str(i), b"client", MIDDLE)
+        for code in (500, 502, 504, 550):
+            with self.subTest(code=code):
+                commands = []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        self.respond("211 End")
+
+                    def ftp_SIZE(self, path):
+                        commands.append(Path(path))
+                        self.respond(f"{code} Unavailable.")
+
+                    def ftp_LIST(self, path):
+                        commands.append("LIST")
+                        return super().ftp_LIST(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("-j", "1", "upload", self.local, "/")
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(commands.count("LIST"), 4, commands)
+                probes = [p for p in commands if p != "LIST"]
+                self.assertEqual(len(probes), 6 if code == 550 else 1, probes)
+                self.assertEqual(sum(p.name.endswith(".part") for p in probes), 3 if code == 550 else 1)
+                for file in self.local.iterdir():
+                    copy = self.remote / self.local.name / file.name
+                    self.assertEqual(copy.read_bytes(), b"client")
+                    copy.unlink()
+                (self.remote / self.local.name).rmdir()
+
+    def test_legacy_upload_keeps_file_changed_during_timestamp_update(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+
+        class Handler(FTPHandler):
+            def ftp_FEAT(self, line):
+                self.respond("211-Features\r\n MFMT\r\n211 End")
+
+            def ftp_SIZE(self, path):
+                self.respond("502 Unsupported.")
+
+            def ftp_MFMT(self, path, timeval):
+                write(target, b"concurrent", LATE)
+                return super().ftp_MFMT(path, timeval)
+
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    write(target, b"original", EARLY)
+                with server(self.remote, Handler) as run:
+                    result = run("upload", self.client, "/")
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(target.read_bytes(), b"concurrent")
+                self.assertEqual(list(self.remote.iterdir()), [target])
+
     def test_incomplete_upload_replies_keep_destination(self):
         write(self.client, b"client", MIDDLE)
         for command, code in (("TYPE", 350), ("SIZE", 350), ("MFMT", 150),
@@ -575,6 +703,26 @@ class PublicationTest(unittest.TestCase):
 
     def test_upload_permission_refusal(self):
         self.check_permissions([], deny=True)
+
+    def test_permission_confirmation_rejects_short_stage(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"server", EARLY)
+        self.target.chmod(0o600)
+        changes = []
+
+        class Handler(FTPHandler):
+            def ftp_SITE_CHMOD(self, path, mode):
+                changes.append(Path(path))
+                Path(path).write_bytes(b"cli")
+                return super().ftp_SITE_CHMOD(path, mode)
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", self.client, "/")
+        self.assertTrue(changes)
+        self.assertEqual(self.target.read_bytes(), b"server", result)
+        self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(list(self.remote.iterdir()), [self.target])
 
     def check_permissions(self, options, *, deny):
         write(self.client, b"client", MIDDLE)
