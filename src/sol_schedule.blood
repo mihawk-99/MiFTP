@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum ScheduleAction { Files, Queue, Completion, Delay, Clock, Clear, Notify, Review, Disconnect }
+
+priv struct SchedulePanel {
+    source: ScheduleAction = .Completion
+    count: u64 = 0
+    job: Option<SolJob> = .None
+    clock: bool = false
+    value: str = "15"
+    note: str = ""
+    can_clear: bool = false
+    notify: bool = false
+    review: bool = false
+    disconnect: bool = false
+}
+
+priv fn selected_timer(s: SolState) -> bool {
+    for i in s.pending_rows { if s.running[i].selected && s.running[i].start_utc > 0 { return true } }
+    for i in 0..s.queue.len() {
+        if s.queue.get(i) is .Some(job) && !job.picks.is_empty() && job.start_utc > 0 { return true }
+    }
+    for row in s.offline { if row.selected && row.start_utc > 0 { return true } }
+    false
+}
+
+priv fn open_schedule(mut s: SolState, source: ScheduleAction) {
+    let panel = SchedulePanel { source, notify: s.prefs.notify, review: s.prefs.review_queue, disconnect: s.prefs.disconnect_idle }
+    if source is .Files {
+        if !s.connected { return }
+        let local = s.active is .Local
+        if (local && selected_link(s.local)) || (!local && selected_link(s.remote)) {
+            problem(mut s, tr(s, "Remove symbolic links from the selection."))
+            return
+        }
+        let paths = active_paths(s)
+        if paths.is_empty() { return }
+        panel.count = paths.len()
+        panel.job = .Some(selection_job(s, if local { .Upload } else { .Download }, move paths,
+                                        if local { s.remote.path } else { s.local.path }))
+    } else if source is .Queue {
+        refresh_matches(mut s)
+        if !can_schedule_rows(s) { problem(mut s, tr(s, "Select queued transfers or pause active ones first.")); return }
+        panel.count = queue_marked(s)
+        panel.can_clear = selected_timer(s)
+    }
+    s.schedule = move panel
+    s.page = .Schedule
+    if !(source is .Completion) { edit(mut s, .ScheduleTime) }
+}
+
+priv fn close_schedule(mut s: SolState) {
+    blur(mut s)
+    s.schedule = SchedulePanel {}
+    s.page = .None
+    s.dialog_focus = .None
+}
+
+priv fn apply_schedule(mut s: SolState, clear: bool) needs { Sol } {
+    blur(mut s)
+    let at = 0i64
+    let selected = s.schedule.source is .Queue
+    let timing = selected || s.schedule.source is .Files
+    if timing && !clear {
+        let now = schedule_now()
+        let result = if s.schedule.clock { local_deadline(s.schedule.value, now) } else { delayed_deadline(s.schedule.value, now) }
+        let .Some(time) = result else {
+            s.schedule.note = tr(s, if s.schedule.clock { "Use local time from 00:00 to 23:59." } else { "Enter 1 to 43200 minutes." })
+            edit(mut s, .ScheduleTime)
+            return
+        }
+        at = time
+    }
+    if selected {
+        refresh_matches(mut s)
+        if queue_marked(s) != s.schedule.count || !schedule_rows(mut s, at) {
+            s.schedule.note = tr(s, "The selection changed. Close and select again.")
+            return
+        }
+    } else if s.schedule.source is .Files {
+        if clear { return }
+        let .Some(job) = std.mem.replace(mut s.schedule.job, .None) else { return }
+        job.start_utc = at
+        s.queue.push_back(move job)
+        remember_start(mut s, at)
+        queue_changed(mut s)
+        s.queue_saved = 0
+    }
+    if !clear {
+        s.prefs.notify = s.schedule.notify
+        s.prefs.review_queue = s.schedule.review
+        s.prefs.disconnect_idle = s.schedule.disconnect
+    }
+    close_schedule(mut s)
+    if timing {
+        clear_queue_marks(mut s)
+        s.chosen_tab = .Waiting
+        s.queue_top = if selected { 0 } else { waiting_count(s) - std.num.min(waiting_count(s), s.queue_visible) }
+        s.prefs.queue = true
+        // The timer's expiry must not hide a just-started transfer.
+        apply_query(mut s, "", .All)
+        refresh_matches(mut s)
+        s.status = if clear { tr(s, "Schedule cleared. Transfers remain paused.") }
+                   else { tr_value(s, "Scheduled for %1", schedule_label(at)) }
+    } else { s.status = tr(s, "Queue completion actions saved.") }
+    s.error = false
+    log_line(mut s, false, s.status.clone())
+}
+
+priv fn schedule_action(mut s: SolState, action: Action) needs { Sol } {
+    match action {
+        .Cancel => close_schedule(mut s),
+        .Confirm => apply_schedule(mut s, false),
+        .Edit(.ScheduleTime) => edit(mut s, .ScheduleTime),
+        .Schedule(.Clear) => apply_schedule(mut s, true),
+        .Schedule(.Delay) | .Schedule(.Clock) => {
+            blur(mut s)
+            s.schedule.clock = action is .Schedule(.Clock)
+            s.schedule.note = ""
+            s.schedule.value = if s.schedule.clock { "22:00" } else { "15" }
+            edit(mut s, .ScheduleTime)
+        },
+        .Schedule(.Notify) => s.schedule.notify = !s.schedule.notify,
+        .Schedule(.Review) => s.schedule.review = !s.schedule.review,
+        .Schedule(.Disconnect) => s.schedule.disconnect = !s.schedule.disconnect,
+        _ => {},
+    }
+}
+
+priv fn draw_schedule(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect) needs { Sol } {
+    let p = palette(s)
+    let x = r.x + 22.0
+    let y = r.y + 60.0
+    let panel: view SchedulePanel = s.schedule
+    let timing = !(panel.source is .Completion)
+    if timing {
+        let title = if panel.job is .Some(job) {
+            let verb = tr(s, if job.op is .Upload { "Upload" } else { "Download" })
+            "$verb (${panel.count})   →   ${job.destination}"
+        } else { tr_value(s, "Queued transfers (%1)", "${panel.count}") }
+        label(c, title, box(x, y, 526.0, 26.0), 15.8, true, p.text, .Path)
+        button(c, s, mut hits, box(x, y+34.0, 154.0, 34.0), tr(s, "After a delay"), .Schedule(.Delay), !panel.clock)
+        button(c, s, mut hits, box(x+160.0, y+34.0, 154.0, 34.0), tr(s, "Local time"), .Schedule(.Clock), panel.clock)
+        text_field(c, s, mut hits, box(x+331.0, y+34.0, 109.0, 34.0), .ScheduleTime, "")
+        ui_text(c, if panel.clock { "HH:MM" } else { "min" }, box(x+452.0, y+34.0, 74.0, 34.0), p.muted, .Left)
+        let note = if !panel.note.is_empty() { panel.note.clone() }
+                   else if s.paused { tr(s, "The queue is paused. Resume it to allow scheduled transfers.") }
+                   else { tr(s, "Keep MiFTP open and connected. Scheduling resumes paused rows.") }
+        ui_text(c, note, box(x, y + 75.0, 526.0, 28.0), if panel.note.is_empty() { p.muted } else { p.error }, .Left)
+        segment(c.cr, x, y+112.0, x+526.0, y+112.0, p.border, 1.0)
+        y += 122.0
+    }
+    label(c, tr(s, "When the queue finishes"), box(x, y, 526.0, 28.0), 16.0, true, p.accent, .Left)
+    settings_toggle(c, s, mut hits, x, y+36.0, tr(s, "Desktop notifications"), .Schedule(.Notify), panel.notify)
+    settings_toggle(c, s, mut hits, x, y+76.0, tr(s, "Show failures or successful transfers"), .Schedule(.Review), panel.review)
+    settings_toggle(c, s, mut hits, x, y+116.0, tr(s, "Disconnect the idle transfer tab"), .Schedule(.Disconnect), panel.disconnect)
+    ui_text(c, tr(s, "These preferences apply to future queues too."), box(x, y+153.0, 526.0, 25.0), p.muted, .Left)
+    let bottom = r.y + r.h - 55.0
+    if panel.can_clear {
+        button(c, s, mut hits, box(x, bottom, 234.0, 34.0), tr(s, "Clear schedule and pause"), .Schedule(.Clear), false)
+    }
+    button(c, s, mut hits, box(x + 271.0, bottom, 108.0, 34.0), tr(s, "Cancel"), .Cancel, false)
+    button(c, s, mut hits, box(x + 387.0, bottom, 139.0, 34.0), tr(s, if timing { "Schedule" } else { "Save" }), .Confirm, true)
+}
+
+// Only a naturally drained queue may trigger an action. A deferred copy,
+// conflict or paused/offline job means more work is expected.
+priv fn queue_drained(s: SolState, completed: u64, failed: u64) -> bool {
+    !s.quit && !s.cancel && !s.paused && s.busy is .Idle && s.confirm is .Idle &&
+    s.held is .None && s.pending is .None && s.after_cut is .None && s.pending_rows.is_empty() &&
+    s.queue.is_empty() && s.offline.is_empty() && (s.succeeded.len() > completed || s.failed.len() > failed)
+}
+
+priv fn review_completion(mut s: SolState, completed: u64, failed: u64) needs { Sol } {
+    if !queue_drained(s, completed, failed) || !(s.page is .None) || s.menu is .Some(_) ||
+       s.drag is .Some(_) || !(s.field is .None) || !(s.naming is .Idle) { return }
+    let errors = s.failed.len() > failed
+    if s.prefs.review_queue {
+        clear_queue_marks(mut s)
+        s.prefs.queue = true
+        s.chosen_tab = if errors { .Failed } else { .Successful }
+        apply_query(mut s, "", .All)
+        s.queue_top = if errors { failed } else { completed }
+        s.queue_search.dirty = true
+        refresh_matches(mut s)
+    }
+    // Never disconnect an unrelated tab or disable an editor watcher.
+    if s.prefs.disconnect_idle && !errors && !s.error && s.connected && s.succeeded.len() > completed &&
+       s.succeeded[s.succeeded.len()-1].tab_id == s.tab_id && !tab_in_use(s, s.tab_id) &&
+       s.editor.files.is_empty() && !s.prepare_out && !s.measuring && !s.optimize {
+        activate(mut s, .Disconnect, false)
+        s.cfg.proxy_pass = ""
+    }
+}

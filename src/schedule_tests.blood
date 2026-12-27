@@ -1,0 +1,216 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "A scheduled selection respects independent pauses and account recovery" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c"], "/data")
+    select_queue(mut s, 0, false, false)
+    select_queue(mut s, 2, true, false)
+    assert schedule_rows(mut s, 2000)
+    assert s.queue.len() == 2 && s.next_start == 2000
+    assert s.queue.get(0) is .Some(rest) && rest.paths == ["/tmp/b"]
+    assert s.queue.get(1) is .Some(held) && held.start_utc == 2000 && held.paths.len() == 2
+    assert !release_due(mut s, 1999)
+    let text = queue_text(s)
+    let restored = fixture()
+    restored.connected = true
+    assert restore_queue(mut restored, text) && restored.paused
+    restore_connected_queue(mut restored)
+    assert restored.queue.len() == 2 && restored.next_start == 2000
+    assert next_ready(mut restored) is .Some(ready) && ready.paths == ["/tmp/b"]
+    assert ready_job(restored) is .None
+    adjust_waiting(mut restored, 0, .Pause)
+    assert release_due(mut restored, 2000) && restored.paused
+    assert next_ready(mut restored) is .Some(due) && due.paths == ["/tmp/c"]
+    assert ready_job(restored) is .None && restored.queue.get(0) is .Some(paused) && paused.paused && paused.paths == ["/tmp/a"]
+}
+
+test "Scheduled time parsing rejects malformed input and advances across midnight" {
+    provide { Sol } {
+        let now = schedule_now()
+        assert now > 0 && schedule_label(now).len() == 16
+        assert delayed_deadline("15", now) == .Some(now + 900)
+        for n in ["0", "", "999999999999999999999999", "-5", "43201"] { assert delayed_deadline(n, now) is .None }
+        for t in ["0:10", "24:01", "99:99", "10:60", "é:05", "9x:10"] { assert local_deadline(t, now) is .None }
+        let .Some(midnight) = local_deadline("00:00", now) else { assert false; return }
+        assert midnight > now && schedule_label(midnight).ends_with(" 00:00")
+        assert local_deadline("00:00", midnight) is .Some(next) && next > midnight
+    }
+}
+
+test "Schedule dialog defers a real pane selection and clearing keeps it paused" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.connected = true
+        s.remote.path = "/data"
+        s.active = .Local
+        select_row(mut s.local, 1, s.local_rows)
+        handle_key(mut s, 'j', 0xc0, false)
+        assert s.page is .Schedule && s.field is .ScheduleTime && s.schedule.source is .Files
+        activate(mut s, .Schedule(.Clock), false)
+        insert_text(mut s, "26:59")
+        handle_key(mut s, 13, 0, false)
+        assert !s.schedule.note.is_empty() && s.queue.is_empty()
+        activate(mut s, .Schedule(.Delay), false)
+        insert_text(mut s, "10")
+        let before = schedule_now()
+        handle_key(mut s, 13, 0, false)
+        assert s.page is .None && s.pending is .None && s.queue.len() == 1 && ready_job(s) is .None
+        assert s.queue.get(0) is .Some(job) && job.start_utc >= before + 600 && job.paths == ["/home/mihawk/Documents"] && job.destination == "/data"
+        assert s.queue_search.mode is .All && queue_lines(s) == 1
+        activate(mut s, .FilterQueue(.Scheduled), false)
+        assert queue_lines(s) == 1
+        let saved = queue_text(s)
+        assert saved.contains("\"paused\":true") && saved.contains("\"start_utc\":")
+        select_queue(mut s, 0, false, false)
+        handle_key(mut s, 'j', 0xc0, false)
+        assert s.schedule.can_clear
+        activate(mut s, .Schedule(.Clear), false)
+        assert ready_job(s) is .None && s.queue.get(0) is .Some(job) && job.start_utc == 0 && job.paused
+        assert !release_due(mut s, before + 1000)
+        adjust_waiting(mut s, 0, .Pause)
+        assert ready_job(s) == .Some(0)
+    }
+}
+
+test "Scheduling paused live rows preserves their worker gates and cancellation" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b"], "/data")
+    select_queue(mut s, 0, false, false)
+    assert !schedule_rows(mut s, 1000)
+    adjust_waiting(mut s, 0, .Pause)
+    assert schedule_rows(mut s, 1000)
+    let meter = FileMeter {}
+    set_control(meter, s.running[0])
+    assert meter.paused.load(.Acquire) && !needs_batch_slot(s.running[0])
+    assert !release_due(mut s, 999)
+    assert release_due(mut s, 1000)
+    set_control(meter, s.running[0])
+    assert !meter.paused.load(.Acquire)
+    adjust_waiting(mut s, 0, .Pause)
+    assert schedule_rows(mut s, 2000)
+    adjust_waiting(mut s, 0, .Cancel)
+    set_control(meter, s.running[0])
+    assert meter.cancelled.load(.Acquire) && !meter.paused.load(.Acquire)
+}
+
+priv fn schedule_pages(root: str) needs { std.sys.Fs } {
+    let s = fixture()
+    s.connected = true
+    s.queue_path = "$root/checkpoint.json"
+    s.paused = true
+    let files: Vec<str> = []
+    for n in 0..550 { files.push("/tmp/item-$n") }
+    enqueue(mut s, .Upload, move files, "/data")
+    queue_key(mut s, 'a', true, false, false)
+    for start in [1000i64, 2000i64] {
+        assert schedule_rows(mut s, start)
+        checkpoint_queue(mut s, true)
+        assert !s.queue_dirty && s.queue_parts.len() == 2
+        let restored = fixture()
+        load_queue(mut restored, s.queue_path)
+        assert restored.offline.len() == 550 && restored.offline[549].start_utc == start
+        assert restored.next_start == start && release_due(mut restored, start)
+        assert restored.offline[549].start_utc == 0 && restored.paused && restored.queue.is_empty()
+    }
+}
+
+test "Rescheduling a waiting batch invalidates paged backups" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-timer") { root => schedule_pages(root) }).is_ok()
+    }
+}
+
+test "Queue completion preferences require a drained session and only disconnect its own idle transfer tab" {
+    provide { Sol } {
+        let s = fixture()
+        s.connected = true
+        let job = new_job(s, .Upload)
+        job.paths = ["/tmp/a"]
+        job.destination = "/data"
+        s.succeeded = transfer_rows(job)
+        s.succeeded[0].outcome = FILE_OK
+        review_completion(mut s, 0, 0)
+        assert s.connected && s.chosen_tab is .Waiting
+        activate(mut s, .Schedule(.Completion), false)
+        activate(mut s, .Schedule(.Review), false)
+        activate(mut s, .Schedule(.Disconnect), false)
+        activate(mut s, .Cancel, false)
+        assert !s.prefs.review_queue && !s.prefs.disconnect_idle
+        activate(mut s, .Schedule(.Completion), false)
+        activate(mut s, .Schedule(.Review), false)
+        activate(mut s, .Schedule(.Disconnect), false)
+        activate(mut s, .Confirm, false)
+        let restored = fixture()
+        assert restore_settings(mut restored, settings_text(s)) && restored.prefs.review_queue && restored.prefs.disconnect_idle
+        s.offline = transfer_rows(job)
+        review_completion(mut s, 0, 0)
+        assert s.connected && s.chosen_tab is .Waiting
+        s.offline.clear()
+        s.succeeded[0].tab_id = 88
+        review_completion(mut s, 0, 0)
+        assert s.connected && s.chosen_tab is .Successful
+        s.succeeded[0].tab_id = s.tab_id
+        s.failed = transfer_rows(job)
+        review_completion(mut s, 0, 0)
+        assert s.connected && s.chosen_tab is .Failed
+        s.failed.clear()
+        s.editor.files.push(EditedFile { local: "/tmp/text", remote: "/data/text", protocol: "ftp",
+                                        host: s.cfg.host.clone(), user: s.cfg.user.clone(), port: 21, base: "", stamp: 0, size: 0 })
+        review_completion(mut s, 0, 0)
+        assert s.connected
+        s.editor.files.clear()
+        review_completion(mut s, 0, 0)
+        assert !s.connected && s.cfg.pass.is_empty() && s.chosen_tab is .Successful
+    }
+}
+
+test "Schedule controls fit the compact desktop and support keyboard-only confirmation" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        s.active = .Local
+        s.connected = true
+        s.remote.path = "/data"
+        select_row(mut s.local, 1, s.local_rows)
+        for french in [false, true] {
+            s.prefs.french = french
+            activate(mut s, .Schedule(.Files), false)
+            let hits = sample_frame(art, 920, 560, s, if french { "schedule-fr" } else { "schedule" })
+            let order = dialog_order(hits)
+            assert order.contains(.Edit(.ScheduleTime)) && order.contains(.Confirm) && order.contains(.Cancel)
+            assert order.contains(.Schedule(.Clock)) && order.contains(.Schedule(.Notify)) && order.contains(.Schedule(.Review))
+            assert dialog_key(mut s, hits, 9, 0, false)
+            assert s.dialog_focus is .Schedule(.Delay)
+            assert dialog_key(mut s, hits, KEY_RIGHT, 0, false)
+            assert dialog_key(mut s, hits, 32, 0, false)
+            assert s.schedule.clock && s.field is .ScheduleTime
+            insert_text(mut s, "19:45")
+            handle_key(mut s, 13, 0, false)
+            assert s.page is .None && schedule_label(s.next_start).ends_with(" 19:45")
+        }
+    }
+}
+
+test "An expiring timer holds its selection while the schedule dialog is open" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b"], "/data")
+    select_queue(mut s, 1, false, false)
+    assert schedule_rows(mut s, 500)
+    s.paused = false
+    open_schedule(mut s, .Queue)
+    assert s.page is .Schedule && !release_due(mut s, 500)
+    assert next_ready(mut s) is .Some(ready) && ready.paths == ["/tmp/a"]
+    assert ready_job(s) is .None
+    close_schedule(mut s)
+    assert release_due(mut s, 501)
+    assert next_ready(mut s) is .Some(timer) && timer.paths == ["/tmp/b"]
+}

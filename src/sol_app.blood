@@ -4,7 +4,7 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Field { Fingerprint, QueueSearch, ExcludeFiles, ExcludeFolders, Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
+priv enum Field { ScheduleTime, Fingerprint, QueueSearch, ExcludeFiles, ExcludeFolders, Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
 
 @derive(Copy, Eq)
 priv enum Menu { QueueFilter, Transport, Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
@@ -13,7 +13,7 @@ priv enum Menu { QueueFilter, Transport, Context, File, Edit, View, Transfer, Se
 priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, LiveSpeed, Language, Reset }
 
 @derive(Copy, Eq)
-priv enum Page { SshHost, Editors, Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
+priv enum Page { Schedule, SshHost, Editors, Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
 
 @derive(Copy, Eq)
 priv enum TransferTab { Waiting, Failed, Successful }
@@ -76,6 +76,7 @@ priv enum Action {
     RetrySelected
     RemoveSelected
     SelectQueue
+    Schedule { kind: ScheduleAction }
     CopyQueueDetails
     FilterQueue { mode: QueueScope }
     ClearSearch
@@ -134,6 +135,8 @@ priv struct Drag {
 }
 
 priv struct SolState {
+    schedule: SchedulePanel = SchedulePanel {}
+    next_start: i64 = 0
     delivery: DesktopCopy = DesktopCopy {}
     prepare_out: bool = false
     filters: TransferFilters = TransferFilters {}
@@ -246,6 +249,7 @@ priv struct SolState {
 priv fn field_value(s: SolState, field: Field) -> str {
     if field == s.field { return s.input.clone() }
     match field {
+        .ScheduleTime => s.schedule.value.clone(),
         .QueueSearch => s.queue_search.phrase.clone(),
         .ExcludeFiles => s.filters.files.clone(),
         .ExcludeFolders => s.filters.folders.clone(),
@@ -269,6 +273,7 @@ priv fn field_value(s: SolState, field: Field) -> str {
 
 priv fn blur(mut s: SolState) {
     match s.field {
+        .ScheduleTime => s.schedule.value = s.input.trim(),
         .QueueSearch => {
             let text = s.input.clone()
             let mode = s.queue_search.mode
@@ -314,7 +319,7 @@ priv fn edit(mut s: SolState, field: Field) {
     s.cursor = s.input.len()
     s.all_selected = !s.input.is_empty()
     if field is .QueueSearch { s.queue_focus = true }
-    if !(field is .QueueSearch | .ExcludeFiles | .ExcludeFolders | .Site(_) | .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
+    if !(field is .ScheduleTime | .QueueSearch | .ExcludeFiles | .ExcludeFolders | .Site(_) | .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
 }
 
 priv fn insert_text(mut s: SolState, text: str) {
@@ -324,7 +329,7 @@ priv fn insert_text(mut s: SolState, text: str) {
         let bytes: [u8] = text
         for b in bytes { if b < '0' || b > '9' { return } }
     }
-    let limit: u64 = if s.field is .Site(.Port) | .Site(.ProxyPort) | .Port { 5 } else if s.field is .Site(.Limit) | .Limit(_) | .MaxTransfers { 3 }
+    let limit: u64 = if s.field is .ScheduleTime | .Site(.Port) | .Site(.ProxyPort) | .Port { 5 } else if s.field is .Site(.Limit) | .Limit(_) | .MaxTransfers { 3 }
                      else if s.field is .UpLimit | .DownLimit { 9 } else if s.field is .MinSize | .MaxSize { 13 } else if s.field is .Mode { 4 } else { 4096 }
     if s.all_selected {
         if text.len() > limit { return }
@@ -533,9 +538,7 @@ priv fn open_item(mut s: SolState) {
     transfer(mut s, if local { .Upload } else { .Download })
 }
 
-priv fn enqueue(mut s: SolState, op: Operation, move paths: Vec<str>, destination: str) {
-    if !s.connected || paths.is_empty() { return }
-    queue_changed(mut s)
+priv fn selection_job(s: SolState, op: Operation, move paths: Vec<str>, destination: str) -> SolJob {
     let job = new_job(s, op)
     job.paths = move paths
     job.destination = destination.clone()
@@ -546,6 +549,13 @@ priv fn enqueue(mut s: SolState, op: Operation, move paths: Vec<str>, destinatio
         for entry in s.remote.items { lengths.insert_str_view(entry.name, entry.size) }
     }
     for path in job.paths { job.sizes.push(lengths.get_cloned_str(basename_of(path)) ?? 0) }
+    move job
+}
+
+priv fn enqueue(mut s: SolState, op: Operation, move paths: Vec<str>, destination: str) {
+    if !s.connected || paths.is_empty() { return }
+    queue_changed(mut s)
+    let job = selection_job(s, op, move paths, destination)
     if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }
     else { begin_job(mut s, move job) }
 }
@@ -623,6 +633,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         return
     }
     if !reply.conflicts.is_empty() {
+        if s.page is .Schedule { close_schedule(mut s) }
         s.page = .None
         s.conflicts = move reply.conflicts
         s.alternatives = move reply.alternatives

@@ -4,20 +4,20 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum QueueScope { All, Uploads, Downloads, Active, Queued, Paused, Offline, Errors, Skipped, High, Normal, Low }
+priv enum QueueScope { All, Uploads, Downloads, Active, Queued, Paused, Scheduled, Offline, Errors, Skipped, High, Normal, Low }
 
 priv fn scope_label(mode: QueueScope) -> str {
     match mode {
         .All => "All", .Uploads => "Uploads", .Downloads => "Downloads",
         .Active => "Active", .Queued => "Waiting", .Paused => "Paused",
-        .Offline => "Offline", .Errors => "Errors", .Skipped => "Skipped",
+        .Scheduled => "Scheduled", .Offline => "Offline", .Errors => "Errors", .Skipped => "Skipped",
         .High => "High", .Normal => "Normal", .Low => "Low",
     }
 }
 
 priv fn queue_scope_available(tab: TransferTab, mode: QueueScope) -> bool {
     match mode {
-        .Active | .Queued | .Paused | .Offline => tab is .Waiting,
+        .Active | .Queued | .Paused | .Scheduled | .Offline => tab is .Waiting,
         .Errors => tab is .Failed, .Skipped => tab is .Successful,
         _ => true,
     }
@@ -70,10 +70,11 @@ priv fn filtering(search: QueueSearch) -> bool {
     !search.phrase.is_empty() || !(search.mode is .All)
 }
 
-priv fn scoped(mode: QueueScope, op: Operation, active: bool, paused: bool, priority: u8, offline: bool) -> bool {
+priv fn scoped(mode: QueueScope, op: Operation, active: bool, paused: bool, priority: u8, offline: bool, start_utc: i64) -> bool {
     match mode {
         .All => true, .Uploads => op is .Upload, .Downloads => op is .Download,
-        .Active => active && !paused, .Paused => paused, .Queued => !active && !paused,
+        .Active => active && !paused && start_utc == 0, .Paused => paused, .Queued => !active && !paused && start_utc == 0,
+        .Scheduled => start_utc != 0,
         .High => priority == 3, .Normal => priority == 2, .Low => priority == 1,
         .Offline => offline, .Errors | .Skipped => false,
     }
@@ -116,7 +117,7 @@ priv fn match_transfer(mut out: QueueSearch, term: str, mut row: TransferRow, in
     // collapsed folder. A successful folder may include skipped files.
     let result = out.mode is .Errors | .Skipped
     let in_scope = if result { out.mode is .Errors || row.outcome == FILE_SKIPPED }
-                   else { scoped(out.mode, row.op, row.started && row.outcome == 0, paused || row.paused, row.priority, false) }
+                   else { scoped(out.mode, row.op, row.started && row.outcome == 0, paused || row.paused, row.priority, false, row.start_utc) }
     if !in_scope && (!(state || result) || row.children.is_empty()) { return }
     let matched = match_parent(mut row, term, out.revision)
     let parent = matched && in_scope
@@ -134,7 +135,7 @@ priv fn match_transfer(mut out: QueueSearch, term: str, mut row: TransferRow, in
         if state && file.outcome != 0 { continue }
         if result {
             if file.outcome != (if out.mode is .Errors { FILE_FAILED } else { FILE_SKIPPED }) { continue }
-        } else if !scoped(out.mode, row.op, file.active, paused || row.paused || file.paused, row.priority, false) { continue }
+        } else if !scoped(out.mode, row.op, file.active, paused || row.paused || file.paused, row.priority, false, row.start_utc) { continue }
         if !matched && !term.is_empty() && !row.search.names[i] &&
            (file.error.is_empty() || !matches_pattern(term, file.error)) { continue }
         if !added { append_hit(mut out, QueueHit { index }); added = true }
@@ -143,7 +144,7 @@ priv fn match_transfer(mut out: QueueSearch, term: str, mut row: TransferRow, in
 }
 
 priv fn match_waiting(mut out: QueueSearch, term: str, mut job: SolJob, j: u64, base: u64, paused: bool) {
-    if !scoped(out.mode, job.op, false, paused || job.paused, job.priority, false) { return }
+    if !scoped(out.mode, job.op, false, paused || job.paused, job.priority, false, job.start_utc) { return }
     if job.search.revision != out.revision {
         let parent = term.is_empty() || matches_pattern(term, job.cfg.host) || matches_pattern(term, job.cfg.user) ||
                      matches_pattern(term, job.destination)
@@ -190,7 +191,7 @@ priv fn queue_projection(mut s: SolState) -> QueueSearch {
         s.queue.push_back(move job)
     }
     for i in 0..s.offline.len() {
-        if scoped(out.mode, s.offline[i].op, false, s.paused || s.offline[i].paused, s.offline[i].priority, true) &&
+        if scoped(out.mode, s.offline[i].op, false, s.paused || s.offline[i].paused, s.offline[i].priority, true, s.offline[i].start_utc) &&
            match_parent(mut s.offline[i], term, out.revision) {
             append_hit(mut out, QueueHit { index: base+i, offline: true, offset: i })
         }

@@ -40,6 +40,7 @@ priv fn valid_plan(r: SavedTransfer) -> bool {
 // reply and the live ServerConfig must never reach the queue file.
 @derive(std.Json)
 priv struct SavedTransfer {
+    schedule: Option<SavedSchedule> = .None
     filters: Option<TransferFilters> = .None
     parts: Vec<str> = []
     reason: str = ""
@@ -121,7 +122,9 @@ priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
 }
 
 priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
+    let scheduled = outcome == 0 && row.start_utc > 0
     SavedTransfer {
+        schedule: if scheduled { .Some(SavedSchedule { start_utc: row.start_utc, paused: row.paused }) } else { .None },
         filters: row.filters.clone(),
         reason: if row.incomplete_scan { "Folder scan incomplete" }
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
@@ -129,7 +132,7 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
         scanned: row.scanned && outcome == 0, remaining_dirs: if outcome == 0 { row.remaining_dirs.clone() } else { [] },
         policy: policy_text(row.policy), protocol: row.protocol.clone(), encoding: row.encoding.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
-        priority: row.priority, paused: row.paused, outcome, started: row.started || row.recovering || row.scanned,
+        priority: row.priority, paused: row.paused || scheduled, outcome, started: row.started || row.recovering || row.scanned,
     }
 }
 
@@ -166,6 +169,7 @@ priv fn restore_queue(mut s: SolState, text: str) -> bool {
 priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
     if saved.version != 1 || !saved.pages.is_empty() { return false }
     for r in saved.rows {
+        if r.schedule is .Some(t) && (!r.paused || t.start_utc <= 0 || t.start_utc > LAST_SCHEDULE || r.outcome != 0) { return false }
         if r.filters is .Some(f) && (!valid_setting(f.files) || !valid_setting(f.folders)) { return false }
         if !r.parts.is_empty() { return false }
         if r.scanned && (!r.started || r.outcome != 0 || r.plan is .Some(_)) { return false }
@@ -209,6 +213,11 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
             incomplete_scan: r.incomplete_scan, verify: r.verify, preserve_time: r.preserve_time, plan: move r.plan, stage_id: move r.stage_id,
             scanned: r.scanned, remaining_dirs: move r.remaining_dirs,
             policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering: r.started, outcome: r.outcome,
+        }
+        if r.schedule is .Some(t) {
+            row.start_utc = t.start_utc
+            row.paused = t.paused
+            remember_start(mut s, t.start_utc)
         }
         if r.outcome == 0 { s.offline.push(move row) }
         else { archive_row(mut s, move row, r.outcome == FILE_FAILED, "Failed") }
@@ -258,6 +267,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
             path: p.path.clone(), local: p.local.clone(), remote: p.remote.clone(), direction: row.op,
         })
     }
+    job.start_utc = row.start_utc
     job.paused = row.paused
     job.recovering = row.recovering
     if row.scanned && row.recovering && row.outcome == 0 {
@@ -310,7 +320,7 @@ priv fn restore_connected_queue(mut s: SolState) {
         if std.mem.replace(mut current, .None) is .Some(job) {
             if job.tab_id == next.tab_id && job.resume_tree is .None && next.resume_tree is .None &&
                 job.op == next.op && job.filters == next.filters && job.opts.conflict == next.opts.conflict &&
-                job.destination == next.destination && job.paused == next.paused &&
+                job.destination == next.destination && job.paused == next.paused && job.start_utc == next.start_utc &&
                 job.stage_id == next.stage_id && job.opts.verify_sha256 == next.opts.verify_sha256 &&
                 job.opts.preserve_mtime == next.opts.preserve_mtime &&
                 job.guards.is_empty() == next.guards.is_empty() && job.folders_only == next.folders_only &&

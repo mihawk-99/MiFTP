@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Store absolute UTC seconds. Older queue readers see paused=true on
+// scheduled work. The independent pause survives the start time.
+@derive(std.Json)
+priv struct SavedSchedule {
+    start_utc: i64
+    paused: bool
+}
+
+priv const LAST_SCHEDULE: i64 = 9223372036
+
+priv fn remember_start(mut s: SolState, at: i64) {
+    if at > 0 && (s.next_start == 0 || at < s.next_start) { s.next_start = at }
+}
+
+priv fn release_due(mut s: SolState, now: i64) -> bool {
+    if s.next_start == 0 || now < s.next_start { return false }
+    s.next_start = 0
+    let changed = false
+    // An existing timer can expire while its owner is editing it. Keep
+    // only those selected rows gated until the dialog is dismissed.
+    let editing = s.page is .Schedule && s.schedule.source is .Queue
+    for i in 0..s.running.len() {
+        let at = s.running[i].start_utc
+        if at <= 0 || s.running[i].archived { continue }
+        if now < at { remember_start(mut s, at); continue }
+        if editing && s.running[i].selected { remember_start(mut s, now+1); continue }
+        s.running[i].start_utc = 0
+        s.queue_edits = true
+        changed = true
+    }
+    let count = s.queue.len()
+    for _ in 0..count {
+        let .Some(job) = s.queue.pop_front() else { break }
+        if job.start_utc > now { remember_start(mut s, job.start_utc) }
+        else if job.start_utc != 0 && editing && !job.picks.is_empty() { remember_start(mut s, now+1) }
+        else if job.start_utc != 0 {
+            job.start_utc = 0
+            changed = true
+        }
+        s.queue.push_back(move job)
+    }
+    for i in 0..s.offline.len() {
+        let at = s.offline[i].start_utc
+        if at <= 0 { continue }
+        if now < at { remember_start(mut s, at); continue }
+        if editing && s.offline[i].selected { remember_start(mut s, now+1); continue }
+        s.offline[i].start_utc = 0
+        changed = true
+    }
+    if changed { queue_changed(mut s) }
+    changed
+}
+
+priv fn can_schedule_rows(s: SolState) -> bool {
+    if !(s.chosen_tab is .Waiting) || queue_marked(s) == 0 { return false }
+    for i in s.pending_rows {
+        let row: view TransferRow = s.running[i]
+        if row.selected && (row.cancelled || (!s.paused && !row.paused && row.start_utc == 0)) { return false }
+    }
+    true
+}
+
+// Split partial selections with the existing priority partitioner. Never
+// mutate a job's account, policy, site limits, source guards or child list.
+priv fn schedule_rows(mut s: SolState, at: i64) -> bool {
+    refresh_matches(mut s)
+    if !can_schedule_rows(s) || at < 0 || at > LAST_SCHEDULE { return false }
+    for i in s.pending_rows {
+        if !s.running[i].selected || (at == 0 && s.running[i].start_utc == 0) { continue }
+        s.running[i].start_utc = at
+        s.running[i].paused = at == 0
+        s.queue_edits = true
+    }
+    let count = s.queue.len()
+    for _ in 0..count {
+        let .Some(job) = s.queue.pop_front() else { break }
+        if job.picks.is_empty() || (at == 0 && job.start_utc == 0) {
+            s.queue.push_back(move job)
+            continue
+        }
+        let part = if job.picks.len() == job.paths.len() { move job } else {
+            let picked = split_picked(mut job)
+            if !job.paths.is_empty() { s.queue.push_back(move job) }
+            move picked
+        }
+        part.start_utc = at
+        part.paused = at == 0
+        s.queue.push_back(move part)
+    }
+    for i in 0..s.offline.len() {
+        if !s.offline[i].selected || (at == 0 && s.offline[i].start_utc == 0) { continue }
+        s.offline[i].start_utc = at
+        s.offline[i].paused = at == 0
+    }
+    remember_start(mut s, at)
+    queue_changed(mut s)
+    s.queue_saved = 0
+    true
+}
+
+priv fn schedule_now() -> i64 needs { Sol } {
+    let ticks = 0i64
+    if Sol.current_time(mut ticks) && ticks > 0 { ticks/1000000000 } else { 0 }
+}
+
+priv fn schedule_label(start_utc: i64) -> str needs { Sol } {
+    let date: SdlDateTime = std.Default.default()
+    if start_utc <= 0 || start_utc > LAST_SCHEDULE || !Sol.local_time(start_utc*1000000000, mut date, true) { return "—" }
+    "${date.year}-${two_digits(date.month)}-${two_digits(date.day)} ${two_digits(date.hour)}:${two_digits(date.minute)}"
+}
+
+// Search actual instants in chronological order. Missing local minutes
+// during a clock change are skipped. Repeated minutes choose the first
+// future occurrence. Only a dialog confirmation needs this conversion.
+priv fn local_deadline(value: str, now: i64) -> Option<i64> needs { Sol } {
+    if now <= 0 || now > LAST_SCHEDULE || value.len() != 5 || value.byte(2) != ':' { return .None }
+    for i in 0..5 {
+        if i != 2 && (value.byte(i) < '0' || value.byte(i) > '9') { return .None }
+    }
+    let hour = ((try std.num.parse_u64(value[0..2])).ok() ?? 24).to_i32()
+    let minute = ((try std.num.parse_u64(value[3..5])).ok() ?? 60).to_i32()
+    if hour > 23 || minute > 59 { return .None }
+    let date: SdlDateTime = std.Default.default()
+    let at = now - now%60
+    for _ in 0..2880 {
+        at += 60
+        if at > LAST_SCHEDULE || !Sol.local_time(at*1000000000, mut date, true) { return .None }
+        if date.hour == hour && date.minute == minute { return .Some(at) }
+    }
+    .None
+}
+
+priv fn delayed_deadline(value: str, now: i64) -> Option<i64> {
+    let .Some(minutes) = (try std.num.parse_u64(value)).ok() else { return .None }
+    if minutes == 0 || minutes > 43200 || now <= 0 || now > LAST_SCHEDULE { return .None }
+    let at = now + minutes.to_i64()*60
+    if at > LAST_SCHEDULE { .None } else { .Some(at) }
+}

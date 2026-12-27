@@ -10,6 +10,7 @@ priv const PAGE_LIMIT: u64 = 67108864
 
 @derive(Copy, Eq)
 priv struct RowTag {
+    start_utc: i64
     index: u64
     section: u8
     size: u64
@@ -102,7 +103,7 @@ priv fn save_large_row(mut out: QueueWriter, mut row: TransferRow, outcome: u8) 
 priv fn row_tag(row: TransferRow, i: u64, section: u8) -> RowTag {
     let outcome = if section == 1 { row.outcome } else if section == 2 { 0u8 }
                   else if section == 3 { FILE_FAILED } else if row.outcome == FILE_SKIPPED { FILE_SKIPPED } else { FILE_OK }
-    RowTag { index: i, section, size: row.size, outcome, priority: row.priority, paused: row.paused,
+    RowTag { start_utc: row.start_utc, index: i, section, size: row.size, outcome, priority: row.priority, paused: row.paused,
              started: row.started || row.recovering, omitted: section == 1 && (row.archived || row.cancelled) }
 }
 
@@ -151,6 +152,7 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
 // remove/split paths or change pause and priority. Selection and order do
 // not affect the serialized payload of the job.
 priv struct WaitingPages {
+    start_utc: i64 = 0
     count: u64 = 0
     priority: u8 = 0
     paused: bool = false
@@ -164,7 +166,7 @@ priv fn large_waiter(job: SolJob) -> bool {
 
 priv fn reuse_waiting(out: QueueWriter, job: SolJob) -> bool {
     let cache: view WaitingPages = job.waiting_pages
-    if cache.count != job.paths.len() || cache.paused != job.paused || cache.priority != job.priority ||
+    if cache.start_utc != job.start_utc || cache.count != job.paths.len() || cache.paused != job.paused || cache.priority != job.priority ||
        cache.headers.is_empty() { return false }
     for id in cache.headers { if !out.previous.contains_str(id) { return false } }
     for id in cache.children { if !out.previous.contains_str(id) { return false } }
@@ -193,7 +195,7 @@ priv fn store_waiting(mut out: QueueWriter, mut small: Vec<TransferRow>, mut job
         for id in job.waiting_pages.children { let _ = out.parts.insert(id.clone()) }
         return
     }
-    let cache = WaitingPages { count: job.paths.len(), priority: job.priority, paused: job.paused }
+    let cache = WaitingPages { start_utc: job.start_utc, count: job.paths.len(), priority: job.priority, paused: job.paused }
     let page: Vec<SavedTransfer> = []
     for i in 0..job.paths.len() {
         let row = transfer_row(job, i)

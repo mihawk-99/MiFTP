@@ -312,7 +312,7 @@ priv fn browse_while_copying(mut d: Desktop, mut s: SolState)
 }
 
 priv fn needs_batch_slot(row: TransferRow) -> bool {
-    if row.archived || row.paused { return false }
+    if row.archived || row.paused || row.start_utc != 0 { return false }
     if !row.scanned || !row.remaining_dirs.is_empty() || row.children.is_empty() { return true }
     // Pausing the last unfinished child should free the batch slot too.
     for file in row.children {
@@ -423,6 +423,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     }
     std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
     std.sync.Channel.release(move replies)
+    let cancelled = s.cancel
     if s.quit {
         // Cancellation can be observed as a worker/scan failure while we
         // join tasks. Keep these interrupted rows pending on normal exit.
@@ -439,14 +440,14 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
         s.cancel = false
     }
     checkpoint_queue(mut s, true)
-    if s.prefs.notify && !s.quit && s.confirm is .Idle && s.queue.is_empty() &&
-       (s.succeeded.len() > completed_before || s.failed.len() > failed_before) {
+    if !cancelled && s.prefs.notify && queue_drained(s, completed_before, failed_before) {
         let cmd = std.sys.command("/usr/bin/notify-send")
         cmd.args = ["--app-name=MiFTP", "--icon=io.github.mihawk99.MiFTP", "--", "MiFTP", s.status.clone()]
         cmd.timeout_ns = 2000000000
         cmd.stderr = .Null
         if (try std.sys.Process.run_status(cmd)).is_err() { log_line(mut s, true, tr(s, "Desktop notifications unavailable.")) }
     }
+    if !cancelled { review_completion(mut s, completed_before, failed_before) }
     d.dirty = true
 }
 

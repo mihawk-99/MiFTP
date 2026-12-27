@@ -42,7 +42,7 @@ priv fn new_priority(old: u8, command: RowCommand) -> u8 {
 
 priv fn update_live_row(mut row: TransferRow, command: RowCommand) {
     if command is .Pause { row.paused = !row.paused }
-    if command is .Cancel { row.cancelled = true; row.paused = false }
+    if command is .Cancel { row.cancelled = true; row.paused = false; row.start_utc = 0 }
     if command is .First { row.rank = 1 }
     if command is .Last { row.rank = 999999999 }
     row.priority = new_priority(row.priority, command)
@@ -137,11 +137,16 @@ priv fn adjust_chosen(mut s: SolState, command: RowCommand) {
     } else { s.status = "The queue changed. Select the transfer again." }
 }
 
+priv fn ready_to_dispatch(s: SolState, job: SolJob) -> bool {
+    !job.paused && job.start_utc == 0 &&
+    !(s.page is .Schedule && s.schedule.source is .Queue && !job.picks.is_empty())
+}
+
 priv fn ready_job(s: SolState) -> Option<u64> {
     let best: Option<u64> = .None
     let priority = 0u8
     for i in 0..s.queue.len() {
-        if s.queue.get(i) is .Some(job) && !job.paused && job.priority > priority {
+        if s.queue.get(i) is .Some(job) && ready_to_dispatch(s, job) && job.priority > priority {
             best = .Some(i)
             priority = job.priority
             if priority == 3 { break }
@@ -171,7 +176,7 @@ priv fn set_control(slot: FileMeter, row: TransferRow) {
     slot.priority.store(row.priority, .Release)
     slot.rank.store(row.rank, .Release)
     slot.cancelled.store(row.cancelled, .Release)
-    slot.paused.store(row.paused, .Release)
+    slot.paused.store(row.paused || row.start_utc != 0, .Release)
 }
 
 priv fn apply_controls(mut s: SolState, live: Vec<LiveBatch>, notices: std.sync.Mutex<ChildBoard>) {
