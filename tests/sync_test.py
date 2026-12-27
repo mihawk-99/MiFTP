@@ -33,7 +33,7 @@ def races(root):
     (root / "remote/editor-short").mkdir()
     for name in ("edited", "unchanged"):
         (root / "remote/editor-short" / name).write_text("base plus new work")
-    for case in ("clean", "ignored", "corrupt"):
+    for case in ("clean", "ignored", "corrupt", "replaced", "unmodified"):
         file = root / "remote" / f"editor-{case}" / "notes"
         file.parent.mkdir()
         file.write_text("base")
@@ -70,6 +70,15 @@ def races(root):
 
         def ftp_RETR(self, path):
             target = Path(path)
+            if target.parent.name in ("editor-replaced", "editor-unmodified") and target.name == "notes":
+                # A RETR already in progress can finish reading an old inode
+                # after a second editor has published a replacement.
+                original = target.read_bytes()
+                replacement = target.with_name("next")
+                replacement.write_bytes(b"server revision")
+                replacement.chmod(0o600)
+                replacement.replace(target)
+                return self.push_dtp_data(original, isproducer=False, cmd="RETR")
             if target.parent.name == "short-compare":
                 return self.push_dtp_data(b"base", isproducer=False, cmd="RETR")
             if target.parent.name == "editor-short" and target.name in ("edited", "unchanged"):

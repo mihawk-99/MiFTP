@@ -246,14 +246,19 @@ priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
         fail FtpError { msg: "The original remote file was moved or removed. Your local copy is safe." }
     }
     if entry.is_symlink || entry.is_dir { fail FtpError { msg: "Only regular files can be edited." } }
+    // A verification stream may still read the original after another
+    // editor replaces its name. Recheck the listing after the readback.
+    let guard = RemoteGuard { size: .Some(entry.size), stamp: remote_time_ns(entry.modify), mode: access_bits(entry.mode) }
     if saved.base == digest {
-        if !entry.size_known || hash_remote_size(mut cli, saved.remote, .Some(entry.size), slots, meter.batch)? != digest {
+        if !entry.size_known || hash_remote_size(mut cli, saved.remote, guard.size, slots, meter.batch)? != digest {
             fail FtpError { msg: "The remote file changed. Your local copy was kept. Neither version was overwritten." }
         }
+        check_remote_guard(mut cli, saved.remote, guard, .None, slots, meter.batch)?
     } else {
         let file = FileJob {
             local_path: saved.local.clone(), remote_path: saved.remote.clone(), size: st.len,
-            previous_hash: saved.base.clone(), expected_hash: digest.clone(), target_mode: access_bits(entry.mode),
+            previous_hash: saved.base.clone(), expected_hash: digest.clone(),
+            target_size: guard.size, target_ns: guard.stamp, target_mode: guard.mode,
         }
         let opts = EngineOptions { verify_sha256: true, conflict: .Overwrite, ..job.opts }
         let _ = standard_file(mut cli, file, meter.batch, slots, meter.fallback, true, opts)?
