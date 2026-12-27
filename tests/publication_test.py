@@ -124,6 +124,41 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(len(stores), 1, result)
         self.assertFalse(list((self.remote / self.local.name).iterdir()), result)
 
+    def test_queued_download_keeps_local_changes_before_worker_starts(self):
+        folder = self.remote / "tree"
+        local = self.local / folder.name
+        folder.mkdir()
+        local.mkdir()
+        names = ("one", "two")
+        for name in names:
+            write(folder / name, b"server", MIDDLE)
+        for existed in (False, True):
+            with self.subTest(existed=existed):
+                for name in names:
+                    (local / name).unlink(missing_ok=True)
+                    if existed:
+                        write(local / name, b"before", EARLY)
+                reads, edits = [], []
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        reads.append(Path(path).name)
+                        if len(reads) == 1:
+                            # Both files have been scanned. Edit only the
+                            # sibling waiting for the single worker.
+                            edits.append(next(name for name in names if name != reads[0]))
+                            write(local / edits[0], b"edited", EARLY)
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("-j", "1", "download", "/tree", self.local)
+                self.assertTrue(edits, result)
+                self.assertEqual((local / edits[0]).read_bytes(), b"edited", result)
+                self.assertEqual((local / reads[0]).read_bytes(), b"server", result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(len(reads), 1, result)
+                self.assertFalse(list(local.glob("*.part")))
+
     def test_fresh_upload_does_not_skip_or_resume_a_late_file(self):
         write(self.client, b"client", MIDDLE)
         target = self.target

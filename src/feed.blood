@@ -136,6 +136,15 @@ priv fn remember_target(mut job: FileJob, entry: Option<RemoteEntry>) fails { Ft
     job.target_mode = access_bits(e.mode)
 }
 
+// A waiting download can be dispatched long after discovery. Remember
+// absence too, so a new local file cannot supply a resume prefix.
+priv fn remember_local_target(mut job: FileJob) needs { std.sys.Fs } fails { FtpError } {
+    let .Some(st) = local_snapshot(job.local_path)? else { job.must_create = true; return }
+    job.target_size = .Some(st.len)
+    job.target_ns = .Some(st.modified.ns)
+    job.target_changed = .Some(st.changed.ns)
+}
+
 priv fn inspect_upload(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, mut job: FileJob, direct: bool,
                        retries: u64, slots: TransferSlots)
     needs { std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
@@ -175,12 +184,16 @@ priv fn enqueue_children(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
             source_ns: file.modified, row, child_index: first + n, must_create: root.must_create,
             suspended: saved && (file.cancelled || file.paused), deferred_check: saved && file.paused,
         }
-        if upload && !job.recovering {
+        if !job.recovering && (upload || !item.must_create) {
             // A failed listing invalidates discovery. A known conflict
             // belongs to just this child, so keep scanning its siblings
             // and let Retry select the failed child alone.
-            let entry = cached_entry(mut cli, queue, item.remote_path)?
-            if (try remember_target(mut item, entry)) is .Err(FtpError { msg }) {
+            let entry: Option<RemoteEntry> = if upload { cached_entry(mut cli, queue, item.remote_path)? } else { .None }
+            let inspected = try {
+                if upload { remember_target(mut item, entry)? }
+                else { remember_local_target(mut item)? }
+            }
+            if inspected is .Err(FtpError { msg }) {
                 report.issues.push("${file.name}: $msg")
                 let _ = meter.batch.total.fetch_add(file.size, .Relaxed)
                 if !meter.rows.is_empty() {
@@ -487,6 +500,8 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
             item.target_size = .Some(target.size)
             item.target_ns = target.modified
             item.target_changed = target.changed
+        } else if !upload && !job.recovering && !item.must_create && job.guards.is_empty() {
+            remember_local_target(mut item)?
         }
         if job.guards.get_cloned_str(basename_of(path)) is .Some(pair) {
             item.must_create = if upload { pair.remote is .None } else { pair.local is .None }

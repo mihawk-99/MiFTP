@@ -37,6 +37,8 @@ class DesktopQueue(unittest.TestCase):
         self.interrupt = False
         self.reads = []
         self.replace_source = None
+        self.on_first_read = None
+        self.workers = 2
         fixture = self
 
         class Handler(FTPHandler):
@@ -44,6 +46,8 @@ class DesktopQueue(unittest.TestCase):
 
             def ftp_RETR(self, path):
                 fixture.reads.append(Path(path))
+                if len(fixture.reads) == 1 and fixture.on_first_read:
+                    fixture.on_first_read(Path(path).name)
                 if Path(path) == fixture.replace_source:
                     fixture.put(Path(path), b"changed", 1_700_000_000)
                     fixture.replace_source = None
@@ -79,7 +83,7 @@ class DesktopQueue(unittest.TestCase):
 
     def start(self):
         self.child = subprocess.Popen([BINARY, "-H", "127.0.0.1", "-P", str(self.port),
-                                       "-j", "2", "--no-turbo", "gui", "/"], env=self.env)
+                                       "-j", str(self.workers), "--no-turbo", "gui", "/"], env=self.env)
         self.addCleanup(stop, self.child)
 
     def finish(self):
@@ -300,6 +304,32 @@ class DesktopQueue(unittest.TestCase):
         row = self.saved()["skips"]
         self.assertEqual(row["children"][0]["outcome"], 2)
         self.assertEqual(row["outcome"], 2)
+
+    def test_waiting_downloads_keep_local_edits(self):
+        self.workers = 1
+        names = ("first", "second", "third")
+        for name in names:
+            self.put(self.remote / name, b"server")
+            if name != "third":
+                self.put(self.local / name, b"before", 1_400_000_000)
+
+        # While the sole slot is occupied, edit the waiting destinations.
+        # One is new, one has its original size and modification time.
+        def edit_siblings(active):
+            for name in names:
+                if name != active:
+                    self.put(self.local / name, b"edited", 1_400_000_000)
+
+        self.on_first_read = edit_siblings
+        self.save(*(self.item(name, size=6) for name in names))
+        self.finish()
+        self.assertTrue(self.reads)
+        results = self.saved()
+        first = self.reads[0].name
+        for name in names:
+            self.assertEqual((self.local / name).read_bytes(), b"server" if name == first else b"edited", name)
+            self.assertEqual(results[name]["outcome"], 1 if name == first else 4)
+        self.assertEqual({p.name for p in self.reads}, {first})
 
     def test_top_level_source_changes_leave_unrelated_work_intact(self):
         jobs = []
