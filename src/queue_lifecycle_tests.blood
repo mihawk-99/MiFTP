@@ -204,6 +204,70 @@ test "Queue completion never credits a failed preflight after a successful paral
     assert restore_queue(mut t, queue_text(s)) && t.failed.len() == 1 && t.succeeded.len() == 1
 }
 
+test "A late transfer conflict cannot replace a file dialog under review" {
+    provide { std.sys.Host } {
+        for operation in [Operation.Delete, Operation.Permissions] {
+            let s = fixture()
+            s.connected = true
+            let slots = transfer_slots(1)
+            let live: Vec<LiveBatch> = Vec.new_linear()
+            let totals = TransferTotals {}
+            let job = selection_job(s, .Upload, ["/home/mihawk/notes.txt"], "/target")
+            let inbox = std.sync.Channel.unbounded<BatchWork>()
+            begin_job(mut s, job.clone())
+            s.pending = .None
+            submit_batch(mut s, mut live, inbox, job.clone(), 0, slots)
+            std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
+            prompt_files(mut s, operation, false)
+            assert s.held is .Some(review) && review.paths == ["/home/mihawk/Desktop"]
+            if operation is .Permissions { insert_text(mut s, "0750") }
+            else { s.dialog_focus = .Confirm }
+            let clash = SolReply { conflicts: ["notes.txt"] }
+            assert complete_batch(mut s, mut live, mut totals, BatchResult { id: 0, job: move job, reply: move clash })
+            for batch in move live { release_monitor(move batch) }
+            assert s.confirm is .Idle && s.held is .Some(original) && original.paths == ["/home/mihawk/Desktop"]
+            if operation is .Permissions { assert s.page is .Permissions && s.input == "0750" }
+            else { assert s.page is .Delete && s.dialog_focus is .Confirm }
+            file_dialog_action(mut s, .Cancel)
+            let .Some(recheck) = next_ready(mut s) else { assert false; return }
+            assert !recheck.approved && recheck.paths == ["/home/mihawk/notes.txt"] && recheck.destination == "/target"
+            assert recheck.sizes == [1058] && selection_origin(recheck, 0) is .Some(_)
+        }
+    }
+}
+
+test "Enter intended for another control cannot consent to an incoming overwrite" {
+    provide { Sol, std.sys.Host } {
+        for focus in [Action.None, Action.Edit(.QueueSearch), Action.MenuBar(.File), Action.NewTab] {
+            let s = fixture()
+            s.connected = true
+            let slots = transfer_slots(1)
+            let live: Vec<LiveBatch> = Vec.new_linear()
+            let totals = TransferTotals {}
+            let job = selection_job(s, .Upload, ["/home/mihawk/notes.txt"], "/target")
+            let inbox = std.sync.Channel.unbounded<BatchWork>()
+            begin_job(mut s, job.clone())
+            s.pending = .None
+            submit_batch(mut s, mut live, inbox, job.clone(), 0, slots)
+            std.sync.Channel.close_drain(move inbox) { move work => drop_batch(move work) }
+            if focus is .Edit(_) { edit(mut s, .QueueSearch); insert_text(mut s, "*.txt") }
+            if focus is .MenuBar(menu) { s.menu = .Some(Popup { menu, x: 3.0, y: 26.0 }) }
+            if focus is .NewTab { new_tab(mut s); blur(mut s) }
+            let reply = SolReply { conflicts: ["notes.txt"] }
+            assert complete_batch(mut s, mut live, mut totals, BatchResult { id: 0, job: move job, reply: move reply })
+            for batch in move live { release_monitor(move batch) }
+            assert s.confirm is .Upload && s.pending is .None
+            let hits: Vec<Target> = []
+            target(mut hits, box(0.0, 0.0, 110.0, 34.0), .Cancel)
+            target(mut hits, box(120.0, 0.0, 120.0, 34.0), .Confirm)
+            if !dialog_key(mut s, hits, 13, 0, false) { handle_key(mut s, 13, 0, false) }
+            if focus is .None { assert s.pending is .Some(next) && next.approved }
+            else { assert s.pending is .None && s.confirm is .Idle }
+            if focus is .Edit(_) { assert s.queue_search.phrase == "*.txt" }
+        }
+    }
+}
+
 test "Queue edits during preflight survive an immediate or deferred conflict" {
     for parallel in [false, true] {
         let s = fixture()

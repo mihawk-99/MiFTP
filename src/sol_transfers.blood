@@ -342,7 +342,9 @@ priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: 
         }
     }
     let conflict = !result.reply.conflicts.is_empty()
-    if conflict && changed_preflight(s, result.job) {
+    if conflict && (modal_open(s) || changed_preflight(s, result.job)) {
+        // A new overwrite prompt must not take over another dialog's
+        // held selection or focused button. Recheck after that dialog closes.
         defer_edited_conflict(mut s, move result.job)
     } else if conflict && !live.is_empty() {
         // Defer this prompt until the other drops finish. Recheck against
@@ -351,11 +353,16 @@ priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: 
     } else {
         s.busy = result.job.op
         s.destination = result.job.destination.clone()
+        // Routing may switch tabs and blur the field the user was editing.
+        // Enter from that interaction must not authorize a replacement.
+        let interrupted = s.tab_id != result.job.tab_id || !(s.field is .None) ||
+                          s.menu is .Some(_) || s.drag is .Some(_)
         route_batch(mut s, result.job, mut result.reply)
         confirm_cut(mut s, result.job, result.reply)
         if conflict { result.job.replacements = std.mem.replace(mut result.reply.replacements, std.Map.new<str, Replacement>()) }
         finish_job(mut s, move result.reply)
         if conflict {
+            if interrupted { s.dialog_focus = .Cancel }
             s.held = .Some(move result.job)
             s.drag = .None
             s.menu = .None
