@@ -121,6 +121,7 @@ priv struct QueuePattern {
     has_star: bool
     suffix: bool
     required: str
+    may_fold: bool
     slash: bool
     common: Option<QueueLabels> = .None
 }
@@ -151,27 +152,49 @@ priv fn queue_pattern(text: str) -> QueuePattern {
         }
         required = text[best..best+length].clone()
     }
-    QueuePattern { text: text.clone(), all: text.is_empty() || text == "*", ascii,
+    let may_fold = text.contains("i") || text.contains("k")
+    QueuePattern { may_fold, text: text.clone(), all: text.is_empty() || text == "*", ascii,
                    glob: has_star || question, has_star, suffix, required: move required, slash: text.contains("/") }
+}
+
+// Only dotted capital I and the Kelvin sign lowercase to ASCII
+// from outside it. Check their leading UTF-8 bytes before folding.
+priv fn possible_ascii_fold(name: str) -> bool {
+    std.bytes.find_byte2(name, 0, name.len(), "İ".byte(0), "K".byte(0)) < name.len()
 }
 
 priv fn queue_match(term: QueuePattern, name: str) -> bool {
     if term.all { return true }
-    if !term.ascii || !std.text.is_ascii(name) {
-        // Every literal run of an ASCII glob must occur in the folded
-        // name. Presence alone cannot prove a grapheme boundary.
-        if term.required.is_empty() { return matches_pattern(term.text, name) }
-        let folded = std.text.lower(name)
-        return folded.contains(term.required) && wildcard(term.text, folded)
+    if !term.ascii { return matches_pattern(term.text, name) }
+    if !term.glob {
+        if term.may_fold && !std.text.is_ascii(name) && possible_ascii_fold(name) {
+            return matches_pattern(term.text, name)
+        }
+        return ascii_contains(name, term.text)
     }
-    if !term.glob { return ascii_contains(name, term.text) }
+    if term.suffix {
+        let n = term.required.len()
+        if n > name.len() || !std.bytes.eq_ignore_ascii_case(name, name.len()-n, name.len(), term.required) {
+            return term.may_fold && possible_ascii_fold(name) && matches_pattern(term.text, name)
+        }
+        // A suffix of ASCII bytes is a complete run of graphemes if
+        // it follows ordinary ASCII. Keep CRLF and Unicode boundaries
+        // with the grapheme matcher.
+        if name.len() == n { return true }
+        let before = name.byte(name.len()-n-1)
+        if before < 128 && before != '\r' { return true }
+        return matches_pattern(term.text, name)
+    }
+    if !std.text.is_ascii(name) {
+        // Every literal run must occur, but presence alone cannot
+        // establish a grapheme boundary.
+        if !term.required.is_empty() && !ascii_contains(name, term.required) &&
+           !(term.may_fold && possible_ascii_fold(name)) { return false }
+        return matches_pattern(term.text, name)
+    }
     if std.bytes.find_byte(name, 0, name.len(), '\r') < name.len() { return matches_pattern(term.text, name) }
     // Without a star, each ASCII character or '?' consumes exactly one byte.
     if !term.has_star && name.len() != term.text.len() { return false }
-    if term.suffix {
-        return term.required.len() <= name.len() &&
-               std.bytes.eq_ignore_ascii_case(name, name.len()-term.required.len(), name.len(), term.required)
-    }
     glob_match(term.text, name, true)
 }
 
@@ -180,7 +203,8 @@ priv fn queue_match(term: QueuePattern, name: str) -> bool {
 priv fn queue_path_match(term: QueuePattern, path: str) -> bool {
     if queue_match(term, path) { return true }
     if !term.glob || term.slash { return false }
-    if term.text.starts_with("*") && !path.ends_with("/") && std.text.is_ascii(path) { return false }
+    if term.text.starts_with("*") && !path.ends_with("/") &&
+       ((term.ascii && term.suffix) || std.text.is_ascii(path)) { return false }
     queue_match(term, basename_of(path))
 }
 
