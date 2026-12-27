@@ -223,13 +223,18 @@ priv fn copy_remote(mut cli: FtpClient, source: str, target: str)
 // A previous process or a server-side copy can leave a usable
 // prefix even when SIZE is absent. Propagate ambiguous probe errors
 // instead of treating a failed lookup as permission to truncate it.
-priv fn upload_prefix_size(mut cli: FtpClient, path: str) -> Option<u64>
+priv fn upload_prefix_size(mut cli: FtpClient, path: str, mut saved: Option<UploadSnapshot>) -> Option<u64>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if cli.sftp == 0 && !cli.feat.mlst {
+    if saved is .None && cli.sftp == 0 && !cli.feat.mlst {
         if optional_size(mut cli, path)? is .Some(size) { return .Some(size) }
     }
-    if upload_info(mut cli, path)? is .Some(entry) { return .Some(entry.size) }
+    let current = upload_snapshot(mut cli, path)?
+    if saved is .Some(_) && saved != current {
+        fail FtpError { msg: "Partial upload changed before resume. Left unchanged: $path" }
+    }
+    saved = move current
+    if saved is .Some(snapshot) { return .Some(snapshot.entry.size) }
     .None
 }
 
@@ -241,7 +246,8 @@ priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bo
         if !cli.feat.site_copy { return 0 }
         copy_remote(mut cli, job.remote_path, stage.remote_path)?
         writing = true
-        if upload_prefix_size(mut cli, stage.remote_path)? != .Some(size) {
+        let copied: Option<UploadSnapshot> = .None
+        if upload_prefix_size(mut cli, stage.remote_path, mut copied)? != .Some(size) {
             fail FtpError { msg: "Cannot resume from incomplete remote copy" }
         }
     } else {
@@ -265,27 +271,51 @@ priv fn remove_staged_upload(cfg: ServerConfig, feat: ServerFeatures, path: str)
     }
 }
 
+// Destination checks and free-space probes can run after the first
+// observation. Keep that evidence across failures until the handoff.
+priv fn claim_prefix(mut cli: FtpClient, stage: FileJob, upload: bool, size: u64, mut first: AttemptGuard)
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if upload {
+        if (try upload_prefix_size(mut cli, stage.remote_path, mut first.partial)).ok() != .Some(.Some(size)) {
+            fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+        }
+        first.partial = .None
+    } else {
+        if (try std.sys.Fs.lstat(stage.local_path)).ok() != first.local_partial {
+            fail FtpError { msg: "Partial download changed before resume. Left unchanged: ${stage.local_path}" }
+        }
+        first.local_partial = .None
+    }
+}
+
 // Reuse a sequential prefix from a previous desktop process or a paused
 // worker. Reject links and use only the sibling derived for this file.
 // Complete-length preallocations still have to pass the content check.
-priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool) -> u64
+priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, mut first: AttemptGuard) -> u64
     needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if job.stage_id.is_empty() || !job.reuse_stage { return 0 }
     let size = 0u64
     if upload {
-        let .Some(length) = upload_prefix_size(mut cli, stage.remote_path)? else { return 0 }
+        let .Some(length) = upload_prefix_size(mut cli, stage.remote_path, mut first.partial)? else { return 0 }
         size = length
     } else {
-        let .Ok(st) = try std.sys.Fs.lstat(stage.local_path) else { return 0 }
+        let current = (try std.sys.Fs.lstat(stage.local_path)).ok()
+        if first.local_partial is .Some(_) && first.local_partial != current {
+            fail FtpError { msg: "Partial download changed before resume. Left unchanged: ${stage.local_path}" }
+        }
+        let .Some(st) = current else { return 0 }
+        first.local_partial = .Some(st)
         if !(st.kind is .File) || st.nlink != 1 {
             fail FtpError { msg: "Unsafe partial download. Left unchanged: ${stage.local_path}" }
         }
         size = st.len
     }
     if size != 0 && size <= job.size && (cli.feat.rest_stream || size == job.size) { return size }
+    if upload { require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))? }
+    claim_prefix(mut cli, stage, upload, size, mut first)?
     if upload {
-        require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))?
         cli.remove_file(stage.remote_path)?
     } else if (try std.sys.Fs.remove(stage.local_path)).is_err() {
         fail FtpError { msg: "Could not discard obsolete partial download" }
@@ -474,7 +504,11 @@ priv fn transfer_checked_batch(
         if job.revalidate { fail FtpError { msg: "Destination changed during recovery. Original kept." } }
         if job.reuse_stage {
             let stage = stage_job(job, upload)
-            if previous_stage(mut cli, job, stage, upload)? > 0 { discard_partial(mut cli, job, stage, upload) }
+            let size = previous_stage(mut cli, job, stage, upload, mut first)?
+            if size > 0 {
+                claim_prefix(mut cli, stage, upload, size, mut first)?
+                discard_partial(mut cli, job, stage, upload)
+            }
         }
         credit_existing(slot, job.size)
         return true
@@ -553,11 +587,12 @@ priv fn checked_file(
     validate_ftp_path(cli.cfg, job.remote_path)?
     if !job.comparison.is_empty() { check_sync_file(mut cli, job, upload, false, slots, slot)? }
     let stage = stage_job(job, upload)
-    let offset = previous_stage(mut cli, job, stage, upload)?
+    let offset = previous_stage(mut cli, job, stage, upload, mut first)?
     // Keep every completed source hash across retries. A resumed prefix
     // triggers verification even without --verify. Sync pins its own version.
     let pin_download = !upload && job.comparison.is_empty()
-    let writing = offset > 0
+    // Inspection alone never authorizes error cleanup by name.
+    let writing = false
     let downloaded: Option<std.sys.Stat> = .None
     let pending = UploadCheck.Ready
     let checked_upload = false
@@ -617,7 +652,10 @@ priv fn checked_file(
                     }
                 }
                 if skip {
-                    if offset > 0 { discard_partial(mut cli, job, stage, upload) }
+                    if offset > 0 {
+                        claim_prefix(mut cli, stage, upload, offset, mut first)?
+                        discard_partial(mut cli, job, stage, upload)
+                    }
                     credit_existing(slot, job.size)
                     return true
                 }
@@ -634,6 +672,10 @@ priv fn checked_file(
     if !(opts.conflict is .Overwrite) && job.size - offset >= 8388608 {
         let path = if upload { parent_remote_dir(job.remote_path) } else { parent_remote_dir(job.local_path) }
         require_space(destination_capacity(mut cli, path, upload), job.size - offset, upload)?
+    }
+    if offset > 0 && !writing {
+        claim_prefix(mut cli, stage, upload, offset, mut first)?
+        writing = true
     }
     credit_existing(slot, offset)
     let _ = current.fetch_add(offset, .Relaxed)

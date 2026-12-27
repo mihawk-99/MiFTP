@@ -39,6 +39,7 @@ class DesktopQueue(unittest.TestCase):
         self.reads = []
         self.replace_source = None
         self.on_first_read = None
+        self.on_file_command = None
         self.after_open = None
         self.after_retr_started = None
         self.legacy_modes = False
@@ -49,6 +50,12 @@ class DesktopQueue(unittest.TestCase):
 
         class Handler(FTPHandler):
             authorizer = auth
+
+            def process_command(self, cmd, *args, **kwargs):
+                if fixture.on_file_command and cmd in ("MLST", "SIZE", "STOR", "RETR", "DELE", "MDTM", "RNTO"):
+                    if fixture.on_file_command(cmd, Path(args[0])):
+                        return self.respond("451 Retry later.")
+                return super().process_command(cmd, *args, **kwargs)
 
             def ftp_FEAT(self, line):
                 if fixture.legacy_modes:
@@ -424,6 +431,43 @@ class DesktopQueue(unittest.TestCase):
 
     def test_changed_stage_during_restored_upload_readback(self):
         self.check_interrupted_stage(True)
+
+    def check_changed_upload_prefix(self, interrupt):
+        row = self.item("report", upload=True, size=6, started=True, stage_id="123-456")
+        self.put(self.local / "report", b"source", 1_700_000_000)
+        target = self.remote / "report"
+        self.put(target, b"old", 1_600_000_000)
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        self.put(stage, b"sou")
+        commands, changed = [], []
+
+        def track(cmd, path):
+            if cmd == "SIZE" and path == target and ("MLST", stage) in commands and not changed:
+                changed.append(path)
+                replacement = stage.with_name("replacement")
+                self.put(replacement, b"xyz")
+                replacement.replace(stage)
+                if interrupt:
+                    return True
+            commands.append((cmd, path))
+            return False
+
+        self.on_file_command = track
+        self.save(row)
+        self.finish()
+        self.assertTrue(changed, commands)
+        self.assertTrue(stage.exists(), (commands, self.saved()))
+        self.assertEqual(stage.read_bytes(), b"xyz")
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual(self.saved()["report"]["outcome"], 4)
+        self.assertNotIn(("STOR", stage), commands)
+
+    def test_changed_prefix_before_restored_upload_write(self):
+        self.check_changed_upload_prefix(False)
+
+    def test_changed_prefix_before_restored_upload_retry(self):
+        self.check_changed_upload_prefix(True)
 
     def test_changed_download_source_during_recovery(self):
         self.replace_source = self.remote / "restore"
