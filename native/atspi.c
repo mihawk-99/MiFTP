@@ -28,7 +28,7 @@ struct bridge {
     SDL_Thread *worker;
     SDL_Mutex *lock;
     int wake;
-    bool stop;
+    bool stop, pending_showing;
     char label[512]; // focused control caption for this frame, SDL thread only
     char pending[1024];
     // Only the worker touches the bus or any fields below.
@@ -36,6 +36,7 @@ struct bridge {
     sd_bus *session, *bus;
     const char *name;
     char registry[256], current[1024];
+    bool showing;
     int32_t id;
 };
 
@@ -50,8 +51,10 @@ static enum node node_at(const char *path)
 
 static uint32_t states(struct bridge *b, enum node node)
 {
-    // AtspiStateType bits: enabled, sensitive, showing, visible.
-    uint32_t bits = (1u<<8) | (1u<<24) | (1u<<25) | (1u<<30);
+    // AtspiStateType bits: enabled, sensitive, visible. A minimized
+    // window remains visible in the hierarchy but is no longer showing.
+    uint32_t bits = (1u<<8) | (1u<<24) | (1u<<30);
+    if (node == APP || b->showing) bits |= 1u<<25;
     if (node == VIEW) bits |= 1u<<11; // focusable
     if (b->current[0]) bits |= node == VIEW ? 1u<<12 : 1u<<1; // focused or active
     return bits;
@@ -143,11 +146,19 @@ static void publish(struct bridge *b)
 {
     char text[sizeof b->pending];
     SDL_LockMutex(b->lock);
-    bool stop = b->stop;
+    bool stop = b->stop, showing = b->pending_showing;
     SDL_strlcpy(text, b->pending, sizeof text);
     SDL_UnlockMutex(b->lock);
     if (stop) { sd_event_exit(b->loop, 0); return; }
-    if (!b->registry[0] || !strcmp(text, b->current)) return;
+    if (!b->registry[0]) return;
+    if (showing != b->showing) {
+        b->showing = showing;
+        sd_bus_emit_signal(b->bus, FRAME, OBJECT, "StateChanged", "siiva{sv}",
+                           "showing", showing, 0, "i", 0, 0u);
+        sd_bus_emit_signal(b->bus, PANEL, OBJECT, "StateChanged", "siiva{sv}",
+                           "showing", showing, 0, "i", 0, 0u);
+    }
+    if (!strcmp(text, b->current)) return;
     bool active = text[0] != 0, changed = active != (b->current[0] != 0);
     SDL_strlcpy(b->current, text, sizeof b->current);
     sd_bus_emit_signal(b->bus, PANEL, OBJECT, "PropertyChange", "siiva{sv}",
@@ -243,7 +254,7 @@ void miftp_atspi_label(struct bridge *b, const char *label)
     SDL_utf8strlcpy(b->label, label, sizeof b->label);
 }
 
-void miftp_atspi_set(struct bridge *b, const char *summary)
+void miftp_atspi_set(struct bridge *b, const char *summary, bool showing)
 {
     char text[sizeof b->pending];
     size_t n = SDL_utf8strlcpy(text, summary, sizeof text);
@@ -254,7 +265,8 @@ void miftp_atspi_set(struct bridge *b, const char *summary)
     }
     b->label[0] = 0;
     SDL_LockMutex(b->lock);
-    bool changed = strcmp(text, b->pending) != 0;
+    bool changed = b->pending_showing != showing || strcmp(text, b->pending) != 0;
+    b->pending_showing = showing;
     if (changed) SDL_strlcpy(b->pending, text, sizeof b->pending);
     SDL_UnlockMutex(b->lock);
     if (changed) wake(b);

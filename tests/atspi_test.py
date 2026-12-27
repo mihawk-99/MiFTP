@@ -140,11 +140,22 @@ class AnnouncementTest(DesktopTest):
         for _ in range(50):
             time.sleep(.02)
             source.clear_cache()
-            if not source.get_name():
+            if not source.get_name() and not source.get_state_set().contains(self.spi.StateType.SHOWING):
                 break
         self.assertEqual(source.get_name(), "")
         self.assertFalse(source.get_state_set().contains(self.spi.StateType.FOCUSED))
+        frame.clear_cache()
+        self.assertFalse(source.get_state_set().contains(self.spi.StateType.SHOWING))
+        self.assertFalse(frame.get_state_set().contains(self.spi.StateType.SHOWING))
         self.tool("windowmap", "--sync", self.window)
+        # A mapped but unfocused window is visible without sharing its selection.
+        for _ in range(50):
+            time.sleep(.02)
+            source.clear_cache()
+            if source.get_state_set().contains(self.spi.StateType.SHOWING):
+                break
+        self.assertTrue(source.get_state_set().contains(self.spi.StateType.SHOWING))
+        self.assertEqual(source.get_name(), "")
         self.tool("windowfocus", "--sync", self.window)
         self.expect("Site local")
         self.tool("key", "ctrl+q")
