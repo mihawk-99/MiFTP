@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn local_cancel_before_start(op: Operation)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, LocalFiles, SecureIO, std.tasks.Tasks, std.test.Asserts }
+{
+    assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-cancelled") { root =>
+        let job = new_job(fixture(), op)
+        job.side = .Local
+        job.local = root.clone()
+        job.approved = true
+        job.paths = ["$root/source"]
+        job.destination = if op is .Rename { "$root/name" } else { "$root/target" }
+        job.change.mode = "700"
+        job.change.permanent = true
+        job.change.apply_to = .All
+        let _ = job.change.folders.insert("$root/source")
+        assert (try std.sys.Fs.make_dir_all("$root/source")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$root/target")).is_ok()
+        assert (try std.sys.Fs.write_atomic("$root/source/.hidden", "keep")).is_ok()
+        let .Ok(before) = try std.sys.Fs.lstat("$root/source/.hidden") else { assert false; return }
+        let reply = SolReply {}
+        let blocked = false
+        scope {
+            std.tasks.scope_token().cancel()
+            if op is .Delete | .Permissions { blocked = (try change_local(job, mut reply)).is_err() }
+            else if op is .Rename { blocked = (try change_name(job)).is_err() }
+            else { blocked = (try move_selection(job, mut reply)).is_err() }
+        }
+        assert blocked && reply.changed == 0 && reply.moved == 0
+        assert (try std.sys.Fs.lstat("$root/source/.hidden")).ok() == .Some(before)
+        assert (try std.sys.Fs.lstat("$root/name")).is_err()
+        assert (try std.sys.Fs.lstat("$root/target/source")).is_err()
+    }).is_ok()
+}
+
+test "Local action cancellation stops a pending move" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { local_cancel_before_start(.Move) }
+}
+test "Local action cancellation stops a pending copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { local_cancel_before_start(.CopyItems) }
+}
+test "Local action cancellation stops a pending deletion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { local_cancel_before_start(.Delete) }
+}
+test "Local action cancellation stops a pending chmod" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { local_cancel_before_start(.Permissions) }
+}
+test "Local action cancellation stops a pending rename" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { local_cancel_before_start(.Rename) }
+}
