@@ -109,3 +109,29 @@ test "Pausing the final unfinished child frees a slot for a separate drop at a l
     assert !room_for_batch(s, live)
     for batch in move live { release_monitor(move batch) }
 }
+
+test "Recovery and Retry all keep repeated destinations in ordered batches" {
+    for op in [Operation.Upload, Operation.Download] {
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        enqueue(mut s, op, ["/source/a", "/source/b"], "/target")
+        enqueue(mut s, op, ["/source/b", "/source/c"], "/target")
+        let next = fixture()
+        assert restore_queue(mut next, queue_text(s))
+        next.connected = true
+        restore_connected_queue(mut next)
+        assert waiting_count(next) == 4 && next.queue.len() == 2
+        let .Some(first) = next_ready(mut next) else { assert false; return }
+        assert first.paths == ["/source/a", "/source/b"]
+        next.failed = transfer_rows(first)
+        begin_job(mut next, move first)
+        let .Some(second) = next_ready(mut next) else { assert false; return }
+        assert second.paths == ["/source/b", "/source/c"] && collides(next.running, second)
+        for row in move transfer_rows(second) { next.failed.push(move row) }
+        retry_failed(mut next, false)
+        assert next.failed.is_empty() && next.queue.len() == 2
+        assert next.queue.get(0) is .Some(a) && a.paths == ["/source/a", "/source/b"]
+        assert next.queue.get(1) is .Some(b) && b.paths == ["/source/b", "/source/c"]
+    }
+}

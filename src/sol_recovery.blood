@@ -288,17 +288,22 @@ priv fn restore_connected_queue(mut s: SolState) {
     if s.offline.is_empty() { return }
     let rows = std.mem.replace(mut s.offline, [])
     let current: Option<SolJob> = .None
+    // Separate drops can target the same name. Keep their order across a
+    // restart or Retry all, since each batch needs one meter per target.
+    let names = std.Set.new<str>()
     for row in move rows {
         let .Some(next) = connected_job(s, row) else { s.offline.push(move row); continue }
+        let name = basename_of(next.paths[0])
         if std.mem.replace(mut current, .None) is .Some(job) {
-            if job.tab_id == next.tab_id && job.resume_tree is .None && next.resume_tree is .None && job.op == next.op && job.filters == next.filters && job.opts.conflict == next.opts.conflict && job.destination == next.destination && job.paused == next.paused &&
+            if job.tab_id == next.tab_id && job.resume_tree is .None && next.resume_tree is .None &&
+                job.op == next.op && job.filters == next.filters && job.opts.conflict == next.opts.conflict &&
+                job.destination == next.destination && job.paused == next.paused &&
                 job.stage_id == next.stage_id && job.opts.verify_sha256 == next.opts.verify_sha256 &&
                 job.guards.is_empty() == next.guards.is_empty() && job.folders_only == next.folders_only &&
                 job.local == next.local && job.remote == next.remote &&
                 job.priority == next.priority && job.recovering == next.recovering &&
                 job.target_name.is_empty() && next.target_name.is_empty() &&
-                parent_remote_dir(job.paths[0]) == parent_remote_dir(next.paths[0]) {
-                let name = basename_of(next.paths[0])
+                job.source_parent == next.source_parent && names.insert(name.clone()) {
                 if next.guards.get_cloned_str(name) is .Some(pair) { job.guards.insert_str_view(name, move pair) }
                 if row.selected { let _ = job.picks.insert(next.paths[0].clone()) }
                 job.paths.push(next.paths[0].clone())
@@ -307,7 +312,9 @@ priv fn restore_connected_queue(mut s: SolState) {
                 continue
             }
             s.queue.push_back(move job)
+            names.clear()
         }
+        let _ = names.insert(move name)
         current = .Some(move next)
     }
     if move current is .Some(job) { s.queue.push_back(move job) }
