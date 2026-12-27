@@ -107,6 +107,35 @@ class ReleaseTest(unittest.TestCase):
         system.rename(self.work / "off-line")
         subprocess.run([binary], check=True)
 
+    def test_refuse_unverified_wayland_source(self):
+        archive = self.work / "wayland-1.24.0.tar"
+        archive.write_bytes(b"unexpected contents")
+        with self.assertRaisesRegex(RuntimeError, "pinned Wayland"):
+            build.build_wayland_client(self.work, archive)
+
+    def test_require_wayland_client_for_desktop_drivers(self):
+        # --help and Xvfb work even when Mesa on Wayland needs symbols
+        # missing from the bundled client. Keep this check independent of
+        # the build machine's compositor and graphics stack.
+        client = self.prefix / "lib/libwayland-client.so.0"
+        self.loader += f"{client.name} => {client} (0x0789)\n"
+        manifest = self.prefix / "share/licenses/miftp/libraries.sha256"
+        other = manifest.read_text()
+
+        def publish(code):
+            subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", client],
+                           input=code, text=True, check=True)
+            manifest.write_text(other + f"{build.sha256(client)}  {client.name}\n")
+
+        publish("int wl_display_roundtrip(void) {return 0;}")
+        with self.assertRaisesRegex(RuntimeError, "wl_fixes_interface"):
+            self.check()
+        publish("int wl_fixes_interface;")
+        with self.assertRaisesRegex(RuntimeError, "wl_display_dispatch_queue_timeout"):
+            build.check_wayland_client(client)
+        publish("int wl_fixes_interface; int wl_display_dispatch_queue_timeout(void) {return 0;}")
+        build.check_wayland_client(client)
+
     def test_refuse_unexpected_launcher(self):
         self.launcher.unlink()
         self.launcher.symlink_to(self.image)

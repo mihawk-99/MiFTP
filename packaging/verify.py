@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from build import APP, ARCH, ROOT, check_help, libraries, sha256
+from build import APP, ARCH, ROOT, WAYLAND_CLIENT, check_help, check_wayland_client, libraries, sha256
 
 
 def check_desktop(app, prefix):
@@ -94,6 +94,8 @@ def verify(package, work, *, glibc=False, desktop=False):
         raise RuntimeError("Packaged libraries differ from the library inventory")
     if bundled is not None and (not bundled or set(bundled) != inventory):
         raise RuntimeError("AppImage dependencies differ from the library inventory")
+    if bundled is not None and WAYLAND_CLIENT in bundled:
+        check_wayland_client(prefix / "lib" / WAYLAND_CLIENT)
     if glibc:
         report_glibc(app)
     if desktop:

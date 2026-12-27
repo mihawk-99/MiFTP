@@ -22,7 +22,9 @@ The initial check creates Blood’s workspace store. The frozen build and tests 
 
 ## AppImage
 
-Install squashfs-tools 4.6 or newer on the build host. The builder checks the SHA-256 digest of the pinned [AppImage runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108) before using it.
+Install Binutils and squashfs-tools 4.6 or newer on the build host. The builder checks the SHA-256 digest of the pinned [AppImage runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108) before using it.
+
+On [Debian 13](#appimage-builds-on-debian-13), download the runtime below and follow the additional Wayland build instructions before packaging.
 
 ~~~bash
 mkdir -p build/packaging
@@ -33,6 +35,26 @@ python3 packaging/verify.py build/packaging/*.AppImage
 ~~~
 
 The package includes MiFTP’s shared libraries except the system loader and glibc family. Build on the oldest distribution you plan to support. A build made on a rolling distribution can require a newer glibc than another computer provides. The CachyOS test package required glibc 2.43 and failed with 2.41. Test on every intended distribution. Packaging refuses unresolved dependencies, absolute library references and unexpected host libraries. The build checks startup using extract-and-run, so FUSE is optional for this check.
+
+### AppImage builds on Debian 13
+
+Recent Mesa drivers use Wayland functions that Debian 13’s default client lacks. The AppImage can pass its X11 tests and still fail to open on Wayland. The build and verification steps check for both `wl_fixes_interface` and `wl_display_dispatch_queue_timeout`. A system client with these symbols needs no extra setup.
+
+For Debian 13, install `git meson ninja-build pkg-config libexpat1-dev libffi-dev` on the build host. Prepare the same Wayland 1.24.0 archive used in CI and pass it to the builder. Keep the AppImage runtime downloaded above.
+
+~~~bash
+mkdir -p build/packaging
+wayland=736d12ac67c20c60dc406dc49bb06be878501f86
+repo=build/packaging/wayland.git
+git init --bare "$repo"
+git -C "$repo" fetch --depth=1 https://gitlab.freedesktop.org/wayland/wayland.git "$wayland"
+archive=build/packaging/wayland-1.24.0.tar
+git -C "$repo" -c tar.umask=0002 archive --format=tar --prefix=wayland-1.24.0/ "$wayland" > "$archive"
+python3 packaging/build.py appimage --wayland-source "$archive"
+python3 packaging/verify.py --glibc build/packaging/*.AppImage
+~~~
+
+The builder verifies the archive’s SHA-256 digest before extraction and compiles the client in a temporary directory. It bundles the resulting `libwayland-client.so.0` and its license. The system installation, Flatpak runtime and other bundled dependencies stay unchanged.
 
 ### Check the packaged desktop on a second computer
 

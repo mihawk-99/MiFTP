@@ -6,6 +6,7 @@
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import io
 import os
 from pathlib import Path
 import platform
@@ -13,6 +14,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +24,8 @@ BRANCH = "6.11"
 ARCH = "x86_64"
 RUNTIME = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
 RUNTIME_SHA256 = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+WAYLAND_CLIENT = "libwayland-client.so.0"
+WAYLAND_SHA256 = "18d739c70810b52abc38e98f1820348d6649c108d037775c2a80da268b58a2c2"
 VERSION = re.search(r'version: "([0-9.]+)"', (ROOT / "package.blood").read_text())[1]
 NAME = f"MiFTP-{VERSION}-{ARCH}"
 
@@ -78,7 +82,7 @@ def libraries(binary, env=None):
             yield name, Path(path)
 
 
-def include_libs(prefix, libs):
+def include_libs(prefix, libs, wayland_license=None):
     manifest = []
     for name, source in sorted(libs.items()):
         lib = prefix / "lib" / name
@@ -91,7 +95,9 @@ def include_libs(prefix, libs):
             subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN", lib],
                            check=True)
         manifest.append(f"{sha256(lib)}  {name}\n")
-        if shutil.which("dpkg-query"):
+        if name == WAYLAND_CLIENT and wayland_license is not None:
+            copy(wayland_license, prefix / "share/licenses/wayland/COPYING")
+        elif shutil.which("dpkg-query"):
             info = subprocess.run(["dpkg-query", "-S", source.resolve()],
                                   text=True, capture_output=True)
             package = info.stdout.partition(":")[0]
@@ -106,14 +112,48 @@ def include_libs(prefix, libs):
     (prefix / "share/licenses/miftp/libraries.sha256").write_text("".join(manifest))
 
 
-def appimage(work, binary, epoch, runtime):
+def check_wayland_client(client):
+    # The host's EGL and Vulkan drivers load into MiFTP's process. They
+    # resolve Wayland calls against the client already loaded by SDL.
+    symbols = subprocess.check_output(
+        ["nm", "-D", "--defined-only", "--format=posix", client], text=True, timeout=30)
+    names = {line.split()[0].split("@")[0] for line in symbols.splitlines() if line.strip()}
+    missing = {"wl_fixes_interface", "wl_display_dispatch_queue_timeout"} - names
+    if missing:
+        raise RuntimeError(f"{client.name} lacks {', '.join(sorted(missing))}. "
+                           "Build the AppImage with --wayland-source (see docs/packaging.md).")
+
+
+def build_wayland_client(work, archive):
+    # Verify the exact git archive before extracting or compiling it. Only
+    # the client library and its license go into the image.
+    data = archive.read_bytes()
+    if hashlib.sha256(data).hexdigest() != WAYLAND_SHA256:
+        raise RuntimeError("Expected the pinned Wayland 1.24.0 source archive (see docs/packaging.md)")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as source:
+        source.extractall(work, filter="data")
+    tree = work / "wayland-1.24.0"
+    output = work / "wayland-build"
+    subprocess.run(["meson", "setup", output, tree, "--buildtype=release",
+                    "--wrap-mode=nodownload", "-Ddocumentation=false", "-Dtests=false",
+                    "-Ddtd_validation=false"], check=True)
+    subprocess.run(["meson", "compile", "-C", output, "wayland-client"], check=True)
+    return output / "src" / WAYLAND_CLIENT, tree / "COPYING"
+
+
+def appimage(work, binary, epoch, runtime, wayland_source=None):
     if not runtime.is_file() or sha256(runtime) != RUNTIME_SHA256:
         raise SystemExit(f"Expected {runtime} with SHA-256 {RUNTIME_SHA256}\nDownload from {RUNTIME}")
     app = work / "MiFTP.AppDir"
     prefix = app / "usr"
     stage(prefix, binary)
     copy(ROOT / "packaging/update.py", prefix / "share/miftp/update.py")
-    include_libs(prefix, dict(libraries(binary)))
+    libs = dict(libraries(binary))
+    wayland_license = None
+    if wayland_source is not None:
+        libs[WAYLAND_CLIENT], wayland_license = build_wayland_client(work, wayland_source)
+    check_wayland_client(libs[WAYLAND_CLIENT])
+    include_libs(prefix, libs, wayland_license)
     # The RPATH applies only to this executable and its dependencies. Helper
     # applications launched by MiFTP keep their original library search path.
     subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/../lib",
@@ -219,6 +259,8 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "miftp")
     parser.add_argument("--output", type=Path, default=ROOT / "build/packaging")
     parser.add_argument("--runtime", type=Path, default=ROOT / "build/packaging/runtime-x86_64")
+    parser.add_argument("--wayland-source", type=Path,
+                        help="Build the AppImage client from the pinned Wayland 1.24.0 git archive")
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != ARCH:
         parser.error("Packaging currently targets x86-64 Linux")
@@ -238,7 +280,7 @@ def main():
         work = Path(tmp)
         artifacts = []
         if args.format in ("appimage", "both"):
-            artifacts.append(appimage(work, binary, epoch, args.runtime))
+            artifacts.append(appimage(work, binary, epoch, args.runtime, args.wayland_source))
         if args.format in ("flatpak", "both"):
             artifacts.append(flatpak(work, binary, epoch))
         for artifact in artifacts:
