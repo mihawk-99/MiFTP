@@ -145,3 +145,119 @@ test "Paused and cancelled folder children keep their own commands when the queu
     assert next.queue.get(0) is .Some(work) && work.resume_tree is .Some(tree) &&
            tree.files[0].paused && tree.files[1].cancelled && tree.files[2].outcome == FILE_OK && !tree.files[2].cancelled
 }
+
+priv fn timed_queue_search(folders: bool, count: u64) needs { std.sys.Stdio } {
+    let s = fixture()
+    let job = new_job(s, .Download)
+    job.destination = "/home/mihawk/files"
+    if folders { job.paths = ["/data/pictures"] }
+    else { for i in 0..count { job.paths.push("/data/pictures/part-$i.jpg") } }
+    begin_job(mut s, move job)
+    if folders {
+        s.running[0].scanned = true
+        for i in 0..count { s.running[0].children.push(ChildFile { name: "collection/part-$i.jpg", size: 50 }) }
+    }
+    let start = std.perf.now_ns()
+    apply_query(mut s, "PART-987.", .All)
+    assert queue_lines(s) == (if folders { 2 } else { 1 })
+    let first = std.perf.now_ns()
+    for i in 0..3 {
+        if folders { s.running[0].children[i].outcome = FILE_OK }
+        else { s.running[i].outcome = FILE_OK }
+        queue_changed(mut s)
+        sync_queue_rows(mut s)
+        refresh_matches(mut s)
+        if folders { assert s.queue_search.lines[1].child == .Some(987) }
+        else { assert s.queue_search.order == [986-i] }
+    }
+    let end = std.perf.now_ns()
+    if count > 10000 {
+        std.sys.Stdio.eprintln("Search $count files, folder=$folders, first ${(first-start)/1000} us, three updates ${(end-first)/1000} us")
+    }
+    if folders {
+        s.running[0].children.push(ChildFile { name: "other/part-987.jpg", size: 200 })
+        queue_changed(mut s)
+        refresh_matches(mut s)
+        assert queue_lines(s) == 3 && s.queue_search.lines[2].child == .Some(count)
+    } else {
+        s.running[987].outcome = FILE_OK
+        sync_queue_rows(mut s)
+        refresh_matches(mut s)
+        assert queue_lines(s) == 0
+    }
+}
+
+test "Large queue searches keep matching children and track row changes while files finish" {
+    provide { std.sys.Host } {
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1000u64 }
+        timed_queue_search(true, count)
+        timed_queue_search(false, count)
+    }
+}
+
+test "Changing filters and splitting a waiting group cannot reuse previous matches" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    enqueue(mut s, .Upload, ["/tmp/map-0.jpg", "/tmp/video", "/tmp/map-1.JPG", "/tmp/images"], "/data")
+    apply_query(mut s, "*.jpg", .All)
+    assert s.queue_search.order == [0u64, 2u64]
+    adjust_waiting(mut s, 2, .First)
+    refresh_matches(mut s)
+    assert s.queue_search.order == [0u64, 1u64]
+    remove_waiting(mut s, 1)
+    refresh_matches(mut s)
+    assert s.queue_search.order == [0u64]
+    select_queue(mut s, 0, false, false)
+    adjust_selected(mut s, .Pause, false)
+    s.paused = false
+    apply_query(mut s, "*.jpg", .Paused)
+    assert s.queue_search.order == [0u64]
+    apply_query(mut s, "*.jpg", .Queued)
+    assert queue_lines(s) == 0 && queue_marked(s) == 0
+    apply_query(mut s, "VIDEO", .Queued)
+    assert s.queue_search.order == [1u64]
+    apply_query(mut s, "", .All)
+    assert queue_lines(s) == 3
+    apply_query(mut s, "images", .Uploads)
+    assert s.queue_search.order == [2u64]
+    assert !queue_text(s).contains("revision")
+}
+
+test "Folder filter results react to new error messages and changing activity" {
+    let s = fixture()
+    let job = new_job(s, .Download)
+    job.paths = ["/backup"]
+    job.destination = "/local"
+    begin_job(mut s, move job)
+    s.running[0].children = [ChildFile { name: "nested/São Paulo.TXT", size: 100 },
+                             ChildFile { name: "nested/test", size: 6 }]
+    apply_query(mut s, "sÃO", .All)
+    assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(0)
+    apply_query(mut s, "sÃO", .Active)
+    assert queue_lines(s) == 0
+    s.running[0].children[0].active = true
+    sync_queue_rows(mut s)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2
+    apply_query(mut s, "timeout", .All)
+    assert queue_lines(s) == 0
+    s.running[0].children[1].outcome = FILE_FAILED
+    s.running[0].children[1].error = "Network timeout"
+    queue_changed(mut s)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(1)
+    s.running[0].children[1].error = ""
+    queue_changed(mut s)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 0
+}
+
+test "Literal searches in ASCII paths agree with Unicode lowercase and substring search" {
+    for term in ["a", "art", "as", ".bin", "/data", "_", "0a", "a.a", "z", "9", "file007", "ß"] {
+        for path in ["", "A", "B", "BaBa.A", "0A0a", "CArT", "aAAa.a", "art", "/DaTa/_FILE007.Bin",
+                     "012345678901234567890123456789012345678901234567890123456789art9", "GRÜẞE"] {
+            assert matches_pattern(term, path) == std.text.lower(path).contains(term)
+        }
+    }
+}

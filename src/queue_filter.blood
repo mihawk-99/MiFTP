@@ -24,7 +24,22 @@ priv struct QueueHit {
     offline: bool = false
 }
 
+// Names stay with their transfer even as rows move between tabs. Reuse
+// their matches on progress updates, but always check the current state
+// and error text. These results never enter the queue file.
+priv struct PathMatches {
+    revision: u64 = 0
+    parent: bool = false
+    names: Vec<bool> = []
+}
+
+priv fn reset_path_caches(mut job: SolJob) {
+    job.waiting_pages = WaitingPages {}
+    job.search = PathMatches {}
+}
+
 priv struct QueueSearch {
+    revision: u64 = 1
     phrase: str = ""
     mode: QueueScope = .All
     dirty: bool = false
@@ -52,50 +67,87 @@ priv fn append_hit(mut out: QueueSearch, hit: QueueHit) {
     out.lines.push(hit)
 }
 
-priv fn match_transfer(mut out: QueueSearch, term: str, row: TransferRow, index: u64, paused: bool) {
+priv fn match_parent(mut row: TransferRow, term: str, revision: u64) -> bool {
+    if term.is_empty() { return true }
+    if row.search.revision != revision {
+        let parent = matches_pattern(term, row.local) || matches_pattern(term, row.remote) ||
+                     matches_pattern(term, row.host) || matches_pattern(term, row.user)
+        row.search = PathMatches { revision, parent }
+    }
+    row.search.parent || (!row.status.is_empty() && matches_pattern(term, row.status))
+}
+
+priv fn match_transfer(mut out: QueueSearch, term: str, mut row: TransferRow, index: u64, paused: bool) {
     let state = out.mode is .Active | .Queued | .Paused
-    let parent = scoped(out.mode, row.op, row.started && row.outcome == 0, paused || row.paused) &&
-        (term.is_empty() || matches_pattern(term, row.local) || matches_pattern(term, row.remote) ||
-         matches_pattern(term, row.host) || matches_pattern(term, row.user) || matches_pattern(term, row.status))
+    let in_scope = scoped(out.mode, row.op, row.started && row.outcome == 0, paused || row.paused)
+    if !in_scope && (!state || row.children.is_empty()) { return }
+    let parent = match_parent(mut row, term, out.revision) && in_scope
     let added = false
     if parent { append_hit(mut out, QueueHit { index }); added = true }
     if !row.expanded && (parent || (term.is_empty() && !state)) { return }
+    // A live scan only appends children. Their ordinals remain stable.
+    if !parent && !term.is_empty() {
+        for i in row.search.names.len()..row.children.len() {
+            row.search.names.push(matches_pattern(term, row.children[i].name))
+        }
+    }
     for i in 0..row.children.len() {
         let file: view ChildFile = row.children[i]
         if state && file.outcome != 0 { continue }
         if !scoped(out.mode, row.op, file.active, paused || row.paused || file.paused) { continue }
-        if !parent && !term.is_empty() && !matches_pattern(term, file.name) && !matches_pattern(term, file.error) { continue }
+        if !parent && !term.is_empty() && !row.search.names[i] &&
+           (file.error.is_empty() || !matches_pattern(term, file.error)) { continue }
         if !added { append_hit(mut out, QueueHit { index }); added = true }
         append_hit(mut out, QueueHit { index, child: .Some(i) })
     }
 }
 
-priv fn queue_projection(s: SolState) -> QueueSearch {
-    let out = QueueSearch { phrase: s.queue_search.phrase.clone(), mode: s.queue_search.mode }
-    if !filtering(out) { return move out }
-    let term = std.text.lower(out.phrase.trim())
-    let waiting = s.chosen_tab is .Waiting
-    let base = if waiting { s.pending_rows.len() } else { tab_count(s, s.chosen_tab) }
-    for i in 0..base { match_transfer(mut out, term, queue_parent(s, i), i, waiting && s.paused) }
-    if !waiting { return move out }
-    for j in 0..s.queue.len() {
-        let .Some(job) = s.queue.get(j) else { break }
-        if scoped(out.mode, job.op, false, s.paused || job.paused) {
-            let group = term.is_empty() || matches_pattern(term, job.cfg.host) || matches_pattern(term, job.cfg.user) ||
-                        matches_pattern(term, job.destination)
-            for i in 0..job.paths.len() {
-                if group || matches_pattern(term, job.paths[i]) || matches_pattern(term, transfer_name(job, job.paths[i])) {
-                    append_hit(mut out, QueueHit { index: base+i, job: .Some(j), offset: i })
-                }
+priv fn match_waiting(mut out: QueueSearch, term: str, mut job: SolJob, j: u64, base: u64, paused: bool) {
+    if !scoped(out.mode, job.op, false, paused || job.paused) { return }
+    if job.search.revision != out.revision {
+        let parent = term.is_empty() || matches_pattern(term, job.cfg.host) || matches_pattern(term, job.cfg.user) ||
+                     matches_pattern(term, job.destination)
+        job.search = PathMatches { revision: out.revision, parent }
+        if !parent {
+            for path in job.paths {
+                let hit = matches_pattern(term, path) || matches_pattern(term, transfer_name(job, path))
+                job.search.names.push(hit)
             }
         }
+    }
+    for i in 0..job.paths.len() {
+        if job.search.parent || job.search.names[i] {
+            append_hit(mut out, QueueHit { index: base+i, job: .Some(j), offset: i })
+        }
+    }
+}
+
+priv fn queue_projection(mut s: SolState) -> QueueSearch {
+    let out = QueueSearch { revision: s.queue_search.revision, phrase: s.queue_search.phrase.clone(), mode: s.queue_search.mode }
+    if !filtering(out) { return move out }
+    let term = std.text.lower(out.phrase.trim())
+    if !(s.chosen_tab is .Waiting) {
+        for i in 0..tab_count(s, s.chosen_tab) {
+            if s.chosen_tab is .Failed { match_transfer(mut out, term, mut s.failed[i], i, false) }
+            else { match_transfer(mut out, term, mut s.succeeded[i], i, false) }
+        }
+        return move out
+    }
+    let base = s.pending_rows.len()
+    for i in 0..base {
+        let row = s.pending_rows[i]
+        match_transfer(mut out, term, mut s.running[row], i, s.paused)
+    }
+    let n = s.queue.len()
+    for j in 0..n {
+        let .Some(job) = s.queue.pop_front() else { break }
+        match_waiting(mut out, term, mut job, j, base, s.paused)
         base += job.paths.len()
+        s.queue.push_back(move job)
     }
     for i in 0..s.offline.len() {
-        let row: view TransferRow = s.offline[i]
-        if scoped(out.mode, row.op, false, s.paused || row.paused) &&
-           (term.is_empty() || matches_pattern(term, row.local) || matches_pattern(term, row.remote) ||
-            matches_pattern(term, row.host) || matches_pattern(term, row.user)) {
+        if scoped(out.mode, s.offline[i].op, false, s.paused || s.offline[i].paused) &&
+           match_parent(mut s.offline[i], term, out.revision) {
             append_hit(mut out, QueueHit { index: base+i, offline: true, offset: i })
         }
     }
@@ -105,7 +157,8 @@ priv fn queue_projection(s: SolState) -> QueueSearch {
 priv fn refresh_matches(mut s: SolState) {
     if !s.queue_search.dirty { return }
     if !filtering(s.queue_search) && s.queue_search.lines.is_empty() { s.queue_search.dirty = false; return }
-    s.queue_search = queue_projection(s)
+    let next = queue_projection(mut s)
+    s.queue_search = move next
     // Do not let a status transition leave an invisible selection behind.
     if filtering(s.queue_search) && queue_marked(s) != 0 {
         mark_queue(mut s, QueueRange { start: 0, end: 0, keep: true })
@@ -116,7 +169,8 @@ priv fn apply_query(mut s: SolState, text: str, mode: QueueScope) {
     if s.queue_search.phrase == text && s.queue_search.mode == mode { return }
     clear_queue_marks(mut s)
     s.queue_top = 0
-    s.queue_search = QueueSearch { phrase: text.clone(), mode, dirty: true }
+    let revision = s.queue_search.revision + if s.queue_search.phrase == text { 0 } else { 1 }
+    s.queue_search = QueueSearch { revision, phrase: text.clone(), mode, dirty: true }
     refresh_matches(mut s)
 }
 

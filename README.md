@@ -201,7 +201,7 @@ BLOOD_NO_VERDICT_CACHE=1 MIFTP_TEST_DIR="$PWD/build/previews" blood test
 
 The optional Dolphin tests run inside a private session bus and temporary home. Use `python3 tests/native_drop_test.py` for X11 with Xvfb, xauth and xdotool. Add `--wayland` for a virtual KWin with qdbus6, pkg-config, a C++20 compiler, Qt 6 and KWaylandClient. Add `--folders` to include empty and nested directories, or `--slow` to delay the file data past mouse release. Use `--portable` to exercise the local file path fallback.
 
-For a separate 100,000-file waiting queue test, run `MIFTP_LARGE_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output -k 'Waiting batches'`. It times the first save and three subsequent checkpoints, changes one file’s priority and checks the restored queue.
+For a separate 100,000-file waiting queue test, run `MIFTP_LARGE_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --show-output -k 'Waiting batches'`. It times the first save and three subsequent checkpoints, changes one file’s priority and checks the restored queue. Use `-k 'Large queue searches'` to time searches as transfers finish, both inside a folder and in a flat selection.
 
 The scale test uploads and downloads a tree, checks each file byte for byte and verifies the queue history. Add `--flat` for a separate queue row per file. Large runs such as `--files 100000` create hundreds of thousands of temporary files and TCP connections. Allow the system to release those connections before another large run. Loopback rates measure the local test setup only.
 

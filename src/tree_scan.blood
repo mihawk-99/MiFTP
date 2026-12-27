@@ -44,12 +44,34 @@ priv struct TreeReport {
 // advance over graphemes so a non-ASCII filename stays intact.
 priv fn matches_pattern(pattern: str, name: str) -> bool {
     if pattern.is_empty() || pattern == "*" { return true }
-    let subject = std.text.lower(name)
-    if !pattern.contains("*") && !pattern.contains("?") { return subject.contains(pattern) }
-    wildcard(pattern, subject)
+    if name.is_empty() && !pattern.starts_with("*") { return false }
+    let ascii = std.text.is_ascii(name)
+    if !pattern.contains("*") && !pattern.contains("?") {
+        if ascii { return ascii_contains(name, pattern) }
+        return std.text.lower(name).contains(pattern)
+    }
+    wildcard(pattern, if ascii { std.text.ascii_lower_str(name) } else { std.text.lower(name) })
+}
+
+// The caller has already folded the pattern. Avoid allocating a new
+// lowercase string for every path when searching an ASCII file list.
+priv fn ascii_contains(name: str, pattern: str) -> bool {
+    if pattern.len() > name.len() { return false }
+    let first = pattern.byte(0)
+    let upper = std.text.ascii_upper(first)
+    let end = name.len() - pattern.len() + 1
+    let start = 0u64
+    while start < end {
+        let pos = std.bytes.find_byte2(name, start, end, first, upper)
+        if pos >= end { break }
+        if std.bytes.eq_ignore_ascii_case(name, pos, pos+pattern.len(), pattern) { return true }
+        start = pos+1
+    }
+    false
 }
 
 priv fn wildcard(pattern: str, subject: str) -> bool {
+    let ascii = std.text.is_ascii(pattern) && std.text.is_ascii(subject) && !subject.contains("\r")
     let p = 0u64
     let i = 0u64
     let star = 0u64
@@ -62,8 +84,8 @@ priv fn wildcard(pattern: str, subject: str) -> bool {
             continue
         }
         if p < pattern.len() {
-            let next = std.text.next_grapheme(subject, i)
-            let end = std.text.next_grapheme(pattern, p)
+            let next = if ascii { i+1 } else { std.text.next_grapheme(subject, i) }
+            let end = if ascii { p+1 } else { std.text.next_grapheme(pattern, p) }
             if pattern.byte(p) == '?' || pattern[p..end] == subject[i..next] {
                 p = end
                 i = next
@@ -71,7 +93,7 @@ priv fn wildcard(pattern: str, subject: str) -> bool {
             }
         }
         if star == 0 || back >= subject.len() { return false }
-        back = std.text.next_grapheme(subject, back)
+        back = if ascii { back+1 } else { std.text.next_grapheme(subject, back) }
         i = back
         p = star
     }
