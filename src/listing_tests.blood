@@ -111,3 +111,18 @@ test "Listing date-only records reject indistinguishable time-column padding" {
     assert parse_list_line("-rwxr-xr-x 1 user group 96 2004.07.15   report") is .None
     assert parse_list_line("-rwxr-xr-x 1 user group 96 2004.07.15 report") is .Some(e) && e.name == "report"
 }
+
+test "Listing retains opaque MLSD and MLST identities and rejects inconsistent views" {
+    let .Some(first) = parse_mlsd_line("type=file;size=4;Unique=aB017=e; notes") else { assert false; return }
+    let .Some(replaced) = parse_mlsd_line("type=file;size=4;unique=ab017=e; notes") else { assert false; return }
+    let .Some(plain) = parse_mlsd_line("type=file;size=4; notes") else { assert false; return }
+    assert parse_mlsd_line("type=file;unique=; notes") is .None
+    assert parse_mlsd_line("type=file;unique=abc;UNIQUE=abc; notes") is .None
+    let .Some(probe) = mlsd_row(" type=file;UNIQUE=aB017=e; /notes") else { assert false; return }
+    assert listing_unique(first) == "aB017=e" && listing_unique(probe) == listing_unique(first)
+    assert plain.stamp is .Missing && listing_unique(plain).is_empty()
+    assert first != replaced && first != plain
+    let entries: Vec<RemoteEntry> = [first.clone()]
+    assert (try reconcile_listing("/", mut entries, [plain])).is_ok()
+    assert (try reconcile_listing("/", mut entries, [replaced])).is_err()
+}
