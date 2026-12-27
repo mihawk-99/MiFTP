@@ -79,7 +79,8 @@ priv fn request_move(mut s: SolState, side: ActivePane, destination: str) {
     let job = new_job(s, .Move)
     job.side = side
     job.destination = destination.clone()
-    job.paths = if side is .Local { selected_paths(s.local) } else { selected_paths(s.remote) }
+    if side is .Local { capture_targets(mut job, s.local); capture_origins(mut job, s.local) }
+    else { capture_targets(mut job, s.remote); capture_origins(mut job, s.remote) }
     if job.paths.is_empty() { return }
     if paths_in_use(s, job) {
         problem(mut s, tr(s, "Cannot move items used by an active or queued transfer."))
@@ -87,6 +88,18 @@ priv fn request_move(mut s: SolState, side: ActivePane, destination: str) {
     }
     if copying(s.busy) { s.pending = .Some(move job) }
     else { begin_job(mut s, move job) }
+}
+
+// Drag and clipboard selections can outlive their pane's listing. Preserve
+// explicit link moves, but never expand a selected file into a new tree.
+priv fn check_move_origin(job: SolJob, i: u64, dir: bool, link: bool, size: u64, modified: Option<i64>)
+    fails { FtpError }
+{
+    let .Some(origin) = selection_origin(job, i) else { return }
+    if origin.dir != dir || link != job.change.links.contains_str(job.paths[i]) ||
+       (!link && !dir && !unchanged_source(job, i, size, modified)) {
+        fail FtpError { msg: "The selection changed. Refresh and try again." }
+    }
 }
 
 // Validate the entire selection before the first rename. RNFR and RNTO
@@ -111,6 +124,7 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         }
     }
     if job.side is .Local {
+        let originals: Vec<std.sys.Stat> = []
         walk_local_folder(source, false)?
         walk_local_folder(job.destination, false)?
         try {
@@ -119,7 +133,11 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
                 for item in std.sys.Fs.list(source)? { let _ = existing.insert(item.name.clone()) }
             }
             for path in job.paths {
-                let _ = std.sys.Fs.lstat(path)?
+                let st = std.sys.Fs.lstat(path)?
+                // Local pane dates are recorded with second precision.
+                let modified = (st.modified.ns / 1_000_000_000) * 1_000_000_000
+                check_move_origin(job, originals.len(), st.kind is .Dir, st.kind is .Symlink, st.len, .Some(modified))?
+                originals.push(st)
                 if duplicate {
                     names.insert_str_view(path, copy_name(mut existing, basename_of(path)))
                     continue
@@ -134,8 +152,14 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
             FtpError { msg } => fail FtpError { msg },
         }
         scope {
-            for path in job.paths {
+            for i in 0..job.paths.len() {
+                let path: view str = job.paths[i]
                 if std.tasks.scope_cancelled() { fail FtpError { msg: "Move cancelled." } }
+                walk_local_folder(source, false)?
+                walk_local_folder(job.destination, false)?
+                if !((try std.sys.Fs.lstat(path)) is .Ok(now) && intact_node(originals[i], now)) {
+                    fail FtpError { msg: "The selection changed. Refresh and try again." }
+                }
                 let target = std.path.join(job.destination, names.get_cloned_str(path) ?? basename_of(path))
                 if job.op is .CopyItems { copy_local_tree(path, target)? }
                 else { move_local(path, target)? }
@@ -148,14 +172,15 @@ priv fn move_selection(job: SolJob, mut reply: SolReply)
         require_remote_folder(mut cli, source)?
         if !duplicate { require_remote_folder(mut cli, job.destination)? }
         let existing = std.Set.new<str>()
-        let selected = std.Set.new<str>()
-        for path in job.paths { let _ = selected.insert(basename_of(path)) }
+        let selected = std.Map.new<str, u64>()
+        for i in 0..job.paths.len() { selected.insert(basename_of(job.paths[i]), i) }
         let copying = job.op is .CopyItems
         let relay = std.Map.new<str, RemoteEntry>()
         let pending: Vec<FileNode> = []
         for item in move cli.list_dir(source)? {
             if duplicate { let _ = existing.insert(item.name.clone()) }
-            if !selected.remove(item.name) { continue }
+            let .Some(i) = selected.remove(item.name.clone()) else { continue }
+            check_move_origin(job, i, item.is_dir, item.is_symlink, item.size, remote_time_ns(item.modify))?
             if copying {
                 if item.is_symlink { fail FtpError { msg: "Cannot copy a symbolic link: ${item.name}" } }
                 if !cli.feat.site_copy {

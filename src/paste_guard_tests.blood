@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Local paste refuses a folder that replaced a selected file before a drag or cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-paste") { root =>
+            let s = fixture()
+            s.local.path = root.clone()
+            s.local.items = [RemoteEntry { name: "leaf", size: 4 }]
+            select_row(mut s.local, 0, s.local_rows)
+            request_move(mut s, .Local, "$root/destination")
+            let .Some(job) = move s.pending else { assert false; return }
+            assert (try std.sys.Fs.make_dir_all("$root/destination")).is_ok()
+            assert (try std.sys.Fs.make_dir_all("$root/leaf")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/leaf/.hidden", "keep")).is_ok()
+            let reply = SolReply {}
+            assert (try move_selection(job, mut reply)).is_err() && reply.moved == 0
+            assert (try std.sys.Fs.read_text("$root/leaf/.hidden")).ok() == .Some("keep")
+            job.op = .CopyItems
+            assert (try move_selection(job, mut reply)).is_err() && reply.moved == 0
+            assert (try std.sys.Fs.lstat("$root/destination/leaf")).is_err()
+        }).is_ok()
+    }
+}
+
+test "Local paste detects dangling destination links before moving any selected file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-collision") { root =>
+            let job = new_job(fixture(), .Move)
+            job.side = .Local
+            job.local = root.clone()
+            job.destination = "$root/destination"
+            job.paths = ["$root/first", "$root/second"]
+            assert (try std.sys.Fs.make_dir_all(job.destination)).is_ok()
+            for path in job.paths { assert (try std.sys.Fs.write_atomic(path, "keep")).is_ok() }
+            assert (try std.sys.Fs.symlink("absent", "$root/destination/second")).is_ok()
+            let reply = SolReply {}
+            assert (try move_selection(job, mut reply)).is_err() && reply.moved == 0
+            for path in job.paths { assert (try std.sys.Fs.read_text(path)).ok() == .Some("keep") }
+            assert (try std.sys.Fs.read_link("$root/destination/second")).ok() == .Some("absent")
+        }).is_ok()
+    }
+}
+
+test "Local paste refuses late links and edited selections but can still move a selected link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-paste") { root =>
+            assert (try std.sys.Fs.make_dir_all("$root/destination")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/changed", "changed")).is_ok()
+            assert (try std.sys.Fs.symlink("changed", "$root/link")).is_ok()
+            for name in ["changed", "link", "selected"] {
+                let selected = name == "selected"
+                let item = if selected { "link" } else { name.clone() }
+                let s = fixture()
+                s.local.path = root.clone()
+                s.local.items = [RemoteEntry { name: item, size: 4, is_symlink: selected }]
+                select_row(mut s.local, 0, s.local_rows)
+                request_move(mut s, .Local, "$root/destination")
+                let .Some(job) = move s.pending else { assert false; return }
+                let reply = SolReply {}
+                assert (try move_selection(job, mut reply)).is_ok() == selected
+            }
+            assert (try std.sys.Fs.read_text("$root/changed")).ok() == .Some("changed")
+            assert (try std.sys.Fs.read_link("$root/destination/link")).ok() == .Some("changed")
+        }).is_ok()
+    }
+}
