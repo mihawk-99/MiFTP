@@ -22,7 +22,7 @@ Hover over a row or use the arrow keys to see the exact sizes and UTC timestamps
 
 **Upload all** and **Download all** explicitly choose one side for every eligible row, including conflicts and newer files on the other side. These commands clear **New only** and apply across all views. Check the replacement count before pressing **Queue selected** or **Ctrl+Enter**.
 
-MiFTP blocks type conflicts, links and conflicting subtrees. Ambiguous timestamps or conflicting contents with no clear newer version require a manual decision. Two-way comparison uses current timestamps and has no previous version history. If both copies have changed since the last run, review proposed replacements. Use **New only** if clocks may disagree.
+MiFTP blocks type conflicts, links and conflicting subtrees. The preview shows links even if they exist on only one side. A local filename containing a line break stops comparison unless you exclude it. Ambiguous timestamps or conflicting contents with no clear newer version require a manual decision. Two-way comparison uses current timestamps and has no previous version history. If both copies have changed since the last run, review proposed replacements. Use **New only** if clocks may disagree.
 
 ## Repeat a sync
 
@@ -40,7 +40,7 @@ The main window stores the folder pairs in `sync.json` alongside the desktop set
 
 With metadata comparison, files with equal sizes and equal valid UTC timestamps are treated as matches. FTP LIST servers can omit a trustworthy timestamp. Equal-size edits that preserve the reported timestamp may be invisible. For important work enable **Compare SHA-256**. It records hashes for each comparable regular file, including files present only on one side. Without XSHA256 the client must read remote files to hash them. This can be expensive over slow links.
 
-The queue saves the preview evidence with each selected path. At batch start, MiFTP checks both directories. Before copying a file and again before publishing its staged replacement, it checks current file types, sizes, timestamps and local file identity. SHA-256 comparison adds content checks and transfer verification. A changed file, unexpected new destination or replaced folder stops the affected work. Compare again to review the current state. Other files may already have finished.
+The queue saves the preview evidence with each selected path. At batch start, MiFTP checks the nearest folder that existed on each side during comparison. It uses local folder identities and the FTP server’s `Unique` identifiers when supplied. A server that changes these identifiers between connections may require a new comparison. Before copying a file and again before publishing its staged replacement, it checks current file types, sizes, timestamps and local file identity. SHA-256 comparison adds content checks and transfer verification. A changed file, unexpected new destination or replaced folder stops the affected work. Compare again to review the current state. Other files may already have finished.
 
 FTP provides no portable atomic compare-and-swap operation. A concurrent server writer can still change a name between the last check and the final rename. Avoid simultaneous writers on shared targets. These checks also depend on accurate server listings and timestamps.
 

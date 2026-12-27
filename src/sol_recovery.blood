@@ -7,6 +7,7 @@ namespace miftp
 // on restart could turn a folder-only creation into a recursive transfer.
 @derive(std.Json)
 priv struct SavedPlan {
+    parents: SyncParents = SyncParents {}
     local: Option<TreeItem> = .None
     remote: Option<TreeItem> = .None
     path: str
@@ -18,7 +19,7 @@ priv struct SavedPlan {
 priv fn transfer_guard(job: SolJob, path: str) -> Vec<SavedPlan> {
     if job.guards.is_empty() { return [] }
     let .Some(pair) = job.guards.get_cloned_str(basename_of(path)) else { return [] }
-    [SavedPlan { local: move pair.local, remote: move pair.remote, path: move pair.path,
+    [SavedPlan { parents: move pair.parents, local: move pair.local, remote: move pair.remote, path: move pair.path,
                  local_root: job.local.clone(), remote_root: job.remote.clone(), folders_only: job.folders_only }]
 }
 
@@ -291,7 +292,7 @@ priv fn checkpoint_queue(mut s: SolState, force: bool) needs { std.sys.Fs } {
 }
 
 priv fn restored_guard(plan: SavedPlan, op: Operation) -> Difference {
-    Difference { path: plan.path.clone(), local: plan.local.clone(), remote: plan.remote.clone(), direction: op }
+    Difference { parents: plan.parents.clone(), path: plan.path.clone(), local: plan.local.clone(), remote: plan.remote.clone(), direction: op }
 }
 
 priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
@@ -378,6 +379,8 @@ priv fn append_restored_path(mut job: SolJob, mut row: TransferRow, options: Eng
     if !row.plan.is_empty() {
         let p: view SavedPlan = row.plan[0]
         if job.local != p.local_root || job.remote != p.remote_root || job.folders_only != p.folders_only { return false }
+        let .Some(first) = job.guards.get_view_str(basename_of(job.paths[0])) else { return false }
+        if first.parents != p.parents { return false }
     }
     let upload = row.op is .Upload
     let source: view str = if upload { row.local } else { row.remote }

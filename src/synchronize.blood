@@ -181,6 +181,7 @@ priv fn enqueue_sync(mut s: SolState, local: str, remote: str, move report: Tree
 priv fn same_metadata(item: Option<TreeItem>, current: Option<RemoteEntry>) -> bool {
     if item is .Some(expected) && current is .Some(actual) {
         return !actual.is_symlink && !expected.link && actual.is_dir == expected.dir &&
+               (expected.identity.is_empty() || actual.stamp is .Local(_) || expected.identity == listing_unique(actual)) &&
                (actual.is_dir || (actual.size_known && actual.size == expected.size && actual.modify == expected.modified &&
                                   (expected.mode is .None || expected.mode == access_bits(actual.mode))))
     }
@@ -221,9 +222,14 @@ priv fn check_sync_plan(job: SolJob)
     defer FtpClient.close(move cli)
     check_tree_path("/", if upload { job.source_parent } else { job.local })?
     require_remote_folder(mut cli, if upload { job.remote } else { job.source_parent })?
-    ensure_plan_parent(mut cli, if upload { job.remote } else { job.local }, job.destination, upload)?
     let local_parent = if upload { job.source_parent.clone() } else { job.destination.clone() }
     let remote_parent = if upload { job.destination.clone() } else { job.source_parent.clone() }
+    if job.paths.is_empty() { fail FtpError { msg: "Missing synchronization selection" } }
+    let .Some(first) = job.guards.get_view_str(basename_of(job.paths[0])) else {
+        fail FtpError { msg: "Missing synchronization comparison" }
+    }
+    check_sync_parents(mut cli, first.parents, local_parent, remote_parent)?
+    ensure_plan_parent(mut cli, if upload { job.remote } else { job.local }, job.destination, upload)?
     let local = std.Map.new<str, RemoteEntry>()
     let remote = std.Map.new<str, RemoteEntry>()
     for item in read_local_items(local_parent, true)? { local.insert_str_view(item.name, item.clone()) }
@@ -231,6 +237,7 @@ priv fn check_sync_plan(job: SolJob)
     for path in job.paths {
         let name = basename_of(path)
         let .Some(pair) = job.guards.get_cloned_str(name) else { fail FtpError { msg: "Missing comparison for $name" } }
+        if pair.parents != first.parents { fail FtpError { msg: "Inconsistent synchronization comparison" } }
         if !same_metadata(pair.local, local.get_cloned_str(name)) || !same_metadata(pair.remote, remote.get_cloned_str(name)) {
             // A selected subdirectory may already have been created to hold
             // another selected item. Creating an existing folder is harmless.

@@ -315,3 +315,83 @@ test "Sync preview Ctrl Enter still queues from a focused control" {
         assert s.queue.get(0) is .Some(job) && job.paths[0] == "/local/doc7"
     }
 }
+
+test "Sync shows one-sided links as blocked conflicts" {
+    let link = TreeItem { path: "alias", dir: false, link: true, size: 0, modified: "" }
+    for original in [Difference { path: "alias", local: .Some(link.clone()) },
+                     Difference { path: "alias", remote: .Some(link.clone()) }] {
+        let pair = original.clone()
+        assert choose_difference(mut pair, false, false)
+        assert pair.blocked && pair.direction is .Idle && next_direction(pair) is .Idle
+    }
+}
+
+test "Sync reports an unrepresentable local name instead of returning an empty comparison" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert (try std.test.with_temp_dir_in("/tmp", "miftp-sync-name") { root =>
+            assert (try std.sys.Fs.write_atomic("$root/one\ntwo", "notes")).is_ok()
+            let folders = std.Map.new<str, str>()
+            assert (try scan_local_tree(root, FileQuery {}, true, mut folders)).is_err()
+        }).is_ok()
+    }
+}
+
+// A rename can preserve all visible metadata, even without a link.
+// Exercise the restored plan as well as a change after batch preflight.
+priv fn sync_substitution(name: str) needs { std.sys.Env, std.sys.Net, SecureIO, std.sys.Dns,
+                                            std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.test.Asserts } {
+    let .Some(root) = std.sys.Env.var("MIFTP_SYNC_ROOT") else { std.test.skip("Requires tests/sync_test.py"); return }
+    let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
+    assert port > 0 && root.starts_with("/tmp/miftp-sync-")
+    let local = "$root/local/$name"
+    let remote = "$root/remote/$name"
+    let download = name.starts_with("local-")
+    let folder = if download { local.clone() } else { remote.clone() }
+    let target = "$folder/notes"
+    let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
+    let s = SolState { cfg, connected: true }
+    s.opts.max_retries = 0
+    s.local.path = local.clone()
+    s.remote.path = "/$name"
+    let job = new_job(s, .CompareTree)
+    let .Ok(report) = move (try tree_report(job)) else { assert false; return }
+    assert enqueue_sync(mut s, local, "/$name", move report, false) == 1
+    let text = queue_text(s)
+    s.queue = std.VecDeque.new<SolJob>()
+    assert restore_queue(mut s, text)
+    restore_connected_queue(mut s)
+    let .Some(copy) = s.queue.get(0) else { assert false; return }
+    assert (try check_sync_plan(copy)).is_ok()
+    if name == "remote-file" {
+        assert (try std.sys.Fs.rename("$root/replacement", target)).is_ok()
+    } else {
+        assert (try std.sys.Fs.rename(folder, "$folder-retained")).is_ok()
+        assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
+    }
+    let stopped = (try check_sync_plan(copy)).is_err()
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    let result = stream_selection(copy, transfer_slots(1), TransferMeter {}, notices)
+    let _ = std.sync.Mutex.into_inner(move notices)
+    if name == "remote-file" { assert (try std.sys.Fs.read_text(target)).ok() == .Some("edit") }
+    else { assert (try std.sys.Fs.exists(target)).ok() == .Some(false) }
+    assert stopped && result.completed_files == 0 && !result.errors.is_empty()
+}
+
+test "Sync stops after a remote save preserving time and length" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { sync_substitution("remote-file") }
+}
+
+test "Sync keeps a new local folder untouched after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { sync_substitution("local-folder") }
+}
+
+test "Sync keeps a new remote folder untouched after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } { sync_substitution("remote-folder") }
+}
+
+test "Sync checks destination folders again when creating selected empty folders" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        sync_substitution("local-empty")
+        sync_substitution("remote-empty")
+    }
+}

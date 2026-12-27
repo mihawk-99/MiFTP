@@ -7,6 +7,53 @@ priv fn sync_identity(st: std.sys.Stat) -> str {
     "${st.dev}/${st.inode_hi}/${st.inode}/${st.modified.ns}"
 }
 
+// Directory mtime and ctime change as other selected children arrive.
+// Keep the stable object identity and reject a link at any depth.
+priv fn sync_local_folder(path: str) -> str needs { std.sys.Fs } fails { FtpError } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is .Dir {
+        return "${st.dev}/${st.inode_hi}/${st.inode}"
+    }
+    fail FtpError { msg: "Missing or unsafe folder in transfer: $path" }
+}
+
+priv fn sync_remote_folder(mut cli: FtpClient, path: str) -> str
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if path == "/" { return "" }
+    require_remote_folder(mut cli, parent_remote_dir(path))?
+    if remote_child(mut cli, path, false)? is .Some(e) && e.is_dir && !e.is_symlink {
+        return listing_unique(e)
+    }
+    fail FtpError { msg: "Missing or unsafe folder in transfer: $path" }
+}
+
+priv fn compared_folder(path: str, above: u64) -> str fails { FtpError } {
+    let dir = path.clone()
+    for _ in 0..above {
+        if dir == "/" { fail FtpError { msg: "Invalid synchronization destination" } }
+        dir = parent_remote_dir(dir)
+    }
+    dir
+}
+
+priv fn check_sync_parents(mut cli: FtpClient, saved: SyncParents, local: str, remote: str)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if !saved.local.identity.is_empty() {
+        let path = compared_folder(local, saved.local.above)?
+        check_tree_path("/", path)?
+        if sync_local_folder(path)? != saved.local.identity {
+            fail FtpError { msg: "$path changed since comparison. Compare again before copying." }
+        }
+    }
+    if !saved.remote.identity.is_empty() {
+        let path = compared_folder(remote, saved.remote.above)?
+        if sync_remote_folder(mut cli, path)? != saved.remote.identity {
+            fail FtpError { msg: "$path changed since comparison. Compare again before copying." }
+        }
+    }
+}
+
 // Query a single object on modern servers. Older LIST implementations
 // need a complete directory read to distinguish links and missing files.
 priv fn sync_remote_entry(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
@@ -81,7 +128,10 @@ priv fn check_sync_file(mut cli: FtpClient, job: FileJob, upload: bool, publishi
         }
     } else if !(pair.local is .None && current is .None) { fail FtpError { msg: error } }
     let parent = parent_remote_dir(job.remote_path)
-    require_remote_folder(mut cli, parent)?
+    check_sync_parents(mut cli, pair.parents, parent_remote_dir(job.local_path), parent)?
+    if pair.parents.remote.identity.is_empty() || pair.parents.remote.above > 0 {
+        require_remote_folder(mut cli, parent)?
+    }
     if pair.remote is .Some(expected) {
         let observed = remote_child(mut cli, job.remote_path, false)?
         // A mode first reported after dispatch was never applied to the

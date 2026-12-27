@@ -47,6 +47,26 @@ def races(root):
                 continue
             (folder / "notes").write_text("home" if side == "local" else "away")
 
+    for name in ("remote-file", "remote-folder", "local-folder", "remote-empty", "local-empty"):
+        for side in ("local", "remote"):
+            folder = root / side / name
+            folder.mkdir(parents=True)
+            if name.startswith(f"{side}-") and name != "remote-file":
+                continue
+            if name.endswith("-empty"):
+                (folder / "notes").mkdir()
+                continue
+            file = folder / "notes"
+            file.write_text("home" if side == "local" else "away")
+            file.chmod(0o600)
+            stamp = 1767225600 if side == "local" else 1577836800
+            os.utime(file, (stamp, stamp))
+
+    replacement = root / "replacement"
+    replacement.write_text("edit")
+    replacement.chmod(0o600)
+    os.utime(replacement, (1577836800, 1577836800))
+
     reads = []
 
     class Handler(FTPHandler):
