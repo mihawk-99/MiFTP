@@ -98,3 +98,58 @@ test "Closing the keyboard path history keeps a partially edited local folder" {
         assert s.pending is .None
     }
 }
+
+test "Failed typed paths stay editable for immediate correction without changing folders" {
+    provide { Sol } {
+        for side in [ActivePane.Local, .Remote] {
+            for synced in [false, true] {
+                let s = fixture()
+                s.connected = true
+                s.active = side
+                s.synced = synced
+                s.prefs.french = side is .Local
+                s.remote.path = "/data"
+                handle_key(mut s, 'l', 0x40, false)
+                insert_text(mut s, "étéx")
+                handle_key(mut s, 13, 0, false)
+                assert s.pending is .Some(_)
+                insert_text(mut s, "ignored while reading")
+                s.pending = .None
+                finish_job(mut s, SolReply { error: "550 Delete %1" })
+                assert s.error && s.local.path == "/home/mihawk" && s.remote.path == "/data"
+                assert wants_text(s) && s.field == path_field(side, true)
+                assert s.input == "étéx" && s.cursor == s.input.len() && !s.all_selected
+                assert s.status.contains("550 Delete %1")
+                if !synced { assert s.status.contains(if s.prefs.french { "chemin" } else { "path" }) }
+                handle_key(mut s, 8, 0, false)
+                assert s.pending is .None && s.input == "été"
+                handle_key(mut s, 13, 0, false)
+                if side is .Local { assert s.pending is .Some(job) && job.local == "/home/mihawk/été" }
+                else { assert s.pending is .Some(job) && job.remote == "/data/été" }
+                s.pending = .None
+                let reply = SolReply {}
+                if side is .Local || synced { reply.local = .Some(Browser { path: "/home/mihawk/été" }) }
+                if side is .Remote || synced { reply.remote = .Some(Browser { path: "/data/été" }) }
+                finish_job(mut s, move reply)
+                assert !s.error && s.field is .None && s.input.is_empty()
+                assert s.active == side && s.pending is .None
+            }
+        }
+    }
+}
+
+test "Path shortcuts can reselect a draft and switch languages without losing it" {
+    provide { Sol } {
+        let s = fixture()
+        handle_key(mut s, 'l', 0x40, false)
+        insert_text(mut s, "a partial path")
+        handle_key(mut s, 'l', 0x41, false)
+        assert s.prefs.french && wants_text(s) && s.input == "a partial path"
+        handle_key(mut s, 'l', 0x40, false)
+        assert s.all_selected && s.input == "a partial path"
+        insert_text(mut s, "nouveau")
+        assert s.input == "nouveau"
+        handle_key(mut s, 27, 0, false)
+        assert s.field is .None && s.local.path == "/home/mihawk" && s.pending is .None
+    }
+}
