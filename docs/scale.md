@@ -34,7 +34,22 @@ After timing, the harness checks every file's path and contents, all outcomes, t
 * Client peak resident memory comes from Linux `VmHWM`. CPU time sums user and system time across client threads in `/proc`. One busy logical CPU is 100%. Peak CPU is the highest sampled rolling average over at least half a second. Server and harness resource use are excluded.
 * The optional test library in `tests/scale_ui.c` injects a window exposure event every 200 ms after rendering begins. It times delivery to the event loop and completion of the next software frame under SDL's dummy driver. Both intervals start at event creation. Only completed samples count. The probe exercises redraws under load and adds work of its own. It cannot measure physical display latency, time to the first frame or the behavior of a desktop compositor.
 
-## Results on December 26, 2026
+## Verification after the recovery and FTP changes
+
+The optimized build for `36c9d9b` (SHA-256 prefix `d6e00d0b97bc`) ran on the same Linux machine with the UI probe enabled and 16 workers. Each row is a single run on local loopback. Startup and saved history are included. Other development work ran on the machine during these checks. Use the figures to assess scale and responsiveness, rather than to rank close results across builds.
+
+| Files | Layout | Direction | Seconds | Files/s | Peak MiB | CPU mean / peak | Dispatch p95 | Frame p95 / max | Samples |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | Flat | Upload | 11.57 | 8,645 | 300.0 | 233% / 315% | 40.0 ms | 79.3 / 178.9 ms | 51 |
+| 100,000 | Flat | Download | 7.90 | 12,655 | 350.5 | 470% / 713% | 25.2 ms | 111.7 / 156.8 ms | 37 |
+| 100,000 | Nested | Upload | 7.10 | 14,091 | 85.2 | 300% / 391% | 1.7 ms | 24.1 / 28.2 ms | 29 |
+| 100,000 | Nested | Download | 4.42 | 22,619 | 79.9 | 440% / 496% | 1.0 ms | 21.3 / 23.9 ms | 21 |
+| 1,000,000 | Nested | Upload | 58.84 | 16,996 | 178.6 | 352% / 390% | 1.5 ms | 25.0 / 53.4 ms | 291 |
+| 1,000,000 | Nested | Download | 50.42 | 19,834 | 172.4 | 421% / 506% | 3.0 ms | 40.4 / 174.2 ms | 251 |
+
+Every path, byte and saved result passed verification. The 100,000-file histories used 196 pages each. The million-file histories each used 1,954 pages and 149.9 MiB. The flat selection needed more memory per file than the earlier ordered-meter measurements below. A single folder job has lower overhead than selecting each file individually. Redraws continued in every trial, with occasional noticeable pauses.
+
+## Earlier results on December 26, 2026
 
 These are single runs on a Ryzen 7 5700X3D with 16 logical CPUs, CachyOS Linux 7.3.8 and local F2FS storage. Binary identifiers are the first 12 characters of the executable SHA-256. Results apply to the tested loopback setup. See the [client comparison](benchmarks.md) for a separate test that times the data channel.
 

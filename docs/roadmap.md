@@ -5,7 +5,7 @@
 
 The local starting point is `9567b9c`. A checked item has supporting tests or a documented manual check. External distribution and publication require separate approval.
 
-Evidence and reproduction steps are in [compatibility checks](compatibility.md), [desktop measurements](benchmarks.md), [scale testing](scale.md) and [Linux packages](packaging.md). CI has been validated locally. A hosted run, production signing and native Windows and macOS links remain unverified.
+Evidence and reproduction steps are in [compatibility checks](compatibility.md), [desktop measurements](benchmarks.md), [scale testing](scale.md) and [Linux packages](packaging.md). GitHub's [hosted Linux job](https://github.com/mihawk-99/MiFTP/actions/runs/52054442179) passed on `36c9d9b`. Production signing and native Windows and macOS links remain unverified.
 
 ## 1. File integrity
 
@@ -14,6 +14,8 @@ Evidence and reproduction steps are in [compatibility checks](compatibility.md),
 - [x] Make listing errors visible and stop transfers and destructive operations on ambiguous names or metadata.
 - [x] Support configurable legacy FTP filename encodings and reject unrepresentable names.
 - [x] Revalidate recovered files and preserve changed copies.
+- [x] Verify cut inventories and recheck each source and destination before removal. Review the [remaining race window](desktop.md#move-copy-and-delete).
+- [ ] Preserve the original overwrite decision across retries and concurrent edits.
 
 ## 2. Scale and transfer quality
 
@@ -31,10 +33,10 @@ Evidence and reproduction steps are in [compatibility checks](compatibility.md),
 
 ## 4. Desktop
 
-- [ ] Improve Site Manager organization, queue controls and diagnostics.
-- [ ] Schedule transfers, completion actions and repeatable synchronization with conflict safeguards.
-- [ ] Review editing, drag and drop, keyboard navigation, accessibility, scaling and English and French UI.
-- [ ] Exercise the application in isolated desktop sessions and review rendered screens.
+- [x] Improve [Site Manager](site-manager.md) organization, queue controls and diagnostics.
+- [x] Add [scheduled transfers and completion actions](scheduling.md) and [recurring synchronization](sync.md#repeat-a-sync) with conflict safeguards.
+- [x] Review editing, two-way X11 Dolphin drags, keyboard navigation, accessibility, scaling and English and French UI.
+- [x] Exercise the application in isolated desktop sessions and review rendered screens.
 
 ## 5. Distribution
 
