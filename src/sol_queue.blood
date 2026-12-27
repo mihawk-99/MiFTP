@@ -202,9 +202,9 @@ priv fn status_bar(c: Canvas, v: Layout, s: SolState) needs { Sol } {
         fill(c.cr, box(v.w - 246.0, y + STATUS_H - 3.0, 155.0*s.progress, 2.5), 0.0, p.focus, 1.0)
     }
     let note = action_hint(s, s.hover)
-    let selected = if s.queue_focus { queue_marked(s) } else { 0u64 }
+    let selected = if s.queue_focus && s.busy is .Idle && !s.error && note.is_empty() { queue_marked(s) } else { 0u64 }
     let status = if !note.is_empty() { note }
-                 else if selected > 0 && !s.error && s.busy is .Idle { if s.prefs.french { "Sélection : $selected  ·  Clic droit pour les actions" } else { "$selected selected  ·  Right-click for transfer actions" } }
+                 else if selected > 0 { if s.prefs.french { "Sélection : $selected  ·  Clic droit pour les actions" } else { "$selected selected  ·  Right-click for transfer actions" } }
                  else if s.error || !(s.busy is .Idle) || s.connected || s.status == s.last_result { s.status.clone() } else { "" }
     ui_text(c, status, box(5.0, y, v.w - 460.0, STATUS_H), if s.error { p.error } else { p.text }, .Left)
     let summary = if s.prefs.live_speed && copying(s.busy) {
@@ -233,6 +233,7 @@ priv fn queue_parent(s: SolState, index: u64) -> view TransferRow {
 priv fn queue_lines(s: SolState) -> u64 {
     if filtering(s.queue_search) { return s.queue_search.lines.len() }
     let count = tab_count(s, s.chosen_tab)
+    if !s.queue_expanded { return count }
     let top = if s.chosen_tab is .Waiting { s.pending_rows.len() } else { count }
     for i in 0..top {
         let row = queue_parent(s, i)
@@ -280,9 +281,12 @@ priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: Transf
 priv fn unfiltered_lines(c: Canvas, s: SolState, mut hits: Vec<Target>, start: u64, end: u64, first_y: f64,
                          cols: QueueColumns) needs { Sol } {
     let y = first_y
-    let offset = 0u64
     let rows = if s.chosen_tab is .Waiting { s.pending_rows.len() } else { tab_count(s, s.chosen_tab) }
-    for i in 0..rows {
+    // Each collapsed row occupies exactly one line. Seek straight to the
+    // viewport, leaving the offset at the end if it starts in waiting jobs.
+    let begin = if s.queue_expanded { 0u64 } else { std.num.min(rows, start) }
+    let offset = begin
+    for i in begin..rows {
         if offset >= end { break }
         let parent = queue_parent(s, i)
         let stop = offset + 1 + if parent.expanded { parent.children.len() } else { 0 }

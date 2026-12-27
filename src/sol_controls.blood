@@ -205,7 +205,19 @@ priv fn apply_controls(mut s: SolState, live: Vec<LiveBatch>, notices: std.sync.
     s.queue_edits = false
 }
 
+priv fn open_children(rows: Vec<TransferRow>) -> bool {
+    for row in rows {
+        if row.expanded && !row.children.is_empty() { return true }
+    }
+    false
+}
+
 priv fn expand_transfer(mut s: SolState, index: u64) {
+    let live = if s.chosen_tab is .Waiting { s.pending_rows.len() } else { tab_count(s, s.chosen_tab) }
+    if index >= live { return }
+    let row = queue_parent(s, index)
+    let children = !row.children.is_empty()
+    let opening = !row.expanded
     invalidate_history(mut s.queue_search)
     if s.chosen_tab is .Waiting && index < s.pending_rows.len() {
         let i = s.pending_rows[index]
@@ -215,4 +227,10 @@ priv fn expand_transfer(mut s: SolState, index: u64) {
     } else if s.chosen_tab is .Successful && index < s.succeeded.len() {
         s.succeeded[index].expanded = !s.succeeded[index].expanded
     }
+    // A folder opened during discovery can gain its first children later.
+    if !children { return }
+    // Opening is constant time. Check for other open folders only on a
+    // collapse, never on each repaint. A discarded row can only leave the
+    // hint conservatively true until the next collapse.
+    s.queue_expanded = opening || open_children(s.running) || open_children(s.failed) || open_children(s.succeeded)
 }

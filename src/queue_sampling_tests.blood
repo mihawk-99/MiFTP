@@ -1,0 +1,114 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Flat transfer progress and scrolling retain file identities across samples" {
+    provide { Sol, std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 2048u64 }
+        let count = n/2
+        let s = fixture()
+        s.connected = true
+        let paths = Vec.with_capacity<str>(n)
+        for i in 0..n { paths.push("/tmp/report-$i") }
+        enqueue(mut s, .Upload, move paths, "/data")
+        let meter = TransferMeter {}
+        watch_ordered_rows(mut meter, s.running, 0)
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        live.push_linear(LiveBatch { id: 0, first: 0, count: n, meter: std.sync.Shared.new(move meter) })
+        let slots = transfer_slots(16)
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        defer { let _ = std.sync.Mutex.into_inner(move notices) }
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 900)
+        defer Sol.drop_surface(surface)
+        let v = layout_custom(1280, 900, s.prefs)
+        sync_rows(mut s, v)
+        let c = canvas(surface, art, v.scale)
+        defer drop_canvas(c)
+        let hits: Vec<Target> = []
+        live[0].meter.with { m =>
+            m.batch.total.store(64*n, .Release)
+            m.discovered.store(n, .Release)
+            for i in 0..n {
+                expect_file(m.rows[i], 64)
+                if i < count {
+                    start_file(m.rows[i], 1000)
+                    test_bytes(m.rows[i], 64)
+                    finish_file(m.rows[i], true, false)
+                } else if i < count+16 {
+                    start_file(m.rows[i], 1000)
+                    test_bytes(m.rows[i], i-count+1)
+                }
+            }
+            m.completed.store(count, .Release)
+        }
+        report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
+        refresh_matches(mut s)
+        assert s.succeeded.len() == count && s.active_rates.len() == 16
+        assert s.progress == (count*64 + 136).to_f64() / (n*64).to_f64()
+        let before = std.perf.now_ns()
+        for i in 0..20 {
+            live[0].meter.with { m =>
+                let row = count+i
+                test_bytes(m.rows[row], if i < 16 { 63-i } else { 63 })
+                finish_file(m.rows[row], true, false)
+                start_file(m.rows[row+16], 1100+i)
+                test_bytes(m.rows[row+16], 1)
+                m.completed.store(row+1, .Release)
+            }
+            report_batches(mut s, mut live, slots, TransferTotals {}, 0, 2000000000+i*125000000, notices)
+            refresh_matches(mut s)
+            assert s.pending_rows[0] == count+i+1 && s.active_rates.len() == 16
+        }
+        let elapsed = std.perf.now_ns()-before
+        assert s.succeeded.len() == count+20 && s.failed.is_empty()
+        assert s.progress == ((count+20)*64+16).to_f64()/(n*64).to_f64()
+        if n > 10000 { std.sys.Stdio.eprintln("Flat $n rows, 20 progress samples ${elapsed/1000} us") }
+        for tab in [TransferTab.Waiting, .Successful] {
+            s.chosen_tab = tab
+            let length = tab_count(s, tab)
+            s.queue_top = length-s.queue_visible
+            queue_view(c, v, s, mut hits)
+            let draw = std.perf.now_ns()
+            for _ in 0..20 {
+                hits.clear()
+                queue_view(c, v, s, mut hits)
+            }
+            let duration = std.perf.now_ns()-draw
+            assert fit_target(hits, .QueueItem(length-1)).w > 0.0
+            assert queue_lines(s) == length
+            if n > 10000 { std.sys.Stdio.eprintln("Flat $length visible parents, 20 end redraws ${duration/1000} us") }
+        }
+        for batch in move live { release_monitor(move batch) }
+    }
+}
+
+test "Flat scrolling honors expansion before a folder scan and after archiving" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/tmp/first", "/tmp/last"], "/data")
+    expand_transfer(mut s, 1)
+    assert queue_lines(s) == 2
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch {
+        id: 0, first: 0, count: 2, children: [ChildSlot {}], meter: std.sync.Shared.new(TransferMeter {}),
+    })
+    post_notice(notices, ChildNotice {
+        batch: 0, row: 1, worker: 0, page: .Some(FolderResume {
+            files: [ChildFile { name: "notes.txt", size: 43 }, ChildFile { name: "empty", size: 0 }], dirs: [],
+        }),
+    })
+    collect_notices(mut s, mut live, notices)
+    for batch in move live { release_monitor(move batch) }
+    assert queue_lines(s) == 4
+    archive_transfer(mut s, false, "")
+    s.chosen_tab = .Successful
+    assert queue_lines(s) == 4
+    expand_transfer(mut s, 1)
+    assert queue_lines(s) == 2
+}
