@@ -39,6 +39,80 @@ class PublicationTest(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
 
+    def test_retry_keeps_first_local_destination(self):
+        write(self.target, b"server", MIDDLE)
+        client = self.client
+        for policy, existed, interrupt in (([], False, False), ([], True, True),
+                                           (["--resume"], True, False), (["--newer"], True, False)):
+            with self.subTest(policy=policy, existed=existed, interrupt=interrupt):
+                client.unlink(missing_ok=True)
+                if existed:
+                    write(client, b"old", EARLY)
+                reads = []
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        reads.append(path)
+                        if len(reads) == 1:
+                            # Preserve the date for --newer so an approved
+                            # replacement cannot be inferred from ordering.
+                            write(client, b"my edit", EARLY if policy == ["--newer"] else LATE)
+                            if interrupt:
+                                return self.respond("451 Please retry.")
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--retries", "1", *policy, "download", "/report", self.local)
+                self.assertTrue(reads, result)
+                self.assertEqual(client.read_bytes(), b"my edit", result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(list(self.local.iterdir()), [client])
+
+    def test_retry_keeps_first_upload_source(self):
+        client = self.client
+        for edit in (True, False):
+            with self.subTest(edit=edit):
+                write(client, b"client", MIDDLE)
+                write(self.target, b"server", EARLY)
+                stores = []
+
+                class Handler(FTPHandler):
+                    def ftp_STOR(self, path, mode="w"):
+                        stores.append(path)
+                        if len(stores) == 1:
+                            if edit:
+                                write(client, b"edited", LATE)
+                            return self.respond("451 Please retry.")
+                        return super().ftp_STOR(path, mode)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--retries", "1", "--newer", "upload", client, "/")
+                self.assertEqual(self.target.read_bytes(), b"server" if edit else b"client", result)
+                self.assertEqual(result.returncode, int(edit), result)
+                self.assertEqual(len(stores), 1 if edit else 2)
+                self.assertEqual(list(self.remote.iterdir()), [self.target])
+
+    def test_upload_changed_while_waiting_for_worker(self):
+        files = [self.local / name for name in ("first", "second")]
+        for path in files:
+            write(path, b"client", MIDDLE)
+        stores = []
+
+        class Handler(FTPHandler):
+            def ftp_STOR(self, path, mode="w"):
+                stores.append(path)
+                if len(stores) == 1:
+                    # Both sizes and times were collected during the scan.
+                    for source in files:
+                        write(source, b"edited", LATE)
+                return super().ftp_STOR(path, mode)
+
+        with server(self.remote, Handler) as run:
+            result = run("-j", "1", "upload", self.local, "/")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(len(stores), 1, result)
+        self.assertFalse(list((self.remote / self.local.name).iterdir()), result)
+
     def test_newer_download_source_replaced(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"server", LATE)

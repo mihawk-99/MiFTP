@@ -200,8 +200,15 @@ priv fn remove_local_partial(path: str) needs { std.sys.Fs } {
 // fails verification and the worker's next attempt restarts at offset zero.
 priv fn batch_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool,
-    opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>,
+    opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, mut first: Option<Option<std.sys.Stat>>,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    // Keep the initial observation, including a missing file, across
+    // reconnects and the full restart after a bad resume prefix.
+    let before = local_guard(job, upload)?
+    if first is .Some(saved) && before != saved {
+        fail FtpError { msg: "Local file changed during transfer. Left unchanged: ${job.local_path}" }
+    }
+    first = .Some(before)
     if job.deferred_check {
         // The user may have edited either file while its row was paused.
         // A batch listing collected before Resume is no longer sufficient.
@@ -212,16 +219,15 @@ priv fn batch_file(
         let result = try { revalidate_file(mut cli, fresh, slot, slots, mut ready, saved, upload, true, opts)? }
                      catch { FtpError { msg } => fail FtpError { msg: "Recovery failed: $msg" } }
         if result == FILE_SKIPPED { credit_existing(slot, job.size); return true }
-        return transfer_checked_batch(mut cli, ready, slot, slots, current, upload, opts, fresh)?
+        return transfer_checked_batch(mut cli, ready, slot, slots, current, upload, opts, fresh, before)?
     }
-    transfer_checked_batch(mut cli, job, slot, slots, current, upload, opts, queue)?
+    transfer_checked_batch(mut cli, job, slot, slots, current, upload, opts, queue, before)?
 }
 
 priv fn transfer_checked_batch(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, upload: bool,
-    opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>,
+    opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, before: Option<std.sys.Stat>,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    let before = local_guard(job, upload)?
     let guard = RemoteGuard { missing: job.must_create }
     if (opts.conflict is .Newer || job.revalidate) &&
        !source_is_newer(mut cli, job, upload, queue, before, mut guard, slots, slot)? {
