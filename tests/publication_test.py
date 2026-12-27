@@ -51,6 +51,38 @@ class PublicationTest(unittest.TestCase):
     def test_newer_upload_mlsd_only_timestamp_changed(self):
         self.check_touch(mlst=False)
 
+    def test_turbo_missing_target_does_not_reread_siblings(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        commands = []
+
+        class Handler(FTPHandler):
+            def on_connect(self):
+                self._extra_feats = [*self._extra_feats, "TURBO"]
+
+            def process_command(self, cmd, *args, **kwargs):
+                commands.append(cmd)
+                return super().process_command(cmd, *args, **kwargs)
+
+            def ftp_MLST(self, path):
+                if Path(path) == target and not target.exists():
+                    # ftpsrv prints strerror(ENOENT) without a final period.
+                    self.respond("550 No such file or directory")
+                    return
+                return super().ftp_MLST(path)
+
+        for options in ([], ["--newer"]):
+            with self.subTest(options=options), server(self.remote, Handler) as run:
+                target.unlink(missing_ok=True)
+                commands.clear()
+                result = run(*options, "upload", self.client, "/")
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(target.read_bytes(), b"client")
+                after_store = commands[commands.index("STOR") + 1:]
+                self.assertIn("MLST", after_store)
+                self.assertNotIn("MLSD", after_store)
+                self.assertNotIn("LIST", after_store)
+
     def check_touch(self, *, mlst):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"server", EARLY)

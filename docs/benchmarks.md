@@ -95,6 +95,19 @@ The following separate runs used the same Xvfb display settings and server for F
 
 All 48 trials passed, covering 3,996 files. MiFTP finished the small-file download interval sooner. Small-file upload times varied between runs. FileZilla was faster on delayed uploads with two workers. MiFTP was faster with eight, even counting the last rename. The server saw eight transfer sessions for both clients in those trials. Each MiFTP upload retained the SIZE check and temporary-file rename. The result depends on worker limits, server behavior and batch size. The shared timers do not establish which desktop finishes an entire user action first.
 
+### Individual uploads to ftpsrv
+
+The tuned ftpsrv server returns `550 No such file or directory` without a terminal period when MLST cannot find a file. MiFTP used to follow that reply with MLSD and LIST for every new destination. This repeatedly read a growing directory. MiFTP now recognizes this exact reply on servers advertising both TURBO and MLST. Other ambiguous replies still require further checks.
+
+The [isolated scale test](scale.md) ran with `--flat --workers 1 --files 1000` and no UI probe. Linux `taskset -c 15` confined the client, server and harness to one logical CPU. Each trial used fresh destinations on local F2FS storage. Three trials per build alternated which build ran first. All files and saved outcomes passed verification.
+
+| Median seconds from launch to saved outcome | Before (`8e11230af1fd`) | After (`c92236fecfc9`) |
+| --- | ---: | ---: |
+| Upload | 4.78 | 1.46 |
+| Return download | 0.37 | 0.46 |
+
+Uploads took 3.93–5.94 seconds before and 0.93–1.47 seconds after. The download intervals overlapped at 0.36–0.41 and 0.36–0.47 seconds respectively. The harness polls every 50 ms. The missing-destination check applies to uploads in this workload.
+
 ## Earlier data-channel comparison on December 26, 2026
 
 This run used a Ryzen 7 5700X3D with 16 logical CPUs, CachyOS Linux 7.3.8, tmpfs, software rendering, pyftpdlib 2.2.0 and FileZilla 3.72.1. All values are medians in seconds over three trials. Lower is faster. The two MiFTP builds were the saved baseline (`1dadab9241ab`) and the optimized listing milestone (`26d9130af985`). These identifiers are the first 12 digits of each executable's SHA-256.

@@ -69,6 +69,14 @@ priv fn remote_modified(mut cli: FtpClient, path: str) -> Option<i64>
     .None
 }
 
+// ftpsrv prints strerror(ENOENT) verbatim. Accept its unpunctuated MLST
+// response only on that protocol variant. This avoids a live directory
+// scan per new file without treating arbitrary 550 replies as absence.
+priv fn mlst_absent(feat: ServerFeatures, reply: FtpReply) -> bool {
+    feat.mlst && reply.code == 550 && (reply.text == "550 No such file or directory." ||
+        (feat.turbo && reply.text == "550 No such file or directory"))
+}
+
 priv fn require_remote_absent(mut cli: FtpClient, path: str)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
@@ -81,7 +89,7 @@ priv fn require_remote_absent(mut cli: FtpClient, path: str)
         if cli.feat.mlst {
             let info = cli.send_command("MLST $path")?
             if info.code == 250 { fail FtpError { msg: "Remote file appeared since listing: $path" } }
-            if info.code == 550 && info.text == "550 No such file or directory." { return }
+            if mlst_absent(cli.feat, info) { return }
             if info.code == 500 || info.code == 502 || info.code == 504 { cli.feat.mlst = false }
             else if info.code != 550 { fail FtpError { msg: "Cannot check remote file: $path" } }
         }
@@ -99,6 +107,19 @@ priv fn require_remote_absent(mut cli: FtpClient, path: str)
         }
     }
     fail FtpError { msg: "Cannot confirm a new remote destination. Left unchanged: $path" }
+}
+
+test "MLST absence requires an exact missing-file response" {
+    let plain = ServerFeatures { mlst: true }
+    let turbo = ServerFeatures { mlst: true, turbo: true }
+    let missing = FtpReply { code: 550, text: "550 No such file or directory" }
+    assert mlst_absent(turbo, missing)
+    assert !mlst_absent(plain, missing)
+    assert !mlst_absent(ServerFeatures { turbo: true }, missing)
+    assert mlst_absent(plain, FtpReply { code: 550, text: "550 No such file or directory." })
+    assert !mlst_absent(turbo, FtpReply { code: 450, text: "450 No such file or directory" })
+    assert !mlst_absent(turbo, FtpReply { code: 550, text: "550 Permission denied" })
+    assert !mlst_absent(turbo, FtpReply { code: 550, text: "550 No such file or directory (denied)" })
 }
 
 priv fn check_remote_guard(mut cli: FtpClient, path: str, guard: RemoteGuard, slots: TransferSlots, slot: FileMeter)
