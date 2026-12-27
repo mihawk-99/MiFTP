@@ -154,3 +154,39 @@ test "Recurring sync waits for a successful save and preserves unreadable settin
         }).is_ok()
     }
 }
+
+test "Recurring sync retries a due comparison after saving its deadline failed" {
+    provide { Sol, std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-repeat-retry") { root =>
+            let s = fixture()
+            s.connected = true
+            s.prefs.french = true
+            s.repeats.path = "$root/new/sync.json"
+            let rule = connection_rule(s)
+            rule.local = root.clone()
+            rule.remote = "/data"
+            rule.next = 1
+            rule.minutes = 1440
+            s.repeats.rules.push(move rule)
+            assert run_due_sync(mut s)
+            assert s.repeats.failed && s.page is .Recurring && s.pending is .None
+            assert (try std.sys.Fs.make_dir_all("$root/new")).is_ok()
+            repeat_action(mut s, .Repeat(.Retry))
+            save_rules(mut s)
+            let now = schedule_now()
+            assert !s.repeats.failed
+            assert due_rule(s, now) == .Some(0)
+            assert !s.error && s.status == tr(s, "Recurring sync updated.")
+            let saved = RecurringSync {}
+            let text: Option<str> = try std.sys.Fs.read_text(s.repeats.path)
+            assert restore_rules(mut saved, text ?? "")
+            assert saved.rules[0].next == 1
+            s.repeats.next_poll = 0
+            assert run_due_sync(mut s) && s.pending is .Some(job) && job.op is .CompareTree
+            assert s.repeats.rules[0].next >= now + 86400
+            let _ = std.mem.replace(mut s.pending, .None)
+            finish_job(mut s, SolReply {})
+            assert due_rule(s, now) is .None
+        }).is_ok()
+    }
+}
