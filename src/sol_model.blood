@@ -107,6 +107,10 @@ priv fn transfer_row(job: SolJob, i: u64) -> TransferRow {
     }
     if job.resume_tree is .Some(tree) {
         row.scanned = true
+        // The last meter sample may predate whole pages of discovery.
+        // Sum the saved inventory once, never during a display refresh.
+        row.size = 0
+        for file in tree.files { row.size = add_size(row.size, file.size) }
         row.children = tree.files.clone()
         row.remaining_dirs = tree.dirs.clone()
     }
@@ -155,14 +159,20 @@ priv fn apply_reading(mut row: TransferRow, part: FileReading, now: u64, complet
 
 priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter, now: u64, complete: bool) -> FileReading {
     let sum = read_meter(meter.batch)
-    let restored = meter.restored.load(.Acquire)
-    sum.restored = restored
-    sum.files = meter.discovered.load(.Acquire) + restored
-    sum.finished = meter.completed.load(.Acquire) + restored
+    sum.scan_results = meter.scan_results.load(.Acquire)
+    sum.finished = meter.completed.load(.Acquire) + sum.scan_results
+    sum.files = meter.discovered.load(.Acquire) + sum.scan_results
     sum.scanning = meter.scanning.load(.Acquire)
     for i in 0..meter.rows.len() {
         let index = first + i
         let part = row_reading(meter, i)
+        // Each saved tree resumes as its own batch. Keep its known totals
+        // while the scanner rechecks entries and discovers more folders.
+        if sum.scanning && rows[index].recovering && rows[index].scanned {
+            sum.files = std.num.max(sum.files, rows[index].children.len())
+            part.total = std.num.max(part.total, rows[index].size)
+            sum.total = std.num.max(sum.total, part.total)
+        }
         sum.done += part.done
         sum.existing += part.existing
         if rows[index].outcome == 0 && (complete || part.started != 0 || part.outcome != 0 || part.total != 0) {

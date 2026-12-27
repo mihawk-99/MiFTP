@@ -87,6 +87,21 @@ class DesktopQueue(unittest.TestCase):
         path.write_bytes(data)
         os.utime(path, (modified, modified))
 
+    def test_recovered_directory_progress(self):
+        for base in (self.local, self.remote):
+            (base / "inventory").mkdir()
+            for index in range(640):
+                self.put(base / "inventory" / str(index), b"data")
+        self.put(self.local / "inventory/up", b"send")
+        self.put(self.remote / "inventory/down", b"recv")
+        env = dict(os.environ, MIFTP_PROGRESS_PORT=str(self.port),
+                   MIFTP_PROGRESS_ROOT=str(self.local), BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run(["blood", "test", "-k", "Recovered directory progress"], env=env,
+                       cwd=Path(__file__).resolve().parents[1], timeout=120, check=True)
+        self.assertEqual((self.remote / "inventory/up").read_bytes(), b"send")
+        self.assertEqual((self.local / "inventory/down").read_bytes(), b"recv")
+        self.assertEqual(self.reads, [self.remote / "inventory/down"])
+
     def test_crash_before_the_first_progress_update(self):
         # Kill immediately upon opening the first data stream. The last
         # checkpoint can predate both the first byte and meter.started.

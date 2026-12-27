@@ -85,9 +85,9 @@ priv fn feed_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, move 
     if !meter.rows.is_empty() { expect_file(row_meter(meter, file.row), file.size) }
     let queued = queue.with { mut ready =>
         ready.files.push_back(move file)
+        let _ = meter.discovered.fetch_add(1, .Release)
         ready.files.len()
     }
-    let _ = meter.discovered.fetch_add(1, .Release)
     if queued >= 4096 {
         // Limit look-ahead on very large directories. Sleeping here yields
         // to the consumers even on a single-core Blood task pool.
@@ -104,10 +104,18 @@ priv struct ScanReport {
     issues: Vec<str> = []
     ignored: u64 = 0
     restored: u64 = 0
-    restored_skips: u64 = 0
     unqueued: u64 = 0
     cut: bool = false
     receipt: Vec<CutItem> = []
+}
+
+// The live count and the final report must agree even when no worker
+// handles this file. These results never contribute to the transfer rate.
+priv fn scan_result(meter: TransferMeter, mut report: ScanReport, outcome: u8) {
+    if outcome == FILE_OK { report.restored += 1 }
+    else if outcome == FILE_SKIPPED { report.ignored += 1 }
+    else { report.unqueued += 1 }
+    let _ = meter.scan_results.fetch_add(1, .Release)
 }
 
 priv struct ScanDir {
@@ -138,7 +146,7 @@ priv fn enqueue_children(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
         let file: view ChildFile = files[n]
         if saved && file.cancelled && file.outcome == FILE_FAILED {
-            report.unqueued += 1
+            scan_result(meter, mut report, FILE_FAILED)
             report.issues.push("${file.name}: Cancelled")
             expect_file(slot, 0)
             finish_file(slot, false, false)
@@ -232,9 +240,9 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
                 if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
                 if !listing_name(ent.name) { fail FtpError { msg: "Unsupported filename in ${dir.local}" } }
                 let name = std.path.join(relative, ent.name)
-                if excluded(report.exclude, name, ent.kind is .Dir) { report.ignored += 1; continue }
+                if excluded(report.exclude, name, ent.kind is .Dir) { scan_result(meter, mut report, FILE_SKIPPED); continue }
                 if ent.kind is .Dir { page.dirs.push(move name); continue }
-                if !(ent.kind is .File) { report.ignored += 1; continue }
+                if !(ent.kind is .File) { scan_result(meter, mut report, FILE_SKIPPED); continue }
                 let path = std.path.join(dir.local, ent.name)
                 let st = try { std.sys.Fs.lstat(path)? }
                          catch { e => fail FtpError { msg: "Cannot stat $path ($e)" } }
@@ -246,9 +254,9 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
             for ent in scan_directory(mut cli, .List, dir.remote, retries, slots)? {
                 if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
                 if !listing_name(ent.name) { fail FtpError { msg: "Unsupported filename in ${dir.remote}" } }
-                if ent.is_symlink { report.ignored += 1; continue }
+                if ent.is_symlink { scan_result(meter, mut report, FILE_SKIPPED); continue }
                 let name = std.path.join(relative, ent.name)
-                if excluded(report.exclude, name, ent.is_dir) { report.ignored += 1; continue }
+                if excluded(report.exclude, name, ent.is_dir) { scan_result(meter, mut report, FILE_SKIPPED); continue }
                 if ent.is_dir { page.dirs.push(move name); continue }
                 let path = join_remote_path(dir.remote, ent.name)
                 page.files.push(ChildFile {
@@ -319,7 +327,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
         let slot = row_meter(meter, i)
         if file_cancelled(slot) {
             if !meter.rows.is_empty() { expect_file(slot, 0); finish_file(slot, false, false) }
-            report.unqueued += 1
+            scan_result(meter, mut report, FILE_FAILED)
             report.issues.push("${job.paths[i]}: Cancelled")
             continue
         }
@@ -382,7 +390,7 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         }
     }
     if job.resume_tree is .None && excluded(report.exclude, basename_of(path), dir) {
-        report.ignored += 1
+        scan_result(meter, mut report, FILE_SKIPPED)
         if !meter.rows.is_empty() {
             expect_file(row_meter(meter, i), 0)
             finish_file(row_meter(meter, i), true, true)

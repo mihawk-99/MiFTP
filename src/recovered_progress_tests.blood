@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn recovered_progress(upload: bool, rejected: bool)
+    needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, SecureIO } {
+    let .Some(value) = std.sys.Env.var("MIFTP_PROGRESS_PORT") else { return }
+    let .Some(root) = std.sys.Env.var("MIFTP_PROGRESS_ROOT") else { return }
+    let s = fixture()
+    s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+    let job = new_job(s, if upload { .Upload } else { .Download })
+    job.source_parent = if upload { root.clone() } else { "/" }
+    job.destination = if upload { "/" } else { root.clone() }
+    job.paths = [std.path.join(job.source_parent, "inventory")]
+    job.recovering = true
+    job.opts.verify_sha256 = false
+    job.opts.show_progress = false
+    let files: Vec<ChildFile> = []
+    for i in 0..640 {
+        files.push(ChildFile {
+            name: "$i", size: 4, modified: .Some(1600000000000000000), transferred: 4,
+            outcome: if i < 638 { FILE_OK } else { FILE_SKIPPED },
+        })
+    }
+    if rejected {
+        files.push(ChildFile { name: "missing", size: 4, outcome: FILE_OK, transferred: 4 })
+        files.push(ChildFile { name: "cancelled", size: 4, outcome: FILE_FAILED, cancelled: true })
+    } else {
+        files.push(ChildFile { name: if upload { "up" } else { "down" }, size: 4 })
+    }
+    job.resume_tree = .Some(FolderResume { files: move files, dirs: [] })
+    s.running = transfer_rows(job)
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    let sum = stream_selection(job, transfer_slots(2), meter, notices)
+    let _ = std.sync.Mutex.into_inner(move notices)
+    let reading = update_rows(mut s.running, 0, meter, std.perf.now_ns(), !rejected)
+    assert reading.existing == 2560 && sum.skipped_files == 2
+    if rejected {
+        assert sum.failed_files == 2 && sum.total_files == 642
+        assert reading.files == sum.total_files && reading.finished == sum.total_files
+        assert reading.done == 0 && s.running[0].outcome == FILE_FAILED
+    } else {
+        assert sum.failed_files == 0 && sum.total_files == 641
+        assert reading.files == 641 && reading.finished == 641
+        assert reading.done == 4 && s.running[0].outcome == FILE_OK
+        s.busy = job.op
+        finish_job(mut s, SolReply { summary: .Some(move sum) })
+        let verb = if upload { "Uploaded" } else { "Downloaded" }
+        assert s.status == "$verb 1 file  ·  4 B  ·  638 restored  ·  2 skipped"
+    }
+}
+
+test "Recovered directory progress counts failed and cancelled checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        recovered_progress(false, true)
+        recovered_progress(true, true)
+    }
+}
+
+test "Recovered directory progress separates restored and transferred files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        recovered_progress(false, false)
+        recovered_progress(true, false)
+    }
+}
+
+test "Recovered directory progress keeps the known inventory while checking the first file" {
+    let s = fixture()
+    let job = new_job(s, .Download)
+    job.paths = ["/inventory"]
+    job.destination = "/local"
+    job.recovering = true
+    // A checkpoint taken during discovery can have a partial size.
+    job.sizes = [4]
+    let files: Vec<ChildFile> = []
+    for i in 0..4096 { files.push(ChildFile { name: "$i", size: 4 }) }
+    job.resume_tree = .Some(FolderResume { files: move files, dirs: ["later"] })
+    s.running = transfer_rows(job)
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    meter.scanning.store(true, .Release)
+    meter.batch.total.store(4, .Release)
+    meter.scan_results.store(1, .Release)
+    expect_file(meter.rows[0], 0)
+    expect_file(meter.rows[0], 4)
+    credit_existing(meter.rows[0], 4)
+    finish_file(meter.rows[0], true, false)
+    let first = update_rows(mut s.running, 0, meter, 1000, false)
+    assert first.files == 4096 && first.finished == 1
+    assert first.total == 16384 && first.existing == 4
+    assert s.running[0].size == 16384 && s.running[0].progress == 1.0/4096.0
+}
