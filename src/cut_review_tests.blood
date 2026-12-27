@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Cut review keeps originals when a row is cancelled before discovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+        let s = fixture()
+        s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+        let job = new_job(s, .Download)
+        job.cut = true
+        job.side = .Remote
+        job.paths = ["/cancel/stop", "/cancel/ready"]
+        job.destination = "$root/cancel"
+        job.source_parent = "/cancel"
+        let meter = TransferMeter {}
+        s.running = transfer_rows(job)
+        watch_ordered_rows(mut meter, s.running, 0)
+        s.running[0].cancelled = true
+        set_control(meter.rows[0], s.running[0])
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        let sum = stream_selection(job, transfer_slots(1), meter, notices)
+        let _ = std.sync.Mutex.into_inner(move notices)
+        assert (try std.sys.Fs.read_text("$root/cancel/ready")).ok() == .Some("ready")
+        assert (try std.sys.Fs.exists("$root/cancel/stop")).ok() == .Some(false)
+        confirm_cut(mut s, job, SolReply { summary: .Some(sum.clone()) })
+        assert s.after_cut is .None
+        assert sum.failed_files == 1 && sum.total_files == 2 && sum.completed_files == 1
+    }
+}
+
+priv fn cut_late_edit(side: ActivePane)
+    needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, SecureIO, LocalFiles } {
+    let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
+    let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+    let s = fixture()
+    s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+    let job = new_job(s, .Delete)
+    job.cut = true
+    job.approved = true
+    job.side = side
+    let folder = if side is .Local { "local-edit" } else { "remote-edit" }
+    job.remote = "/$folder"
+    job.local = "$root/$folder"
+    job.source_parent = if side is .Local { job.local.clone() } else { job.remote.clone() }
+    job.destination = if side is .Local { job.remote.clone() } else { job.local.clone() }
+    for name in ["first", "second"] {
+        job.paths.push("${job.source_parent}/$name")
+        job.receipt.push(CutItem { local: "$root/$folder/$name", remote: "/$folder/$name" })
+    }
+    let reply = SolReply {}
+    let .Err(FtpError { msg }) = try change_files(job, mut reply) else { assert false; return }
+    if !msg.contains("differ") && !msg.contains("changed") { std.sys.Stdio.eprintln(msg); assert false }
+}
+
+test "Cut review keeps remote edits made while later files are being verified" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } { cut_late_edit(.Remote) }
+}
+
+test "Cut review keeps local edits made while later files are being verified" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } { cut_late_edit(.Local) }
+}
+
+test "Cut review declines partial results and restored work" {
+    let s = fixture()
+    s.connected = true
+    let job = new_job(s, .Upload)
+    job.cut = true
+    job.paths = ["/local/first", "/local/second"]
+    job.destination = "/remote"
+    job.source_parent = "/local"
+    job.side = .Local
+    let sum = TransferSummary { total_files: 1, completed_files: 1,
+        receipt: [CutItem { local: "/local/first", remote: "/remote/first" }] }
+    confirm_cut(mut s, job, SolReply { summary: .Some(sum.clone()) })
+    assert s.after_cut is .None
+    s.running = transfer_rows(job)
+    let restored = fixture()
+    restored.connected = true
+    assert restore_queue(mut restored, queue_text(s))
+    restore_connected_queue(mut restored)
+    assert restored.queue.get(0) is .Some(reopened) && !reopened.cut && reopened.opts.verify_sha256
+}
+
+test "Cut review requires a full scan and copy before removing any originals" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+        for name in ["blocked", "link-up", "link-down", "clean-up", "clean-down"] {
+            let s = fixture()
+            s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+            let up = name.ends_with("-up")
+            let job = new_job(s, if up { .Upload } else { .Download })
+            job.cut = true
+            job.side = if up { .Local } else { .Remote }
+            job.local = "$root/$name"
+            job.remote = "/$name"
+            job.source_parent = if up { job.local.clone() } else { job.remote.clone() }
+            job.destination = if up { job.remote.clone() } else { job.local.clone() }
+            job.paths = ["${job.source_parent}/folder"]
+            let _ = job.change.folders.insert(job.paths[0].clone())
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            let sum = stream_selection(job, transfer_slots(2), TransferMeter {}, notices)
+            let _ = std.sync.Mutex.into_inner(move notices)
+            confirm_cut(mut s, job, SolReply { summary: .Some(sum.clone()) })
+            if name == "blocked" { assert sum.failed_files > 0 && s.after_cut is .None; continue }
+            if name.starts_with("link-") { assert sum.skipped_files > 0 && s.after_cut is .None; continue }
+            let .Some(removal) = move s.after_cut else { assert false; return }
+            removal.approved = true
+            let reply = SolReply {}
+            assert (try change_files(removal, mut reply)).is_ok() && reply.changed > 0
+        }
+    }
+}
+
+test "Cut review treats a partial conflict skip as a verified copy" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.cut = true
+    job.paths = ["/local/first", "/local/second"]
+    job.destination = "/remote"
+    job.source_parent = "/local"
+    job.side = .Local
+    s.held = .Some(move job)
+    s.apply_all = true
+    s.conflicts = ["first"]
+    resolve_conflict(mut s, .Skip)
+    assert s.pending is .Some(next) && next.paths == ["/local/second"] && !next.cut && next.opts.verify_sha256
+}
+
+test "Cut review keeps a cancelled selection's remaining files copy-only" {
+    let s = fixture()
+    s.paused = true
+    let job = new_job(s, .Upload)
+    job.cut = true
+    job.paths = ["/local/first", "/local/second"]
+    job.destination = "/remote"
+    job.source_parent = "/local"
+    job.side = .Local
+    s.queue.push_back(job.clone())
+    remove_waiting(mut s, 0)
+    assert s.queue.get(0) is .Some(left) && !left.cut && left.opts.verify_sha256
+    let _ = s.queue.pop_front()
+    s.queue.push_back(move job)
+    select_queue(mut s, 1, false, false)
+    adjust_selected(mut s, .Cancel, false)
+    assert s.queue.get(0) is .Some(other) && !other.cut && other.opts.verify_sha256
+}
+
+test "Cut review stops when a verified remote folder is replaced by a link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
+        let .Some(value) = std.sys.Env.var("MIFTP_CUT_REVIEW_PORT") else { return }
+        let .Some(root) = std.sys.Env.var("MIFTP_CUT_REVIEW_ROOT") else { return }
+        let s = fixture()
+        s.cfg = ServerConfig { port: ((try std.num.parse_u64(value)).ok() ?? 0).to_u16() }
+        let job = new_job(s, .Delete)
+        job.cut = true
+        job.approved = true
+        job.side = .Remote
+        job.remote = "/chain"
+        job.local = "$root/chain"
+        job.source_parent = job.remote.clone()
+        job.destination = job.local.clone()
+        job.paths = ["/chain/dir", "/chain/second"]
+        let _ = job.change.folders.insert(job.paths[0].clone())
+        job.receipt = [
+            CutItem { local: "$root/chain/dir", remote: "/chain/dir", dir: true },
+            CutItem { local: "$root/chain/dir/first", remote: "/chain/dir/first" },
+            CutItem { local: "$root/chain/second", remote: "/chain/second" },
+        ]
+        let reply = SolReply {}
+        assert (try change_files(job, mut reply)).is_err()
+        assert reply.changed <= 1
+    }
+}

@@ -11,10 +11,78 @@ priv struct CutItem {
     dir: bool = false
 }
 
-priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+// Once a cut is split, no individual job can certify that the original
+// selection was copied in full. Retain verification and keep the originals.
+priv fn keep_cut_originals(mut job: SolJob) {
+    if job.cut { job.cut = false; job.opts.verify_sha256 = true }
+}
+
+// The producer visits roots in selection order and emits each parent
+// before its children. Reject a missing root or a partial file inventory
+// before offering removal, then repeat the check on confirmation.
+priv fn complete_cut(job: SolJob, receipt: Vec<CutItem>, count: Option<u64>) -> bool {
+    if job.paths.is_empty() || receipt.is_empty() || job.recovering { return false }
+    let files = 0u64
+    let roots = 0u64
+    let folders = std.Set.new<str>()
+    let seen = std.Set.new<str>()
+    let local = job.side is .Local
+    for item in receipt {
+        let source = if local { item.local.clone() } else { item.remote.clone() }
+        let target = if local { item.remote.clone() } else { item.local.clone() }
+        if !seen.insert(source.clone()) { return false }
+        if roots < job.paths.len() && source == job.paths[roots] {
+            if item.dir != job.change.folders.contains_str(source) ||
+               parent_remote_dir(source) != job.source_parent ||
+               target != std.path.join(job.destination, transfer_name(job, source)) { return false }
+            roots += 1
+        } else {
+            if roots == 0 || !overlapping_path(source, job.paths[roots-1]) ||
+               !folders.contains_str(parent_remote_dir(source)) { return false }
+            let root = job.paths[roots-1]
+            let dest = std.path.join(job.destination, transfer_name(job, root))
+            if source.len() <= root.len() || target != "${dest}${source[root.len()..]}" { return false }
+        }
+        if item.dir { let _ = folders.insert(move source) } else { files += 1 }
+    }
+    roots == job.paths.len() && (count is .None || count == .Some(files))
+}
+
+// A previously listed parent or file can be replaced with a link while
+// another item is being checked. Do not follow a redirected read.
+priv fn cut_remote_hash(mut cli: FtpClient, path: str) -> str
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if !(job.op is .Delete) || job.receipt.is_empty() || (job.side is .Local && job.change.permanent) {
+    require_remote_folder(mut cli, parent_remote_dir(path))?
+    let .Some(entry) = remote_child(mut cli, path, false)? else {
+        fail FtpError { msg: "Missing $path. Original kept." }
+    }
+    if entry.is_symlink || entry.is_dir || !entry.size_known {
+        fail FtpError { msg: "Cannot verify $path. Original kept." }
+    }
+    cli.remote_sha256(path)?
+}
+
+// A first pass validates the entire cut. Recheck content close to each
+// removal too, since verifying later siblings can take a long time.
+priv fn matching_cut_file(mut cli: FtpClient, item: CutItem, remote_source: bool) -> str
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    walk_local_folder(parent_remote_dir(item.local), false)?
+    let before = local_snapshot(item.local)?
+    if before is .None { fail FtpError { msg: "Cut contents changed. Originals kept." } }
+    let first = if remote_source { compute_local_sha256(item.local)? } else { cut_remote_hash(mut cli, item.remote)? }
+    let last = if remote_source { cut_remote_hash(mut cli, item.remote)? } else { compute_local_sha256(item.local)? }
+    if first != last { fail FtpError { msg: "Copies of ${basename_of(item.remote)} differ. Original kept." } }
+    check_local_guard(item.local, before)?
+    if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+    move last
+}
+
+priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, LocalFiles } fails { FtpError }
+{
+    if !(job.op is .Delete) || !complete_cut(job, job.receipt, .None) || (job.side is .Local && job.change.permanent) {
         fail FtpError { msg: "Cannot verify this cut. Originals kept." }
     }
     let cli = FtpClient.connect(job.cfg, job.feat)?
@@ -47,9 +115,7 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
             fail FtpError { msg: "Cut contents changed. Originals kept." }
         }
         if !item.dir {
-            if compute_local_sha256(item.local)? != cli.remote_sha256(item.remote)? {
-                fail FtpError { msg: "Copies of ${e.name} differ. Originals kept." }
-            }
+            let _ = matching_cut_file(mut cli, item, remote_source)?
             continue
         }
         if !remote_source {
@@ -69,13 +135,59 @@ priv fn check_cut_copies(job: SolJob, mut reply: SolReply)
             entries.insert(move path, child.clone())
         }
     }
-    if !remote_source { return }
+    let verified: Vec<str> = []
     let n = job.receipt.len()
     while n > 0 {
         n -= 1
         if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
-        let item = job.receipt[n]
-        if item.dir { cli.remove_dir(item.remote)? } else { cli.remove_file(item.remote)? }
-        reply.changed += 1
+        let item: view CutItem = job.receipt[n]
+        walk_local_folder(parent_remote_dir(item.local), false)?
+        if remote_source {
+            if item.dir {
+                check_tree_path(item.local, item.local)?
+                require_remote_folder(mut cli, item.remote)?
+                if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+                cli.remove_dir(item.remote)?
+            } else {
+                let _ = matching_cut_file(mut cli, item, true)?
+                require_remote_folder(mut cli, parent_remote_dir(item.remote))?
+                if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+                cli.remove_file(item.remote)?
+            }
+            reply.changed += 1
+            continue
+        }
+        if item.dir { require_remote_folder(mut cli, item.remote)?; verified.push("") }
+        else { verified.push(matching_cut_file(mut cli, item, false)?) }
+        // GIO trashes a local folder as one unit. Finish the remote reads
+        // first, then check for new entries or late edits in this root.
+        if parent_remote_dir(item.local) != job.source_parent { continue }
+        if item.dir {
+            for i in 0..verified.len() {
+                let child: view CutItem = job.receipt[n+i]
+                if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+                if child.dir {
+                    check_tree_path(item.local, child.local)?
+                    let children = try { std.sys.Fs.list(child.local)? }
+                                   catch { _ => fail FtpError { msg: "Cannot check ${child.local}. Original kept." } }
+                    for entry in children {
+                        if !expected.contains_str(std.path.join(child.local, entry.name)) {
+                            fail FtpError { msg: "New entry in ${child.local}. Original kept." }
+                        }
+                    }
+                } else if local_snapshot(child.local)? is .None ||
+                          compute_local_sha256(child.local)? != verified[verified.len()-i-1] {
+                    fail FtpError { msg: "Cut contents changed. Original kept." }
+                }
+            }
+        }
+        if item.dir { walk_local_folder(item.local, false)? }
+        else {
+            walk_local_folder(parent_remote_dir(item.local), false)?
+            if local_snapshot(item.local)? is .None { fail FtpError { msg: "Missing ${item.local}. Original kept." } }
+        }
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled." } }
+        trash_local(item.local, mut reply)?
+        verified.clear()
     }
 }
