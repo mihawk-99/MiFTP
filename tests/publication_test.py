@@ -1044,6 +1044,44 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(stage.read_bytes(), b"edited")
                 stage.unlink()
 
+    def test_verified_upload_rechecks_stage_after_readback(self):
+        for change in ("length", "mode", "mtime", "unreadable"):
+            with self.subTest(change=change):
+                write(self.client, b"client", MIDDLE)
+                write(self.target, b"original", EARLY)
+                self.target.chmod(0o600)
+                reads = []
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        stage = Path(path)
+                        reads.append(stage)
+                        # Complete a read from the old inode after another writer
+                        # has changed the name MiFTP is about to publish.
+                        data = stage.read_bytes()
+                        if change == "mode":
+                            stage.chmod(0o644)
+                        elif change == "mtime":
+                            write(stage, b"edited", LATE)
+                        else:
+                            write(stage, b"longer edit", MIDDLE)
+                        return self.push_dtp_data(data, isproducer=False, cmd="RETR")
+
+                    def ftp_MLST(self, path):
+                        if change == "unreadable" and reads and Path(path) == reads[-1]:
+                            return self.respond("450 Temporary file unavailable")
+                        return super().ftp_MLST(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--verify", "--retries", "1", "upload", self.client, "/")
+                self.assertEqual(len(reads), 1, result)
+                self.assertTrue(reads[0].name.endswith(".part"))
+                self.assertEqual(self.target.read_bytes(), b"original", result)
+                self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertTrue(reads[0].exists(), result)
+                reads[0].unlink()
+
     def test_verified_upload_checks_content_after_metadata_changes(self):
         write(self.client, b"client", MIDDLE)
         for change in ("MFMT", "CHMOD"):

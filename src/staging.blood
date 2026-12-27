@@ -91,7 +91,7 @@ priv fn publish_download(stage: FileJob, job: FileJob, preserve: bool, before: O
 // Finalize metadata before checking the staged bytes. A successful
 // MFMT, SETSTAT or CHMOD is no guarantee that the file stayed intact.
 priv fn prepare_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
-                       guard: RemoteGuard, preserve: bool, verify: bool) -> Option<ListedStage>
+                       guard: RemoteGuard, preserve: bool, verify: bool) -> UploadCheck
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let expected_time: Option<i64> = .None
@@ -104,16 +104,26 @@ priv fn prepare_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
 }
 
 priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
-                       guard: RemoteGuard, pending: Option<ListedStage>, slots: TransferSlots, slot: FileMeter)
+                       guard: RemoteGuard, proof: UploadCheck, slots: TransferSlots, slot: FileMeter, mut owned: bool)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio, std.sys.Fs } fails { FtpError }
 {
     if !job.previous_hash.is_empty() {
         check_edit_target(mut cli, job, stage.remote_path)?
     }
     if !job.comparison.is_empty() {
-        if pending is .Some(check) { let _ = check_listed_stage(mut cli, job.remote_path, check)? }
+        if proof is .Listed(check) { let _ = check_listed_stage(mut cli, job.remote_path, check)? }
         check_sync_file(mut cli, job, true, true, slots, slot)?
-    } else { check_remote_guard(mut cli, job.remote_path, guard, pending, slots, slot)? }
+    } else { check_remote_digest(mut cli, job.remote_path, guard, slots, slot)? }
+    // Readbacks can complete on an old descriptor. Compare the current
+    // temporary name with the one inspected before verification.
+    if (try upload_still_matches(mut cli, stage, proof)).ok() != .Some(true) {
+        owned = false
+        fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+    }
+    if job.comparison.is_empty() {
+        let pending: Option<ListedStage> = if proof is .Listed(check) { .Some(check.clone()) } else { .None }
+        check_remote_facts(mut cli, job.remote_path, guard, pending)?
+    }
     check_local_guard(job.local_path, before)?
     if cli.sftp != 0 { sftp_move(cli.sftp, cli.cfg.timeout, stage.remote_path, job.remote_path, !job.must_create)? }
     else { move_remote(mut cli, stage.remote_path, job.remote_path)? }
@@ -481,7 +491,7 @@ priv fn checked_file(
     }
     errdefer { undo_bytes(slot, current, job.size - offset) }
     let verify = opts.verify_sha256 || offset > 0 || !job.expected_hash.is_empty() || !guard.source_digest.is_empty()
-    let pending: Option<ListedStage> = .None
+    let pending = UploadCheck.Ready
     if upload {
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         pending = prepare_upload(mut cli, stage, job, before, guard, opts.preserve_mtime, verify)?
@@ -509,7 +519,7 @@ priv fn checked_file(
     }
     if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
     if upload {
-        publish_upload(mut cli, stage, job, before, guard, pending, slots, slot)?
+        publish_upload(mut cli, stage, job, before, guard, pending, slots, slot, mut writing)?
     } else {
         if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
         else if guard.size is .Some(_) || guard.stamp is .Some(_) {
@@ -557,7 +567,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
             verify_sha256_parallel(mut cli, stage.local_path, stage.remote_path, job.size, job.expected_hash, slots, slot)?
         }
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-        publish_upload(mut cli, stage, job, before, guard, pending, slots, slot)?
+        publish_upload(mut cli, stage, job, before, guard, pending, slots, slot, mut created)?
     } else {
         let downloaded: Option<std.sys.Stat> = .None
         errdefer {

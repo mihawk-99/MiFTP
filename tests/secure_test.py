@@ -418,6 +418,22 @@ async def untimed_sftp_uploads(port, args, root):
     print("PASS SFTP keeps an edited destination when its modification time is unavailable")
 
 
+async def sftp_stage_change(port, args, root):
+    folder = root / "server" / "replaced-stage"
+    folder.mkdir()
+    local = root / "notes"
+    original = folder / local.name
+    local.write_bytes(b"new")
+    original.write_bytes(b"old")
+    original.chmod(0o600)
+    await client(port, args, "--verify", "--retries", "1", "upload", local, "/replaced-stage",
+                 failure="Partial upload changed")
+    assert original.read_bytes() == b"old" and original.stat().st_mode & 0o777 == 0o600
+    replacement, = folder.glob(".miftp-*.part")
+    assert replacement.read_bytes() == b"another writer"
+    print("PASS SFTP preserves a replacement at the temporary name after readback")
+
+
 async def sftp_upload_times(port, args, root):
     source = root / "dated"
     source.write_bytes(b"replacement")
@@ -561,9 +577,14 @@ async def ssh(root):
             return super().read(file_obj, offset, size)
 
         def close(self, file_obj):
-            interrupt = not file_obj.writable() and b"/interrupted/" in os.fsencode(file_obj.name)
+            sending = not file_obj.writable()
+            interrupt = sending and b"/interrupted/" in os.fsencode(file_obj.name)
             path = Path(os.fsdecode(file_obj.name))
             super().close(file_obj)
+            if sending and path.parent.name == "replaced-stage" and path.suffix == ".part":
+                replacement = path.with_name("new-file")
+                replacement.write_bytes(b"another writer")
+                replacement.replace(path)
             if path.name == "no-time" and attempts.get(path) == 3:
                 # The second full stream ended. The file then grew before publication.
                 with path.open("ab") as out:
@@ -648,6 +669,7 @@ async def ssh(root):
         await changed_sftp_downloads(port, args, root)
         await untimed_sftp_uploads(port, args, root)
         await sftp_upload_times(port, args, root)
+        await sftp_stage_change(port, args, root)
         await same_time_sftp_uploads(port, args, root, same_time_reads)
 
 
