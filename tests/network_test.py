@@ -39,7 +39,7 @@ def run(host, port, *args, failure=None, env=None):
 
 @contextmanager
 def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=None,
-        incomplete=None, sessions=None):
+        incomplete=None, sessions=None, refresh_error=None):
     events = []
 
     class Handler(FTPHandler):
@@ -57,6 +57,11 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
                 return self.respond("350 Waiting for more information.")
             if sessions is not None:
                 sessions.setdefault(self.remote_port, []).append(cmd)
+                if refresh_error and cmd == "PASV" and "RNTO" in sessions[self.remote_port]:
+                    self.respond(f"{refresh_error} Cannot refresh.")
+                    if refresh_error == 421:
+                        self.close_when_done()
+                    return
             if cmd == "RETR" and delay_download:
                 time.sleep(delay_download)
             super().pre_process_command(line, cmd, arg)
@@ -173,7 +178,7 @@ def reuse_login(tmp, root):
     print("PASS CLI reuses its initial login for scans and single-session commands")
 
 
-def desktop_login(home, root):
+def desktop_login(home, root, refresh_error=None):
     from restart_test import stop, wait_for
 
     source = home / "folder"
@@ -187,7 +192,7 @@ def desktop_login(home, root):
                DBUS_SESSION_BUS_ADDRESS=f"unix:path={home}/no-session-bus")
     sessions = {}
     host = "127.0.0.1"
-    with ftp(root, host, sessions=sessions) as (port, _):
+    with ftp(root, host, sessions=sessions, refresh_error=refresh_error) as (port, _):
         row = dict(host=host, port=port, protocol="ftp", user="client", local=str(source),
                    remote="/folder", upload=True, size=0, priority=2, started=False, outcome=0,
                    paused=False, verify=False, policy="overwrite")
@@ -210,7 +215,20 @@ def desktop_login(home, root):
     scan, = [commands for commands in sessions.values() if "MKD" in commands]
     split = scan.index("MKD")
     assert "LIST" in scan[:split] and "LIST" in scan[split:] and "STOR" not in scan, sessions
-    print("PASS desktop upload shares a preflight login with the scan and keeps its worker independent")
+    worker, = [commands for commands in sessions.values() if "STOR" in commands]
+    refresh = worker[worker.index("RNTO") + 1:]
+    if refresh_error == 421:
+        assert refresh == ["PASV"] and len(sessions) == 4, sessions
+        replacement = list(sessions.values())[-1]
+        assert "LIST" in replacement and "STOR" not in replacement, sessions
+    elif refresh_error:
+        # Keep the upload success. Do not hide a permanent refusal by
+        # logging in again or repeat any file after publication.
+        assert refresh == ["PASV"] and len(sessions) == 3, sessions
+    else:
+        assert "LIST" in refresh and len(sessions) == 3, sessions
+    assert sum(s.count("STOR") for s in sessions.values()) == 1, sessions
+    print("PASS desktop upload refresh on the final worker, response", refresh_error or "success")
 
 
 def slow_login(tmp, root):
@@ -250,6 +268,10 @@ def main():
         incomplete_commands(tmp, root)
         reuse_login(tmp, root)
         desktop_login(tmp / "desktop", root)
+        for code in (421, 550):
+            server = tmp / f"server-{code}"
+            server.mkdir()
+            desktop_login(tmp / f"desktop-{code}", server, refresh_error=code)
         if "--slow-greeting" in sys.argv:
             slow_login(tmp, root)
         with ftp(root, "127.0.0.1") as (port, events):

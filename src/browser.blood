@@ -350,6 +350,12 @@ priv fn fetch_remote(job: SolJob, mut reply: SolReply)
 {
     let cli = scan_checked(job.cfg, job.feat, job.opts.max_retries, mut reply.ssh_prompt)?
     defer FtpClient.close(move cli)
+    read_remote(mut cli, job, mut reply)?
+}
+
+priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
     let folder_mode = ""
     let folder = if job.remote.is_empty() { cli.pwd()? } else { job.remote.clone() }
     let items = list_with_mode(mut cli, folder, mut folder_mode)?
@@ -521,7 +527,22 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
                 if move initial is .Some(cli) { FtpClient.close(move cli) }
                 return reply
             }
-            reply.summary = .Some(stream_with_session(job, slots, meter, notices, move initial))
+            let refresh = UploadRefresh { requested: job.op is .Upload && job.cfg.protocol == "ftp" &&
+                job.remote.starts_with("/") && job.feat.probed }
+            reply.summary = .Some(stream_batch(job, slots, meter, notices, move initial, refresh))
+            if move take_refresh(move refresh) is .Some(cli) {
+                defer FtpClient.close(move cli)
+                // The listing must be fresh. A closed worker session
+                // can retry the read on a new connection, never the upload.
+                if !std.tasks.scope_cancelled() && reply.summary is .Some(sum) && sum.failed_files == 0 &&
+                   cli.feat == job.feat && !cli.list_unsupported && cli.rx_pos == cli.rx_buf.len() {
+                    match try read_remote(mut cli, job, mut reply) {
+                        .Ok(_) => return reply,
+                        .Err(FtpError { msg }) => if !transient_connection(msg) { fail FtpError { msg } },
+                    }
+                }
+            }
+            if job.op is .Upload && std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
         }
         let change = changing || job.op is .Create | .Rename | .Move | .CopyItems
         if job.op is .Create | .Rename { change_name(job)? }

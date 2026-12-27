@@ -111,6 +111,22 @@ priv struct FilePool {
     failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 }
 
+// Only the last successful upload can return a connection. This holder
+// belongs to one batch and is drained after the producer and workers join.
+priv struct UploadRefresh {
+    requested: bool = false
+    session: std.sync.Mutex<Option<FtpClient>> = std.sync.Mutex.new<Option<FtpClient>>(.None)
+}
+
+priv fn take_refresh(move refresh: UploadRefresh) -> Option<FtpClient> {
+    let UploadRefresh { session, .. } = move refresh
+    move std.sync.Mutex.into_inner(move session)
+}
+
+priv fn close_refresh(move refresh: UploadRefresh) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
+    if move take_refresh(move refresh) is .Some(cli) { FtpClient.close(move cli) }
+}
+
 // Share streams between files in a bulk selection. Saturate the worker
 // budget with files first, then use spare capacity for extra Turbo slices.
 priv fn file_streams(opts: EngineOptions, feat: ServerFeatures, upload: bool, size: u64, count: u64, limit: u64) -> u64 {
@@ -153,7 +169,7 @@ priv fn wait_for_port(slots: TransferSlots, mut since: u64, seconds: u64) -> boo
 priv fn file_worker(
     token: std.tasks.CancelToken, slots: TransferSlots, pool: FilePool, meter: TransferMeter, cfg: ServerConfig,
     feat: ServerFeatures, opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, errors: std.sync.Mutex<Vec<str>>,
-    notices: std.sync.Mutex<ChildBoard>, worker: u64,
+    notices: std.sync.Mutex<ChildBoard>, worker: u64, refresh: UploadRefresh,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let session: Option<FtpClient> = .None
     let last_dir = ""
@@ -406,13 +422,19 @@ priv fn file_worker(
             })
         }
         if !meter.rows.is_empty() { finish_file(row_meter(meter, job.row), ok, skipped) }
-        let _ = meter.completed.fetch_add(1, .Release)
+        let finished = meter.completed.fetch_add(1, .Release) + 1
         if ok {
             if !skipped && slots.adaptive.load(.Acquire) {
                 recover_capacity(lane(slots, meter.quota, pool.upload), std.perf.now_ns())
             }
             let _ = pool.completed.fetch_add(1, .Relaxed)
             if skipped { let _ = pool.skipped.fetch_add(1, .Relaxed) }
+            if refresh.requested && !skipped && !token.is_cancelled() &&
+               !meter.scanning.load(.Acquire) && finished == meter.discovered.load(.Acquire) {
+                let previous = refresh.session.with { mut saved => std.mem.replace(mut saved, move session) }
+                if move previous is .Some(cli) { FtpClient.close(move cli) }
+                return
+            }
         } else {
             let _ = pool.failed.fetch_add(1, .Relaxed)
             if cfg.verbose { std.sys.Stdio.eprintln("Transfer failed: ${job.remote_path}: $error") }
@@ -424,7 +446,7 @@ priv fn file_worker(
 
 priv fn consume_files(
     slots: TransferSlots, meter: TransferMeter, cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions,
-    queue: std.sync.Mutex<ReadyFiles>, upload: bool, started: u64, notices: std.sync.Mutex<ChildBoard>,
+    queue: std.sync.Mutex<ReadyFiles>, upload: bool, started: u64, notices: std.sync.Mutex<ChildBoard>, refresh: UploadRefresh,
 ) -> TransferSummary needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let pool = FilePool { upload }
     let errors = std.sync.Mutex.new<Vec<str>>([])
@@ -441,7 +463,7 @@ priv fn consume_files(
             while tasks.len() < wanted {
                 let id = tasks.len()
                 let worker = fork {
-                    scope { file_worker(std.tasks.scope_token(), slots, pool, meter, cfg, feat, opts, queue, errors, notices, id) }
+                    scope { file_worker(std.tasks.scope_token(), slots, pool, meter, cfg, feat, opts, queue, errors, notices, id, refresh) }
                 }
                 tasks.push_linear(move worker)
             }
@@ -486,6 +508,15 @@ priv fn stream_with_session(job: SolJob, slots: TransferSlots, meter: TransferMe
                             notices: std.sync.Mutex<ChildBoard>, move initial: Option<FtpClient>)
     -> TransferSummary needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
+    let refresh = UploadRefresh {}
+    defer close_refresh(move refresh)
+    stream_batch(job, slots, meter, notices, move initial, refresh)
+}
+
+priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
+                     notices: std.sync.Mutex<ChildBoard>, move initial: Option<FtpClient>, refresh: UploadRefresh)
+    -> TransferSummary needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
     let started = std.perf.now_ns()
     let queue = std.sync.Mutex.new(ReadyFiles {})
     if job.resume_tree is .Some(saved) && !meter.rows.is_empty() {
@@ -506,7 +537,7 @@ priv fn stream_with_session(job: SolJob, slots: TransferSlots, meter: TransferMe
         // Keep the linear control socket on the producer task. Workers
         // continue opening their own sessions as files become available.
         let transfers = fork {
-            consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices)
+            consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices, refresh)
         }
         let report = ScanReport { cut: job.cut, exclude: compile_exclusions(job.filters) }
         if (try produce_files(job, queue, meter, slots, notices, mut report, move initial)) is .Err(FtpError { msg }) {
@@ -538,7 +569,9 @@ priv fn run_file_pool(
     for job in move jobs { ready.files.push_back(move job) }
     let queue = std.sync.Mutex.new(move ready)
     let notices = std.sync.Mutex.new(ChildBoard {})
-    let summary = consume_files(slots, meter, cfg, feat, opts, queue, upload, started, notices)
+    let refresh = UploadRefresh {}
+    defer close_refresh(move refresh)
+    let summary = consume_files(slots, meter, cfg, feat, opts, queue, upload, started, notices, refresh)
     let _ = std.sync.Mutex.into_inner(move queue)
     let _ = std.sync.Mutex.into_inner(move notices)
     summary
