@@ -93,3 +93,38 @@ test "Recovered directory progress keeps the known inventory while checking the 
     assert first.total == 16384 && first.existing == 4
     assert s.running[0].size == 16384 && s.running[0].progress == 1.0/4096.0
 }
+
+test "Repeated progress samples retain the recovered inventory while the scanner closes" {
+    let s = fixture()
+    let job = new_job(s, .Download)
+    job.paths = ["/inventory"]
+    job.destination = "/local"
+    job.recovering = true
+    job.resume_tree = .Some(FolderResume { files: [
+        ChildFile { name: "ok", size: 4 },
+        ChildFile { name: "unread", size: 12 },
+    ], dirs: [] })
+    s.running = transfer_rows(job)
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    meter.scanning.store(true, .Release)
+    meter.batch.total.store(4, .Release)
+    meter.scan_results.store(1, .Release)
+    expect_file(meter.rows[0], 0)
+    expect_file(meter.rows[0], 4)
+    credit_existing(meter.rows[0], 4)
+    finish_file(meter.rows[0], true, false)
+    finish_discovery(meter.rows[0], false, 1)
+    let batch = LiveBatch { id: 0, first: 0, count: 1, meter: std.sync.Shared.new(move meter) }
+    let changes = RowChanges {}
+    let first = sample_batch(mut s.running, mut batch, mut changes, 1)
+    let second = sample_batch(mut s.running, mut batch, mut changes, 2)
+    let full = refresh_batch(mut s.running, batch, 2, false)
+    batch.meter.with { m => m.scanning.store(false, .Release) }
+    let last = sample_batch(mut s.running, mut batch, mut changes, 3)
+    assert batch.samples.pending.is_empty() && changes.finished.len() == 1
+    release_monitor(move batch)
+    assert last.total == 4 && last.existing == 4 && last.files == 1
+    assert first.existing == 4 && first.total == 16 && first.files == 2
+    assert second.existing == full.existing && second.total == full.total && second.files == full.files
+}

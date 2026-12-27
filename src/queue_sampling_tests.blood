@@ -168,3 +168,61 @@ test "Sampled drop totals keep late rows, out-of-order completions and skipped p
     assert s.active_rates.len() == 2 && s.succeeded.len() == 3 && s.failed.len() == 1
     for batch in move live { release_monitor(move batch) }
 }
+
+test "Queue sampling retains suspended rows through rollback, reorder and cancellation" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Download, ["/data/slow", "/data/next", "/data/cancel"], "/tmp")
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    for i in 0..3 { expect_file(meter.rows[i], 100) }
+    meter.batch.total.store(300, .Release)
+    meter.discovered.store(3, .Release)
+    start_file(meter.rows[0], 1)
+    test_bytes(meter.rows[0], 40)
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let slots = transfer_slots(1)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count: 3, meter: std.sync.Shared.new(move meter) })
+    let sec = 1000000000u64
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, sec, notices)
+    assert s.recent_rate.last == 40 && s.active_rates.len() == 1
+    adjust_waiting(mut s, 0, .Pause)
+    adjust_waiting(mut s, 1, .First)
+    adjust_waiting(mut s, 2, .Cancel)
+    apply_controls(mut s, live, notices)
+    live[0].meter.with { m =>
+        assert deferred_file(m.rows[0]) && file_cancelled(m.rows[2])
+        reset_counter(m.rows[0].done)
+        finish_file(m.rows[2], false, false)
+        m.completed.store(1, .Release)
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 2*sec, notices)
+    assert s.failed.len() == 1 && s.failed[0].status == "Cancelled"
+    assert s.pending_rows.len() == 2 && s.pending_rows[0] == 1 && s.pending_rows[1] == 0
+    assert s.active_rates.is_empty() && s.recent_rate.last == 0 && s.progress == 0.0
+    let t = fixture()
+    assert restore_queue(mut t, queue_text(s))
+    assert t.offline.len() == 2 && t.offline[0].paused && t.offline[0].recovering
+    assert t.failed.len() == 1 && t.failed[0].remote == "/data/cancel"
+    adjust_waiting(mut s, 1, .Pause)
+    apply_controls(mut s, live, notices)
+    live[0].meter.with { m =>
+        assert !deferred_file(m.rows[0])
+        credit_existing(m.rows[0], 40)
+        test_bytes(m.rows[0], 20)
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 3*sec, notices)
+    assert s.progress == 0.2 && s.recent_rate.bytes == 20
+    assert s.active_rates.len() == 1 && s.active_rates[0].index == 0 && s.active_rates[0].done == 20
+    live[0].meter.with { m =>
+        test_bytes(m.rows[0], 40)
+        finish_file(m.rows[0], true, false)
+        m.completed.store(2, .Release)
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 4*sec, notices)
+    assert s.active_rates.is_empty() && s.pending_rows.len() == 1 && s.pending_rows[0] == 1
+    assert s.succeeded.len() == 1 && s.succeeded[0].transferred == 60 && s.failed.len() == 1
+    for batch in move live { release_monitor(move batch) }
+}
