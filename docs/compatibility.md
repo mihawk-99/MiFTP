@@ -11,17 +11,17 @@ The test reads the 88 cases in `tests/dirparsertest.cpp`, sends each over a fres
 
 | Test conditions | LIST accepted | MLSD accepted | Total accepted | Explicit refusals |
 | --- | ---: | ---: | ---: | ---: |
-| UTF-8, no exact size lookup | 51 | 7 | 58 | 30 |
-| UTF-8, server provides exact sizes | 63 | 10 | 73 | 15 |
-| Same, plus Shift JIS for the Japanese case | 64 | 10 | **74** | **14** |
+| UTF-8, no exact size lookup | 52 | 7 | 59 | 29 |
+| UTF-8, server provides exact sizes | 66 | 10 | 76 | 12 |
+| Same, plus Shift JIS for the Japanese case | 67 | 10 | **77** | **11** |
 
-The test pins each case individually. The first pass disables the server’s `SIZE` command. The second repeats the 15 size-dependent cases with exact byte counts and checks the precise filename used for each request. A final pass retries the Japanese row with its matching encoding. These are controlled replies from the fixture server. A real server must supply a reliable byte count. Case numbers start at 1 in archive order.
+The test pins each case individually. The first pass disables the server’s `SIZE` command. The second repeats the 17 size-dependent cases with exact byte counts and checks the precise filename used for each request. A final pass retries the Japanese row with its matching encoding. These are controlled replies from the fixture server. A real server must supply a reliable byte count. Case numbers start at 1 in archive order.
 
-- **15 require an exact size.** Cases 8, 38–44, 57, 61, 75, 76, 80, 83 and 84 include rounded sizes, VMS allocation units, MVS record counts and missing facts. MiFTP asks for the file’s size in bytes, including when names begin or end with whitespace.
-- **3 have invalid UTF-8.** Cases 33–35 fail in the default mode. Case 33 works after selecting [Shift JIS](desktop.md#filename-encoding). The date formats in 34–35 remain unsupported.
-- **12 have unsupported or ambiguous fields.** Cases 36, 47, 51, 65–72 and 74 include indistinguishable time-column padding, joined columns, specialty host formats and incomplete dates. MiFTP refuses the directory when it cannot identify the name and type reliably.
+- **17 require an exact size.** Cases 8, 38–44, 57, 61, 65, 67, 75, 76, 80, 83 and 84 include rounded sizes, VMS allocation units, MVS record counts and missing facts. MiFTP asks for the file’s size in bytes, including when names begin or end with whitespace.
+- **3 have invalid UTF-8.** Cases 33–35 fail in the default mode. Case 33 works after selecting [Shift JIS](desktop.md#filename-encoding). Cases 34–35 use placeholder bytes for parts of the date. None of the 12 available encodings produced a valid month label for either one.
+- **9 have unsupported or ambiguous fields.** Case 36 has ambiguous padding after the date, case 47 joins the group and size and case 72 lacks a date. Cases 66, 68–71 and 74 need host-specific context to identify member or dataset names. MiFTP refuses the whole directory when it cannot identify the name and type reliably.
 
-Recognized formats include Unix and DOS/IIS variants, EPLF, VMS, OS/2, IBM i, selected MVS datasets, Nortel WfFTP and VxWorks, OS-9 and HP NonStop. A matched row confirms listing behavior. The tests do not exercise host-specific navigation or mutation commands on those operating systems.
+Recognized formats include Unix and DOS/IIS variants, EPLF, VMS, OS/2, IBM i, Connect:Enterprise binary files, selected MVS datasets and members, Nortel WfFTP and VxWorks, OS-9 and HP NonStop. A matched row confirms listing behavior. The tests do not exercise host-specific navigation or mutation commands on those operating systems.
 
 A valid empty data stream followed by a positive completion is allowed. An incomplete last record, an unrecognized line mixed with valid rows, a duplicate name, a failed final reply or an invalid encoding fails the whole listing. A server that deliberately omits complete rows and reports an otherwise valid success cannot be detected from a single listing.
 

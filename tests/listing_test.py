@@ -318,6 +318,53 @@ class ListingTest(unittest.TestCase):
                 result, _ = self.listing("LIST", UNIX + line + b"\r\n")
                 self.assertEqual(result.returncode, 1)
 
+    def test_connect_enterprise(self):
+        prefix = b"-C--E-----FTP B INBOX42 712 "
+        for stamp in (b"Feb 29 15:30", b"Feb 29 2024"):
+            with self.subTest(stamp=stamp):
+                data = prefix + b"12345 " + stamp + b"  dated report \r\n"
+                self.assertEqual(self.classify("LIST", data, ("FILE", 12345, " dated report ")),
+                                 ("matched", ""))
+        for row in (b"-C--E-----FTP B INBOX42 ??? 10 May 7 17:10 test",
+                    b"-C--E-----FTP B - 123 10 May 7 17:10 test",
+                    b"-C--E-----FTP X INBOX42 123 10 May 7 17:10 test",
+                    b"-C--E-----ABC B INBOX42 123 10 May 7 17:10 test",
+                    prefix + b"10 Feb 29 2025 report",
+                    prefix + b"10 May 7 17:60 report",
+                    prefix + b"10 May 7 17:10",
+                    prefix + b"10 May 7 17:10 ../bad",
+                    prefix + b"10K May 7 17:10 test"):
+            with self.subTest(row=row):
+                result, _ = self.listing("LIST", UNIX + row + b"\r\n")
+                self.assertEqual(result.returncode, 1)
+
+    def test_mvs_records_need_size(self):
+        for name, row in (("DATA.PAY", b"VOL103 3390 VSAM DATA.PAY"),
+                          ("PAYROLL", b"PAYROLL 02.04 2020/10/29 2024/02/29 15:07 37 43 3 JOE")):
+            with self.subTest(name=name):
+                data = row + b"\r\n"
+                path = self.remote / name
+                expected = ("FILE", 971, name)
+                self.assertEqual(self.classify("LIST", data, expected)[0], "rejected")
+                self.assertIn(("SIZE", path), self.events)
+                self.sizes[path] = 971
+                self.assertEqual(self.classify("LIST", data, expected), ("matched", ""))
+                self.assertIn(("SIZE", path), self.events)
+
+        for row in (b"VOL103 3390 VSAM DATA.PAY more", b"VOL103 3390 VSAM DATA.PAY ",
+                    b"VOL103 3390 VSAM -", b"- 3390 VSAM DATA.PAY",
+                    b"VOL103 3390 PS DATA.PAY", b"VOL103 339A VSAM DATA.PAY",
+                    b"VOL103 3390 VSAM ../bad", b"VOL103 3390 VSAM DATA..PAY",
+                    b"PAYROLL 2.04 2020/10/29 2024/02/29 15:07 37 43 3 JOE",
+                    b"PAYROLL 02.04 2020/10/29 2023/02/29 15:07 37 43 3 JOE",
+                    b"PAYROLL 02.04 2020/10/29 2024/02/29 15:07 37 43 3",
+                    b"PAYROLL 02.04 2020/10/29 2024/02/29 15:07 ? 43 3 JOE",
+                    b"PAYROLL 02.04 2020/10/29 2024/02/29 15:07 37 43 3 JOE extra"):
+            with self.subTest(row=row):
+                result, _ = self.listing("LIST", UNIX + row + b"\r\n")
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(any(cmd == "SIZE" for cmd, _ in self.events))
+
     def test_confirms_rounded_or_missing_sizes(self):
         for proto, data, name in [
             ("MLSD", b"type=file; empty.txt", "empty.txt"),
@@ -347,8 +394,8 @@ class ListingTest(unittest.TestCase):
         self.assertEqual(Counter(row[0] for row in cases), {"LIST": 78, "MLSD": 10})
         # Pin the outcome of every fixture. A new safe refusal is still a
         # compatibility regression. Also exercise a server with precise SIZE.
-        needs_size = {8, *range(38, 45), 57, 61, 75, 76, 80, 83, 84}
-        unsupported = {33, 34, 35, 36, 47, 51, *range(65, 73), 74}
+        needs_size = {8, *range(38, 45), 57, 61, 65, 67, 75, 76, 80, 83, 84}
+        unsupported = {33, 34, 35, 36, 47, 66, *range(68, 73), 74}
         counts = Counter()
         for number, (command, data, expected) in enumerate(cases, 1):
             with self.subTest(number=number, expected=expected):
@@ -370,6 +417,12 @@ class ListingTest(unittest.TestCase):
         # Case 33 uses Japanese month/day/year in Shift JIS.
         self.cmd += ["--encoding", "SHIFT_JIS"]
         self.assertEqual(self.classify(*cases[32]), ("matched", ""))
+        # Cases 34 and 35 use placeholders for the month suffix. Lossless
+        # decoding alone cannot establish that either token is a month.
+        self.cmd[-1] = "ISO-8859-1"
+        for number in (34, 35):
+            with self.subTest(number=number, encoding=self.cmd[-1]):
+                self.assertEqual(self.classify(*cases[number - 1])[0], "rejected")
         print("FileZilla 3.72.1:", dict(counts))
 
 
