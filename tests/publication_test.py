@@ -399,6 +399,34 @@ class PublicationTest(unittest.TestCase):
                     else:
                         self.assertEqual(target.read_bytes(), self.client.read_bytes())
 
+    def test_verified_new_download_retries_keep_the_first_complete_stream(self):
+        target = self.target
+        for interrupt, changed in ((True, True), (False, True), (True, False)):
+            with self.subTest(interrupt=interrupt, changed=changed):
+                self.client.unlink(missing_ok=True)
+                write(target, b"server", MIDDLE)
+                reads = []
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        reads.append(path)
+                        if len(reads) == 2:
+                            # Preserve every metadata field the original listing supplied.
+                            if changed:
+                                write(target, b"edited", MIDDLE)
+                            if interrupt:
+                                return self.respond("451 Verification interrupted.")
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--verify", "--retries", "1", "download", "/report", self.local)
+                self.assertGreaterEqual(len(reads), 3, result)
+                self.assertEqual(result.returncode, int(changed), result)
+                self.assertEqual(target.read_bytes(), b"edited" if changed else b"server")
+                self.assertEqual(list(self.local.iterdir()), [] if changed else [self.client], result)
+                if not changed:
+                    self.assertEqual(self.client.read_bytes(), b"server")
+
     def test_verified_replacements_keep_the_first_remote_version(self):
         target = self.target
         for case in ("upload", "retry", "download", "checksum", "bad-checksum", "checksummed-download"):
