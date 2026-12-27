@@ -310,14 +310,8 @@ priv fn file_worker(
         let error = ""
         if file_cancelled(slot) || first.unconfirmed_target {
             let _ = slots.streams.fetch_sub(extra, .Release)
-            // A pause during the first comparison left no completed
-            // digest and no stage to clean up. A later read of the same
-            // name cannot establish which version was originally seen.
-            if job.suspended && !resuming && !first.unconfirmed_target && !job.stage_id.is_empty() {
-                let stage = stage_job(job, pool.upload)
-                if pool.upload { remove_staged_upload(cfg, feat, stage.remote_path) }
-                else { remove_local_partial(stage.local_path) }
-            }
+            // No saved attempt means we cannot establish which file,
+            // if any, still belongs to the suspended job.
             error = if file_cancelled(slot) { "Cancelled" } else { "Cannot verify the original file. Left unchanged." }
         } else if extra > 0 {
             defer { let _ = slots.streams.fetch_sub(extra, .Release) }
@@ -415,10 +409,7 @@ priv fn file_worker(
                         if first.unconfirmed_target && !file_stopped(slot) {
                             error = "Cannot verify the original file. Left unchanged. $msg"
                         }
-                        if first.unconfirmed_partial {
-                            error = if pool.upload { "Partial upload changed or could not be verified. Left unchanged." }
-                                    else { "Partial download changed or could not be verified. Left unchanged." }
-                        }
+                        if !first.partial_error.is_empty() { error = "${first.partial_error}. $msg" }
                         if error.starts_with("Partial download changed") || error.starts_with("Partial upload changed") {
                             first.unconfirmed_partial = true
                         }

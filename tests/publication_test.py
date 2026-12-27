@@ -256,8 +256,14 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(len(list(target.iterdir())), 32)
         for entry in target.iterdir():
             self.assertEqual(entry.read_bytes(), b"other writer")
-        self.assertLessEqual(commands.count("MLSD"), 2)
-        self.assertLessEqual(commands.count("LIST"), 2)
+        # Only a single readback and final parent check are needed to
+        # prove ownership of the one rejected upload before deletion.
+        self.assertEqual(commands.count("RETR"), 1, commands)
+        self.assertEqual(commands.count("DELE"), 1, commands)
+        readback = commands.index("RETR")
+        for listing in ("MLSD", "LIST"):
+            self.assertLessEqual(commands[:readback].count(listing), 2, commands)
+            self.assertLessEqual(commands[readback:].count(listing), 1, commands)
 
     def test_newer_does_not_trust_stale_mlst_over_mdtm(self):
         write(self.client, b"client", MIDDLE)
@@ -812,6 +818,77 @@ class PublicationTest(unittest.TestCase):
                     self.assertEqual(result.returncode, int(not ok), result)
                     self.assertEqual(list(self.remote.iterdir()), [self.target])
 
+    def test_upload_keeps_replaced_stage_when_final_destination_check_fails(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        copies = []
+        deletes = []
+
+        class Handler(FTPHandler):
+            def ftp_STOR(self, path, mode="w"):
+                copies.append(Path(path))
+                return super().ftp_STOR(path, mode)
+
+            def ftp_SIZE(self, path):
+                result = super().ftp_SIZE(path)
+                if copies and Path(path) == copies[0]:
+                    write(target, b"other file", LATE)
+                    write(copies[0], b"edited", LATE)
+                return result
+
+            def ftp_DELE(self, path):
+                deletes.append(Path(path))
+                return super().ftp_DELE(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", self.client, "/")
+        self.assertEqual(len(copies), 1, result)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(target.read_bytes(), b"other file", result)
+        self.assertEqual(deletes, [], result)
+        self.assertEqual(copies[0].read_bytes(), b"edited", result)
+
+    def test_resume_keeps_a_replacement_when_the_server_copy_is_short(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"cli", EARLY)
+        for replace_at in ("copy", "delete"):
+            with self.subTest(replace_at=replace_at):
+                copies = []
+                deletes = []
+
+                class Handler(FTPHandler):
+                    proto_cmds = {**FTPHandler.proto_cmds,
+                                  "SITE CPFR": FTPHandler.proto_cmds["RETR"],
+                                  "SITE CPTO": FTPHandler.proto_cmds["STOR"]}
+
+                    def ftp_FEAT(self, line):
+                        self.respond("211-Features\r\n REST STREAM\r\n SITE CPTO\r\n MLST type*;size*;modify*;\r\n211 End")
+
+                    def ftp_SITE_CPFR(self, path):
+                        self.respond("350 Ready to copy.")
+
+                    def ftp_SITE_CPTO(self, path):
+                        copies.append(Path(path))
+                        Path(path).write_bytes(b"xx" if replace_at == "copy" else b"cl")
+                        self.respond("250 Copied.")
+
+                    def ftp_DELE(self, path):
+                        deletes.append(Path(path))
+                        if replace_at == "delete" and len(deletes) == 1:
+                            Path(path).write_bytes(b"xx")
+                            self.respond("550 Cannot delete.")
+                            return
+                        return super().ftp_DELE(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--resume", "upload", self.client, "/")
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(self.target.read_bytes(), b"cli")
+                self.assertEqual(len(copies), 1, result)
+                self.assertEqual(len(deletes), int(replace_at == "delete"), result)
+                self.assertEqual(copies[0].read_bytes(), b"xx", result)
+                copies[0].unlink()
+
     def test_resume_checks_the_copied_prefix_without_size(self):
         write(self.client, b"client", MIDDLE)
         for profile in ("list", "mlst"):
@@ -892,10 +969,18 @@ class PublicationTest(unittest.TestCase):
                     ok = not short and reply in (213, 502, 550)
                     self.assertEqual(result.returncode, int(not ok), result)
                     self.assertEqual(target.read_bytes(), b"client" if ok else b"original")
-                    self.assertEqual(list(self.remote.iterdir()), [target])
                     self.assertIn("SIZE", commands)
-                    if reply in (502, "hidden"):
-                        self.assertEqual(commands.count("LIST"), 2, commands)
+                    if reply == "hidden":
+                        # An omitted name cannot be confirmed for cleanup.
+                        partial, = self.remote.glob(".miftp-*.part")
+                        self.assertIn(partial.name, result.stderr)
+                        self.assertEqual(partial.read_bytes(), b"cli" if short else b"client")
+                        self.assertEqual(commands.count("LIST"), 3, commands)
+                        partial.unlink()
+                    elif reply == 502:
+                        # Only a rejected copy gets pre/post readback checks.
+                        self.assertEqual(commands.count("LIST"), 4 if short else 2, commands)
+                    self.assertEqual(list(self.remote.iterdir()), [target])
 
     def test_compared_uploads_keep_an_original_edited_during_retries(self):
         target = self.target
@@ -1786,7 +1871,12 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(result.returncode, int(changed != "sibling"), result)
                 expected = {"sibling": b"client", "stage": b"original", "target": b"concurrent"}
                 self.assertEqual(target.read_bytes(), expected[changed], result)
-                self.assertFalse(staged[0].exists())
+                if changed == "stage":
+                    self.assertIn(staged[0].name, result.stderr)
+                    self.assertEqual(staged[0].read_bytes(), b"concurrent")
+                    staged[0].unlink()
+                else:
+                    self.assertFalse(staged[0].exists())
 
     def test_legacy_list_replacement_preserves_modes(self):
         write(self.client, b"client", MIDDLE)

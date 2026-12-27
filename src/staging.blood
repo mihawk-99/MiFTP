@@ -119,11 +119,21 @@ priv fn failed_upload_snapshot(mut cli: FtpClient, path: str) -> Option<UploadSn
     .Some(UploadSnapshot { entry, unique: "" })
 }
 
+// A single completed STOR may still be in the data buffer. On a
+// publication error it can establish what we sent even if the source
+// has since changed. Never use it after any other payload or readback.
+priv enum PartialProof {
+    Source
+    Complete
+    Allocation(str)
+    Sent(str)
+}
+
 // If the server fails while setting metadata or renaming a completed
 // upload, another writer can already own the name. Check the bytes on
 // this error path only. Bound unexpected readback to a single I/O buffer.
 priv fn owns_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
-                         slots: TransferSlots, slot: FileMeter, allocation: str) -> bool
+                         slots: TransferSlots, slot: FileMeter, proof: PartialProof) -> bool
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     let folder = parent_remote_dir(stage.remote_path)
@@ -132,9 +142,17 @@ priv fn owns_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.
     let .Some(saved) = failed_upload_snapshot(mut cli, stage.remote_path)? else { return false }
     // Concurrent PSTOR streams update the timestamp independently. An
     // MLST Unique fact recorded at ALLOC survives those writes.
-    if !allocation.is_empty() { return saved.unique == allocation && saved.entry.size == stage.size }
+    if proof is .Allocation(allocation) && !allocation.is_empty() {
+        return saved.unique == allocation && saved.entry.size == stage.size
+    }
     let size = saved.entry.size
+    if proof is .Complete && size != stage.size { return false }
     if size > DATA_CHUNK_BYTES || size > stage.size || (size == 0 && stage.size != 0) { return false }
+    if proof is .Sent(digest) {
+        if size != stage.size || hash_remote_size(mut cli, stage.remote_path, .Some(size), slots, slot)? != digest { return false }
+        require_remote_folder(mut cli, folder)?
+        return failed_upload_snapshot(mut cli, stage.remote_path)? == .Some(saved)
+    }
     check_local_guard(stage.local_path, before)?
     let remote = hash_remote_size(mut cli, stage.remote_path, .Some(size), slots, slot)?
     // The file can retain every attribute if a parent is moved and the
@@ -149,10 +167,10 @@ priv fn owns_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.
 }
 
 priv fn discard_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
-                            slots: TransferSlots, slot: FileMeter, allocation: str) -> bool
+                            slots: TransferSlots, slot: FileMeter, proof: PartialProof) -> bool
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
-    if !owns_unpublished(mut cli, stage, before, slots, slot, allocation)? { return false }
+    if !owns_unpublished(mut cli, stage, before, slots, slot, proof)? { return false }
     cli.remove_file(stage.remote_path)?
     true
 }
@@ -166,7 +184,7 @@ priv fn discard_interrupted_upload(cfg: ServerConfig, feat: ServerFeatures, stag
     if file_stopped(slot) { return false }
     let .Ok(cleanup) = try FtpClient.connect(cfg, feat) else { return false }
     defer FtpClient.close(move cleanup)
-    if (try discard_unpublished(mut cleanup, stage, before, slots, slot, allocation)).ok() == .Some(true) { return true }
+    if (try discard_unpublished(mut cleanup, stage, before, slots, slot, .Allocation(allocation.clone()))).ok() == .Some(true) { return true }
     (try require_remote_absent(mut cleanup, stage.remote_path)).is_ok()
 }
 
@@ -177,7 +195,7 @@ priv fn upload_finish_error(mut cli: FtpClient, stage: FileJob, before: Option<s
     if !owned { return FtpError { msg: msg.clone() } }
     // Never attempt a second cleanup by name after this check.
     owned = false
-    if !file_stopped(slot) && (try discard_unpublished(mut cli, stage, before, slots, slot, "")).ok() == .Some(true) {
+    if !file_stopped(slot) && (try discard_unpublished(mut cli, stage, before, slots, slot, .Source)).ok() == .Some(true) {
         return FtpError { msg: msg.clone() }
     }
     FtpError { msg: "Partial upload changed or could not be verified. Check ${stage.remote_path} before retrying. $msg" }
@@ -221,12 +239,9 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
         if cli.sftp != 0 { sftp_move(cli.sftp, cli.cfg.timeout, stage.remote_path, job.remote_path, !job.must_create)? }
         else { move_remote(mut cli, stage.remote_path, job.remote_path)? }
     }
-    if renamed is .Err(FtpError { msg }) {
-        if proof is .Ready | .Listed(_) {
-            fail upload_finish_error(mut cli, stage, before, slots, slot, mut owned, msg)
-        }
-        fail FtpError { msg }
-    }
+    // The caller retains the completed payload or its verification
+    // evidence. A rename error never turns a complete file into a prefix.
+    if renamed is .Err(FtpError { msg }) { fail FtpError { msg } }
 }
 
 // Some servers (including the PS5 server) run CPTO in the background.
@@ -381,9 +396,8 @@ priv fn discard_partial(mut cli: FtpClient, job: FileJob, stage: FileJob, upload
 {
     if upload {
         if (try require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))).is_err() { return }
-        if (try cli.remove_file(stage.remote_path)).is_err() {
-            remove_staged_upload(cli.cfg, cli.feat, stage.remote_path)
-        }
+        // A failed DELE can still have taken effect. Never retry by name.
+        let _ = try cli.remove_file(stage.remote_path)
     } else if stage.local_path != job.local_path {
         remove_local_partial(stage.local_path)
     }
@@ -442,6 +456,7 @@ priv struct AttemptGuard {
     remote: str = ""
     unconfirmed_target: bool = false
     unconfirmed_partial: bool = false
+    partial_error: str = ""
     written: bool = false
     partial: Option<UploadSnapshot> = .None
     local_partial: Option<std.sys.Stat> = .None
@@ -625,22 +640,40 @@ priv fn checked_file(
     let pending = UploadCheck.Ready
     let checked_upload = false
     let sending = false
+    let sent = false
     let observed = ""
     errdefer {
         let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
                    (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
-        if writing && sending && !keep {
-            first.unconfirmed_partial = !discard_interrupted_upload(cli.cfg, cli.feat, stage, before, slots, slot, "")
+        if writing && upload && !checked_upload && !keep {
+            // A short server copy and a late publication conflict can
+            // also leave a different file at the temporary name. Only
+            // clean up a prefix proven to belong to this transfer.
+            let uncertain = if sending {
+                !discard_interrupted_upload(cli.cfg, cli.feat, stage, before, slots, slot, "")
+            } else {
+                let complete = sent && pending is .Ready
+                let proof = if complete { PartialProof.Complete } else { PartialProof.Source }
+                if complete && cli.io_buf.len() == stage.size {
+                    let hash = std.crypto.Sha256.new()
+                    hash.update(cli.io_buf.view_of())
+                    proof = .Sent(hex_of_digest(hash.finish()))
+                }
+                file_stopped(slot) || (try discard_unpublished(mut cli, stage, before, slots, slot, proof)).ok() != .Some(true)
+            }
+            if uncertain { first.partial_error = "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
             writing = false
         }
         if writing && checked_upload {
-            first.unconfirmed_partial = !release_checked_upload(mut cli, stage, pending, keep, observed, slots, slot)
-            writing = keep && !first.unconfirmed_partial
+            if !release_checked_upload(mut cli, stage, pending, keep, observed, slots, slot) {
+                first.partial_error = "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}"
+            }
+            writing = keep && first.partial_error.is_empty()
         }
         // A recovered job reuses this exact name on retry. Preserving
         // the replacement on cleanup alone would let the retry erase it.
         if writing && downloaded is .Some(_) && (try std.sys.Fs.lstat(stage.local_path)).ok() != downloaded {
-            first.unconfirmed_partial = true
+            first.partial_error = "Partial download changed or could not be verified. Left unchanged: ${stage.local_path}"
             writing = false
         }
         if writing && keep {
@@ -650,7 +683,7 @@ priv fn checked_file(
         }
         if writing && !keep {
             if downloaded is .Some(_) { discard_owned_download(cli.cfg, stage.local_path, downloaded) }
-            else { discard_partial(mut cli, job, stage, upload) }
+            else if !upload && stage.local_path != job.local_path { remove_local_partial(stage.local_path) }
         }
     }
     // A new destination has no approved bytes to reuse. A late file
@@ -723,6 +756,9 @@ priv fn checked_file(
         sending = true
         cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size, slot, slots, current, mut writing)?
         sending = false
+        // Only a plain full send reaches publication without a stage
+        // or destination readback. Other reads share the data buffer.
+        sent = offset == 0 && job.previous_hash.is_empty() && job.comparison.is_empty()
     } else {
         cli.download_file_standard(stage.remote_path, stage.local_path, offset, job.size, before is .Some(_),
                                    slot, slots, current, mut writing, mut downloaded)?
@@ -807,7 +843,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
-        if !allocation.is_empty() && !owns_unpublished(mut cli, stage, before, slots, slot, allocation)? {
+        if !allocation.is_empty() && !owns_unpublished(mut cli, stage, before, slots, slot, .Allocation(allocation.clone()))? {
             created = false
             fail FtpError { msg: "Partial upload changed during transfer. Left unchanged: ${stage.remote_path}" }
         }
