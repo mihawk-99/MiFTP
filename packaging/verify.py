@@ -25,6 +25,8 @@ def verify(package, work):
         run(package, "--appimage-extract")
         app = work / "squashfs-root"
         prefix = app / "usr"
+        if sha256(prefix / "share/miftp/update.py") != sha256(ROOT / "packaging/update.py"):
+            raise RuntimeError("Missing or changed AppImage updater")
         help_text = run(app / "AppRun", "--help")
         if str(prefix) not in run("ldd", app / "AppRun"):
             raise RuntimeError("AppImage loader did not use its bundled libraries")

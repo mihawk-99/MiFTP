@@ -87,6 +87,7 @@ def appimage(work, binary, epoch, runtime):
     app = work / "MiFTP.AppDir"
     prefix = app / "usr"
     stage(prefix, binary)
+    copy(ROOT / "packaging/update.py", prefix / "share/miftp/update.py")
     include_libs(prefix, dict(libraries(binary)))
     # The RPATH applies only to this executable and its dependencies. Helper
     # applications launched by MiFTP keep their original library search path.

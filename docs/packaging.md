@@ -63,6 +63,39 @@ done
 
 This comparison checks packaging reproducibility for fixed inputs. Compiler outputs and operating system updates can differ across build hosts.
 
+## Verify an AppImage update
+
+There is currently **no official signing key or update endpoint**. The updater runs only when invoked manually. Use a trusted copy of `packaging/update.py` or the identical `usr/share/miftp/update.py` in a verified AppImage. Store a separately authenticated release public key in a protected location. Never take the key or the updater from an unverified release directory.
+
+Keep the installed image in a directory you own where other accounts cannot write. With an authenticated public key and a signed release available, check the update first. The example uses a local release directory. An HTTPS directory with a valid certificate also works. Redirects are refused.
+
+~~~bash
+python3 packaging/update.py "$HOME/Applications/MiFTP.AppImage" \
+  --public-key "$HOME/.config/miftp/release.pub" --source /path/to/release
+~~~
+
+To install the verified release, close MiFTP and repeat the command with `--apply`. Only that invocation downloads the image. The updater checks the size, SHA-256 digest and AppImage header, then replaces the file in one [atomic rename](https://docs.python.org/3/library/os.html#os.replace). It leaves your settings and transfer queue alone. A modified or unrecognized build requires a separate trusted installation.
+
+For **Flatpak**, use the operating system’s updater with a verified remote. A standalone local bundle has no configured update service.
+
+### For release maintainers
+
+Keep the signing key offline. Prepare an `update.json` with these fields and sign its exact bytes using [OpenSSH](https://manpages.debian.org/trixie/openssh-client/ssh-keygen.1.en.html). Use an Ed25519 key dedicated to releases.
+
+| Field | Value |
+|---|---|
+| `app` and `platform` | `io.github.mihawk99.MiFTP` and `linux-x86_64` |
+| `version` | Three numeric components such as `1.2.3` |
+| `expires` | UTC expiry as an integer number of seconds since the Unix epoch |
+| `size` and `sha256` | Exact byte count and lowercase SHA-256 of the new image, up to 512 MiB |
+| `upgrades` | JSON object mapping each permitted **older** image’s lowercase SHA-256 to its version string |
+
+~~~bash
+ssh-keygen -Y sign -f /path/to/private-release-key -n miftp-appimage-v1 update.json
+~~~
+
+The release directory contains `update.json`, `update.json.sig` and `MiFTP-<version>-x86_64.AppImage`. Verify the predecessor hashes and versions against your release history before signing. A signed transition must start at the installed digest and advance the version. Expiration depends on a correct local clock. Key rotation requires independent authentication of the replacement key. Run `python3 tests/update_test.py` to exercise offline and loopback HTTPS updates with throwaway keys.
+
 ## Continuous integration and release checks
 
 The [Linux workflow](../.github/workflows/linux.yml) builds on Debian 13 with a checksum-pinned compiler. It checks the lockfile, runs Blood tests and lint, exercises the installer, desktop recovery and loopback FTP, FTPS and SFTP servers, and checks the AppImage. The FileZilla replay runs only when the optional source archive is present. Run the Flatpak checks on a host with the runtime and user namespaces available.
