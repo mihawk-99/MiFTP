@@ -89,3 +89,65 @@ test "Site library favorites are prioritized, round-trip and never select a hidd
         assert quick_sites(t.sites)[0] == 15
     }
 }
+
+test "Site manager arrows inside the editor keep the pending draft" {
+    provide { Sol } {
+        let s = SolState {}
+        s.sites = [Site { host: "first.test" }, Site { host: "second.test" }]
+        open_manager(mut s, false)
+        manager_action(mut s, .Edit(.Site(.Name)))
+        insert_text(mut s, "Pending name")
+        for key in [KEY_UP, KEY_DOWN] {
+            manager_key(mut s, key, false, false, false)
+            assert s.manager.index == .Some(0) && s.field is .Site(.Name)
+            assert s.input == "Pending name"
+        }
+    }
+}
+
+test "Site manager unfiltered search arrows and scrolling preview the highlighted site safely" {
+    provide { Sol } {
+        for wheel in [false, true] {
+            let s = SolState {}
+            for i in 0..8 { s.sites.push(Site { host: "site$i.test" }) }
+            open_manager(mut s, false)
+            manager_key(mut s, 'f', true, false, false)
+            if wheel { scroll_sites(mut s, 1.0) }
+            else { manager_key(mut s, KEY_DOWN, false, false, false) }
+            assert s.manager.list.cursor == 1
+            manager_action(mut s, .Manage(.Delete))
+            manager_action(mut s, .Manage(.Delete))
+            assert s.sites.len() == 8 && !s.manager.removing
+            assert s.manager.list.browsing && s.manager.index == .Some(0)
+            manager_key(mut s, 13, false, false, true)
+            assert s.manager.index == .Some(1) && s.manager.draft.host == "site1.test"
+            assert s.pending is .None && s.page is .Manager
+        }
+    }
+}
+
+test "Site manager encoding picker isolates the draft from actions hidden behind it" {
+    provide { Sol, std.sys.Host } {
+        let s = SolState {}
+        s.sites = [Site { host: "first.test" }]
+        open_manager(mut s, false)
+        manager_key(mut s, 'e', true, false, false)
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 960, 636)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let hits: Vec<Target> = []
+        draw_manager(c, layout_for(960, 636), s, mut hits)
+        let order = dialog_order(hits)
+        assert order.len() == ftp_encodings().len() + 1
+        assert order.contains(.Cancel) && order.contains(.Manage(.Charset(0)))
+        manager_action(mut s, .Manage(.Delete))
+        manager_action(mut s, .Manage(.Delete))
+        assert s.sites.len() == 1 && s.manager.charset == .Some(0)
+        manager_action(mut s, .Cancel)
+        assert s.manager.charset is .None && s.page is .Manager
+        assert s.manager.index == .Some(0)
+    }
+}

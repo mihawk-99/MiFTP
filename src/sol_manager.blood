@@ -163,12 +163,14 @@ priv fn choose_protocol(mut s: SolState, kind: Transport) {
 }
 
 priv fn scroll_sites(mut s: SolState, amount: f64) {
+    if s.manager.charset is .Some(_) { return }
     if !(s.manager.files.mode is .Closed) { scroll_profiles(mut s.manager.files, amount); return }
     let n = s.manager.list.rows.len()
     let end = n - std.num.min(SITE_ROWS, n)
     let top = std.f64.clamp(s.manager.list.top.to_f64() + amount, 0.0, end.to_f64()).to_u64()
     s.manager.list.top = top
-    if n > 0 && (s.manager.list.browsing || s.field is .Site(.Find)) {
+    if s.field is .Site(.Find) && n > SITE_ROWS { s.manager.list.browsing = true }
+    if n > 0 && s.manager.list.browsing {
         s.manager.list.cursor = std.num.clamp(s.manager.list.cursor, top, std.num.min(n, top + SITE_ROWS) - 1)
     }
 }
@@ -264,6 +266,10 @@ priv fn save_profile(mut s: SolState, connect: bool) {
 priv fn manager_action(mut s: SolState, action: Action) {
     if s.manager.files.waiting { return }
     if !(s.manager.files.mode is .Closed) { exchange_action(mut s, action); return }
+    if s.manager.charset is .Some(_) {
+        if action is .Cancel { s.manager.charset = .None; return }
+        if !(action is .Manage(.Charset(_))) { return }
+    }
     if action is .Cancel { close_manager(mut s); return }
     if action is .Edit(field) {
         if field is .Site(.Find) { s.manager.charset = .None }
@@ -379,8 +385,7 @@ priv fn manager_action(mut s: SolState, action: Action) {
             s.manager.charset = .None
         },
         .Network => {
-            if s.manager.charset is .Some(_) { s.manager.charset = .None }
-            else { s.manager.network = !s.manager.network }
+            s.manager.network = !s.manager.network
             s.manager.note = ""
         },
         .Direct | .Socks | .Http => {
@@ -455,7 +460,7 @@ priv fn manager_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: b
             if s.field == .Site(fields[i]) { index = (i + if shift { fields.len() - 1 } else { 1u64 })%fields.len(); break }
         }
         edit(mut s, .Site(fields[index]))
-    } else if (key == KEY_UP || key == KEY_DOWN) && !s.sites.is_empty() {
+    } else if s.field is .None && (key == KEY_UP || key == KEY_DOWN) && !s.sites.is_empty() {
         library_keys(mut s, key, ctrl, false)
     } else if s.field is .Site(_) { edit_key(mut s, key, ctrl) }
 }
@@ -467,6 +472,20 @@ priv fn manager_field(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: 
 
 priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
     if !(s.manager.files.mode is .Closed) { draw_profiles(c, v, s, mut hits); return }
+    if s.manager.charset is .Some(index) {
+        let r = tool_surface(c, v, s, tr(s, "Filename encoding"), 618.0, 448.0)
+        let x = r.x + 20.0
+        ui_text(c, tr(s, "Choose UTF-8 unless your server uses a different encoding."), box(x, r.y + 53.0, 578.0, 30.0), palette(s).muted, .Left)
+        let names = ftp_encodings()
+        for i in 0..names.len() {
+            let column = x + (i % 2).to_f64() * 294.0
+            let row = r.y + 94.0 + (i / 2).to_f64() * 46.0
+            button(c, s, mut hits, box(column, row, 283.0, 37.0), names[i], .Manage(.Charset(i)), index == i)
+        }
+        ui_text(c, tr(s, "Use the arrow keys to select, Enter to apply or Esc to return."), box(x, r.y + 365.0, 578.0, 30.0), palette(s).muted, .Left)
+        button(c, s, mut hits, box(x, r.y + 400.0, 175.0, 31.0), tr(s, "‹   Site details"), .Cancel, false)
+        return
+    }
     let r = tool_surface(c, v, s, tr(s, "Site Manager"), 876.0, 565.0)
     let p = palette(s)
     let left = r.x + 18.0
@@ -476,16 +495,6 @@ priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
     draw_library(c, s, mut hits, left, top)
     if s.manager.list.browsing {
         draw_library_preview(c, s, mut hits, x, top)
-    } else if s.manager.charset is .Some(index) {
-        label(c, tr(s, "Filename encoding"), box(x, top, 577.0, 28.0), 16.0, true, p.text, .Left)
-        ui_text(c, tr(s, "Choose UTF-8 unless your server uses a different encoding."), box(x, top+31.0, 577.0, 30.0), p.muted, .Left)
-        let names = ftp_encodings()
-        for i in 0..names.len() {
-            let column = x + (i % 2).to_f64() * 294.0
-            let row = top + 76.0 + (i / 2).to_f64() * 46.0
-            button(c, s, mut hits, box(column, row, 283.0, 37.0), names[i], .Manage(.Charset(i)), index == i)
-        }
-        ui_text(c, tr(s, "Use the arrow keys to select, Enter to apply or Esc to return."), box(x, top+358.0, 577.0, 30.0), p.muted, .Left)
     } else if s.manager.network { draw_site_route(c, s, mut hits, x, top) }
     else { draw_site_login(c, s, mut hits, x, top) }
     y = r.y + r.h - 51.0
@@ -500,7 +509,7 @@ priv fn draw_manager(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
     }
     draw_library_fields(c, s, mut hits, x, r.y + 8.0)
     let route = s.manager.draft.proxy.kind
-    let caption = if s.manager.network || s.manager.charset is .Some(_) { tr(s, "‹   Site details") } else if route == "direct" { tr(s, "Proxy settings…") }
+    let caption = if s.manager.network { tr(s, "‹   Site details") } else if route == "direct" { tr(s, "Proxy settings…") }
                   else { "Proxy   ·   ${to_upper_ascii(route)}" }
     button(c, s, mut hits, box(x, y, 175.0, 33.0), caption, .Manage(.Network), s.manager.network)
     button(c, s, mut hits, box(x + 257.0, y, 92.0, 33.0), tr(s, "Cancel"), .Cancel, false)
