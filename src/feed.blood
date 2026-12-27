@@ -105,7 +105,7 @@ priv struct ScanReport {
     ignored: u64 = 0
     restored: u64 = 0
     restored_skips: u64 = 0
-    cancelled: u64 = 0
+    unqueued: u64 = 0
     cut: bool = false
     receipt: Vec<CutItem> = []
 }
@@ -115,51 +115,38 @@ priv struct ScanDir {
     remote: str
 }
 
-priv fn enqueue_children(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, row: u64, root: ScanDir,
-                         upload: bool, files: Vec<ChildFile>, first: u64, restoring: bool, mut report: ScanReport)
-    needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+priv fn enqueue_children(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, row: u64,
+                         root: ScanDir, job: SolJob, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>,
+                         files: Vec<ChildFile>, first: u64, saved: bool, mut checked: std.Set<str>, mut report: ScanReport)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let slot = row_meter(meter, row)
-    let parents = std.Set.new<str>()
+    let upload = job.op is .Upload
     for n in 0..files.len() {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
         let file: view ChildFile = files[n]
-        if restoring && file.cancelled && file.outcome == FILE_FAILED {
-            report.cancelled += 1
+        if saved && file.cancelled && file.outcome == FILE_FAILED {
+            report.unqueued += 1
             report.issues.push("${file.name}: Cancelled")
             expect_file(slot, 0)
             finish_file(slot, false, false)
             continue
         }
-        if restoring && (file.outcome == FILE_OK || file.outcome == FILE_SKIPPED) {
-            report.restored += 1
-            if file.outcome == FILE_SKIPPED { report.restored_skips += 1 }
-            let _ = meter.restored.fetch_add(1, .Relaxed)
-            let _ = meter.batch.total.fetch_add(file.size, .Relaxed)
-            expect_file(slot, file.size)
-            credit_existing(slot, file.size)
-            finish_file(slot, true, file.outcome == FILE_SKIPPED)
-            continue
-        }
         let local = std.path.join(root.local, file.name)
         let remote = join_remote_path(root.remote, file.name)
-        if restoring {
-            // Do not walk a link substituted for an ancestor since shutdown.
-            let parent = parent_remote_dir(local)
-            if parents.insert(parent.clone()) { check_tree_path(root.local, parent)? }
-            if upload {
-                let .Ok(st) = try std.sys.Fs.lstat(local) else { fail FtpError { msg: "Missing source: $local" } }
-                if !(st.kind is .File) || st.len != file.size || file.modified != .Some(st.modified.ns) {
-                    fail FtpError { msg: "Source changed since shutdown: $local" }
-                }
-            }
-        }
         if report.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
-        feed_file(queue, meter, FileJob {
+        let item = FileJob {
             local_path: move local, remote_path: move remote, size: file.size, child: file.name.clone(),
             mtime_sec: if upload { (file.modified ?? 0)/1000000000 } else { 0 },
-            remote_ns: if upload { .None } else { file.modified }, row, child_index: first + n, suspended: restoring && file.cancelled,
-        })?
+            remote_ns: if upload { .None } else { file.modified }, row, child_index: first + n, suspended: saved && file.cancelled,
+        }
+        if job.recovering {
+            if saved { recovery_folder(mut cli, queue, root, parent_remote_dir(item.local_path), upload, mut checked)? }
+            // Cancelled work still goes through the normal worker for stage cleanup.
+            if !file.cancelled && !recovery_pending(mut cli, queue, meter, slots, notices, mut item, file,
+                                                    upload, saved, job.opts, mut report) { continue }
+        }
+        feed_file(queue, meter, move item)?
     }
 }
 
@@ -201,13 +188,20 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
     if !meter.rows.is_empty() { expect_file(slot, 0) }
     let complete = false
     defer { if !meter.rows.is_empty() { finish_file(slot, complete, false) } }
+    let checked = std.Set.new<str>()
     if job.resume_tree is .Some(saved) {
+        recovery_folder(mut cli, queue, root, root.local, upload, mut checked)?
         stack = saved.dirs.clone()
-        enqueue_children(queue, meter, row, root, upload, saved.files, 0, true, mut report)?
+        enqueue_children(mut cli, queue, meter, row, root, job, slots, notices,
+                         saved.files, 0, true, mut checked, mut report)?
         first = saved.files.len()
     } else { stack.push("") }
     while (try stack.pop()).ok() is .Some(relative) {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+        if job.recovering {
+            let folder = if relative.is_empty() { root.local.clone() } else { std.path.join(root.local, relative) }
+            recovery_folder(mut cli, queue, root, folder, upload, mut checked)?
+        }
         let dir = scan_folder(root, relative, upload)?
         if report.cut { report.receipt.push(CutItem { local: dir.local.clone(), remote: dir.remote.clone(), dir: true }) }
         let page = FolderResume { files: [], dirs: [] }
@@ -251,7 +245,8 @@ priv fn scan_tree(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: 
         if !meter.rows.is_empty() {
             post_notice(notices, ChildNotice { batch: meter.id, row, worker: 0, page: .Some(page.clone()) })
         }
-        enqueue_children(queue, meter, row, root, upload, page.files, first, false, mut report)?
+        enqueue_children(mut cli, queue, meter, row, root, job, slots, notices,
+                         page.files, first, false, mut checked, mut report)?
         first += page.files.len()
     }
     complete = true
@@ -330,8 +325,10 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
     } else {
         if job.cut { fail FtpError { msg: "Cannot verify cut source: $path" } }
         let probe = scan_directory(mut cli, .Inspect, path, job.opts.max_retries, slots)?
+        if probe[0].is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $path" } }
         dir = probe[0].is_dir
         size = probe[0].size
+        if !probe[0].modify.is_empty() { listed = .Some(probe[0].modify.clone()) }
     }
     if job.resume_tree is .None && excluded(report.exclude, basename_of(path), dir) {
         report.ignored += 1
@@ -361,7 +358,15 @@ priv fn scan_source(mut cli: FtpClient, job: SolJob, i: u64, entries: std.Map<st
         reserve_size(mut report, size, upload)?
         if job.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let remote_ns: Option<i64> = if upload { .None } else { download_stamp(mut cli, path, listed)? }
-        feed_file(queue, meter, FileJob { local_path: local, remote_path: remote, size, remote_ns, mtime_sec: mtime, row: i })?
+        let item = FileJob { local_path: local, remote_path: remote, size, remote_ns, mtime_sec: mtime, row: i }
+        if job.recovering && job.guards.is_empty() {
+            // Earlier queue versions used zero for an unknown top-level size.
+            let expected = if i < job.sizes.len() && job.sizes[i] > 0 { job.sizes[i] } else { size }
+            let file = ChildFile { name, size: expected, modified: remote_ns }
+            if !recovery_pending(mut cli, queue, meter, slots, notices, mut item, file, upload, false,
+                                 job.opts, mut report) { return }
+        }
+        feed_file(queue, meter, move item)?
     }
 }
 

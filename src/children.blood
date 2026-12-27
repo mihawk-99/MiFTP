@@ -18,6 +18,7 @@ priv struct ChildNotice {
     worker: u64
     suspended: bool = false
     standalone: bool = false
+    revalidated: bool = false
     name: str = ""
     size: u64 = 0
     outcome: u8 = 0
@@ -65,6 +66,19 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
             for dir in move page.dirs { s.running[row].remaining_dirs.push(move dir) }
             dirty_children(mut s.running[row], s.running[row].children.len())
             for file in move page.files { s.running[row].children.push(move file) }
+            queue_changed(mut s)
+        } else if event.revalidated {
+            // The producer may reject or credit a checkpointed child while
+            // every worker is busy with unrelated files. Use its saved index.
+            let index = event.index
+            if index >= s.running[row].children.len() { continue }
+            let ok = event.outcome == FILE_OK || event.outcome == FILE_SKIPPED
+            let size = s.running[row].children[index].size
+            s.running[row].children[index].transferred = if ok { size } else { 0 }
+            s.running[row].children[index].error = move event.error
+            s.running[row].children[index].outcome = event.outcome
+            if event.outcome != 0 { s.running[row].children[index].paused = false }
+            dirty_children(mut s.running[row], index)
             queue_changed(mut s)
         } else if event.standalone {
             s.running[row].status = move event.error

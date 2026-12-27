@@ -19,7 +19,7 @@ from pyftpdlib.servers import FTPServer
 
 from scale_test import read_queue
 
-BINARY = Path(__file__).resolve().parents[1] / "miftp"
+BINARY = Path(os.environ.get("MIFTP_BIN", Path(__file__).resolve().parents[1] / "miftp")).resolve()
 OLD = b"previous contents"
 SIZE = 6 * 1024 * 1024
 
@@ -108,12 +108,97 @@ def integration(root):
         return all(len(parts) == 1 and len(OLD) < parts[0].stat().st_size < SIZE
                    for parts in [partial(local), partial(remote)])
 
+    stamp = 1_710_000_000
+    data = b"saved"
+
+    def put(path, payload=data, modified=stamp):
+        path.write_bytes(payload)
+        os.utime(path, (modified, modified))
+
     try:
-        for corrupt in [False, True]:
+        # Replayed child outcomes are claims about the old process. Neither
+        # side is necessarily the same after the queue was checkpointed.
+        for upload in (True, False):
+            name = "recover-up" if upload else "recover-down"
+            source = (local if upload else remote) / name
+            target = (remote if upload else local) / name
+            source.mkdir()
+            target.mkdir()
+            children = []
+
+            def record(leaf, outcome):
+                put(source / leaf)
+                children.append(dict(name=leaf, size=len(data), modified=stamp * 10**9,
+                                     transferred=len(data) if outcome else 0, outcome=outcome))
+
+            for leaf in ("missing", "changed", "corrupt", "unchanged", "stale", "gone", "linked"):
+                record(leaf, 1)
+            record("skipped", 2)
+            for leaf in ("pending", "edited", "outdated"):
+                record(leaf, 0)
+            put(target / "changed", b"newest version", stamp + 10)
+            put(target / "corrupt", b"other")  # Identical size and timestamp.
+            put(target / "unchanged")
+            put(target / "stale")
+            put(target / "gone")
+            put(target / "edited", b"edits", stamp + 10)
+            put(source / "stale", b"later", stamp + 10)
+            put(source / "outdated", b"later", stamp + 10)
+            (source / "gone").unlink()
+            if upload:
+                # FTP servers can represent symlinks as normal files. This
+                # one is local, where lstat reliably identifies the link.
+                (source / "linked").unlink()
+                (source / "linked").symlink_to(source / "unchanged")
+                put(target / "linked")
+            else:
+                (target / "linked").symlink_to(target / "unchanged")
+            # An entire destination subfolder disappeared and one source
+            # folder was still unscanned at the time of the crash.
+            (source / "nested/sub").mkdir(parents=True)
+            record("nested/sub/leaf", 1)
+            (source / "later").mkdir()
+            (target / "later").mkdir()
+            put(source / "later/edited")
+            put(target / "later/edited", b"saved offline", stamp + 10)
+            put(source / "later/other")
+            folder = dict(row(upload, name), scanned=True, children=children, remaining_dirs=["later"])
+            queue.write_text(json.dumps(dict(rows=[folder])))
+            listings.clear()
+            published.clear()
+            child = start()
+            try:
+                wait_for(child, lambda: saved()[0]["outcome"] != 0, "revalidated folder")
+            finally:
+                stop(child)
+            result = saved()[0]
+            outcomes = {f["name"]: f["outcome"] for f in result["children"]}
+            assert result["outcome"] == 4, (name, outcomes)
+            for leaf in ("changed", "corrupt", "stale", "gone", "linked", "edited", "outdated", "later/edited"):
+                assert outcomes[leaf] == 4, (name, outcomes)
+            restored = ("missing", "skipped", "pending", "nested/sub/leaf", "later/other")
+            for leaf in (*restored, "unchanged"):
+                assert outcomes[leaf] == 1 and (target / leaf).read_bytes() == data, (name, outcomes)
+            assert (target / "later/edited").read_bytes() == b"saved offline"
+            assert (target / "changed").read_bytes() == b"newest version"
+            assert (target / "corrupt").read_bytes() == b"other"
+            assert (target / "edited").read_bytes() == b"edits"
+            assert not (target / "outdated").exists()
+            assert (target / "linked").read_bytes() == data
+            for directory in ("", "nested", "nested/sub", "later"):
+                assert listings.count(remote / name / directory) == 1, listings
+            if upload:
+                assert set(published) == {target / leaf for leaf in restored}
+            else:
+                assert (target / "linked").is_symlink()
+            print("PASS", name, "restores missing files and preserves changed files")
+
+        for mode in ("edited", "clean", "corrupt"):
             (local / "up").write_bytes(os.urandom(SIZE))
             (remote / "down").write_bytes(os.urandom(SIZE))
-            (local / "down").write_bytes(OLD)
-            (remote / "up").write_bytes(OLD)
+            # The old versions really are older than the sources.
+            put(local / "down", OLD, 1_000_000_000)
+            put(remote / "up", OLD, 1_000_000_000)
             queue.write_text(json.dumps(dict(version=1, paused=False,
                                              rows=[row(True, "up"), row(False, "down")])))
             child = start("--upload-limit", "2048", "--download-limit", "2048")
@@ -129,7 +214,22 @@ def integration(root):
             assert len(parts) == 2
             lengths = [p.stat().st_size for p in parts]
             assert all(0 < n < SIZE for n in lengths), lengths
-            if corrupt:
+            if mode == "edited":
+                for dest in (local / "down", remote / "up"):
+                    put(dest, b"edits while closed", int(time.time()) + 60)
+                child = start()
+                try:
+                    wait_for(child, lambda: all(r["outcome"] for r in saved()),
+                             "refusing changed destinations after interruption")
+                finally:
+                    stop(child)
+                assert len(saved()) == 2 and all(r["outcome"] == 4 for r in saved()), saved()
+                assert (local / "down").read_bytes() == (remote / "up").read_bytes() == b"edits while closed"
+                for part in parts:
+                    part.unlink(missing_ok=True)
+                print("PASS interrupted replacements preserve newer destination edits")
+                continue
+            if mode == "corrupt":
                 for part in parts:
                     with part.open("r+b") as stream:
                         value = stream.read(1)[0]
@@ -146,7 +246,7 @@ def integration(root):
             assert not partial(local) and not partial(remote)
             for name in ("up", "down"):
                 assert (local / name).read_bytes() == (remote / name).read_bytes()
-            print("PASS", "damaged prefixes detected and replaced" if corrupt else
+            print("PASS", "damaged prefixes detected and replaced" if mode == "corrupt" else
                   "resumed both directions from persisted offsets", lengths)
         # A second desktop in the same account must never resume a live
         # window's queue or touch its in-progress staging files.
@@ -236,7 +336,9 @@ def integration(root):
         for n in range(32):
             parent = source if n % 2 else source / "nested"
             (parent / f"{n}.bin").write_bytes(bytes([n]) * 131072)
-        queue.write_text(json.dumps(dict(version=1, rows=[row(False, "tree")])))
+        # Matching metadata suffices for an ordinary recovery. The large
+        # verified case below additionally checks every completed digest.
+        queue.write_text(json.dumps(dict(version=1, rows=[dict(row(False, "tree"), verify=False)])))
         child = start("--download-limit", "768")
         try:
             def checkpointed():
@@ -257,12 +359,12 @@ def integration(root):
         finally:
             stop(child)
         assert not completed.intersection(reads), completed.intersection(reads)
-        assert source not in listings and source / "nested" not in listings, listings
+        assert listings.count(source) == listings.count(source / "nested") == 1, listings
         assert len(saved()[0]["children"]) == 32
         assert not list(local.rglob(".miftp-*.part"))
         for f in source.rglob("*.bin"):
             assert f.read_bytes() == (local / "tree" / f.relative_to(source)).read_bytes()
-        print("PASS restored folder without relisting or rereading", len(completed), "completed children")
+        print("PASS one listing per folder without rereading", len(completed), "unchanged children")
 
         # Saturate the producer's 4096-file look-ahead. At the first
         # checkpoint the folder inventory spans nine pages and one nested
@@ -318,9 +420,11 @@ def integration(root):
                 assert all(item["transferred"] == item["size"] for item in entry["children"])
                 if upload:
                     assert not on_disk.intersection(published)
-                else:
-                    assert not completed.intersection(reads)
-                    assert source not in listings and listings.count(source / "later") == 1, listings
+                # pyftpdlib has no XSHA256. A verified recovery requires
+                # one read for each completed file, never a retransmission.
+                assert all(reads.count(path) == 1 for path in completed)
+                remote_tree = remote / name
+                assert listings.count(remote_tree) == listings.count(remote_tree / "later") == 1, listings
                 assert not list(target.rglob(".miftp-*.part"))
                 assert len(list(target.glob("*.bin"))) == count
                 for f in source.rglob("*"):

@@ -1,0 +1,127 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A checkpoint can outlive either tree. Check ancestors in order before
+// entering them, including the selected folder itself. A missing destination
+// directory is safe to recreate. A missing source is never an empty folder.
+priv fn recovery_folder(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, root: ScanDir,
+                        folder: str, upload: bool, mut checked: std.Set<str>)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if checked.contains_str(folder) { return }
+    let dir = root.clone()
+    let relative = std.path.relative(root.local, folder)
+    let parts = relative.split("/")
+    let n = 0u64
+    loop {
+        if !checked.contains_str(dir.local) {
+            if upload { check_tree_path(root.local, dir.local)? }
+            if cached_entry(mut cli, queue, dir.remote)? is .Some(entry) {
+                if !entry.is_dir || entry.is_symlink { fail FtpError { msg: "Unsafe remote folder: ${dir.remote}" } }
+            } else if upload { cli.make_dir(dir.remote)? }
+            else { fail FtpError { msg: "Missing remote folder: ${dir.remote}" } }
+            if !upload { ensure_download_dir(dir.local)? }
+            let _ = checked.insert(dir.local.clone())
+        }
+        if dir.local == folder { return }
+        if n >= parts.len() || !listing_name(parts[n]) { fail FtpError { msg: "Invalid folder in transfer" } }
+        dir.local = std.path.join(dir.local, parts[n])
+        dir.remote = join_remote_path(dir.remote, parts[n])
+        n += 1
+    }
+}
+
+// Return zero to enqueue work. A saved outcome alone never grants credit.
+// A server without XSHA256 needs one verification read for a verified job.
+// Ordinary completed files can use matching source and destination metadata.
+priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, slot: FileMeter,
+                        slots: TransferSlots, mut item: FileJob, file: ChildFile, upload: bool,
+                        saved: bool, opts: EngineOptions) -> u8
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let local_size: Option<u64> = .None
+    let local_ns: Option<i64> = .None
+    if local_snapshot(item.local_path)? is .Some(st) {
+        local_size = .Some(st.len)
+        local_ns = .Some(st.modified.ns)
+    } else if upload { fail FtpError { msg: "Missing local source" } }
+    let remote_size: Option<u64> = .None
+    let remote_ns: Option<i64> = .None
+    if !upload && !saved {
+        // This source was just inspected by the producer.
+        remote_size = .Some(item.size)
+        remote_ns = file.modified
+    } else if cached_entry(mut cli, queue, item.remote_path)? is .Some(entry) {
+        if entry.is_dir || entry.is_symlink || !entry.size_known { fail FtpError { msg: "Unsafe remote file" } }
+        remote_size = .Some(entry.size)
+        remote_ns = download_stamp(mut cli, item.remote_path, .Some(entry.modify.clone()))?
+    } else if !upload { fail FtpError { msg: "Missing remote source" } }
+    let source_ns = if upload { local_ns } else { remote_ns }
+    let source_size = if upload { local_size } else { remote_size }
+    if source_size != .Some(file.size) || (file.modified is .Some(_) && source_ns != file.modified) {
+        fail FtpError { msg: "Source changed since shutdown" }
+    }
+    let target_size = if upload { remote_size } else { local_size }
+    let target_ns = if upload { remote_ns } else { local_ns }
+    if upload { item.mtime_sec = (source_ns ?? 0)/1000000000 }
+    else { item.remote_ns = source_ns }
+    if target_size is .None { item.must_create = true; return 0 }
+    let finished = file.outcome == FILE_OK || file.outcome == FILE_SKIPPED
+    let same_size = target_size == source_size
+    if opts.conflict is .Newer && source_ns is .Some(src) && target_ns is .Some(dst) &&
+       src/1000000000 <= dst/1000000000 && file.outcome != FILE_OK { return FILE_SKIPPED }
+    if !opts.verify_sha256 && same_size {
+        if opts.conflict is .SkipSameSize && file.outcome != FILE_OK { return FILE_SKIPPED }
+        if finished && file.modified is .Some(src) && target_ns is .Some(dst) &&
+           dst == (if upload { src/1000000000*1000000000 } else { src }) { return file.outcome }
+    }
+    // A crash can occur after publication but before the worker's result
+    // reaches disk. Recognize that case without publishing the file twice.
+    if same_size && hash_local(item.local_path, slot)? == hash_remote(mut cli, item.remote_path, slots, slot)? {
+        return if finished { file.outcome } else { FILE_SKIPPED }
+    }
+    if !finished && source_ns is .Some(src) && target_ns is .Some(dst) &&
+       src/1000000000 > dst/1000000000 {
+        item.revalidate = true
+        return 0
+    }
+    fail FtpError { msg: "Destination changed or cannot be verified" }
+}
+
+// Credit only a validated result. Forward changed outcomes by stable index,
+// without borrowing a worker slot or delaying unrelated siblings on error.
+priv fn recovery_pending(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
+                         slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>, mut item: FileJob,
+                         file: ChildFile, upload: bool, saved: bool, opts: EngineOptions, mut report: ScanReport) -> bool
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks }
+{
+    let slot = row_meter(meter, item.row)
+    let error = ""
+    let outcome = try { revalidate_file(mut cli, queue, slot, slots, mut item, file, upload, saved, opts)? }
+                  catch { FtpError { msg } => {
+                      error = "Recovery failed: $msg"
+                      report.issues.push("${file.name}: $error")
+                      report.unqueued += 1
+                      FILE_FAILED
+                  } }
+    if outcome != file.outcome || outcome == FILE_FAILED {
+        post_notice(notices, ChildNotice {
+            batch: meter.id, row: item.row, worker: 0, index: item.child_index,
+            revalidated: !item.child.is_empty(), standalone: item.child.is_empty(), outcome, error: move error,
+        })
+    }
+    if outcome == 0 { return true }
+    let ok = outcome != FILE_FAILED
+    if ok {
+        report.restored += 1
+        if outcome == FILE_SKIPPED { report.restored_skips += 1 }
+        let _ = meter.restored.fetch_add(1, .Relaxed)
+        credit_existing(slot, item.size)
+    }
+    let _ = meter.batch.total.fetch_add(item.size, .Relaxed)
+    expect_file(slot, item.size)
+    finish_file(slot, ok, outcome == FILE_SKIPPED)
+    false
+}

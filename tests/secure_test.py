@@ -103,7 +103,8 @@ async def desktop(port, args, root, *, sock=None):
         env["SSH_AUTH_SOCK"] = str(sock)
     local = root / "local"
     local.mkdir(exist_ok=True)
-    (local / "desktop-up.txt").write_bytes(os.urandom(131072))
+    upload_name = "agent-up.txt" if sock else "desktop-up.txt"
+    (local / upload_name).write_bytes(os.urandom(131072))
     (server / "desktop-down.txt").write_bytes(os.urandom(131074))
 
     def row(upload, name, account=USER, transport=protocol):
@@ -112,7 +113,7 @@ async def desktop(port, args, root, *, sock=None):
                     started=True, outcome=0, verify=True)
 
     journal = config / "queue.json"
-    rows = [row(True, "desktop-up.txt"), row(False, "desktop-down.txt"),
+    rows = [row(True, upload_name), row(False, "desktop-down.txt"),
             row(False, "wrong-user", account="other"), row(True, "wrong-protocol", transport="ftp")]
     journal.write_text(json.dumps(dict(version=1, paused=False, rows=rows)))
     child = await asyncio.create_subprocess_exec(
@@ -153,7 +154,7 @@ async def desktop(port, args, root, *, sock=None):
         assert quick["agent"] and not quick["identity"] and quick["known_hosts"] == str(args[2])
     else:
         assert quick["known_hosts"] == str(args[2]) and quick["identity"] == str(args[4])
-    for name in ("desktop-up.txt", "desktop-down.txt"):
+    for name in (upload_name, "desktop-down.txt"):
         assert (local / name).read_bytes() == (server / name).read_bytes()
     pending = [r["remote"] for r in json.loads(journal.read_text())["rows"] if r["outcome"] == 0]
     assert sorted(pending) == ["/wrong-protocol", "/wrong-user"]

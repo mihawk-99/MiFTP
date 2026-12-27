@@ -87,6 +87,7 @@ priv fn same_server(row: TransferRow, cfg: ServerConfig) -> bool {
 // Keep a small, fixed set of human-readable categories across restarts.
 priv fn failure_hint(message: str) -> str {
     if message.contains("Insufficient space") { return "Insufficient space" }
+    if message.starts_with("Recovery failed") { return "Recovery failed. Check both files before retrying." }
     if message == "Cancelled" { return "Cancelled" }
     if message.starts_with("No passive ports") || port_pressure(message) { return "No passive ports available" }
     if message.starts_with("SHA-256") { return "SHA-256 verification failed" }
@@ -176,6 +177,15 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue) -> bool {
                (child.cancelled && child.outcome != 0 && child.outcome != FILE_FAILED) { return false }
             if !valid_outcome(child.outcome) || child.name.starts_with("/") || !valid_queue_path("/${child.name}") ||
                !names.insert(child.name.clone()) { return false }
+        }
+        // Neither a file nor an unscanned directory can be an ancestor of
+        // another recorded path. Replaying both would target one stage twice.
+        if r.scanned {
+            for path in names.items_view() {
+                for i in 0..path.len() {
+                    if path.byte(i) == '/' && names.contains_str(path[0..i]) { return false }
+                }
+            }
         }
         if !valid_plan(r) || !valid_stage_id(r.stage_id) || !valid_queue_path(r.local) || !valid_queue_path(r.remote) ||
             !valid_setting(r.user) || r.user.is_empty() || !valid_setting(r.host) || r.host.is_empty() ||
