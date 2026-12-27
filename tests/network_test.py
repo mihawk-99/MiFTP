@@ -179,7 +179,7 @@ def reuse_login(tmp, root):
     print("PASS CLI reuses its initial login for scans and single-session commands")
 
 
-def upload_start(tmp, workers, fault=None):
+def upload_start(tmp, workers, fault=None, policy=None):
     # Only authentication may overlap discovery. Hold MLSD until the
     # second login arrives, and a rejected login until its peers finish,
     # so these orderings do not depend on the speed of the loopback link.
@@ -230,7 +230,7 @@ def upload_start(tmp, workers, fault=None):
     try:
         failure = {"login": "530 Login refused", "listing": "550 Listing denied"}.get(fault)
         run("127.0.0.1", server.socket.getsockname()[1], "-j", str(workers), "--fixed-workers",
-            "upload", local, "/", failure=failure)
+            *([policy] if policy else []), "upload", local, "/", failure=failure)
         if fault == "listing":
             assert disconnected.wait(2), "Waited for an unused login after discovery failed"
     finally:
@@ -254,7 +254,7 @@ def upload_start(tmp, workers, fault=None):
         for i, cmd in enumerate(trace):
             if cmd == "STOR":
                 assert trace[i:i+6] == ["STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"], trace
-    print("PASS upload startup with", workers, "workers,", fault or "success")
+    print("PASS upload startup with", workers, "workers,", policy or "overwrite", fault or "success")
 
 
 def desktop_login(home, root, refresh_error=None):
@@ -347,6 +347,8 @@ def main():
         incomplete_commands(tmp, root)
         reuse_login(tmp, root)
         upload_start(tmp / "single", 1)
+        for policy in ("--resume", "--skip", "--newer"):
+            upload_start(tmp / policy, 2, policy=policy)
         for case in (None, "login", "listing"):
             upload_start(tmp / ("start-" + (case or "ok")), 2, case)
         desktop_login(tmp / "desktop", root)
