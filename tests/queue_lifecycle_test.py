@@ -48,6 +48,7 @@ class DesktopQueue(unittest.TestCase):
         self.no_list = False
         self.no_mlst = False
         self.folder_list_only = False
+        self.before_list = None
         self.late_mode = False
         self.workers = 2
         fixture = self
@@ -91,6 +92,10 @@ class DesktopQueue(unittest.TestCase):
                     Path(path).chmod(0o644)
 
             def ftp_LIST(self, path):
+                if fixture.before_list:
+                    reply = fixture.before_list(Path(path))
+                    if reply is not None:
+                        return self.push_dtp_data(reply, cmd="LIST")
                 if fixture.late_mode and not fixture.reads:
                     return self.push_dtp_data(b"01-01-15  12:00AM                    4 notes\r\n", cmd="LIST")
                 if fixture.no_list:
@@ -344,6 +349,46 @@ class DesktopQueue(unittest.TestCase):
         rows = read_queue(self.queue)
         self.assertEqual(len(rows), 513)
         self.assertTrue(all(row["paused"] for row in rows if row["remote"].startswith("/waiting-")))
+
+    def rejected_inventory(self, joined):
+        # Discarding a failed snapshot and retrying it on the second
+        # path would approve an older substitute as the new target.
+        names = ("report", "chart")
+        for name in names:
+            self.put(self.local / name, b"new version", 1_750_000_000)
+            self.put(self.remote / name, b"original")
+        changed = self.remote / "chart"
+        calls = []
+        stores = []
+
+        def before_list(path):
+            if path == self.remote:
+                calls.append(path)
+                if len(calls) == 3:  # Initial pane, preflight, shared discovery.
+                    self.put(changed, b"older replacement")
+                    if joined:
+                        return (b"-rw-r--r-- 1 user group 8 Jun 6 12:34 report\r\n"
+                                b"-rw-r--r-- user group8 Jun 6 12:34 chart\r\n")
+                    return b"not a listing\r\n"
+
+        self.before_list = before_list
+        self.on_file_command = lambda cmd, path: stores.append(path) if cmd == "STOR" else None
+        self.save(*(self.item(name, upload=True, policy="newer", verify_existing=True) for name in names))
+        self.finish()
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(changed.read_bytes(), b"older replacement")
+        self.assertEqual(self.saved()["chart"]["outcome"], 4)
+        self.assertNotIn(changed, self.reads)
+        if not joined:
+            self.assertEqual((self.remote / "report").read_bytes(), b"original")
+            self.assertEqual(self.saved()["report"]["outcome"], 4)
+            self.assertEqual(stores, [])
+
+    def test_upload_cache_never_rereads_a_failed_snapshot_for_the_next_name(self):
+        self.rejected_inventory(False)
+
+    def test_upload_cache_retains_failed_joined_size_check(self):
+        self.rejected_inventory(True)
 
     def test_queued_verification_can_protect_originals_without_server_checksums(self):
         for name in ("normal", "strict", "normal2"):

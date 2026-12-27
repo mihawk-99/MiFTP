@@ -24,7 +24,7 @@ priv fn utc_stamp(value: str) -> Option<u64> {
 
 // One index per directory, owned by this transfer batch. Never hold the
 // ready queue lock while reading the network or building a large index.
-priv enum ListingLookup { Load, Wait, Found { entry: Option<RemoteEntry> } }
+priv enum ListingLookup { Load, Wait, Rejected, Found { entry: Option<RemoteEntry> } }
 
 priv fn cached_entry(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str) -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
@@ -35,14 +35,19 @@ priv fn cached_entry(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path
         let lookup = queue.with { mut ready =>
             if ready.listings.get_view_str(dir) is .Some(index) {
                 ListingLookup.Found { entry: index.get_cloned_str(name) }
-            } else if ready.loading.insert(dir.clone()) { ListingLookup.Load }
+            } else if ready.rejected.contains_str(dir) { ListingLookup.Rejected }
+            else if ready.loading.insert(dir.clone()) { ListingLookup.Load }
             else { ListingLookup.Wait }
         }
         if lookup is .Found { entry } { return entry.clone() }
+        if lookup is .Rejected { fail FtpError { msg: "Cannot verify directory listing: $dir" } }
         if lookup is .Load { break }
         if (try std.tasks.sleep(std.time.millis(3))).is_err() { fail FtpError { msg: "Cancelled" } }
     }
     defer queue.with { mut ready => let _ = ready.loading.remove(dir) }
+    // A second snapshot could silently approve the very change that
+    // rejected the first. A new batch may retry, never the next item.
+    errdefer queue.with { mut ready => let _ = ready.rejected.insert(dir.clone()) }
     let index = std.Map.new<str, RemoteEntry>()
     for e in move cli.list_dir(dir)? {
         if index.contains_str(e.name) { fail FtpError { msg: "Ambiguous entry: ${e.name}" } }
