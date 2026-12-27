@@ -40,6 +40,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
       --match-case          Respect case in exclusion patterns
       --fixed-workers       Disable adaptive backoff during transfers
       --no-turbo            Disable parallel FTP ranges (PSTOR/PRETR)
+      --bytes               Print exact byte counts for ls
       --verify              Verify SHA-256 checksum after transfer (XSHA256 or readback)
       --skip                Skip existing files with matching size
       --resume              Reuse partial files when possible and check SHA-256
@@ -52,7 +53,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
       tui [remote_dir]                      Launch interactive dual-pane TUI commander
       upload <local_path> <remote_dir>      Upload file or recursive folder
       download <remote_path> <local_dir>    Download file or recursive folder
-      ls [remote_path]                      List remote directory + PS5 storage headroom
+      ls [remote_path]                      List remote directory and available space
       mkdir <remote_path>                   Create remote directory recursively
       rm <remote_path>                      Delete remote file or directory
       sha256 <remote_path>                  Compute SHA-256 (XSHA256 or readback)
@@ -155,6 +156,7 @@ priv fn run_bench(
 }
 
 priv struct Launch {
+    exact_sizes: bool = false
     timeout_given: bool = false
     retries_given: bool = false
     wait_given: bool = false
@@ -181,6 +183,7 @@ priv fn connection_mode(cfg: ServerConfig, feat: ServerFeatures, opts: EngineOpt
 }
 
 priv fn parse_options(args: Vec<str>) -> Launch {
+    let exact_sizes = false
     let timeout_given = false
     let retries_given = false
     let wait_given = false
@@ -295,6 +298,8 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             opts.adaptive = false
         } else if a == "--no-turbo" {
             opts.prefer_turbo = false
+        } else if a == "--bytes" {
+            exact_sizes = true
         } else if a == "--verify" {
             opts.verify_sha256 = true
         } else if a == "--skip" {
@@ -324,10 +329,10 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     if !pass_given && (requested_ssh || cfg.user != "anonymous") { cfg.pass = "" }
     let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { option_error }
     if !port_given { cfg.port = protocol_port(cfg.protocol) }
-    Launch { cfg, filters, timeout_given, retries_given, wait_given, opts, pos, error, host_given, workers_given, streams_given, login_given, help }
+    Launch { cfg, exact_sizes, filters, timeout_given, retries_given, wait_given, opts, pos, error, host_given, workers_given, streams_given, login_given, help }
 }
 
-priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: TransferFilters) -> u8
+priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: TransferFilters, exact_sizes: bool) -> u8
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     let cmd = pos[0]
@@ -347,7 +352,8 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
             let entries = ctrl.list_dir(rpath)?
             for e in entries {
                 let tag = if e.is_dir { "DIR " } else if e.is_symlink { "LNK " } else { "FILE" }
-                println_out("$tag  ${fmt_bytes(e.size)}  ${e.modify}  ${e.name}")
+                let size = if exact_sizes { "${e.size}" } else { fmt_bytes(e.size) }
+                println_out("$tag  $size  ${e.modify}  ${e.name}")
             }
             let (avail, total) = ctrl.available_space(rpath)
             if avail > 0 {
@@ -473,6 +479,6 @@ pub fn main() -> u8 {
             if cmd == "tui" { return run_tui_with(launch.cfg, launch.opts, dir) }
             return run_sol(launch, dir)
         }
-        run_cli(launch.cfg, launch.opts, launch.pos, launch.filters)
+        run_cli(launch.cfg, launch.opts, launch.pos, launch.filters, launch.exact_sizes)
     }
 }

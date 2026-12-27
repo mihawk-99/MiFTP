@@ -517,7 +517,7 @@ pub fn FtpClient.file_size(mut cli: FtpClient, path: str) -> u64
     if sp == 0 || sp + 1 >= r.text.len() {
         fail FtpError { msg: "Invalid SIZE reply: ${r.text}" }
     }
-    let .Some(sz) = parse_u64_prefix(r.text[(sp + 1)..]) else {
+    let .Some(sz) = (try std.num.parse_u64(r.text[(sp + 1)..].trim())).ok() else {
         fail FtpError { msg: "Bad SIZE number: ${r.text}" }
     }
     sz
@@ -721,17 +721,22 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
         fail FtpError { msg: "List completion error: ${fin.text}" }
     }
 
-    let text = std.text.from_utf8_lossy(raw.view_of())
-    let out: Vec<RemoteEntry> = []
-    for line in text.lines() {
-        let parsed = if !use_mlsd { parse_list_line(line) }
-                     else if folder_mode.is_empty() { parse_mlsd_record(line, mut folder_mode) }
-                     else { parse_mlsd_line(line) }
-        if parsed is .Some(ent) {
-            out.push(move ent)
-        }
+    let .Ok(text) = try raw.to_str() else {
+        fail FtpError { msg: "Invalid UTF-8 in directory listing. Check the site’s filename encoding." }
     }
-    out
+    let entries = parse_directory_listing(text, use_mlsd, mut folder_mode)?
+    // A missing fact or a rounded size (e.g. 1.5K) cannot determine
+    // how many bytes to read. Never publish it as a zero-byte file.
+    for i in 0..entries.len() {
+        if entries[i].size_known || entries[i].is_dir || entries[i].is_symlink { continue }
+        let file = join_remote_path(path, entries[i].name)
+        let size = try { cli.file_size(file)? } catch {
+            FtpError { msg } => fail FtpError { msg: "Cannot confirm listed size of $file. $msg" }
+        }
+        entries[i].size = size
+        entries[i].size_known = true
+    }
+    move entries
 }
 
 // FTP, protected FTP, SFTP and Turbo all use the same accounting and
@@ -829,7 +834,7 @@ pub fn FtpClient.upload_file_standard(
     mut cli: FtpClient, local_path: str, remote_path: str, start_off: u64, total_size: u64,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
-    let fd = try { std.sys.Fs.open(local_path, .Read)? }
+    let fd = try { std.sys.Fs.open(local_path, .ReadNonBlockNoFollow)? }
              catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
     defer { let _ = try std.sys.Fs.close(move fd) }
     let _ = try std.sys.advise_file(fd.borrow(), start_off, 0, .Sequential)
@@ -880,7 +885,7 @@ priv fn hash_local(local_path: str, slot: FileMeter) -> str
     needs { std.sys.Fs } fails { FtpError }
 {
     let fd = try {
-        std.sys.Fs.open(local_path, .Read)?
+        std.sys.Fs.open(local_path, .ReadNonBlockNoFollow)?
     } catch {
         e => fail FtpError { msg: "SHA-256 open failed ($local_path): $e" }
     }

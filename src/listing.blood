@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A server can send 226 after a partial or unrecognizable listing. Never
+// publish a partial index or treat a failed parse as an empty directory.
+priv fn parse_directory_listing(text: str, use_mlsd: bool, mut folder_mode: str) -> Vec<RemoteEntry>
+    fails { FtpError }
+{
+    let out: Vec<RemoteEntry> = []
+    let seen = std.Set.new<str>()
+    let start = 0u64
+    let number = 0u64
+    let pending = ""
+    let current_mode = ""
+    let positive_total = false
+    for i in 0..text.len() {
+        if text.byte(i) != '\n' { continue }
+        number += 1
+        let end = if i > start && text.byte(i-1) == '\r' { i-1 } else { i }
+        if end == start || end-start > 65536 {
+            fail FtpError { msg: "Empty or oversized directory listing line $number" }
+        }
+        let line = text[start..end].clone()
+        start = i+1
+        if line.contains("\r") || line.contains("\0") {
+            fail FtpError { msg: "Invalid directory listing line $number" }
+        }
+        if !use_mlsd {
+            if !pending.is_empty() {
+                line = "$pending $line"
+                pending = ""
+            } else if number == 1 && line.starts_with("total ") {
+                let .Some(total) = listing_uint(line[6..].trim()) else {
+                    fail FtpError { msg: "Invalid directory listing total" }
+                }
+                positive_total = total > 0
+                continue
+            } else if line.contains(";") && !line.contains(" ") && !line.contains("\t") && vms_filename(line) {
+                pending = move line
+                continue
+            }
+        }
+        let parsed = if use_mlsd { mlsd_row(line) } else { list_row(line) }
+        let .Some(entry) = parsed else {
+            fail FtpError { msg: "Unsupported or malformed directory listing at line $number" }
+        }
+        if !seen.insert(entry.name.clone()) {
+            fail FtpError { msg: "Duplicate name in directory listing at line $number" }
+        }
+        if entry.is_dir && entry.name == "." { current_mode = entry.mode.clone(); continue }
+        if entry.is_dir && entry.name == ".." { continue }
+        if !listing_name(entry.name) {
+            fail FtpError { msg: "Invalid name in directory listing at line $number" }
+        }
+        out.push(move entry)
+    }
+    if start != text.len() || !pending.is_empty() || (positive_total && number == 1) {
+        fail FtpError { msg: "Incomplete directory listing at line $number" }
+    }
+    folder_mode = move current_mode
+    out
+}
+
+priv fn listing_uint(value: str) -> Option<u64> {
+    if value.is_empty() { return .None }
+    for i in 0..value.len() {
+        if value.byte(i) < '0' || value.byte(i) > '9' { return .None }
+    }
+    (try std.num.parse_u64(value)).ok()
+}
+
+priv fn listing_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn listing_octal(value: str) -> bool {
+    if value.is_empty() || value.len() > 7 { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < '0' || value.byte(i) > '7' { return false }
+    }
+    true
+}
+
+/// Parse one RFC 3659 MLSD record and omit the directory markers.
+pub fn parse_mlsd_line(raw: str) -> Option<RemoteEntry> {
+    let folder_mode = ""
+    parse_mlsd_record(raw, mut folder_mode)
+}
+
+priv fn parse_mlsd_record(raw: str, mut folder_mode: str) -> Option<RemoteEntry> {
+    let .Some(entry) = mlsd_row(raw) else { return .None }
+    if entry.is_dir && entry.name == "." { folder_mode = entry.mode.clone() }
+    if !listing_name(entry.name) { return .None }
+    .Some(move entry)
+}
+
+// Consume exactly one separator. Subsequent spaces and tabs belong to
+// the filename. Some older servers omit the final fact terminator.
+priv fn mlsd_row(raw: str) -> Option<RemoteEntry> {
+    let line = std.text.trim_start(raw)
+    let end = 0u64
+    while end < line.len() && !listing_space(line.byte(end)) { end += 1 }
+    if end == 0 || end+1 >= line.len() { return .None }
+    let facts = line[0..end].clone()
+    let entry = RemoteEntry { name: line[(end+1)..].clone(), size_known: false }
+    let kind = ""
+    let start = 0u64
+    while start < facts.len() {
+        let eq = start
+        while eq < facts.len() && facts.byte(eq) != '=' {
+            let b = facts.byte(eq)
+            if b < 33 || b > 126 || b == ';' { return .None }
+            eq += 1
+        }
+        if eq == start || eq == facts.len() { return .None }
+        let stop = eq+1
+        while stop < facts.len() && facts.byte(stop) != ';' { stop += 1 }
+        let key = to_upper_ascii(facts[start..eq].clone())
+        let value = facts[(eq+1)..stop].clone()
+        if key == "TYPE" {
+            if !kind.is_empty() || value.is_empty() { return .None }
+            kind = to_upper_ascii(value)
+        } else if key == "SIZE" {
+            let .Some(size) = listing_uint(value) else { return .None }
+            if entry.size_known { return .None }
+            entry.size = size
+            entry.size_known = true
+        } else if key == "MODIFY" {
+            if !entry.modify.is_empty() || remote_time_ns(value) is .None { return .None }
+            entry.modify = move value
+        } else if key == "UNIX.MODE" {
+            if !entry.mode.is_empty() || !listing_octal(value) { return .None }
+            entry.mode = move value
+        }
+        start = stop+1
+    }
+    if kind == "CDIR" || kind == "PDIR" {
+        entry.name = if kind == "CDIR" { "." } else { ".." }
+        entry.is_dir = true
+    } else if kind == "DIR" { entry.is_dir = true }
+    else if kind == "SYMLINK" || kind == "SLINK" || kind == "OS.UNIX=SYMLINK" || kind == "OS.UNIX=SLINK" ||
+        kind.starts_with("OS.UNIX=SYMLINK:") || kind.starts_with("OS.UNIX=SLINK:") { entry.is_symlink = true }
+    else if kind != "FILE" { return .None }
+    .Some(move entry)
+}
+
+/// Parse one legacy LIST record, preserving filename whitespace.
+pub fn parse_list_line(raw: str) -> Option<RemoteEntry> {
+    let .Some(entry) = list_row(raw) else { return .None }
+    if !listing_name(entry.name) { return .None }
+    .Some(move entry)
+}

@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Listing rejects the whole result when a single child cannot be parsed" {
+    let mode = ""
+    let row = "-rw-r--r-- 1 root root 2 Mar 12 2025 notes\r\n"
+    assert (try parse_directory_listing("unsupported\r\n", false, mut mode)).is_err()
+    assert (try parse_directory_listing("${row}incomplete\r\n", false, mut mode)).is_err()
+    assert (try parse_directory_listing("${row}${row}", false, mut mode)).is_err()
+    assert (try parse_directory_listing("type=file;size=2; n\ntype=dir; n\n", true, mut mode)).is_err()
+    assert (try parse_directory_listing("type=file;size=2; n", true, mut mode)).is_err()
+    assert (try parse_directory_listing("type=file; ../n\r\n", true, mut mode)).is_err()
+    assert (try parse_directory_listing("type=file; n\r\nLIST failed\r\n", true, mut mode)).is_err()
+    assert (try parse_directory_listing("total 14\n", false, mut mode)).is_err()
+    assert (try parse_directory_listing("  \r\n", false, mut mode)).is_err()
+}
+
+test "Listing distinguishes valid empty listings and parent markers" {
+    let mode = ""
+    assert (try parse_directory_listing("", true, mut mode)) is .Ok(entries) && entries.is_empty()
+    assert (try parse_directory_listing("total 0\n", false, mut mode)) is .Ok(entries) && entries.is_empty()
+    let text = "type=cdir;unix.mode=0750; .\r\ntype=pdir; ..\r\n"
+    assert (try parse_directory_listing(text, true, mut mode)) is .Ok(entries) && entries.is_empty() && mode == "0750"
+    let list = "total 12\ndrwxr-xr-x 2 user group 512 Mar 22 2025 .\ndrwxr-xr-x 2 user group 512 Mar 22 2025 ..\n"
+    assert (try parse_directory_listing(list, false, mut mode)) is .Ok(entries) && entries.is_empty()
+}
+
+test "Listing MLSD facts must identify a single child with valid metadata" {
+    assert parse_mlsd_line("type=file;size=broken; bad") is .None
+    assert parse_mlsd_line("type=file;size=18446744073709551616; bad") is .None
+    assert parse_mlsd_line("type=file;size=1;size=2; bad") is .None
+    assert parse_mlsd_line("type=file;type=dir; bad") is .None
+    assert parse_mlsd_line("type=unknown; bad") is .None
+    assert parse_mlsd_line("type=file;modify=20250229000000; bad") is .None
+    assert parse_mlsd_line("size=0; bad") is .None
+    assert parse_mlsd_line("not a listing") is .None
+    assert parse_mlsd_line("type=file;size=0; zero") is .Some(e) && e.size_known && e.size == 0
+    assert parse_mlsd_line("type=file;  name ") is .Some(e) && !e.size_known && e.name == " name "
+    assert parse_mlsd_line("type=file;size=42;\tname") is .Some(e) && e.size == 42 && e.name == "name"
+}
+
+test "Listing Unix layouts retain date boundaries and child names" {
+    assert parse_list_line("-rw-r--r-- 1 user 128 Jul 23 2014 Invoices old") is .Some(e) && e.name == "Invoices old" && e.size == 128
+    assert parse_list_line("-rw-r--r-- 1 user grp 128 2025-01-01 10:09  name ") is .Some(e) && e.name == " name "
+    assert parse_list_line("drwxr-xr-x 1 user grp 512 23 Jul 22:01 2014 Invoices") is .Some(e) && e.name == "2014 Invoices" && e.is_dir
+    assert parse_list_line("-rw-r--r-- 1 user grp 2.5k Mar 1 11:22 rounded") is .Some(e) && !e.size_known && e.size == 2560
+    assert parse_list_line("lrwxr-xr-x 1 user grp 3 Mar 1 11:22 link -> /a/b") is .Some(e) && e.is_symlink && e.name == "link"
+}
+
+test "Listing Unix rejects malformed or unsafe targets" {
+    assert parse_list_line("-rw-r--r-- 1 owner group mystery Jul 23 2014 report") is .None
+    assert parse_list_line("-rw-r--r-- 1 owner group 4 Feb 31 2014 report") is .None
+    assert parse_list_line("-rw-r--r-- 1 owner group 4 Jul 23 24:01 report") is .None
+    assert parse_list_line("-rw-r--r-- 1 owner group 4 Jul 23 2014 ../report") is .None
+    assert parse_list_line("crw-r--r-- 1 owner group 4 Jul 23 2014 device") is .None
+    assert parse_list_line("lrwxrwxrwx 1 owner group 4 Jul 23 2014 a -> b -> c") is .None
+}
+
+test "Listing DOS and IIS recognize sizes, directories and dates" {
+    assert parse_list_line("12-31-25  11:09PM    <DIR>    My Docs") is .Some(e) && e.is_dir && e.name == "My Docs"
+    assert parse_list_line("2024-02-29 18:22     1,234,567 Back Up ") is .Some(e) && !e.is_dir && e.size == 1234567 && e.name == "Back Up "
+    assert parse_list_line("05/01/2024  09:35 AM  0 empty") is .Some(e) && e.size_known && e.size == 0
+    assert parse_list_line("02-31-23 11:12AM  42 invalid") is .None
+    assert parse_list_line("01-01-24 11:12AM  5,7 invalid") is .None
+}
+
+test "Listing EPLF requires an unambiguous type" {
+    assert parse_list_line("+i100,m0,r,s24,up644,\titem") is .Some(e) && e.size == 24 && e.modify == "19700101000000" && e.mode == "644"
+    assert parse_list_line("+i101,/,\tphotos") is .Some(e) && e.is_dir && e.name == "photos"
+    assert parse_list_line("+i102,r,/,\tconflict") is .None
+    assert parse_list_line("+i103,s3,\tunknown") is .None
+}
+
+test "Listing VMS preserves versions and validates continuations" {
+    let mode = ""
+    let text = "ARCHIVE.ZIP;3\r\n  9/10 4-NOV-2025 10:12:36.74 [OP] (RWED,RWED,RE,)\r\n"
+    assert (try parse_directory_listing(text, false, mut mode)) is .Ok(entries) && entries.len() == 1 &&
+        entries[0].name == "ARCHIVE.ZIP;3" && entries[0].size == 4608 && !entries[0].size_known
+    assert parse_list_line("BACKUP.DIR;1 1 22-JUN-2026 12:23") is .Some(e) && e.is_dir && e.name == "BACKUP"
+    assert (try parse_directory_listing("ARCHIVE.ZIP;3\r\n", false, mut mode)).is_err()
+    assert (try parse_directory_listing("ARCHIVE.ZIP;3\r\nwrong\r\n", false, mut mode)).is_err()
+}
+
+test "Listing numeric Unix and VShell entries retain complete names" {
+    assert parse_list_line("0100644 501 502 31 123456789   notes v2") is .Some(e) && e.name == "notes v2" &&
+        e.size == 31 && e.modify == "19731129213309"
+    assert parse_list_line("0 Mar 18, 2023 00:01 Reports/") is .Some(e) && e.is_dir && e.name == "Reports"
+    assert parse_list_line("31 Mar 18, 2023 00:01 Report 1") is .Some(e) && !e.is_dir && e.name == "Report 1"
+}
+
+test "Listing OS2 and AS400 type markers" {
+    assert parse_list_line(" 31 A 07-21-99 11:01  Two words") is .Some(e) && e.name == "Two words" && e.size == 31
+    assert parse_list_line("0 DIR A 04-23-103 10:57  Music") is .Some(e) && e.is_dir && e.name == "Music"
+    assert parse_list_line("USER 512 22.11.23 14:16:02 *DIR   Photos/") is .Some(e) && e.is_dir && e.name == "Photos"
+    assert parse_list_line("USER 71 02/23/2020 14:16:02 *FILE   account.log") is .Some(e) && !e.is_dir && e.size == 71
+    assert parse_list_line("USER 71 02/23/2020 14:16:02 *UNKNOWN  account.log") is .None
+}
+
+test "Listing date-only records reject indistinguishable time-column padding" {
+    assert parse_list_line("-rwxr-xr-x 1 user group 96 2004.07.15   report") is .None
+    assert parse_list_line("-rwxr-xr-x 1 user group 96 2004.07.15 report") is .Some(e) && e.name == "report"
+}

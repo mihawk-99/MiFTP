@@ -55,6 +55,7 @@ pub struct RemoteEntry {
     pub is_dir: bool = false
     pub is_symlink: bool = false
     pub size: u64 = 0
+    pub size_known: bool = true
     pub modify: str = ""
     pub mode: str = ""
 }
@@ -212,110 +213,6 @@ pub fn parse_feat(raw: str) -> ServerFeatures {
 priv fn listing_name(name: str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains("/") &&
         !name.contains("\r") && !name.contains("\n") && !name.contains("\0")
-}
-
-/// Parse one RFC 3659 MLSD line.
-pub fn parse_mlsd_line(raw: str) -> Option<RemoteEntry> {
-    let folder_mode = ""
-    parse_mlsd_record(raw, mut folder_mode)
-}
-
-// Keep cdir metadata without making "." selectable. Whitespace at the
-// end of a filename belongs to the name, including for DELE and CHMOD.
-priv fn parse_mlsd_record(raw: str, mut folder_mode: str) -> Option<RemoteEntry> {
-    let line = std.text.trim_start(raw)
-    if line.is_empty() { return .None }
-    let sp = (try line.find(" ")).ok() ?? 0
-    if sp == 0 || sp + 1 >= line.len() { return .None }
-    let facts = line[0..sp].clone()
-    let name = line[(sp + 1)..].clone()
-    let current = false
-    let is_dir: bool = false
-    let is_symlink: bool = false
-    let size: u64 = 0
-    let modify: str = ""
-    let mode: str = ""
-
-    let tokens = facts.split(";")
-    for tok in tokens {
-        if tok.is_empty() { continue }
-        let eq = (try tok.find("=")).ok() ?? 0
-        if eq == 0 || eq + 1 > tok.len() { continue }
-        let k = to_upper_ascii(tok[0..eq].clone())
-        let v = tok[(eq + 1)..].clone()
-        if k == "TYPE" {
-            let uv = to_upper_ascii(v)
-            if uv == "PDIR" { return .None }
-            if uv == "CDIR" { current = true }
-            if uv == "DIR" { is_dir = true }
-            else if uv.starts_with("OS.UNIX=SYMLINK") || uv.starts_with("OS.UNIX=SLINK") ||
-                uv == "SYMLINK" || uv == "SLINK" { is_symlink = true }
-        } else if k == "SIZE" {
-            size = (try std.num.parse_u64(v)).ok() ?? 0
-        } else if k == "MODIFY" {
-            modify = move v
-        } else if k == "UNIX.MODE" {
-            mode = move v
-        }
-    }
-
-    if current { folder_mode = mode; return .None }
-    if !listing_name(name) { return .None }
-    .Some(RemoteEntry {
-        name,
-        is_dir,
-        is_symlink,
-        size,
-        modify,
-        mode,
-    })
-}
-
-/// Parse one UNIX-style `LIST` line (`drwxr-xr-x 2 0 0 4096 Jan 01 12:00 name`).
-pub fn parse_list_line(raw: str) -> Option<RemoteEntry> {
-    let line = std.text.trim_start(raw)
-    if line.len() < 12 || line.starts_with("total ") { return .None }
-    let bs: [u8] = line
-    let kind: u8 = bs[0]
-    if kind != '-' && kind != 'd' && kind != 'l' && kind != 'b' && kind != 'c' {
-        return .None
-    }
-
-    // Walk first 8 whitespace-separated fields; remainder is filename (may contain spaces)
-    let fields: Vec<str> = []
-    let i: u64 = 0
-    let n: u64 = bs.len()
-    let name_start: u64 = n
-    while i < n && fields.len() < 8 {
-        while i < n && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
-        if i >= n { break }
-        let start = i
-        while i < n && bs[i] != ' ' && bs[i] != '\t' { i += 1 }
-        fields.push(line[start..i].clone())
-        if fields.len() == 8 {
-            while i < n && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
-            name_start = i
-        }
-    }
-    if fields.len() < 8 || name_start >= n { return .None }
-    let name: str = line[name_start..].clone()
-    if kind == 'l' {
-        if (try name.find(" -> ")).ok() is .Some(arrow) {
-            name = name[0..arrow].clone()
-        }
-    }
-    if !listing_name(name) { return .None }
-
-    let size: u64 = (try std.num.parse_u64(fields[4])).ok() ?? 0
-    let modify: str = "${fields[5]} ${fields[6]} ${fields[7]}"
-    .Some(RemoteEntry {
-        name,
-        is_dir: kind == 'd',
-        is_symlink: kind == 'l',
-        size,
-        modify,
-        mode: fields[0].clone(),
-    })
 }
 
 /// Join a POSIX remote directory path and child name cleanly.

@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// LIST dates give the boundary between metadata and the filename. Retain
+// them for display only. Without a timezone they are not UTC timestamps.
+priv fn listing_day(year: u64, month: u64, day: u64) -> bool {
+    if year != 0 && (year < 1000 || year > 9999) { return false }
+    if day == 0 || day > 31 || month == 0 || month > 12 { return false }
+    if month == 2 {
+        let leap = year%4 == 0 && (year%100 != 0 || year%400 == 0)
+        return day <= 28 || (leap && day == 29)
+    }
+    day < 31 || !(month == 4 || month == 6 || month == 9 || month == 11)
+}
+
+priv fn listing_month(word: str) -> u64 {
+    let m = to_upper_ascii(word)
+    if m == "JAN" || m == "JANUARY" || m == "JANV" { return 1 }
+    if m == "FEB" || m == "FEBRUARY" || m == "FEV" || m == "FéV" || m == "FÉV" { return 2 }
+    if m == "MAR" || m == "MARCH" || m == "MARS" || m == "MäR" || m == "MÄR" { return 3 }
+    if m == "APR" || m == "APRIL" || m == "AVR" || m == "ABR" { return 4 }
+    if m == "MAY" || m == "MAI" || m == "MAYO" { return 5 }
+    if m == "JUN" || m == "JUNE" || m == "JUIN" || m == "JUNI" { return 6 }
+    if m == "JUL" || m == "JULY" || m == "JUIL" || m == "JUI" || m == "JULI" { return 7 }
+    if m == "AUG" || m == "AOUT" || m == "AOûT" || m == "AOÛT" || m == "AUGUST" || m == "AGO" { return 8 }
+    if m == "SEP" || m == "SEPT" || m == "SEPTEMBER" || m == "SZEPT" { return 9 }
+    if m == "OCT" || m == "OKT" || m == "OCTOBER" { return 10 }
+    if m == "NOV" || m == "NOVEMBER" { return 11 }
+    if m == "DEC" || m == "DEZ" || m == "DÉC" || m == "DéC" || m == "DIC" || m == "DECEMBER" { return 12 }
+    if word.len() <= 2 { return listing_uint(word) ?? 0 }
+    0
+}
+
+priv fn listing_clock(word: str) -> bool {
+    if word.len() < 4 || word.len() > 18 || !word.contains(":") { return false }
+    let t = to_upper_ascii(word)
+    let twelve = t.ends_with("AM") || t.ends_with("PM")
+    if twelve { t = t[0..(t.len()-2)].clone() }
+    let parts = t.split(":")
+    if parts.len() < 2 || parts.len() > 3 || parts[0].len() > 2 || parts[1].len() != 2 { return false }
+    let hh = listing_uint(parts[0]) ?? 99
+    let mm = listing_uint(parts[1]) ?? 99
+    if mm > 59 || hh > 24 || (twelve && (hh == 0 || hh > 12)) { return false }
+    if parts.len() == 2 { return hh != 24 || mm == 0 }
+    let sec = parts[2].split(".")
+    if sec.is_empty() || sec.len() > 2 || sec[0].len() != 2 || (listing_uint(sec[0]) ?? 99) > 59 { return false }
+    if sec.len() == 2 && listing_uint(sec[1]) is .None { return false }
+    hh != 24 || (mm == 0 && parts[2] == "00")
+}
+
+// Common full numeric dates and day-MON-year. When day and month are
+// ambiguous either order has the same field boundary and display text.
+priv fn listing_date(word: str) -> bool {
+    if word.len() < 6 || word.len() > 20 { return false }
+    let sep = if word.contains("-") { "-" } else if word.contains("/") { "/" } else { "." }
+    let parts = word.split(sep)
+    if parts.len() != 3 || parts[1].is_empty() { return false }
+    let a = listing_uint(parts[0]) ?? 0
+    let b = listing_month(parts[1])
+    let c = listing_uint(parts[2]) ?? 0
+    if parts[0].len() == 4 && a >= 1000 && parts[2].len() <= 2 { return listing_day(a,b,c) }
+    if parts[2].len() < 2 || parts[2].len() > 4 || listing_uint(parts[2]) is .None { return false }
+    let year = if parts[2].len() == 4 { c } else if c < 70 { 2000+c } else { 1900+c }
+    if year < 1000 { return false }
+    if parts[0].len() <= 2 && listing_day(year,b,a) { return true }
+    if parts[1].len() > 2 { return false }
+    listing_day(year,listing_month(parts[0]),listing_uint(parts[1]) ?? 0)
+}
+
+priv fn date_word(word: str) -> str {
+    let end = word.len()
+    if end > 0 && word.byte(end-1) == ',' { end -= 1 }
+    if end > 0 && word.byte(end-1) == '.' { end -= 1 }
+    word[0..end].clone()
+}
+
+// Return the number of fields consumed, never guessing a missing year.
+priv fn unix_date(f: Vec<str>, pos: u64) -> u64 {
+    if pos+1 >= f.len() { return 0 }
+    let a = f[pos].clone()
+    let b = f[pos+1].clone()
+    if listing_date(a) {
+        if a.contains(".") || (a.byte(2) == '-' && a.byte(3) > '9') { return 1 }
+        if listing_clock(b) { return 2 }
+        return 0
+    }
+    if a.len() == 5 && a.byte(2) == '-' && listing_day(0, listing_uint(a[0..2]) ?? 0, listing_uint(a[3..5]) ?? 0) &&
+       (listing_clock(b) || (b.len() == 4 && (listing_uint(b) ?? 0) >= 1000)) { return 2 }
+    if pos+3 >= f.len() { return 0 }
+    let c = f[pos+2].clone()
+    if (a.ends_with("년") && b.ends_with("월") && c.ends_with("일")) ||
+       (a.ends_with("年") && b.ends_with("月") && c.ends_with("日")) {
+        let year = parse_u64_prefix(a) ?? 0
+        if year > 0 && listing_day(year,parse_u64_prefix(b) ?? 0,parse_u64_prefix(c) ?? 0) { return 3 }
+        return 0
+    }
+    let year = if c.len() == 4 { listing_uint(c) ?? 0 } else { 0u64 }
+    if year < 1000 && !listing_clock(c) { return 0 }
+    let first = date_word(a)
+    let second = date_word(b)
+    if !(listing_day(year,listing_month(first),listing_uint(second) ?? 0) ||
+         listing_day(year,listing_month(second),listing_uint(first) ?? 0)) { return 0 }
+    if b.ends_with(",") && year >= 1000 && listing_clock(f[pos+3]) { return 4 }
+    3
+}

@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise the real CLI and restored desktop queue against disposable FTP listings.
+
+Run with pyftpdlib installed. MIFTP_BIN overrides ./miftp. The FileZilla replay
+is optional when the upstream source archive is absent from the checkout.
+"""
+
+import ast
+from collections import Counter
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.ioloop import IOLoop
+from pyftpdlib.log import config_logging
+from pyftpdlib.servers import FTPServer
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = Path(os.environ.get("MIFTP_BIN", ROOT / "miftp")).resolve()
+ARCHIVE = ROOT / "FileZilla_3.72.1_src.tar.xz"
+TREE = {"plain.txt": b"my text", "total.csv": b"123", "subfolder/letter.txt": b"hello"}
+UNIX = b"-rw-r--r-- 1 test test 7 Jun 06 17:21 plain.txt\r\n"
+BROKEN = b"unrecognized FTP listing row\r\n"
+
+
+def filezilla_rows():
+    # Read one regular member directly. Never unpack paths, follow links or
+    # evaluate C++ expressions from the optional external source archive.
+    with tarfile.open(ARCHIVE, "r|xz") as tar:
+        for member in tar:
+            if member.name == "filezilla-3.72.1/tests/dirparsertest.cpp":
+                if not member.isfile() or member.size > 1_000_000:
+                    raise ValueError("Unexpected directory fixture member")
+                source = tar.extractfile(member).read().decode("utf-8")
+                break
+        else:
+            raise ValueError("Missing FileZilla directory parser fixtures")
+    for part in source.split("m_entries.emplace_back(t_entry({")[1:]:
+        block = part.split("}));", 1)[0]
+        match = re.search(r'^\s*(".*"),\s*\{\s*L(".*"),\s*([^,\n]+),', block, re.M)
+        if not match:
+            raise ValueError(f"Unrecognized FileZilla fixture: {block[:80]!r}")
+        wire, name, size = match.groups()
+        data = ast.literal_eval("b" + wire) + b"\r\n"
+        name = ast.literal_eval(name)
+        size = 335 * 1024 // 10 if size == "335 * 1024 / 10" else int(size)
+        tag = "LNK" if "flag_link" in block else "DIR" if "flag_dir" in block else "FILE"
+        command = "MLSD" if data.lower().startswith((b"type=", b"modify=", b"size=")) else "LIST"
+        yield command, data, (tag, size, name)
+
+
+def contents(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes()
+            for p in folder.rglob("*") if p.is_file()}
+
+
+class ListingTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.remote, self.local = root / "ftp", root / "local"
+        self.queue = root / "config/miftp/queue.json"
+        for folder in (self.remote, self.local, self.queue.parent):
+            folder.mkdir(parents=True)
+        self.env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
+                        XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"),
+                        SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
+                        MIFTP_REDUCED_MOTION="1", DBUS_SESSION_BUS_ADDRESS="disabled:")
+        self.listings = {}
+        self.mlsd = False
+        self.events = []
+        test = self
+
+        class Handler(FTPHandler):
+            authorizer = DummyAuthorizer()
+
+            def ftp_FEAT(self, line):
+                if test.mlsd:
+                    self.push("211-Features:\r\n MLST type*;size*;modify*;\r\n")
+                self.respond("211 End")
+
+            def ftp_SIZE(self, path):
+                self.respond("502 Metadata unavailable")
+
+            ftp_MDTM = ftp_SIZE
+            ftp_MLST = ftp_SIZE
+
+            def ftp_LIST(self, path):
+                folder = Path(path)
+                test.events.append(("LIST", folder))
+                if folder in test.listings:
+                    return self.push_dtp_data(test.listings[folder], cmd="LIST")
+                return super().ftp_LIST(path)
+
+            def ftp_MLSD(self, path):
+                test.events.append(("MLSD", Path(path)))
+                if not test.mlsd:
+                    return self.respond("502 MLSD unavailable")
+                self.push_dtp_data(test.listings[Path(path)], cmd="MLSD")
+
+            def ftp_STOR(self, path, mode="w"):
+                test.events.append(("STOR", Path(path)))
+                return super().ftp_STOR(path, mode)
+
+        Handler.authorizer.add_user("client", "testing", str(self.remote), perm="elradfmwMT")
+        server = FTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
+        self.port = server.socket.getsockname()[1]
+        thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.close_all)
+        self.cmd = [BINARY, "-H", "127.0.0.1", "-P", str(self.port), "-u", "client",
+                    "-p", "testing", "--timeout", "3", "--port-wait", "0", "--retries", "0", "-q"]
+
+    def cli(self, *args):
+        self.events.clear()
+        return subprocess.run([*self.cmd, *args], env=self.env, cwd=self.local, timeout=12,
+                              capture_output=True, text=True, encoding="utf-8")
+
+    def desktop(self, name, upload=False):
+        local = self.local / name
+        row = dict(host="127.0.0.1", port=self.port, user="client", protocol="ftp",
+                   upload=upload, local=str(local), remote="/" + name,
+                   size=local.stat().st_size if upload else 0, priority=2,
+                   paused=False, started=False, outcome=0, verify=True,
+                   policy="newer" if upload else "overwrite")
+        self.queue.write_text(json.dumps(dict(version=1, paused=False, rows=[row])))
+        self.events.clear()
+        # Out-of-tree test binaries use the working directory as the fallback
+        # artwork location. Keep the client's working directory disposable.
+        (self.local / "assets").symlink_to(ROOT / "assets", target_is_directory=True)
+        with subprocess.Popen([*self.cmd, "gui", "/"], env=self.env, cwd=self.local) as child:
+            try:
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and child.poll() is None:
+                    rows = json.loads(self.queue.read_text())["rows"]
+                    if rows and rows[0]["outcome"]:
+                        return rows[0]
+                    time.sleep(.03)
+                self.fail(f"Desktop did not finish: {child.poll()=}, {self.events=}")
+            finally:
+                child.terminate()
+                try:
+                    child.wait(5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+
+    def newer(self, desktop):
+        name = "report.txt"
+        remote, local = self.remote / name, self.local / name
+        remote.write_bytes(b"new server version")
+        local.write_bytes(b"old local")
+        os.utime(remote, (1779405420, 1779405420))  # 2026
+        os.utime(local, (1577836800, 1577836800))  # 2020
+        self.listings[self.remote] = b"05-21-26  03:17PM                   18 report.txt\r\n"
+        result = (self.desktop(name, upload=True) if desktop else
+                  self.cli("--newer", "upload", local, "/"))
+        self.assertIn(("LIST", self.remote), self.events)
+        self.assertEqual(contents(self.remote), {name: b"new server version"}, result)
+        self.assertFalse(any(cmd == "STOR" for cmd, _ in self.events))
+        if desktop:
+            self.assertIn(result["outcome"], (2, 4), result)  # Skipped or failed
+        elif result.returncode == 0:
+            self.assertIn("skipped=1", result.stdout)
+        else:
+            self.assertEqual(result.returncode, 1)
+            self.assertRegex(result.stderr, "(?i)modification time|unchanged|timestamp")
+
+    def test_cli_newer(self):
+        self.newer(False)
+
+    def test_desktop_newer(self):
+        self.newer(True)
+
+    def reports(self, mode):
+        folder = self.remote / "reports"
+        for name, data in TREE.items():
+            (folder / name).parent.mkdir(exist_ok=True, parents=True)
+            (folder / name).write_bytes(data)
+        plain = b"05-21-26  03:17PM                    7 plain.txt\r\n"
+        rest = (b"05-21-26  03:17PM       <DIR>          subfolder\r\n"
+                b"05-21-26  03:17PM                    3 total.csv\r\n")
+        self.listings[folder] = {"dos": plain + rest, "mixed": UNIX + rest,
+                                 "malformed": UNIX + BROKEN}[mode]
+        self.listings[folder / "subfolder"] = b"05-21-26  03:17PM                    5 letter.txt\r\n"
+        return folder
+
+    def download(self, mode, desktop):
+        folder = self.reports(mode)
+        result = (self.desktop("reports") if desktop else
+                  self.cli("--verify", "download", "/reports", self.local))
+        self.assertIn(("LIST", folder), self.events)
+        if mode == "malformed":
+            self.assertEqual(result["outcome"] if desktop else result.returncode,
+                             4 if desktop else 1, result)
+            self.assertEqual(contents(self.local), {})
+        else:
+            self.assertEqual(result["outcome"] if desktop else result.returncode,
+                             1 if desktop else 0, result)
+            self.assertEqual(contents(self.local / "reports"), TREE, result)
+
+    def test_cli_dos(self):
+        self.download("dos", False)
+
+    def test_desktop_dos(self):
+        self.download("dos", True)
+
+    def test_cli_mixed(self):
+        self.download("mixed", False)
+
+    def test_desktop_mixed(self):
+        self.download("mixed", True)
+
+    def test_cli_malformed(self):
+        self.download("malformed", False)
+
+    def test_desktop_malformed(self):
+        self.download("malformed", True)
+
+    def test_incomplete_delete(self):
+        folder = self.reports("malformed")
+        result = self.cli("rm", "/reports")
+        self.assertIn(("LIST", folder), self.events)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(contents(folder), TREE, result)
+
+    def listing(self, command, data):
+        self.mlsd = command == "MLSD"
+        self.listings[self.remote] = data
+        result = self.cli("ls", "/", "--bytes")
+        self.assertIn((command, self.remote), self.events, result)
+        rows = [line for line in result.stdout.split("\n")
+                if line.startswith(("FILE ", "DIR ", "LNK "))]
+        if result.returncode:
+            self.assertEqual(result.returncode, 1, result)
+            self.assertFalse(rows, result)
+            self.assertRegex(result.stderr, r"(?i)Error: .*(listing|size|encoding|UTF-8)")
+        return result, rows
+
+    def classify(self, command, data, expected):
+        result, rows = self.listing(command, data)
+        if result.returncode:
+            return "rejected", result.stderr.strip()
+        if len(rows) != 1:
+            return "missing" if not rows else "extra", repr(rows)
+        # The fixed-width tag is followed by two spaces, size, two spaces,
+        # modification time, two spaces and the verbatim name (including tabs).
+        tag, size, name = expected
+        fields = rows[0][6:].split("  ", 2)
+        if len(fields) != 3 or fields[2] != name:
+            return "wrong name", repr(rows)
+        if rows[0][:6] != f"{tag:<4}  ":
+            return "wrong type", repr(rows)
+        if size != -1 and fields[0] != str(size):
+            return "wrong size", repr(rows)
+        return "matched", ""
+
+    def test_formats(self):
+        cases = [
+            ("LIST", UNIX, ("FILE", 7, "plain.txt")),
+            ("LIST", b"05/23/2025 09:31 AM  1,024 may copy \r\n", ("FILE", 1024, "may copy ")),
+            ("LIST", b"+i123,r,s4097,\tnotes.txt\r\n", ("FILE", 4097, "notes.txt")),
+            ("LIST", b"SAVES.DIR;1 1 21-JUL-2025 13:23\r\n", ("DIR", 512, "SAVES")),
+            ("MLSD", b"type=file;size=0;  note \t\r\n", ("FILE", 0, " note \t")),
+        ]
+        for command, data, expected in cases:
+            with self.subTest(data=data):
+                self.assertEqual(self.classify(command, data, expected), ("matched", ""))
+
+    def test_empty_vs_malformed(self):
+        for command in ("LIST", "MLSD"):
+            with self.subTest(command=command, empty=True):
+                result, rows = self.listing(command, b"")
+                self.assertEqual(result.returncode, 0, result)
+                self.assertFalse(rows)
+            valid = UNIX if command == "LIST" else b"type=file;size=7; plain.txt\r\n"
+            for data in (BROKEN, valid + BROKEN, valid + valid, valid.rstrip(b"\r\n")):
+                with self.subTest(command=command, data=data):
+                    result, _ = self.listing(command, data)
+                    self.assertEqual(result.returncode, 1, result)
+
+    @unittest.skipUnless(ARCHIVE.is_file(), "Optional FileZilla 3.72.1 archive not present")
+    def test_filezilla(self):
+        cases = list(filezilla_rows())
+        self.assertEqual(Counter(row[0] for row in cases), {"LIST": 78, "MLSD": 10})
+        # Rejecting everything is safe but would hide major compatibility losses.
+        required = {1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 37, 73, 77, 86}
+        counts = Counter()
+        for number, (command, data, expected) in enumerate(cases, 1):
+            with self.subTest(number=number, expected=expected):
+                status, detail = self.classify(command, data, expected)
+                counts[command, status] += 1
+                print(f"{number:02} {command} {expected!r}: {status} {detail}".rstrip())
+                allowed = {"matched"} if number in required else {"matched", "rejected"}
+                self.assertIn(status, allowed, detail)
+        print("FileZilla 3.72.1:", dict(counts))
+        self.assertGreaterEqual(counts["LIST", "matched"] + counts["MLSD", "matched"], 40)
+
+
+if __name__ == "__main__":
+    config_logging(level=logging.ERROR)
+    unittest.main(verbosity=2)

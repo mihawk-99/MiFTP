@@ -255,6 +255,7 @@ priv fn sftp_list(cli: FtpClient, path: str, mut folder_mode: str) -> Vec<Remote
     let h = sftp_open(cli, folder, true, false, false)?
     defer { let _ = try sftp_close(h, cli.cfg.timeout) }
     let entries: Vec<RemoteEntry> = []
+    let seen = std.Set.new<str>()
     let name = std.bytes.Bytes.zeroed(8192)
     let start = std.perf.now_ns()
     loop {
@@ -264,9 +265,22 @@ priv fn sftp_list(cli: FtpClient, path: str, mut folder_mode: str) -> Vec<Remote
         if rc == SSH_AGAIN { await_socket(start, cli.cfg.timeout)?; continue }
         if rc < 0 || rc >= 8192 { fail FtpError { msg: sftp_message(cli.sftp, "directory listing", folder) } }
         start = std.perf.now_ns()
-        let leaf = std.text.from_utf8_lossy(name.view_range(0, rc.to_u64()))
-        if leaf == "." { folder_mode = sftp_mode(attrs) }
-        if !listing_name(leaf) { continue }
+        let .Ok(leaf) = try std.text.from_utf8_slice(name.view_range(0, rc.to_u64())) else {
+            fail FtpError { msg: "Invalid UTF-8 filename in $folder" }
+        }
+        if leaf == "." { folder_mode = sftp_mode(attrs); continue }
+        if leaf == ".." { continue }
+        if !listing_name(leaf) || !seen.insert(leaf.clone()) {
+            fail FtpError { msg: "Invalid or duplicate SFTP entry in $folder" }
+        }
+        if (attrs.flags & 4) == 0 || (attrs.flags & 1) == 0 {
+            attrs = sftp_info(cli.sftp, cli.cfg.timeout, join_remote_path(folder, leaf))?
+        }
+        let kind = attrs.permissions & 0o170000
+        if (attrs.flags & 4) == 0 || (kind != 0o040000 && kind != 0o120000 &&
+           (kind != 0o100000 || (attrs.flags & 1) == 0)) {
+            fail FtpError { msg: "Incomplete or unsupported SFTP entry: $leaf" }
+        }
         entries.push(RemoteEntry {
             name: leaf, size: attrs.filesize, is_dir: sftp_dir(attrs),
             is_symlink: (attrs.permissions & 0o170000) == 0o120000,

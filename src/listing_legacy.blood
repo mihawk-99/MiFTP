@@ -1,0 +1,199 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn vms_filename(name: str) -> bool {
+    let .Some(semi) = (try name.find(";")).ok() else { return false }
+    if semi == 0 || semi+1 >= name.len() { return false }
+    let version = listing_uint(name[(semi+1)..]) ?? 0
+    if version == 0 || version > 32767 { return false }
+    for i in 0..semi {
+        let b = name.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'A' && b <= 'Z') && !(b >= 'a' && b <= 'z') &&
+           b != '.' && b != '-' && b != '_' && b != '$' { return false }
+    }
+    true
+}
+
+// Unix and VMS human-readable sizes are estimates. A transfer needs
+// the exact server byte count, even if the displayed size rounds to zero.
+priv fn listing_size(value: str, blocks: bool, mut entry: RemoteEntry) -> bool {
+    if listing_uint(value) is .Some(size) {
+        if blocks && size > std.u64.MAX/512 { return false }
+        entry.size = if blocks { size*512 } else { size }
+        entry.size_known = !blocks
+        return true
+    }
+    let t = to_upper_ascii(value)
+    let end = t.len()
+    if t.ends_with("B") { end -= 1 }
+    if end < 2 { return false }
+    let u = t.byte(end-1)
+    let factor = if u == 'K' { 1024u64 } else if u == 'M' { 1048576u64 }
+                 else if u == 'G' { 1073741824u64 } else if u == 'T' { 1099511627776u64 }
+                 else { return false }
+    let parts = t[0..(end-1)].clone().split(".")
+    if parts.is_empty() || parts.len() > 2 { return false }
+    let .Some(size) = listing_uint(parts[0]) else { return false }
+    if size > std.u64.MAX/factor { return false }
+    let estimate = size*factor
+    if parts.len() == 2 {
+        let .Some(fraction) = listing_uint(parts[1]) else { return false }
+        if parts[1].len() > 6 { return false }
+        let scale = 1u64
+        for i in 0..parts[1].len() { scale *= 10 }
+        estimate += fraction*factor/scale
+    }
+    entry.size = estimate
+    entry.size_known = false
+    true
+}
+
+priv fn listing_epoch(text: str) -> Option<str> {
+    let .Some(seconds) = listing_uint(text) else { return .None }
+    if seconds > 253402300799 { return .None }
+    .Some(epoch_to_mfmt_utc(seconds.to_i64()))
+}
+
+priv fn eplf_row(line: str) -> Option<RemoteEntry> {
+    let .Some(tab) = (try line.find("\t")).ok() else { return .None }
+    if tab < 2 || tab+1 >= line.len() { return .None }
+    let facts = line[1..tab].clone().split(",")
+    let entry = RemoteEntry { name: line[(tab+1)..].clone(), size_known: false }
+    let typed = false
+    for i in 0..facts.len() {
+        let fact = facts[i].clone()
+        if fact.is_empty() && i+1 == facts.len() { continue }
+        if fact == "r" || fact == "/" {
+            if typed { return .None }
+            typed = true
+            entry.is_dir = fact == "/"
+        } else if fact.starts_with("s") {
+            let .Some(size) = listing_uint(fact[1..]) else { return .None }
+            if entry.size_known { return .None }
+            entry.size = size
+            entry.size_known = true
+        } else if fact.starts_with("m") {
+            let .Some(modify) = listing_epoch(fact[1..].clone()) else { return .None }
+            if !entry.modify.is_empty() { return .None }
+            entry.modify = move modify
+        } else if fact.starts_with("up") {
+            if !listing_octal(fact[2..]) || !entry.mode.is_empty() { return .None }
+            entry.mode = fact[2..].clone()
+        } else if !fact.starts_with("i") || fact.len() < 2 { return .None }
+    }
+    if !typed { return .None }
+    .Some(move entry)
+}
+
+// Keep byte boundaries for the original, unmodified text. Whitespace in
+// names cannot be reconstructed by joining split fields.
+priv struct ListingColumns {
+    fields: Vec<str> = []
+    ends: Vec<u64> = []
+}
+
+priv fn listing_columns(line: str) -> ListingColumns {
+    let cols = ListingColumns {}
+    let pos = 0u64
+    while pos < line.len() && cols.fields.len() < 12 {
+        while pos < line.len() && listing_space(line.byte(pos)) { pos += 1 }
+        if pos == line.len() { break }
+        let start = pos
+        while pos < line.len() && !listing_space(line.byte(pos)) { pos += 1 }
+        cols.fields.push(line[start..pos].clone())
+        cols.ends.push(pos)
+    }
+    cols
+}
+
+priv fn listing_tail(line: str, end: u64, padded: bool) -> str {
+    if end >= line.len() { return "" }
+    let pos = end+1
+    if padded {
+        while pos < line.len() && listing_space(line.byte(pos)) { pos += 1 }
+    }
+    line[pos..].clone()
+}
+
+priv fn unix_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
+    let f = cols.fields
+    if f.len() < 5 { return .None }
+    let flags = f[0].clone()
+    let netware = flags.len() == 1 && f[1].starts_with("[") && f[1].ends_with("]") && f[1].len() == 10
+    if !netware && (flags.len() < 10 || flags.len() > 11 || entry_mode(flags).is_empty()) { return .None }
+    if flags.len() == 11 && !flags.ends_with("+") && !flags.ends_with(".") && !flags.ends_with("@") { return .None }
+    let entry = RemoteEntry {
+        name: "", mode: if netware { "$flags ${f[1]}" } else { flags.clone() },
+        is_dir: flags.starts_with("d"), is_symlink: flags.starts_with("l"),
+    }
+    // Link count, owner and group are optional. Bound the search to
+    // metadata columns and reject competing interpretations of a row.
+    let found = false
+    for i in 2..std.num.min(6, f.len()-2) {
+        if netware && i != 3 { continue }
+        let count = unix_date(f,i+1)
+        if count == 0 || i+count+1 >= f.len() { continue }
+        if !listing_size(f[i],false,mut entry) { continue }
+        if found { return .None }
+        found = true
+        let end = cols.ends[i+count]
+        // A date with no time may be followed by padding for the
+        // absent time column. Do not strip possible filename bytes.
+        if count == 1 && end+1 < line.len() && listing_space(line.byte(end+1)) { return .None }
+        entry.name = listing_tail(line,end,netware)
+        entry.modify = f[i+1].clone()
+        for j in (i+2)..(i+count+1) { entry.modify.push(" "); entry.modify.push(f[j]) }
+    }
+    if !found { return .None }
+    if entry.is_symlink {
+        if (try entry.name.find(" -> ")).ok() is .Some(arrow) {
+            if arrow+4 == entry.name.len() || entry.name[(arrow+4)..].contains(" -> ") { return .None }
+            entry.name = entry.name[0..arrow].clone()
+        }
+    }
+    .Some(move entry)
+}
+
+priv fn dos_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
+    let f = cols.fields
+    if f.len() < 4 || !listing_date(f[0]) { return .None }
+    let marker = to_upper_ascii(f[2])
+    let separated = marker == "AM" || marker == "PM"
+    let clock = if separated { "${f[1]}$marker" } else { f[1].clone() }
+    if !listing_clock(clock) { return .None }
+    let idx = if separated { 3u64 } else { 2u64 }
+    if f.len() <= idx+1 { return .None }
+    let dir = to_upper_ascii(f[idx]) == "<DIR>"
+    let entry = RemoteEntry {
+        name: listing_tail(line,cols.ends[idx],dir), is_dir: dir, size_known: !dir,
+        modify: "${f[0]} $clock",
+    }
+    if !dir {
+        let groups = f[idx].split(",")
+        let text = ""
+        for i in 0..groups.len() {
+            if groups[i].is_empty() || (i > 0 && groups[i].len() != 3) ||
+               (i == 0 && groups.len() > 1 && groups[i].len() > 3) { return .None }
+            text.push(groups[i])
+        }
+        let .Some(size) = listing_uint(text) else { return .None }
+        entry.size = size
+    }
+    .Some(move entry)
+}
+
+priv fn list_row(raw: str) -> Option<RemoteEntry> {
+    let line = std.text.trim_start(raw)
+    if line.is_empty() { return .None }
+    if line.starts_with("+") { return eplf_row(line) }
+    let cols = listing_columns(line)
+    if cols.fields.is_empty() { return .None }
+    let first = cols.fields[0].clone()
+    if vms_filename(first) { return vms_row(cols.fields) }
+    if first.contains("=") { return mlsd_row(line) }
+    if first.starts_with("-") || first.starts_with("d") || first.starts_with("l") { return unix_row(line,cols) }
+    if listing_date(first) { return dos_row(line,cols) }
+    other_row(line,cols)
+}

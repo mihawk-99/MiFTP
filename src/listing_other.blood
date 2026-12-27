@@ -1,0 +1,87 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// VMS directory files are NAME.DIR;1. Only that version names a
+// directory unambiguously. Preserve every regular file's version.
+priv fn vms_row(f: Vec<str>) -> Option<RemoteEntry> {
+    if f.len() < 3 || f.len() > 6 { return .None }
+    let entry = RemoteEntry { name: f[0].clone() }
+    let semi = (try entry.name.find(";")).ok() ?? 0
+    if to_upper_ascii(entry.name[0..semi].clone()).ends_with(".DIR") {
+        if semi <= 4 || !entry.name.ends_with(";1") { return .None }
+        entry.name = entry.name[0..(semi-4)].clone()
+        entry.is_dir = true
+    }
+    let has_size = false
+    let owner = false
+    let clock = false
+    for i in 1..f.len() {
+        let field = f[i].clone()
+        if field.starts_with("(") && field.ends_with(")") {
+            if i+1 != f.len() { return .None }
+            entry.mode = field[1..(field.len()-1)].clone()
+        } else if field.starts_with("[") && field.ends_with("]") {
+            if owner { return .None }
+            owner = true
+        } else if field.contains("-") && listing_date(field) {
+            if !entry.modify.is_empty() { return .None }
+            entry.modify = move field
+        } else if listing_clock(field) {
+            if clock || entry.modify.is_empty() { return .None }
+            clock = true
+            entry.modify.push(" ")
+            entry.modify.push(field)
+        } else if field.byte(0) >= '0' && field.byte(0) <= '9' {
+            let sizes = field.split("/")
+            if has_size || sizes.is_empty() || sizes.len() > 2 || (sizes.len() == 2 && listing_uint(sizes[1]) is .None) ||
+               !listing_size(sizes[0],true,mut entry) { return .None }
+            has_size = true
+        } else if !owner && i+2 == f.len() && f[i+1].starts_with("(") {
+            owner = true
+        } else { return .None }
+    }
+    if !has_size || entry.modify.is_empty() { return .None }
+    .Some(move entry)
+}
+
+// IBM i, OS/2 and older VShell servers use fixed fields with padding
+// before the filename. Restrict recognition to their explicit markers.
+priv fn other_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
+    let f = cols.fields
+    if f.len() < 5 { return .None }
+    if f.len() >= 6 && (f[4] == "*DIR" || f[4] == "*FILE" || f[4] == "*STMF") {
+        let .Some(size) = listing_uint(f[1]) else { return .None }
+        if !listing_date(f[2]) || !listing_clock(f[3]) { return .None }
+        let name = listing_tail(line,cols.ends[4],true)
+        let dir = f[4] == "*DIR"
+        if dir && name.ends_with("/") { name = name[0..(name.len()-1)].clone() }
+        return .Some(RemoteEntry { name, size, is_dir: dir, modify: "${f[2]} ${f[3]}" })
+    }
+    if f.len() >= 6 && f[0].len() == 7 && (f[0].starts_with("010") || f[0].starts_with("004")) &&
+       listing_octal(f[0]) && listing_uint(f[1]) is .Some(_) && listing_uint(f[2]) is .Some(_) {
+        let .Some(size) = listing_uint(f[3]) else { return .None }
+        let .Some(modify) = listing_epoch(f[4]) else { return .None }
+        return .Some(RemoteEntry {
+            name: listing_tail(line,cols.ends[4],true), is_dir: f[0].starts_with("004"),
+            size, modify, mode: f[0][3..].clone(),
+        })
+    }
+    let .Some(size) = listing_uint(f[0]) else { return .None }
+    if f[1] == "DIR" || f[1] == "A" {
+        let i = if f[1] == "DIR" && f[2] == "A" { 3u64 } else { 2u64 }
+        if f.len() < i+3 || !listing_date(f[i]) || !listing_clock(f[i+1]) { return .None }
+        return .Some(RemoteEntry {
+            name: listing_tail(line,cols.ends[i+1],true), size,
+            is_dir: f[1] == "DIR", modify: "${f[i]} ${f[i+1]}",
+        })
+    }
+    if f.len() >= 6 && f[2].ends_with(",") && unix_date(f,1) == 4 {
+        let name = listing_tail(line,cols.ends[4],true)
+        let dir = name.ends_with("/")
+        if dir { name = name[0..(name.len()-1)].clone() }
+        return .Some(RemoteEntry { name, size, is_dir: dir, modify: "${f[1]} ${f[2]} ${f[3]} ${f[4]}" })
+    }
+    .None
+}
