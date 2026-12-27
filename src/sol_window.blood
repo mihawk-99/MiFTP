@@ -379,7 +379,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
     }
 }
 
-priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio } {
+priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     save_preferences(mut d, mut s)
     poll_outgoing(mut d, mut s)
     if poll_profile_picker(mut s) { d.dirty = true }
@@ -416,7 +416,13 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
     }
     let ev: SdlEvent = std.Default.default()
     let wait_ms = if d.outgoing is .Some(_) { 10i32 } else if animate || s.drag is .Some(_) || s.measuring { 33i32 } else if s.busy is .Idle { 300i32 } else { 50i32 }
-    if Sol.wait(mut ev, wait_ms) {
+    // SDL's native wait holds the only scheduler slot on a single CPU.
+    // Lend it to pending work, then poll without blocking the scheduler.
+    let received = if (!(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
+        let _ = try std.tasks.sleep(std.time.millis(if animate { 33 } else { 8 }))
+        Sol.poll(mut ev)
+    } else { Sol.wait(mut ev, wait_ms) }
+    if received {
         loop {
             event(mut d, mut s, ev)
             // Modal actions can change the available controls. Paint their

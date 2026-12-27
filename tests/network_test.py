@@ -10,6 +10,7 @@ import os
 import sys
 import time
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -145,8 +146,13 @@ def desktop_login(home, root):
                    remote="/folder", upload=True, size=0, priority=2, started=False, outcome=0,
                    paused=False, verify=False, policy="overwrite")
         journal.write_text(json.dumps(dict(version=1, paused=False, rows=[row])))
-        child = subprocess.Popen([BINARY, "-H", host, "-P", str(port), "-u", "client",
-                                  "-p", "loopback-test", "-j", "1", "gui", "/"], env=env)
+        command = [BINARY, "-H", host, "-P", str(port), "-u", "client",
+                   "-p", "loopback-test", "-j", "1", "gui", "/"]
+        # A native SDL wait can starve the only task slot before login.
+        # Constrain just the client, using a CPU available to this process.
+        if hasattr(os, "sched_getaffinity") and shutil.which("taskset"):
+            command = ["taskset", "-c", str(min(os.sched_getaffinity(0))), *command]
+        child = subprocess.Popen(command, env=env)
         try:
             wait_for(child, lambda: any(r["outcome"] == 1 for r in json.loads(journal.read_text())["rows"]),
                      "successful desktop upload")
