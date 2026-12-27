@@ -153,3 +153,31 @@ test "Edited files never replace the last readable index with an oversized snaps
         }).is_ok()
     }
 }
+
+test "Sync editor rejects a truncated readback of a changed server file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let .Some(root) = std.sys.Env.var("MIFTP_SYNC_ROOT") else { return }
+        let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SYNC_PORT") ?? "")).ok() ?? 0).to_u16()
+        assert port > 0 && root.starts_with("/tmp/miftp-sync-")
+        let cfg = ServerConfig { port, user: "sync", pass: "loopback", timeout: 3 }
+        let s = SolState { cfg, connected: true, feat: ServerFeatures { probed: true, mlsd: true, size: true } }
+        let blocked = 0u64
+        for name in ["edited", "unchanged"] {
+            let local = "$root/$name"
+            let target = "$root/remote/editor-short/$name"
+            assert (try std.sys.Fs.write_atomic(local, "base")).is_ok()
+            let item = EditedFile {
+                local: local.clone(), remote: "/editor-short/$name", host: s.cfg.host.clone(), user: s.cfg.user.clone(),
+                port, protocol: "ftp", base: (try compute_local_sha256(local)).ok() ?? "", size: 4, stamp: 1,
+            }
+            if name == "edited" { assert (try std.sys.Fs.write_atomic(local, "work")).is_ok() }
+            let job = new_job(s, .UploadEdit)
+            job.edit = .Some(move item)
+            if (try upload_edit(job, transfer_slots(1), TransferMeter {})) is .Err(FtpError { msg }) &&
+               msg.contains("Incomplete verification read") &&
+               (try std.sys.Fs.read_text(target)).ok() == .Some("base plus new work") { blocked += 1 }
+            else { std.sys.Stdio.eprintln("$name server contents: ${(try std.sys.Fs.read_text(target)).ok() ?? ""}") }
+        }
+        assert blocked == 2
+    }
+}

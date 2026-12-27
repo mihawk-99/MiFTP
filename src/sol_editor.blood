@@ -181,7 +181,7 @@ priv fn download_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -
 priv fn check_edit_target(mut cli: FtpClient, path: str, base: str, stage: str)
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    let existed = false
+    let original_size: Option<u64> = .None
     let mode = ""
     let staged = ""
     let regular = false
@@ -189,7 +189,7 @@ priv fn check_edit_target(mut cli: FtpClient, path: str, base: str, stage: str)
     require_remote_folder(mut cli, parent)?
     for e in cli.list_dir(parent)? {
         if e.name == basename_of(path) {
-            existed = !e.is_symlink && !e.is_dir
+            if !e.is_symlink && !e.is_dir && e.size_known { original_size = .Some(e.size) }
             mode = entry_mode(e.mode)
         }
         if e.name == basename_of(stage) {
@@ -197,7 +197,7 @@ priv fn check_edit_target(mut cli: FtpClient, path: str, base: str, stage: str)
             staged = entry_mode(e.mode)
         }
     }
-    if !existed { fail FtpError { msg: "The original remote file was moved or removed. Your local copy is safe." } }
+    if original_size is .None { fail FtpError { msg: "The original remote file was moved or removed. Your local copy is safe." } }
     if !regular { fail FtpError { msg: "Cannot confirm the temporary upload. Your local copy is safe." } }
     if !mode.is_empty() && mode != staged {
         if cli.sftp != 0 {
@@ -209,7 +209,10 @@ priv fn check_edit_target(mut cli: FtpClient, path: str, base: str, stage: str)
             }
         }
     }
-    if cli.remote_sha256(path)? != base {
+    // A larger file may still begin with all of the original bytes.
+    // Reject a partial read even if the server reports completion.
+    let slots = TransferSlots { limit: std.sync.Atomic.new<u64>(1) }
+    if hash_remote_size(mut cli, path, original_size, slots, FileMeter {})? != base {
         fail FtpError { msg: "The remote file changed. Your local copy was kept. Neither version was overwritten." }
     }
 }
@@ -248,7 +251,7 @@ priv fn upload_edit(job: SolJob, slots: TransferSlots, meter: TransferMeter) -> 
     }
     if entry.is_symlink || entry.is_dir { fail FtpError { msg: "Only regular files can be edited." } }
     if saved.base == digest {
-        if cli.remote_sha256(saved.remote)? != digest {
+        if !entry.size_known || hash_remote_size(mut cli, saved.remote, .Some(entry.size), slots, meter.batch)? != digest {
             fail FtpError { msg: "The remote file changed. Your local copy was kept. Neither version was overwritten." }
         }
     } else {
