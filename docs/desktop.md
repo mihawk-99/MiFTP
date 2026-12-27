@@ -37,7 +37,7 @@ Leave **Encoding** on **UTF-8** for modern servers. If an older FTP or FTPS serv
 
 ### Import and export sites
 
-In Site Manager, [Import](import-sites.png) reads MiFTP JSON, FileZilla’s `sitemanager.xml`, or an exported FileZilla XML file. Browse, paste a path or drop the file in the dialog. Review the preview before importing. MiFTP keeps your profiles, skips exact duplicates and numbers name conflicts. FileZilla folder groups are folded into names. Plain FTP, explicit or implicit FTPS and SFTP sites with Unix remote paths are supported. Optional TLS becomes required FTPS. Unsupported entries are counted as skipped. Check key paths, proxy and trust settings before connecting.
+In Site Manager, [Import](import-sites.png) reads MiFTP JSON, FileZilla’s `sitemanager.xml`, or an exported FileZilla XML file. Browse, paste a path or drop the file in the dialog. Review the preview before importing. MiFTP keeps your profiles, skips exact duplicates and numbers name conflicts. It preserves [nested site folders](site-manager.md). If a FileZilla group name contains a slash or cannot form a valid folder path, MiFTP includes the group in the site name instead. Plain FTP, explicit or implicit FTPS and SFTP sites with Unix remote paths are supported. Optional TLS becomes required FTPS. Unsupported entries are counted as skipped. Check key paths, proxy and trust settings before connecting.
 
 [Export](export-sites.png) writes one selected saved site or all saved sites to a new file. Choose MiFTP JSON to retain route, agent and certificate settings, or FileZilla XML to exchange common fields. Neither format includes passwords or grants keyring access. Existing files are never replaced.
 

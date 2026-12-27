@@ -6,6 +6,7 @@
 import json
 import time
 import unittest
+import xml.etree.ElementTree as ET
 
 from PIL import ImageChops
 
@@ -72,6 +73,27 @@ class SiteLibraryTest(DesktopTest):
             self.assertIsNotNone(ImageChops.difference(before, after).getbbox())
         self.key("Escape")
         self.assertEqual(len(self.quit_and_read_sites()), 13)
+
+    def test_export_selected_xml_by_name(self):
+        width, height = self.start(1600, 1000, 1)
+        self.x, self.y = (width - 876) / 2, (height - 565) / 2
+        self.key("Escape", "ctrl+s", "ctrl+f")
+        self.tool("type", "node3")
+        self.key("Return")
+        self.click(189, 527)  # Export
+        self.click(363, 335)  # Selected site
+        self.click(275, 134)  # Filename
+        path = self.home / "profiles.xml"
+        self.tool("type", str(path))
+        self.key("Return")
+        for _ in range(100):
+            if path.exists():
+                break
+            time.sleep(.05)
+        xml = ET.parse(path)
+        self.assertEqual(len(xml.findall(".//Server")), 1)
+        self.assertEqual(xml.findtext(".//Server/Host"), "node3.invalid")
+        self.assertEqual(len(xml.findall(".//Folder")), 2)
 
     def test_search_and_favorites(self):
         width, height = self.start(1600, 1000, 1)
