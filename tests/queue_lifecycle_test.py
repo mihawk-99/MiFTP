@@ -464,6 +464,36 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual((self.remote / "report").read_bytes(), b"source")
         self.assertFalse(stage.exists())
 
+    def test_recovered_folder_checks_each_missing_partial_name(self):
+        self.workers = 1
+        (self.local / "folder").mkdir()
+        (self.remote / "folder").mkdir()
+        children = [dict(name=f"new{i}", size=6, started=True, outcome=0) for i in range(4)]
+        for child in children:
+            self.put(self.local / "folder" / child["name"], b"source")
+        seen = set()
+        changed = []
+
+        def track(cmd, path):
+            if cmd == "MLST" and path.name.startswith(".miftp-") and path not in seen:
+                seen.add(path)
+                if len(seen) == 2:
+                    # A sibling was missing when discovery ran. This server's
+                    # MLST follows the new dangling link and still reports ENOENT.
+                    path.symlink_to("../draft")
+                    changed.append(path)
+            return False
+
+        self.on_file_command = track
+        self.save(self.item("folder", upload=True, size=24, started=True, stage_id="123-456",
+                            scanned=True, children=children))
+        self.finish()
+        self.assertEqual(len(changed), 1)
+        self.assertFalse((self.remote / "draft").exists())
+        self.assertTrue(changed[0].is_symlink())
+        self.assertEqual(self.saved()["folder"]["outcome"], 4)
+        self.assertEqual(sum(f["outcome"] == 1 for f in self.saved()["folder"]["children"]), 3)
+
     def check_interrupted_stage(self, upload):
         name = "report"
         source, dest = (self.local, self.remote) if upload else (self.remote, self.local)
