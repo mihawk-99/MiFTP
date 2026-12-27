@@ -17,7 +17,7 @@ import threading
 
 import asyncssh
 from pyftpdlib.authorizers import DummyAuthorizer
-from pyftpdlib.handlers import TLS_FTPHandler
+from pyftpdlib.handlers import DTPHandler, TLS_DTPHandler, TLS_FTPHandler
 from pyftpdlib.log import config_logging
 from pyftpdlib.servers import FTPServer
 
@@ -201,11 +201,54 @@ async def rotate_tls(root, handler, port, args, logins):
     print(f"PASS {args[0]} rejects a changed certificate before login and verifies the updated trust file")
 
 
+async def stalled_handshake(cert):
+    # Accept the ClientHello but send nothing. Readiness retries must
+    # observe one inactivity deadline across the entire handshake.
+    hello = asyncio.Event()
+
+    async def silent(reader, writer):
+        if await reader.read(4096):
+            hello.set()
+        await reader.read()
+        writer.close()
+
+    async with await asyncio.start_server(silent, HOST, 0) as server:
+        args = ["--ftps-implicit", "--ca-file", cert, "--timeout", "1", "--retries", "0"]
+        await client(server.sockets[0].getsockname()[1], args, "ls", "/", failure="Timed out waiting for the server")
+        assert hello.is_set()
+    print("PASS Stalled FTPS handshake respects the inactivity deadline")
+
+
+async def missing_close_notify(root, handler, port, args):
+    class Abrupt(TLS_DTPHandler):
+        def close(self):
+            if self.receive and self.transfer_finished:
+                # Complete STOR but close TCP without the TLS acknowledgement.
+                return DTPHandler.close(self)
+            super().close()
+
+    source = root / "unconfirmed"
+    source.write_bytes(b"new")
+    target = root / "server" / source.name
+    target.write_bytes(b"original")
+    previous = set(target.parent.iterdir())
+    original = handler.dtp_handler
+    handler.dtp_handler = Abrupt
+    try:
+        await client(port, [*args, "--retries", "0"], "upload", source, "/", failure="TLS upload completion failed")
+        assert target.read_bytes() == b"original"
+        assert set(target.parent.iterdir()) == previous
+    finally:
+        handler.dtp_handler = original
+    print("PASS FTPS keeps the original after a missing data close_notify")
+
+
 async def explicit_tls(root):
     config_logging(level=logging.ERROR)
     server_root = root / "server"
     server_root.mkdir(parents=True)
     cert, key = tls_pair(root, "cert")
+    await stalled_handshake(cert)
     auth = DummyAuthorizer()
     auth.add_user(USER, PASSWORD, str(server_root), perm="elradfmwMT")
     logins = []
@@ -242,6 +285,7 @@ async def explicit_tls(root):
             assert port in seen and any(p != port for p in seen)
         print("PASS HTTP CONNECT tunnels encrypted FTPS control and directory data")
         await roundtrip(port, args, root)
+        await missing_close_notify(root, Handler, port, args)
         await desktop(port, [*args, "--active"], root)
         assert logins
         await rotate_tls(root, Handler, port, args, logins)

@@ -90,18 +90,45 @@ priv shareable extern service SecureIO {
     fn write(tls: u64, @ptr buf: [u8], count: i32) -> i32 = "SSL_write"
     fn shutdown(tls: u64) -> i32 = "SSL_shutdown"
     fn release(tls: u64) = "SSL_free"
+    @target(os: "linux", os: "macos")
+    fn poll(mut fds: std.os.PollBatch, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
 }
 
-// The connections stay bound to the worker that owns their linear Fd.
-// Retry WANT_READ / WANT_WRITE with a bounded, cancellable wait.
-priv fn await_socket(start: u64, timeout: u64)
-    needs { std.tasks.Tasks } fails { FtpError }
-{
+priv fn check_socket_wait(start: u64, timeout: u64) fails { FtpError } {
     if std.perf.now_ns() - start >= timeout*1000000000 {
         fail FtpError { msg: "Timed out waiting for the server" }
     }
+    if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+}
+
+priv fn await_socket(start: u64, timeout: u64)
+    needs { std.tasks.Tasks } fails { FtpError }
+{
+    check_socket_wait(start, timeout)?
     if (try std.tasks.sleep(std.time.millis(1))).is_err() {
         fail FtpError { msg: "Cancelled" }
+    }
+}
+
+// OpenSSL reports the direction it needs, which can differ from the
+// operation being retried. Wake on readiness within the same 1 ms
+// cancellation interval. Only the retried TLS call can report success.
+priv fn await_tls(fd: std.os.Fd, err: i32, start: u64, timeout: u64)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    if std.os.target() is .Windows {
+        // A Windows socket handle is not a POSIX descriptor.
+        await_socket(start, timeout)?
+    } else {
+        check_socket_wait(start, timeout)?
+        let events = if err == 2 { std.os.POLLIN } else { std.os.POLLOUT }
+        let batch = std.os.poll_batch_fd(fd.borrow(), events)
+        match try SecureIO.poll(mut batch, std.ffi.CNfds.from_u64(1), 1) {
+            // On a longer wait lend the worker's slot to other tasks.
+            .Ok(n) => if n == 0 { await_socket(start, timeout)? },
+            .Err(e) => if e.code != std.os.EINTR { fail FtpError { msg: "TLS socket wait failed: $e" } },
+        }
+        check_socket_wait(start, timeout)?
     }
 }
 
@@ -176,7 +203,7 @@ priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64, timeout:
             }
             fail FtpError { msg: "TLS handshake failed for $host (code $err)" }
         }
-        await_socket(start, timeout)?
+        await_tls(fd, err, start, timeout)?
     }
     if SecureIO.result(tls) != 0 {
         fail FtpError { msg: "TLS certificate verification failed for $host" }
@@ -204,7 +231,7 @@ priv fn wait_for_data(slot: FileMeter, start: u64, timeout: u64) needs { std.tas
 }
 
 // Wait for the server to consume the upload and acknowledge close_notify.
-priv fn finish_tls_upload(tls: u64, slot: FileMeter, timeout: u64)
+priv fn finish_tls_upload(fd: std.os.Fd, tls: u64, slot: FileMeter, timeout: u64)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     if tls == 0 { return }
@@ -213,13 +240,13 @@ priv fn finish_tls_upload(tls: u64, slot: FileMeter, timeout: u64)
         SecureIO.clear_errors()
         let rc = SecureIO.shutdown(tls)
         if rc == 1 { return }
-        if rc < 0 {
-            let err = SecureIO.error(tls, rc)
-            if err != 2 && err != 3 {
-                fail FtpError { msg: "TLS upload completion failed (code $err)" }
-            }
+        // Zero means the peer's close_notify is still outstanding.
+        let err = if rc == 0 { 2i32 } else { SecureIO.error(tls, rc) }
+        if err != 2 && err != 3 {
+            fail FtpError { msg: "TLS upload completion failed (code $err)" }
         }
-        wait_for_data(slot, start, timeout)?
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+        await_tls(fd, err, start, timeout)?
     }
 }
 
@@ -265,7 +292,8 @@ priv fn read_wire(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64,
         let err = SecureIO.error(tls, rc)
         if err == 6 { buf.truncate(at); return 0 } // close_notify
         if err != 2 && err != 3 { fail FtpError { msg: "TLS read failed (code $err)" } }
-        wait_for_data(slot, start, timeout)?
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+        await_tls(fd, err, start, timeout)?
     }
 }
 
@@ -306,6 +334,7 @@ priv fn write_wire(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes, slot: FileMete
         }
         let err = SecureIO.error(tls, rc)
         if err != 2 && err != 3 { fail FtpError { msg: "TLS write failed (code $err)" } }
-        wait_for_data(slot, start, timeout)?
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+        await_tls(fd, err, start, timeout)?
     }
 }

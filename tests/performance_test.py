@@ -14,6 +14,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import resource
 import shutil
 import socket
 import statistics
@@ -27,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 # Number of files, bytes each, delay for each control command, per-connection bytes/s.
 CASES = {"small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
+         "ftps": (300, 8192, 0, 0),
          "listonly": (16, 8192, .04, 0),
          "epsv": (16, 8192, .04, 0), "allo": (16, 8192, .04, 0), "private": (16, 8192, .04, 0),
          "limited": (1, 9 * MIB, 0, 4 * MIB), "smoke": (8, 4096, 0, 0)}
@@ -51,7 +53,7 @@ def wait(child, predicate, timeout=20):
 @contextmanager
 def endpoint(remote, stats, delay, rate, case):
     from pyftpdlib.authorizers import DummyAuthorizer
-    from pyftpdlib.handlers import FTPHandler, ThrottledDTPHandler
+    from pyftpdlib.handlers import ThrottledDTPHandler
     from pyftpdlib.ioloop import IOLoop
     from pyftpdlib.servers import FTPServer, ThreadedFTPServer
 
@@ -60,8 +62,19 @@ def endpoint(remote, stats, delay, rate, case):
     class Limited(ThrottledDTPHandler):
         read_limit = write_limit = rate
 
-    class FTP(FTPHandler):
+    if case == "ftps":
+        from pyftpdlib.handlers import TLS_FTPHandler as Handler
+        cert, key = remote.parent / "loopback.pem", remote.parent / "loopback.key"
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
+            "-out", str(cert), "-subj", "/CN=loopback", "-days", "1", "-addext", "subjectAltName=IP:127.0.0.1")
+    else:
+        from pyftpdlib.handlers import FTPHandler as Handler
+
+    class FTP(Handler):
         authorizer = DummyAuthorizer()
+        if case == "ftps":
+            certfile, keyfile = str(cert), str(key)
+            tls_control_required = tls_data_required = True
         if rate:
             dtp_handler = Limited
 
@@ -161,15 +174,17 @@ def start_folder(child, stats, upload):
     run("xdotool", "mousemove", "180" if upload else "765", "525", "click", "1", "key", "End", "Return")
 
 
-def miftp(client, home, local, port, workers, upload, cli):
+def miftp(client, home, local, port, workers, upload, cli, ftps):
     args = [f"/clients/{client}", "-H", "127.0.0.1", "-P", str(port), "-u", "bench", "-p", "temporary",
             "-j", str(workers), "--fixed-workers", "--no-turbo", "--retries", "0"]
+    if ftps:
+        args += ["--ftps", "--ca-file", str(home.parent / "loopback.pem")]
     if cli:
         return args + ["-q"] + (["upload", str(local / "payload"), "/"] if upload else
                                ["download", "/payload", str(local)])
     config = home / ".config/miftp"
     config.mkdir(parents=True)
-    row = dict(host="127.0.0.1", port=port, protocol="ftp", user="bench", local=str(local / "payload"),
+    row = dict(host="127.0.0.1", port=port, protocol="ftps" if ftps else "ftp", user="bench", local=str(local / "payload"),
                remote="/payload", upload=upload, size=0, priority=2, started=False, outcome=0,
                paused=False, verify=False, policy="overwrite")
     (config / "queue.json").write_text(json.dumps(dict(version=1, paused=False, rows=[row])))
@@ -200,9 +215,11 @@ def trial(root, client, case, workers, upload, cli, policy):
     timing = {}
     with endpoint(remote, stats, delay, rate, case) as port:
         fz = client == "FileZilla"
-        cmd = filezilla(home, local, port, workers) if fz else miftp(client, home, local, port, workers, upload, cli)
+        cmd = (filezilla(home, local, port, workers) if fz else
+               miftp(client, home, local, port, workers, upload, cli, case == "ftps"))
         if policy != "overwrite":
             cmd.insert(1, "--" + policy)
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
         started = time.perf_counter()
         child = subprocess.Popen(cmd, env=env, cwd=local, stdout=subprocess.PIPE if cli else None)
 
@@ -255,6 +272,9 @@ def trial(root, client, case, workers, upload, cli, policy):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait()
+        if not fz:
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            timing["cpu_s"] = round(after.ru_utime - usage.ru_utime + after.ru_stime - usage.ru_stime, 6)
     if stats["finished"] != count or stats["commands"]["RETR"] + stats["commands"]["STOR"] != count:
         raise AssertionError(f"Expected exactly one data transfer per file: {stats}")
     if len(stats["connections"]) > workers:
@@ -303,7 +323,7 @@ def inside(opts):
                 samples = [r for r in results if (r["client"], r["case"], r["direction"]) ==
                            (client, case, direction)]
                 medians = [f"{key}={statistics.median(r[key] for r in samples):.6f}"
-                           for key in ("seconds", "publish_s", "wall_s", "queue_s") if key in samples[0]]
+                           for key in ("seconds", "publish_s", "wall_s", "queue_s", "cpu_s") if key in samples[0]]
                 print(f"{client:20} {case:10} {direction:10} median", *medians)
 
 
@@ -327,6 +347,10 @@ def main():
         args.error("LIST-only trials require --cli --direction upload to check timestamps")
     import pyftpdlib
     tools = ["bwrap"]
+    if "ftps" in (opts.case or []):
+        if not opts.cli and not opts.no_filezilla:
+            args.error("FTPS trials require --no-filezilla or --cli for MiFTP's private test CA")
+        tools.append("openssl")
     if not opts.cli:
         tools.extend(["xvfb-run", "Xvfb", "xauth", "dbus-run-session"])
     if not opts.no_filezilla and not opts.cli:
