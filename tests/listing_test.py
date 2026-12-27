@@ -250,6 +250,12 @@ class ListingTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "(?i)directory listing")
                 self.assertEqual(contents(self.local), {})
 
+    def test_rejects_signed_size(self):
+        self.sizes[self.remote / "report"] = "+1024"
+        result, _ = self.listing("LIST", UNIX + b"-rw-r--r-- 1 user group 1K Jan 23 2026 report\r\n")
+        self.assertIn(("SIZE", self.remote / "report"), self.events)
+        self.assertEqual(result.returncode, 1, result)
+
     def test_unix_date_like_names(self):
         for name in (" 2014 invoices ", "2026-05-21 report", " 15:17 notes ", "UTC.txt", "-0400.txt",
                      "EDT-notes.txt", "CEST.txt", "EST", "+02", "UTC+02:00.txt", "GMT-4.txt", "USB photos",
