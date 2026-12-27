@@ -76,6 +76,7 @@ Open **Transfer → [Transfer settings](docs/settings.png)** or use the sliders 
 | Setting | Behavior |
 |---|---|
 | Maximum simultaneous transfers | Type a number from 1 to 128. The default is 16. Uploads, downloads, separate drops and files inside folders share this limit. Raising it can start waiting files. Lowering it lets active files finish. |
+| [Connection](docs/connection.png) | Set the connection and inactivity timeout (1–600 seconds), retries after the first attempt (0–20) and a separate wait when passive FTP ports are busy (0–600 seconds). Defaults are 30, 2 and 135. The CLI options are `--timeout`, `--retries` and `--port-wait`. |
 | Adaptive concurrency | Enabled by default. Temporarily reduces starts for the affected server and direction after connection failures. Successful transfers gradually restore capacity. |
 | Upload and download workers | The [Concurrency tab](docs/concurrency.png) sets separate caps across all sites and for the connected account. Zero inherits the overall limit. The lowest applicable limit wins. |
 | Turbo FTP | Compatible servers can split a large file across multiple streams. The default threshold is 8 MiB. Set 1–32 streams per Turbo file. Multiple files have priority over extra streams. |

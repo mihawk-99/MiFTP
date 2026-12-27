@@ -74,10 +74,10 @@ priv shareable extern service SecureIO {
 
 // The connections stay bound to the worker that owns their linear Fd.
 // Retry WANT_READ / WANT_WRITE with a bounded, cancellable wait.
-priv fn await_socket(start: u64)
+priv fn await_socket(start: u64, timeout: u64)
     needs { std.tasks.Tasks } fails { FtpError }
 {
-    if std.perf.now_ns() - start >= 30000000000 {
+    if std.perf.now_ns() - start >= timeout*1000000000 {
         fail FtpError { msg: "Timed out waiting for the server" }
     }
     if (try std.tasks.sleep(std.time.millis(1))).is_err() {
@@ -100,7 +100,7 @@ priv fn tls_context(cfg: ServerConfig) -> u64 needs { SecureIO } fails { FtpErro
     ctx
 }
 
-priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64) -> u64
+priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64, timeout: u64) -> u64
     needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     if ctx == 0 { return 0 }
@@ -141,7 +141,7 @@ priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64) -> u64
             }
             fail FtpError { msg: "TLS handshake failed for $host (code $err)" }
         }
-        await_socket(start)?
+        await_socket(start, timeout)?
     }
     if SecureIO.result(tls) != 0 {
         fail FtpError { msg: "TLS certificate verification failed for $host" }
@@ -149,9 +149,6 @@ priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64) -> u64
     tls
 }
 
-// Wait for the server to consume the upload and acknowledge close_notify.
-// Immediately closing with unread TLS tickets can reset the TCP stream
-// while the last encrypted records are still queued in the kernel.
 // Limit blocking on a data socket to one short interval. Keep kernel
 // wakeups for ready data, so each tiny file does not incur a polling delay.
 // FTPS and SFTP already use nonblocking I/O.
@@ -166,12 +163,13 @@ priv fn watch_data_socket(fd: std.os.Fd, tls: u64, upload: bool)
     }
 }
 
-priv fn wait_for_data(slot: FileMeter, start: u64) needs { std.tasks.Tasks } fails { FtpError } {
+priv fn wait_for_data(slot: FileMeter, start: u64, timeout: u64) needs { std.tasks.Tasks } fails { FtpError } {
     if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
-    await_socket(start)?
+    await_socket(start, timeout)?
 }
 
-priv fn finish_tls_upload(tls: u64, slot: FileMeter)
+// Wait for the server to consume the upload and acknowledge close_notify.
+priv fn finish_tls_upload(tls: u64, slot: FileMeter, timeout: u64)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     if tls == 0 { return }
@@ -186,7 +184,7 @@ priv fn finish_tls_upload(tls: u64, slot: FileMeter)
                 fail FtpError { msg: "TLS upload completion failed (code $err)" }
             }
         }
-        wait_for_data(slot, start)?
+        wait_for_data(slot, start, timeout)?
     }
 }
 
@@ -196,13 +194,13 @@ priv fn close_tls(tls: u64) needs { SecureIO } {
     SecureIO.release(tls)
 }
 
-priv fn wire_recv(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64) -> u64
+priv fn wire_recv(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64, timeout: u64) -> u64
     needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
 {
-    read_wire(fd, tls, mut buf, limit, FileMeter {})?
+    read_wire(fd, tls, mut buf, limit, FileMeter {}, timeout)?
 }
 
-priv fn read_wire(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64, slot: FileMeter) -> u64
+priv fn read_wire(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64, slot: FileMeter, timeout: u64) -> u64
     needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
@@ -212,7 +210,7 @@ priv fn read_wire(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64,
                 .Ok(got) => return got,
                 .Err(e) => {
                     if !(e.kind is .WouldBlock) { fail FtpError { msg: "Socket receive failed: $e" } }
-                    wait_for_data(slot, start)?
+                    wait_for_data(slot, start, timeout)?
                 },
             }
         }
@@ -232,17 +230,17 @@ priv fn read_wire(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64,
         let err = SecureIO.error(tls, rc)
         if err == 6 { buf.truncate(at); return 0 } // close_notify
         if err != 2 && err != 3 { fail FtpError { msg: "TLS read failed (code $err)" } }
-        wait_for_data(slot, start)?
+        wait_for_data(slot, start, timeout)?
     }
 }
 
-priv fn wire_send(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes)
+priv fn wire_send(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes, timeout: u64)
     needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
 {
-    write_wire(fd, tls, buf, FileMeter {})?
+    write_wire(fd, tls, buf, FileMeter {}, timeout)?
 }
 
-priv fn write_wire(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes, slot: FileMeter)
+priv fn write_wire(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes, slot: FileMeter, timeout: u64)
     needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
@@ -258,7 +256,7 @@ priv fn write_wire(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes, slot: FileMete
                 },
                 .Err(e) => {
                     if !(e.kind is .WouldBlock) { fail FtpError { msg: "Socket send failed: $e" } }
-                    wait_for_data(slot, start)?
+                    wait_for_data(slot, start, timeout)?
                 },
             }
             continue
@@ -273,6 +271,6 @@ priv fn write_wire(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes, slot: FileMete
         }
         let err = SecureIO.error(tls, rc)
         if err != 2 && err != 3 { fail FtpError { msg: "TLS write failed (code $err)" } }
-        wait_for_data(slot, start)?
+        wait_for_data(slot, start, timeout)?
     }
 }

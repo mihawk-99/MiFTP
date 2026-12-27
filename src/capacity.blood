@@ -41,14 +41,14 @@ priv fn local_capacity(path: str) -> Option<Capacity> needs { SecureIO } {
     capacity_from_stats(st)
 }
 
-priv fn sftp_capacity(sftp: u64, path: str) -> Option<Capacity> needs { SecureIO, std.tasks.Tasks } {
+priv fn sftp_capacity(sftp: u64, timeout: u64, path: str) -> Option<Capacity> needs { SecureIO, std.tasks.Tasks } {
     let st = VolumeStats {}
     let name = terminated(path)
     let start = std.perf.now_ns()
     loop {
         let rc = SecureIO.remote_volume(sftp, name, path.len(), mut st)
         if rc == 0 { return capacity_from_stats(st) }
-        if rc != SSH_AGAIN || (try await_socket(start)).is_err() { return .None }
+        if rc != SSH_AGAIN || (try await_socket(start, timeout)).is_err() { return .None }
     }
 }
 
@@ -57,7 +57,7 @@ priv fn sftp_capacity(sftp: u64, path: str) -> Option<Capacity> needs { SecureIO
 priv fn storage(mut cli: FtpClient, path: str) -> Option<Capacity>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
 {
-    if cli.sftp != 0 { return sftp_capacity(cli.sftp, path) }
+    if cli.sftp != 0 { return sftp_capacity(cli.sftp, cli.cfg.timeout, path) }
     let available: Option<u64> = .None
     if cli.feat.avbl && (try cli.send_command("AVBL $path")).ok() is .Some(r) && r.code == 213 && r.text.len() > 4 {
         available = parse_u64_prefix(r.text[4..])

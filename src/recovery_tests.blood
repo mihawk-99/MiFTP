@@ -107,7 +107,7 @@ test "Cancel one stalled socket without interrupting the rest of the queue" {
         let first = transfer_row(job, 0)
         first.cancelled = true
         set_control(meter.rows[0], first)
-        assert (try wait_for_data(meter.rows[0], std.perf.now_ns())).is_err()
+        assert (try wait_for_data(meter.rows[0], std.perf.now_ns(), 30)).is_err()
         assert !wait_ready(slots, meter.rows[0]) && wait_ready(slots, meter.rows[1])
         first.cancelled = false
         set_control(meter.rows[0], first)
@@ -126,7 +126,7 @@ test "Cancel one stalled socket without interrupting the rest of the queue" {
             let signal = fork {
                 let start = std.perf.now_ns()
                 while read_meter(meter.rows[0]).done == 0 && std.perf.now_ns() - start < 3000000000 {
-                    if (try wait_for_data(meter.rows[0], start)).is_err() { break }
+                    if (try wait_for_data(meter.rows[0], start, 30)).is_err() { break }
                 }
                 let received = read_meter(meter.rows[0]).done
                 let row = transfer_row(job, 0)
@@ -236,4 +236,22 @@ test "Queue checkpoints replace only changed pages and reject corrupt page data"
     provide { std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => page_roundtrip(root) }).is_ok()
     }
+}
+
+test "Connection limits round trip and reject malformed command arguments" {
+    let s = fixture()
+    for f in [TransferField.Timeout, TransferField.Retries, TransferField.PortWait] {
+        edit(mut s, .Limit(f))
+        insert_text(mut s, if f is .Timeout { "425" } else { "0" })
+        blur(mut s)
+    }
+    let restored = fixture()
+    assert restore_settings(mut restored, settings_text(s))
+    let job = new_job(restored, .Download)
+    assert job.cfg.timeout == 425 && job.cfg.port_wait == 0 && job.opts.max_retries == 0
+    let launch = parse_options(["--timeout", "5", "--retries", "8", "--port-wait", "140", "gui"])
+    assert launch.cfg.timeout == 5 && launch.cfg.port_wait == 140 && launch.opts.max_retries == 8 && launch.error.is_empty()
+    assert !parse_options(["--timeout", "0"]).error.is_empty()
+    assert !parse_options(["--retries", "invalid"]).error.is_empty()
+    assert !parse_options(["--port-wait"]).error.is_empty()
 }

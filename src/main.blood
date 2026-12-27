@@ -28,6 +28,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
       --download-limit <N>  Total download KiB/s (0 = unlimited)
       --upload-workers <N>  Cap simultaneous uploads (0 = inherit)
       --download-workers <N> Cap simultaneous downloads (0 = inherit)
+      --timeout SECONDS    TCP connect and server inactivity limit (1–600, default 30)
+      --retries N          Retries after a failed transfer (0–20, default 2)
+      --port-wait SECONDS  Passive port recovery window (0–600, default 135)
       --exclude GLOBS       Skip files matching semicolon-separated globs
       --exclude-dirs GLOBS  Skip matching folders and their contents
       --match-case          Respect case in exclusion patterns
@@ -148,6 +151,9 @@ priv fn run_bench(
 }
 
 priv struct Launch {
+    timeout_given: bool = false
+    retries_given: bool = false
+    wait_given: bool = false
     filters: TransferFilters = TransferFilters {}
     cfg: ServerConfig
     opts: EngineOptions
@@ -171,6 +177,10 @@ priv fn connection_mode(cfg: ServerConfig, feat: ServerFeatures, opts: EngineOpt
 }
 
 priv fn parse_options(args: Vec<str>) -> Launch {
+    let timeout_given = false
+    let retries_given = false
+    let wait_given = false
+    let option_error = ""
     let filters = TransferFilters {}
     let requested_ssh = false
     let requested_tls = false
@@ -242,6 +252,15 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             i += 1
             let n = std.num.min(128, (try std.num.parse_u64(args[i])).ok() ?? 0)
             if a == "--upload-workers" { opts.upload_workers = n } else { opts.download_workers = n }
+        } else if a == "--timeout" || a == "--retries" || a == "--port-wait" {
+            i += 1
+            let value = if i < args.len() { (try std.num.parse_u64(args[i])).ok() ?? std.u64.MAX } else { std.u64.MAX }
+            let min = if a == "--timeout" { 1u64 } else { 0u64 }
+            let max = if a == "--retries" { 20u64 } else { 600u64 }
+            if value < min || value > max { option_error = "$a requires a number from $min to $max"; break }
+            if a == "--retries" { opts.max_retries = value; retries_given = true }
+            else if a == "--timeout" { cfg.timeout = value; timeout_given = true }
+            else { cfg.port_wait = value; wait_given = true }
         } else if (a == "--exclude" || a == "--exclude-dirs") && i + 1 < args.len() {
             i += 1
             if a == "--exclude" { filters.files = args[i].clone() }
@@ -273,9 +292,9 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     if requested_ssh { cfg.protocol = "sftp" }
     if requested_tls { cfg.protocol = "ftps" }
     if !pass_given && (requested_ssh || cfg.user != "anonymous") { cfg.pass = "" }
-    let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { "" }
+    let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { option_error }
     if !port_given { cfg.port = protocol_port(cfg.protocol) }
-    Launch { cfg, filters, opts, pos, error, host_given, workers_given, streams_given, login_given, help }
+    Launch { cfg, filters, timeout_given, retries_given, wait_given, opts, pos, error, host_given, workers_given, streams_given, login_given, help }
 }
 
 priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: TransferFilters) -> u8
@@ -284,7 +303,7 @@ priv fn run_cli(cfg: ServerConfig, opts: EngineOptions, pos: Vec<str>, filters: 
     let cmd = pos[0]
     let res = try {
         let feat = {
-            let probe = FtpClient.connect(cfg, ServerFeatures {})?
+            let probe = scan_connection(cfg, ServerFeatures {}, opts.max_retries)?
             defer FtpClient.close(move probe)
             probe.feat
         }

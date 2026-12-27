@@ -4,13 +4,19 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum SettingsTab { General, Parallel, Filters }
+priv enum SettingsTab { General, Parallel, Connection, Filters }
 
 @derive(Copy, Eq)
-priv enum TransferField { Upload, Download, SiteUp, SiteDown }
+priv enum TransferField { Upload, Download, SiteUp, SiteDown, Timeout, Retries, PortWait }
+
+priv fn apply_connection_limits(mut cfg: ServerConfig, prefs: Preferences) {
+    cfg.timeout = prefs.timeout
+    cfg.port_wait = prefs.port_wait
+}
 
 priv fn limit_value(s: SolState, field: TransferField) -> u64 {
     match field {
+        .Timeout => s.prefs.timeout, .Retries => s.opts.max_retries, .PortWait => s.prefs.port_wait,
         .Upload => s.opts.upload_workers, .Download => s.opts.download_workers,
         .SiteUp => profile_workers(s, true), .SiteDown => profile_workers(s, false),
     }
@@ -18,6 +24,9 @@ priv fn limit_value(s: SolState, field: TransferField) -> u64 {
 
 priv fn commit_limit(mut s: SolState, field: TransferField) {
     let .Some(number) = (try std.num.parse_u64(s.input)).ok() else { return }
+    if field is .Timeout { s.prefs.timeout = std.num.clamp(number, 1, 600); return }
+    if field is .PortWait { s.prefs.port_wait = std.num.min(600, number); return }
+    if field is .Retries { s.opts.max_retries = std.num.min(20, number); s.prefs.retries = s.opts.max_retries; return }
     let value = std.num.min(128, number)
     if field is .Upload { s.opts.upload_workers = value; s.prefs.upload_workers = value }
     else if field is .Download { s.opts.download_workers = value; s.prefs.download_workers = value }
@@ -36,6 +45,7 @@ priv fn commit_limit(mut s: SolState, field: TransferField) {
 
 priv fn settings_fields(s: SolState) -> Vec<Field> {
     if s.settings_tab is .General { return [.MaxTransfers, .UpLimit, .DownLimit] }
+    if s.settings_tab is .Connection { return [.Limit(.Timeout), .Limit(.Retries), .Limit(.PortWait)] }
     if s.settings_tab is .Filters { return [.ExcludeFiles, .ExcludeFolders] }
     let fields: Vec<Field> = [.Limit(.Upload), .Limit(.Download)]
     if s.connected { fields.push(.Limit(.SiteUp)); fields.push(.Limit(.SiteDown)) }
@@ -78,7 +88,23 @@ priv fn draw_settings(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: 
     let p = palette(s)
     button(c, s, mut hits, box(x, y + 59.0, 117.0, 30.0), "Transfers", .SettingsTab(.General), s.settings_tab is .General)
     button(c, s, mut hits, box(x + 123.0, y + 59.0, 143.0, 30.0), "Concurrency", .SettingsTab(.Parallel), s.settings_tab is .Parallel)
+    button(c, s, mut hits, box(x + 272.0, y + 59.0, 130.0, 30.0), "Connection", .SettingsTab(.Connection), s.settings_tab is .Connection)
     button(c, s, mut hits, box(x + 408.0, y + 59.0, 118.0, 30.0), "Filters", .SettingsTab(.Filters), s.settings_tab is .Filters)
+    if s.settings_tab is .Connection {
+        ui_text(c, "Connection and inactivity timeout in seconds", box(x, y + 112.0, 420.0, 32.0), p.text, .Left)
+        text_field(c, s, mut hits, box(x + 431.0, y + 112.0, 95.0, 32.0), .Limit(.Timeout), "")
+        ui_text(c, "1–600 seconds per connection or stalled server operation.", box(x, y + 150.0, 526.0, 25.0), p.muted, .Left)
+        ui_text(c, "Maximum retries", box(x, y + 193.0, 420.0, 32.0), p.text, .Left)
+        text_field(c, s, mut hits, box(x + 431.0, y + 193.0, 95.0, 32.0), .Limit(.Retries), "")
+        ui_text(c, "0–20 retries. Use 0 to stop after the first attempt.", box(x, y + 231.0, 526.0, 25.0), p.muted, .Left)
+        ui_text(c, "Wait for passive FTP ports in seconds", box(x, y + 274.0, 420.0, 32.0), p.text, .Left)
+        text_field(c, s, mut hits, box(x + 431.0, y + 274.0, 95.0, 32.0), .Limit(.PortWait), "")
+        ui_text(c, "0–600 seconds. Lets busy ports reopen during large queues.", box(x, y + 312.0, 526.0, 25.0), p.muted, .Left)
+        ui_text(c, "This wait is separate from retries. Use 0 to disable it.", box(x, y + 337.0, 526.0, 25.0), p.muted, .Left)
+        segment(c.cr, x, y + 380.0, x + 526.0, y + 380.0, p.border, 1.0)
+        ui_text(c, "Changes apply to new connections and transfer batches.", box(x, y + 397.0, 526.0, 25.0), p.muted, .Left)
+        return
+    }
     if s.settings_tab is .Filters {
         settings_toggle(c, s, mut hits, x, y + 109.0, "Apply exclusions to new transfers and sync", .ToggleFilters, s.filters.enabled)
         ui_text(c, "Skip files   ·   e.g. *.tmp; .DS_Store", box(x, y + 153.0, 526.0, 26.0), p.text, .Left)

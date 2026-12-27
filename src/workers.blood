@@ -137,12 +137,12 @@ priv fn passive_retry(message: str) -> bool {
         (message.contains("timed out") || message.contains("TimedOut") || message.contains("ETIMEDOUT")))
 }
 
-priv fn wait_for_port(slots: TransferSlots, mut since: u64) -> bool needs { std.tasks.Tasks } {
+priv fn wait_for_port(slots: TransferSlots, mut since: u64, seconds: u64) -> bool needs { std.tasks.Tasks } {
     let now = std.perf.now_ns()
     if since == 0 { since = now }
     let elapsed = now - since
     // Some systems retain a closed connection for two minutes.
-    if elapsed >= 135000000000 { return false }
+    if elapsed >= seconds*1000000000 { return false }
     let _ = slots.waiting_for_port.fetch_add(1, .Relaxed)
     defer { let _ = slots.waiting_for_port.fetch_sub(1, .Relaxed) }
     let delay = if elapsed < 1000000000 { 200u64 } else if elapsed < 5000000000 { 500u64 } else { 1500u64 }
@@ -239,7 +239,7 @@ priv fn file_worker(
                             error = msg
                             observe_failure(slots, meter.quota, pool.upload, msg)
                             if port_pressure(error) {
-                                if !wait_for_port(slots, mut since) { break }
+                                if !wait_for_port(slots, mut since, cfg.port_wait) { break }
                             } else if transient_connection(error) { attempts += 1 }
                             else { break }
                             continue
@@ -266,7 +266,7 @@ priv fn file_worker(
                         }
                         if passive_retry(error) {
                             session = .Some(move cli)
-                            if !wait_for_port(slots, mut since) { break }
+                            if !wait_for_port(slots, mut since, cfg.port_wait) { break }
                         } else {
                             FtpClient.close(move cli)
                             session = .None

@@ -42,16 +42,22 @@ pub fn resolve_ipv4(host: str) -> std.sys.Ipv4Addr
     fail FtpError { msg: "No IPv4 address found for $host" }
 }
 
-priv fn dial_tcp(ip: std.sys.Ipv4Addr, port: u16) -> std.os.Fd
+priv fn dial_tcp(ip: std.sys.Ipv4Addr, port: u16, timeout: u64) -> std.os.Fd
     needs { std.sys.Net, std.tasks.Tasks, SecureIO }
     fails { FtpError }
 {
     let addr = std.sys.SocketAddr.v4(ip, port)
-    try {
-        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 15, nsec: 0 }))?
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: timeout.to_i64(), nsec: 0 }))?
     } catch {
         e => fail FtpError { msg: "TCP connect failed (${ip.text()}:$port): $e" }
     }
+    errdefer std.sys.Net.close_quiet(move fd)
+    // Bound the initial greeting and all command and directory traffic
+    // as well as payload I/O. Blocking calls wake briefly to check cancellation.
+    watch_data_socket(fd, 0, false)?
+    watch_data_socket(fd, 0, true)?
+    move fd
 }
 
 /// Connect, authenticate, switch to binary mode, and optionally probe FEAT.
@@ -67,7 +73,7 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
         fail FtpError { msg: "Invalid connection settings" }
     }
     let ip = resolve_ipv4(cfg.host)?
-    let fd = dial_tcp(ip, cfg.port)?
+    let fd = dial_tcp(ip, cfg.port, cfg.timeout)?
     let cli = FtpClient {
         cfg: cfg.clone(),
         feat: feat_hint,
@@ -98,7 +104,7 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
             cli.rx_buf.clear()
             cli.rx_pos = 0
             cli.tls_ctx = tls_context(cfg)?
-            cli.control_tls = negotiate_tls(cli.ctrl_fd, cli.tls_ctx, cfg.host, 0)?
+            cli.control_tls = negotiate_tls(cli.ctrl_fd, cli.tls_ctx, cfg.host, 0, cfg.timeout)?
         }
         let u = cli.send_command("USER ${cli.cfg.user}")?
         if u.code == 331 {
@@ -179,7 +185,7 @@ priv fn FtpClient.read_line(mut cli: FtpClient) -> str
         }
         cli.rx_buf.clear()
         cli.rx_pos = 0
-        let got = wire_recv(cli.ctrl_fd, cli.control_tls, mut cli.rx_buf, 8192)?
+        let got = wire_recv(cli.ctrl_fd, cli.control_tls, mut cli.rx_buf, 8192, cli.cfg.timeout)?
         if got == 0 {
             fail FtpError { msg: "Server closed control connection" }
         }
@@ -239,7 +245,7 @@ pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
     wire.push_str(cmd)
     wire.push_byte('\r')
     wire.push_byte('\n')
-    wire_send(cli.ctrl_fd, cli.control_tls, wire)?
+    wire_send(cli.ctrl_fd, cli.control_tls, wire, cli.cfg.timeout)?
     cli.read_reply()?
 }
 
@@ -251,7 +257,7 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
         let er = try cli.send_command("EPSV")
         if er is .Ok(r) && r.code == 229 {
             if parse_epsv_port(r.text) is .Some(port) {
-                return dial_tcp(cli.resolved_ip, port)?
+                return dial_tcp(cli.resolved_ip, port, cli.cfg.timeout)?
             }
         }
     }
@@ -262,7 +268,7 @@ pub fn FtpClient.open_data_socket(mut cli: FtpClient) -> std.os.Fd
     let .Some(port) = parse_pasv_port(pr.text) else {
         fail FtpError { msg: "Invalid PASV reply: ${pr.text}" }
     }
-    dial_tcp(cli.resolved_ip, port)?
+    dial_tcp(cli.resolved_ip, port, cli.cfg.timeout)?
 }
 
 pub fn FtpClient.pwd(mut cli: FtpClient) -> str
@@ -270,7 +276,7 @@ pub fn FtpClient.pwd(mut cli: FtpClient) -> str
     fails { FtpError }
 {
     if cli.sftp != 0 {
-        let _ = sftp_info(cli.sftp, "/")?
+        let _ = sftp_info(cli.sftp, cli.cfg.timeout, "/")?
         return "/"
     }
     let r = cli.send_command("PWD")?
@@ -302,7 +308,7 @@ pub fn FtpClient.cwd(mut cli: FtpClient, path: str)
     fails { FtpError }
 {
     if cli.sftp != 0 {
-        if !sftp_dir(sftp_info(cli.sftp, path)?) { fail FtpError { msg: "Not a directory: $path" } }
+        if !sftp_dir(sftp_info(cli.sftp, cli.cfg.timeout, path)?) { fail FtpError { msg: "Not a directory: $path" } }
         return
     }
     let r = cli.send_command("CWD $path")?
@@ -315,7 +321,7 @@ pub fn FtpClient.make_dir(mut cli: FtpClient, path: str)
     needs { std.sys.Net, SecureIO, std.tasks.Tasks, std.sys.Stdio }
     fails { FtpError }
 {
-    if cli.sftp != 0 { sftp_change(cli.sftp, path, .CreateDir)?; return }
+    if cli.sftp != 0 { sftp_change(cli.sftp, cli.cfg.timeout, path, .CreateDir)?; return }
     let r = cli.send_command("MKD $path")?
     if r.code != 257 && r.code != 250 { fail FtpError { msg: r.text } }
 }
@@ -363,7 +369,7 @@ pub fn FtpClient.remove_file(mut cli: FtpClient, path: str)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
-    if cli.sftp != 0 { sftp_change(cli.sftp, path, .DeleteFile)?; return }
+    if cli.sftp != 0 { sftp_change(cli.sftp, cli.cfg.timeout, path, .DeleteFile)?; return }
     let r = cli.send_command("DELE $path")?
     if !r.ok() {
         fail FtpError { msg: "DELE failed: ${r.text}" }
@@ -374,7 +380,7 @@ pub fn FtpClient.remove_dir(mut cli: FtpClient, path: str)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
-    if cli.sftp != 0 { sftp_change(cli.sftp, path, .DeleteDir)?; return }
+    if cli.sftp != 0 { sftp_change(cli.sftp, cli.cfg.timeout, path, .DeleteDir)?; return }
     let r = cli.send_command("RMD $path")?
     if !r.ok() {
         fail FtpError { msg: "RMD failed: ${r.text}" }
@@ -420,7 +426,7 @@ pub fn FtpClient.file_size(mut cli: FtpClient, path: str) -> u64
     fails { FtpError }
 {
     if cli.sftp != 0 {
-        let attrs = sftp_info(cli.sftp, path)?
+        let attrs = sftp_info(cli.sftp, cli.cfg.timeout, path)?
         if (attrs.flags & 1) == 0 || (attrs.permissions & 0o170000) != 0o100000 {
             fail FtpError { msg: "No regular file size for $path" }
         }
@@ -482,12 +488,11 @@ priv fn hash_remote(mut cli: FtpClient, path: str, slots: TransferSlots, slot: F
             if start.code != 150 && start.code != 125 {
                 fail FtpError { msg: "Verification read rejected: ${start.text}" }
             }
-            let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
+            let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
             defer close_tls(tls)
-            watch_data_socket(data, tls, false)?
             loop {
                 cli.io_buf.clear()
-                let got = read_wire(data, tls, mut cli.io_buf, io_chunk(slots.receive, DATA_CHUNK_BYTES), slot)?
+                let got = read_wire(data, tls, mut cli.io_buf, io_chunk(slots.receive, DATA_CHUNK_BYTES), slot, cli.cfg.timeout)?
                 if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
                 if got == 0 { break }
                 hash.update(cli.io_buf.view_of())
@@ -517,7 +522,7 @@ pub fn FtpClient.set_mtime(mut cli: FtpClient, path: str, epoch_sec: i64)
     if cli.sftp != 0 {
         if epoch_sec >= 0 && epoch_sec <= 4294967295 {
             let attrs = SftpAttrs { flags: 8, atime: epoch_sec.to_u64(), mtime: epoch_sec.to_u64() }
-            let _ = try sftp_stat(cli.sftp, path, 2, mut attrs)
+            let _ = try sftp_stat(cli.sftp, cli.cfg.timeout, path, 2, mut attrs)
         }
         return
     }
@@ -532,12 +537,12 @@ priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
 {
     if cli.sftp != 0 {
         let h = sftp_open(cli, path, false, false, false)?
-        defer { let _ = try sftp_close(h) }
+        defer { let _ = try sftp_close(h, cli.cfg.timeout) }
         SecureIO.seek(h, offset)
         cli.io_buf.clear()
         while cli.io_buf.len() < length {
             let left = length - cli.io_buf.len()
-            if sftp_read(h, mut cli.io_buf, left, FileMeter {})? == 0 { fail FtpError { msg: "Short SFTP probe" } }
+            if sftp_read(h, mut cli.io_buf, left, FileMeter {}, cli.cfg.timeout)? == 0 { fail FtpError { msg: "Short SFTP probe" } }
         }
         return
     }
@@ -551,12 +556,12 @@ priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
         }
         let reply = cli.send_command(command)?
         if reply.code != 150 && reply.code != 125 { fail FtpError { msg: "Read probe rejected" } }
-        let tls = negotiate_tls(fd, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
+        let tls = negotiate_tls(fd, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)
         cli.io_buf.clear()
         while cli.io_buf.len() < length {
             let n = length - cli.io_buf.len()
-            let got = try { wire_recv(fd, tls, mut cli.io_buf, n)? }
+            let got = try { wire_recv(fd, tls, mut cli.io_buf, n, cli.cfg.timeout)? }
                       catch { _ => fail FtpError { msg: "Read probe interrupted" } }
             if got == 0 { fail FtpError { msg: "Short read during probe" } }
         }
@@ -616,7 +621,7 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
     }
 
     let data_tls = try {
-        negotiate_tls(data_fd, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
+        negotiate_tls(data_fd, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
     } catch {
         FtpError { msg } => {
             std.sys.Net.close_quiet(move data_fd)
@@ -628,7 +633,7 @@ priv fn list_with_mode(mut cli: FtpClient, path: str, mut folder_mode: str) -> V
     let recv_err: str = ""
     loop {
         let got = try {
-            wire_recv(data_fd, data_tls, mut raw, 65536)?
+            wire_recv(data_fd, data_tls, mut raw, 65536, cli.cfg.timeout)?
         } catch {
             FtpError { msg: e } => {
                 recv_ok = false
@@ -674,9 +679,8 @@ priv struct Payload {
 
 priv fn pump_payload(
     mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, h: u64, p: Payload,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64, timeout: u64,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
-    if h == 0 { watch_data_socket(data, tls, p.upload)? }
     buf.clear()
     if p.upload {
         while progress < p.length {
@@ -686,11 +690,11 @@ priv fn pump_payload(
                       catch { e => fail FtpError { msg: "Local read error: $e" } }
             if got == 0 { fail FtpError { msg: "Unexpected EOF reading local file" } }
             if !throttle(slots, slot, slots.send, got) { fail FtpError { msg: "Cancelled" } }
-            if h != 0 { sftp_write(h, buf, slot)? } else { write_wire(data, tls, buf, slot)? }
+            if h != 0 { sftp_write(h, buf, slot, timeout)? } else { write_wire(data, tls, buf, slot, timeout)? }
             progress += got
             record_bytes(slot, current, got)
         }
-        finish_tls_upload(tls, slot)?
+        finish_tls_upload(tls, slot, timeout)?
         return
     }
     let at = p.offset
@@ -698,8 +702,8 @@ priv fn pump_payload(
         let space = DATA_CHUNK_BYTES - buf.len()
         let cap = if p.ranged { std.num.min(space, p.length - progress) } else { space }
         let want = io_chunk(slots.receive, cap)
-        let got = if h != 0 { sftp_read(h, mut buf, want, slot)? }
-                  else { read_wire(data, tls, mut buf, want, slot)? }
+        let got = if h != 0 { sftp_read(h, mut buf, want, slot, timeout)? }
+                  else { read_wire(data, tls, mut buf, want, slot, timeout)? }
         if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
         if got > p.length - progress { fail FtpError { msg: "Download exceeded the expected file size" } }
         if got > 0 {
@@ -728,11 +732,11 @@ priv fn transfer_payload(
         let h = sftp_open(cli, path, false, p.upload, p.offset != 0)?
         if p.upload { created = true }
         {
-            errdefer { let _ = try sftp_close(h) }
+            errdefer { let _ = try sftp_close(h, cli.cfg.timeout) }
             if p.offset != 0 { SecureIO.seek(h, p.offset) }
-            pump_payload(mut cli.io_buf, local, cli.ctrl_fd, 0, h, p, slot, slots, current, mut progress)?
+            pump_payload(mut cli.io_buf, local, cli.ctrl_fd, 0, h, p, slot, slots, current, mut progress, cli.cfg.timeout)?
         }
-        sftp_close(h)?
+        sftp_close(h, cli.cfg.timeout)?
         return
     }
     if !p.ranged {
@@ -754,9 +758,9 @@ priv fn transfer_payload(
             fail FtpError { msg: "$cmd rejected: ${reply.text}" }
         }
         if p.upload { created = true }
-        let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls)?
+        let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)
-        pump_payload(mut cli.io_buf, local, data, tls, 0, p, slot, slots, current, mut progress)?
+        pump_payload(mut cli.io_buf, local, data, tls, 0, p, slot, slots, current, mut progress, cli.cfg.timeout)?
     }
     let fin = cli.read_reply()?
     if fin.code != 226 && fin.code != 250 {

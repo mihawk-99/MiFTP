@@ -23,6 +23,10 @@ class FTP(socketserver.StreamRequestHandler):
         data = None
         scanning = False
         self.connection.settimeout(10)
+        if s.fault == "silent":
+            s.logins += 1
+            self.connection.recv(1)
+            return
         self.wfile.write(b"220 test\r\n")
         try:
             for line in self.rfile:
@@ -111,7 +115,7 @@ class FTP(socketserver.StreamRequestHandler):
                             s.files[arg] = conn.makefile("rb").read()
                             if s.fault == "corrupt":
                                 s.files[arg] = bytes(len(s.files[arg]))
-                            if s.fault == "reset" and s.writes == 1:
+                            if s.fault in ("reset", "no-retry") and s.writes == 1:
                                 # Lose the connection after accepting all bytes.
                                 return
                     reply = "226 Transfer complete"
@@ -165,6 +169,26 @@ def run(server, root, fault, direction="upload", *options):
         assert server.writes == 1 and server.deletes == 0 and len(server.workers) == 1
     print(f"PASS {direction} / {fault}")
     return elapsed
+
+
+def check_limits(server, root):
+    server.fault = "silent"
+    server.logins = 0
+    args = [str(BINARY), "-q", "-H", "127.0.0.1", "-P", str(server.server_address[1])]
+    start = time.monotonic()
+    result = subprocess.run([*args, "--timeout", "1", "--retries", "1", "ls", "/"],
+                            capture_output=True, text=True, timeout=7)
+    elapsed = time.monotonic() - start
+    assert result.returncode and "Timed out" in result.stderr, result
+    assert server.logins == 2 and 2 <= elapsed < 6, (server.logins, elapsed)
+    server.fault = "no-retry"
+    server.writes = 0
+    server.files = {"/target": ORIGINAL}
+    (root / "target").write_bytes(PAYLOAD)
+    result = subprocess.run([*args, "--retries", "0", "upload", str(root / "target"), "/"],
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode and server.writes == 1 and server.files["/target"] == ORIGINAL, result
+    print("PASS stalled greeting timeout, one reconnect, and zero transfer retries")
 
 
 def check_streaming(server, root):
@@ -271,6 +295,7 @@ def main():
             duration = run(server, root, "none", "upload", "--download-limit", "128")
             assert .95 < duration < 5, duration
             print("PASS SHA-256 readback respects the download rate limit")
+            check_limits(server, root)
             check_cancel(server, root)
             check_streaming(server, root)
             check_newer(server, root)
