@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -123,6 +124,56 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result)
         self.assertEqual(len(stores), 1, result)
         self.assertFalse(list((self.remote / self.local.name).iterdir()), result)
+
+    def test_download_keeps_local_edits_while_waiting_for_a_reply(self):
+        write(self.target, b"server", MIDDLE)
+        local = self.local
+        for reply in (451, 426, 226):
+            with self.subTest(reply=reply):
+                write(self.client, b"original", EARLY)
+                reads = []
+                edits = []
+
+                class Handler(FTPHandler):
+                    waiting = False
+
+                    def ftp_RETR(self, path):
+                        reads.append(path)
+                        if len(reads) == 1:
+                            if reply == 451:
+                                stage, = local.glob(".miftp-*.part")
+                                edits.append(stage)
+                                write(stage, b"edited", LATE)
+                                return self.respond("451 Retry later.")
+                            self.waiting = True
+                        return super().ftp_RETR(path)
+
+                    def respond(self, message, *args, **kwargs):
+                        if self.waiting and message.startswith("226"):
+                            self.waiting = False
+                            stage, = local.glob(".miftp-*.part")
+                            deadline = time.monotonic() + 1
+                            while stage.read_bytes() != b"server" and time.monotonic() < deadline:
+                                time.sleep(0.001)
+                            if stage.read_bytes() == b"server":
+                                # All data arrived. The client is waiting for
+                                # the server to report success or interruption.
+                                time.sleep(0.01)
+                                edits.append(stage)
+                                write(stage, b"edited", LATE)
+                            if reply == 426:
+                                message = "426 Transfer aborted."
+                        return super().respond(message, *args, **kwargs)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--retries", "1", "download", "/report", local)
+                self.assertEqual(len(edits), 1, result)
+                self.assertEqual(len(reads), 1, result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(self.client.read_bytes(), b"original")
+                self.assertEqual(edits[0].read_bytes(), b"edited")
+                self.assertIn(edits[0].name, result.stderr)
+                edits[0].unlink()
 
     def test_queued_download_keeps_local_changes_before_worker_starts(self):
         folder = self.remote / "tree"

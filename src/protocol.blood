@@ -833,10 +833,13 @@ priv struct Payload {
     length: u64
     ranged: bool = false
     small_sftp_reads: bool = false
+    // Keep the descriptor state after our most recent sequential write,
+    // before waiting for more data, a final FTP reply or an SFTP close.
+    written: Option<std.sys.Stat> = .None
 }
 
 priv fn pump_payload(
-    mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, h: u64, p: Payload,
+    mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, h: u64, mut p: Payload,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64, timeout: u64,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
     buf.clear()
@@ -870,8 +873,17 @@ priv fn pump_payload(
         }
         let done = got == 0 || (p.ranged && progress == p.length)
         if (done || buf.len() == DATA_CHUNK_BYTES) && buf.len() != 0 {
+            // Turbo slices legitimately write the same descriptor in
+            // parallel. A sequential worker has exclusive ownership.
+            if !p.ranged && (try std.sys.Fs.stat_fd(local)).ok() != p.written {
+                fail FtpError { msg: "Partial download changed before writing. Left unchanged." }
+            }
             let written = try { std.sys.Fs.write_at(local, at, buf)? }
                           catch { e => fail FtpError { msg: "Local write error: $e" } }
+            if !p.ranged {
+                let .Ok(st) = try std.sys.Fs.stat_fd(local) else { fail FtpError { msg: "Cannot inspect the temporary download" } }
+                p.written = .Some(st)
+            }
             at += written
             buf.clear()
         }
@@ -881,7 +893,7 @@ priv fn pump_payload(
 }
 
 priv fn transfer_payload(
-    mut cli: FtpClient, local: std.os.Fd, path: str, p: Payload,
+    mut cli: FtpClient, local: std.os.Fd, path: str, mut p: Payload,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let progress = 0u64
@@ -892,7 +904,7 @@ priv fn transfer_payload(
         {
             errdefer { let _ = try sftp_close(h, cli.cfg.timeout) }
             if p.offset != 0 { SecureIO.seek(h, p.offset) }
-            pump_payload(mut cli.io_buf, local, cli.ctrl_fd, 0, h, p, slot, slots, current, mut progress, cli.cfg.timeout)?
+            pump_payload(mut cli.io_buf, local, cli.ctrl_fd, 0, h, mut p, slot, slots, current, mut progress, cli.cfg.timeout)?
         }
         sftp_close(h, cli.cfg.timeout)?
         return
@@ -913,7 +925,7 @@ priv fn transfer_payload(
         if p.upload { created = true }
         let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)
-        pump_payload(mut cli.io_buf, local, data, tls, 0, p, slot, slots, current, mut progress, cli.cfg.timeout)?
+        pump_payload(mut cli.io_buf, local, data, tls, 0, mut p, slot, slots, current, mut progress, cli.cfg.timeout)?
     }
     let fin = cli.read_reply()?
     if fin.code != 226 && fin.code != 250 {
@@ -930,7 +942,7 @@ pub fn FtpClient.upload_file_standard(
     defer { let _ = try std.sys.Fs.close(move fd) }
     let _ = try std.sys.advise_file(fd.borrow(), start_off, 0, .Sequential)
     let p = Payload { offset: start_off, length: total_size - start_off, upload: true }
-    transfer_payload(mut cli, fd, remote_path, p, slot, slots, current, mut created)?
+    transfer_payload(mut cli, fd, remote_path, mut p, slot, slots, current, mut created)?
 }
 
 // Record the actual file we wrote, even if its path has already been
@@ -938,7 +950,9 @@ pub fn FtpClient.upload_file_standard(
 priv fn finish_download(move fd: std.os.Fd, mut saved: Option<std.sys.Stat>, mut created: bool)
     needs { std.sys.Fs } fails { FtpError }
 {
-    saved = (try std.sys.Fs.stat_fd(fd)).ok()
+    // A sequential worker already recorded its final write. Turbo
+    // snapshots once all its slices have finished using the descriptor.
+    if saved is .None { saved = (try std.sys.Fs.stat_fd(fd)).ok() }
     let closed = try std.sys.Fs.close(move fd)
     if saved is .None {
         created = false
@@ -954,9 +968,17 @@ pub fn FtpClient.download_file_standard(
     let how = if start_off == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(local_path), how, if private_copy { 0o600 } else { 0o644 })? }
              catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
+    let opened = (try std.sys.Fs.stat_fd(fd)).ok()
+    if !(opened is .Some(st) && st.kind is .File && st.nlink == 1 && st.len == start_off) ||
+       (saved is .Some(_) && saved != opened) {
+        let _ = try std.sys.Fs.close(move fd)
+        created = false
+        fail FtpError { msg: "Partial download changed before opening. Left unchanged: $local_path" }
+    }
     created = true
-    let p = Payload { offset: start_off, length: expected - start_off, upload: false, small_sftp_reads: cli.small_sftp_reads }
-    let result = try transfer_payload(mut cli, fd, remote_path, p, slot, slots, current, mut created)
+    let p = Payload { offset: start_off, length: expected - start_off, upload: false, small_sftp_reads: cli.small_sftp_reads, written: opened }
+    let result = try transfer_payload(mut cli, fd, remote_path, mut p, slot, slots, current, mut created)
+    saved = p.written
     let closed = try finish_download(move fd, mut saved, mut created)
     if result is .Err(FtpError { msg }) { fail FtpError { msg } }
     if closed is .Err(FtpError { msg }) {
@@ -971,7 +993,7 @@ pub fn FtpClient.upload_slice_pstor(
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let p = Payload { upload: true, offset, length, ranged: true }
     let allocated = true
-    transfer_payload(mut cli, local_fd, remote_path, p, slot, slots, current, mut allocated)?
+    transfer_payload(mut cli, local_fd, remote_path, mut p, slot, slots, current, mut allocated)?
 }
 
 pub fn FtpClient.download_slice_pretr(
@@ -980,7 +1002,7 @@ pub fn FtpClient.download_slice_pretr(
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let p = Payload { upload: false, offset, length, ranged: true }
     let allocated = true
-    transfer_payload(mut cli, local_fd, remote_path, p, slot, slots, current, mut allocated)?
+    transfer_payload(mut cli, local_fd, remote_path, mut p, slot, slots, current, mut allocated)?
 }
 
 /// Stream local file in 2 MiB chunks through native Blood `std.crypto.Sha256`.
