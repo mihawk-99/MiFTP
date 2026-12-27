@@ -165,7 +165,7 @@ python3 packaging/build_windows.py --prefix /path/to/ucrt64 --output build/windo
 python3 tests/windows_client_test.py build/windows-x86_64
 ```
 
-Choose a new output directory. The builder checks the Blood ABI, compiles its Windows LLVM modules and C adapters, then links with LLD. A wide-character entry point converts command-line arguments to UTF-8 before handing them to Blood. The executable embeds the original 256px `assets/sol/miftp.png` as the Windows shell icon and reads its file and product versions from `package.blood`. The directory includes `miftp.exe`, the Sol assets and the DLLs found by following import tables. A missing import fails the build. Dynamically loaded plugins, CA bundles and optional system services need separate testing.
+Choose a new output directory. The builder checks the Blood ABI, compiles its Windows LLVM modules and C adapters, then links with LLD. A wide-character entry point converts command-line arguments to UTF-8 before handing them to Blood. The executable embeds the original 256px `assets/sol/miftp.png` as the Windows shell icon and reads its file and product versions from `package.blood`. The Windows desktop requests that icon for the taskbar and keeps the small SDL butterfly for the title bar. The directory includes `miftp.exe`, the Sol assets and the DLLs found by following import tables. A missing import fails the build. Dynamically loaded plugins, CA bundles and optional system services need separate testing.
 
 To inspect the icon bytes and both version fields without executing the client, install the optional Python `pefile` module and run `python3 tests/windows_resources_test.py build/windows-x86_64/miftp.exe`.
 

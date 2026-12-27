@@ -56,3 +56,22 @@ int miftp_dialog_result(char *out, size_t capacity)
     }
     return result;
 }
+
+#ifdef _WIN32
+#include <windows.h>
+
+// SDL supplies the small butterfly. Give Windows a distinct large icon for
+// the taskbar without replacing SDL's class icon or owning either handle.
+void miftp_dialog_taskbar(SDL_Window *window)
+{
+    HWND hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    if (!hwnd) return;
+    HICON large = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                             GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED);
+    if (!large) return;
+    HICON small = (HICON)SendMessageW(hwnd, WM_GETICON, ICON_SMALL, 0);
+    if (!small) small = (HICON)GetClassLongPtrW(hwnd, GCLP_HICON);
+    if (small) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small);
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)large);
+}
+#endif

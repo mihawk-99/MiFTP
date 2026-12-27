@@ -81,6 +81,7 @@ def check_imports(sources, target):
     layouts = {"readdir_ex": attrs, "statvfs": ", ".join(["i64"] * 11)}
     # On LP64 stat_ex forwards the same SftpAttrs as readdir_ex by reference.
     if windows:
+        expected["miftp_dialog_taskbar"] = "void (i64)"
         layouts["stat_ex"] = attrs
     imports = {}
     records = {}
@@ -99,6 +100,8 @@ def check_imports(sources, target):
     for name, fields in layouts.items():
         if records.get(name) != {fields}:
             errors.append(f"{name} struct expected ({fields}), got {sorted(records.get(name, []))}")
+    if not windows and "miftp_dialog_taskbar" in imports:
+        errors.append("unexpected Windows taskbar binding")
     for name in ("renameat2", "statvfs", "fchmodat"):
         if name in imports:
             errors.append(f"unexpected direct binding {name}")
