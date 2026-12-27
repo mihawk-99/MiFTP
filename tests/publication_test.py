@@ -250,7 +250,7 @@ class PublicationTest(unittest.TestCase):
 
         with server(self.remote, Handler) as run:
             result = run("-j", "1", "upload", self.local, "/")
-        self.assertIn("STOR", commands)
+        self.assertEqual(commands.count("STOR"), 1)
         self.assertNotIn("RNTO", commands)
         self.assertEqual(result.returncode, 1, result)
         self.assertEqual(len(list(target.iterdir())), 32)
@@ -1236,6 +1236,192 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b"original", result)
         self.assertEqual(result.returncode, 1, result)
         self.assertEqual(reads[0].read_bytes(), b"edited")
+
+    def test_local_parent_changed_between_scan_and_worker(self):
+        for direction in ("download", "upload"):
+            with self.subTest(direction=direction):
+                folder = self.local / direction
+                folder.mkdir()
+                changed = self.local / (direction + "-other")
+                changed.mkdir()
+                original = self.local / (direction + "-original")
+                self.target.unlink(missing_ok=True)
+                if direction == "download":
+                    write(self.target, b"server", EARLY)
+                else:
+                    write(folder / "report", b"client", MIDDLE)
+                    write(changed / "report", b"edited", MIDDLE)
+
+                class Handler(FTPHandler):
+                    def ftp_MLSD(self, path):
+                        if not original.exists():
+                            folder.rename(original)
+                            folder.symlink_to(changed, target_is_directory=True)
+                        return super().ftp_MLSD(path)
+
+                with server(self.remote, Handler) as run:
+                    args = ("/report", folder) if direction == "download" else (folder / "report", "/")
+                    result = run("--verify", direction, *args)
+                self.assertTrue(folder.is_symlink(), result)
+                actual = changed / "report" if direction == "download" else self.target
+                self.assertFalse(actual.exists(), result)
+                self.assertEqual(result.returncode, 1, result)
+
+    def test_remote_parent_changed_before_worker(self):
+        for direction in ("upload", "download"):
+            with self.subTest(direction=direction):
+                folder = self.remote / direction
+                folder.mkdir()
+                other = self.remote / (direction + "-other")
+                other.mkdir()
+                original = self.remote / (direction + "-original")
+                self.client.unlink(missing_ok=True)
+                if direction == "upload":
+                    write(self.client, b"client", MIDDLE)
+                else:
+                    write(folder / "report", b"server", EARLY)
+                    write(other / "report", b"edited", EARLY)
+                payloads = []
+
+                class Handler(FTPHandler):
+                    def ftp_MLSD(self, path):
+                        if Path(path) == folder and not original.exists():
+                            folder.rename(original)
+                            folder.symlink_to(other.name, target_is_directory=True)
+                        return super().ftp_MLSD(path)
+
+                    def ftp_STOR(self, path, mode="w"):
+                        payloads.append(path)
+                        return super().ftp_STOR(path, mode)
+
+                    def ftp_RETR(self, path):
+                        payloads.append(path)
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    args = (self.client, "/upload") if direction == "upload" else ("/download/report", self.local)
+                    result = run(direction, *args)
+                self.assertTrue(folder.is_symlink(), result)
+                self.assertFalse(payloads, result)
+                self.assertEqual(result.returncode, 1, result)
+
+    def test_parent_replaced_during_transfer(self):
+        for side in ("local", "remote"):
+            for direction in ("upload", "download"):
+                with self.subTest(side=side, direction=direction):
+                    name = f"{side}-{direction}"
+                    local = self.local / name
+                    remote = self.remote / name
+                    local.mkdir()
+                    remote.mkdir()
+                    folder = local if side == "local" else remote
+                    moved = folder.with_name(name + "-moved")
+                    source, dest = (local, remote) if direction == "upload" else (remote, local)
+                    write(source / "report", b"client", MIDDLE)
+
+                    class Handler(FTPHandler):
+                        def ftp_RETR(self, path):
+                            if not moved.exists():
+                                folder.rename(moved)
+                                folder.symlink_to(moved.name, target_is_directory=True)
+                            return super().ftp_RETR(path)
+
+                    with server(self.remote, Handler) as run:
+                        args = (local / "report", "/" + name) if direction == "upload" else (f"/{name}/report", local)
+                        result = run("--verify", direction, *args)
+                    self.assertTrue(folder.is_symlink(), result)
+                    self.assertEqual((source / "report").read_bytes(), b"client")
+                    self.assertFalse((dest / "report").exists(), result)
+                    self.assertEqual(result.returncode, 1, result)
+
+    def test_cleanup_rechecks_the_destination_directory(self):
+        for direction in ("upload", "download"):
+            with self.subTest(direction=direction):
+                local = self.local / direction
+                remote = self.remote / direction
+                local.mkdir()
+                remote.mkdir()
+                source, dest = (local, remote) if direction == "upload" else (remote, local)
+                write(source / "report", b"client", MIDDLE)
+                moved = dest.with_name(direction + "-moved")
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        dest.rename(moved)
+                        dest.symlink_to(moved.name, target_is_directory=True)
+                        return self.respond("451 Retry later.")
+
+                with server(self.remote, Handler) as run:
+                    args = (local / "report", "/upload") if direction == "upload" else ("/download/report", local)
+                    result = run("--verify", direction, *args)
+                self.assertTrue(dest.is_symlink(), result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(len(list(moved.glob(".miftp-*.part"))), 1, result)
+                self.assertFalse((dest / "report").exists())
+
+    def test_queued_download_rechecks_the_directory_identity(self):
+        folder = self.remote / "tree"
+        folder.mkdir()
+        for name in ("one", "two"):
+            write(folder / name, b"server", MIDDLE)
+        local = self.local / "tree"
+        local.mkdir()
+        moved = self.local / "moved"
+        reads = []
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                reads.append(path)
+                if len(reads) == 1:
+                    local.rename(moved)
+                    local.mkdir()
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("-j", "1", "download", "/tree", self.local)
+        self.assertTrue(moved.is_dir(), result)
+        self.assertEqual(list(local.iterdir()), [], result)
+        self.assertEqual(len(reads), 1, result)
+        self.assertEqual(result.returncode, 1, result)
+
+    def test_remote_parent_changed_during_retry(self):
+        for direction in ("upload", "download"):
+            with self.subTest(direction=direction):
+                folder = self.remote / direction
+                folder.mkdir()
+                other = self.remote / (direction + "-other")
+                other.mkdir()
+                original = self.remote / (direction + "-original")
+                self.client.unlink(missing_ok=True)
+                if direction == "upload":
+                    write(self.client, b"client", MIDDLE)
+                else:
+                    write(folder / "report", b"server", EARLY)
+                    write(other / "report", b"edited", EARLY)
+
+                class Handler(FTPHandler):
+                    def interrupt(self):
+                        folder.rename(original)
+                        folder.symlink_to(other.name, target_is_directory=True)
+                        return self.respond("451 Retry later.")
+
+                    def ftp_STOR(self, path, mode="w"):
+                        if not original.exists():
+                            return self.interrupt()
+                        return super().ftp_STOR(path, mode)
+
+                    def ftp_RETR(self, path):
+                        if not original.exists():
+                            return self.interrupt()
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    args = (self.client, "/upload") if direction == "upload" else ("/download/report", self.local)
+                    result = run("--verify", "--retries", "1", direction, *args)
+                self.assertTrue(folder.is_symlink(), result)
+                actual = other / "report" if direction == "upload" else self.client
+                self.assertFalse(actual.exists(), result)
+                self.assertEqual(result.returncode, 1, result)
 
     def test_verified_upload_checks_content_after_metadata_changes(self):
         write(self.client, b"client", MIDDLE)

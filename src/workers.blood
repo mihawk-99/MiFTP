@@ -156,6 +156,9 @@ priv fn file_worker(
     notices: std.sync.Mutex<ChildBoard>, worker: u64,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let session: Option<FtpClient> = .None
+    let last_dir = ""
+    let last_parent: Option<std.sys.Stat> = .None
+    let late_conflict = false
     while !token.is_cancelled() {
         let scanning = meter.scanning.load(.Acquire)
         let count = meter.discovered.load(.Acquire)
@@ -206,6 +209,15 @@ priv fn file_worker(
                      else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
         let first = saved ?? AttemptGuard {}
+        let dir = (try std.path.parent(job.local_path)).ok() ?? "."
+        if !resuming && dir == last_dir { first.local_parent = last_parent }
+        // The producer has already walked shared trees and flat selections.
+        // Recheck individual transfers and paused files on their own session.
+        let single = job.child.is_empty() && count == 1 && meter.rows.len() <= 1
+        if job.comparison.is_empty() && (single || job.suspended) {
+            let folder = parent_remote_dir(job.remote_path)
+            if folder != "/" { first.remote_parent = move folder }
+        }
         let ok = false
         let skipped = false
         let error = ""
@@ -270,6 +282,15 @@ priv fn file_worker(
                 // budget. Recheck the source and verify all staged bytes.
                 cli.small_sftp_reads = small_reads
                 let result = try {
+                    if attempts > 0 && job.comparison.is_empty() {
+                        first.remote_parent = parent_remote_dir(job.remote_path)
+                    }
+                    if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
+                    // A burst of late arrivals can invalidate an entire scan.
+                    // Use a targeted probe before staging more conflicting files.
+                    if late_conflict && pool.upload && job.must_create && (cli.sftp != 0 || cli.feat.mlst) {
+                        require_remote_absent(mut cli, job.remote_path)?
+                    }
                     if check_partial {
                         let stage = stage_job(job, pool.upload)
                         if pool.upload && upload_snapshot(mut cli, stage.remote_path)? != first.partial {
@@ -291,6 +312,7 @@ priv fn file_worker(
                 }
                 match result {
                     .Ok(skip) => {
+                        late_conflict = false
                         session = .Some(move cli)
                         skipped = skip
                         ok = true
@@ -298,6 +320,7 @@ priv fn file_worker(
                     },
                     .Err(FtpError { msg }) => {
                         error = msg
+                        late_conflict = msg.starts_with("Remote file appeared since listing")
                         if cli.sftp != 0 && msg == "SFTP read failed (-31)" { small_reads = true }
                         observe_failure(slots, meter.quota, pool.upload, msg)
                         // An interrupted original comparison cannot establish
@@ -328,6 +351,10 @@ priv fn file_worker(
                     },
                 }
             }
+        }
+        if first.local_parent is .Some(_) {
+            last_dir = move dir
+            last_parent = first.local_parent
         }
         if child { settle_child(meter.rows[job.row], meter.controls[worker]) }
         if !ok && !first.unconfirmed_partial && deferred_file(slot) && !token.is_cancelled() {
