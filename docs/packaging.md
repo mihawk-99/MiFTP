@@ -146,11 +146,27 @@ The target check also inspects the SFTP records passed to libssh2. On 64-bit Win
 
 Run `python3 tests/platform_test.py` to exercise the native file and socket functions locally. On Linux, `python3 tests/platform_test.py --wine` also builds the Windows probe using MinGW-w64 and runs it in a temporary prefix. It requires `x86_64-w64-mingw32-gcc`, Wine, wineserver, Bubblewrap and unprivileged user namespaces. The probe has a private home and no external network. On Windows it also checks Unicode `known_hosts` filenames, binary reads and rejection of locked, oversized and non-file inputs. It checks Unicode names, exclusive rename, volume space, permission support and socket timeouts.
 
-For a separate Windows Blood runtime check, run `python3 tests/platform_test.py --wine-paths`. This also needs Blood 0.0.23, Clang and LLD. It builds a small program with MiFTP’s [local path functions](../src/local_paths.blood) and no desktop libraries. Clang compiles Blood’s Windows LLVM modules for MinGW and LLD links the executable. In a disposable Wine profile it checks profile lookup, Unicode paths, atomic settings replacement, directory listing, bounded reads and lock contention. This checks the standalone program only. The full client still needs the target SDK, runtime and library integration.
+For a separate Windows Blood runtime check, run `python3 tests/platform_test.py --wine-paths`. This also needs Blood 0.0.23, Clang and LLD. It builds a small program with MiFTP’s [local path functions](../src/local_paths.blood) and no desktop libraries. Clang compiles Blood’s Windows LLVM modules for MinGW and LLD links the executable. In a disposable Wine profile it checks profile lookup, Unicode paths, atomic settings replacement, directory listing, bounded reads and lock contention. This checks the standalone program only.
 
 | Target | Verified on the Linux build host | Remaining work |
 |---|---|---|
-| Windows x86-64 | AMD64 COFF objects, MinGW adapter and Blood profile tests under Wine | Native desktop link, Windows path handling, permissions and ACLs, shell integration, signing and installer |
+| Windows x86-64 | Cross-linked PE, CLI, Unicode FTP round trips and desktop startup under Wine | Native Windows tests, ACLs, shell integration, signing and installer |
 | macOS Apple silicon | arm64 Mach-O objects | Apple SDK, native adapter compilation and testing, desktop link, Finder integration, app bundle, signing and notarization |
 
-The Windows adapter reports unsupported POSIX permission changes. Both ports still need the native desktop libraries, file dialogs, secure storage, notifications and drag integration. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
+The Windows adapter reports unsupported POSIX permission changes. Both ports still need native validation of the desktop libraries and file dialogs, plus secure storage, notifications and drag integration. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
+
+### Windows cross-build for local tests
+
+On Linux, use Blood 0.0.23 with the locked dependencies cached, Clang, LLD and a UCRT-based MinGW-w64 cross compiler and binutils named `x86_64-w64-mingw32-*`. Supply a trusted, signature-verified MSYS2 UCRT64 prefix containing SDL3, Cairo, Pango, GLib, Fontconfig, OpenSSL, libssh2 with `libssh2_sftp_posix_rename_ex`, libxml2, libiconv and their runtime dependencies. The prefix must contain `include/`, `lib/*.dll.a` and `bin/*.dll`. The builder does not fetch or authenticate these packages.
+
+```sh
+blood check
+python3 packaging/build_windows.py --prefix /path/to/ucrt64 --output build/windows-x86_64
+python3 tests/windows_client_test.py build/windows-x86_64
+```
+
+Choose a new output directory. The builder checks the Blood ABI, compiles its Windows LLVM modules and C adapters, then links with LLD. A wide-character entry point converts command-line arguments to UTF-8 before handing them to Blood. The directory includes `miftp.exe`, the Sol assets and the DLLs found by following import tables. A missing import fails the build. Dynamically loaded plugins, CA bundles and optional system services need separate testing.
+
+The optional test requires Wine, Bubblewrap with user namespaces, Xvfb, xdotool, Fontconfig, fonts and Python with pyftpdlib. Use `--tools /path/to/prefix` for a separate Xvfb and xdotool installation with `bin/` and `lib/`. The test uses a disposable prefix, a private display with software rendering and an isolated loopback FTP server. It checks help and version output, verifies binary round trips using Unicode filenames and both Windows separators, then opens and closes the desktop.
+
+This is an unsigned local test build. Before distributing it, verify the runtime dependency licenses and source obligations, test on native Windows and check the encrypted protocols and trust stores there. The Wine test covers plain FTP only.

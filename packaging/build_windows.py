@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Cross-link a Windows x86-64 test directory using a trusted MSYS2 UCRT64 prefix."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+from check_targets import ROOT, check_imports, check_native_sources
+
+TARGET = "x86_64-pc-windows-msvc"
+GCC = "x86_64-w64-mingw32-gcc"
+LIBRARIES = ("SDL3", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "gio-2.0",
+             "fontconfig", "ssl", "crypto", "ssh2", "xml2", "iconv")
+# Fail on unresolved imports. Never substitute libraries from the host PATH.
+SYSTEM_DLLS = {name + ".dll" for name in (
+    "advapi32", "bcrypt", "crypt32", "dnsapi", "dwrite", "gdi32", "imm32", "iphlpapi",
+    "kernel32", "msimg32", "msvcrt", "ole32", "oleaut32", "rpcrt4", "setupapi", "shell32",
+    "shlwapi", "ucrtbase", "user32", "usp10", "version", "winmm", "ws2_32",
+)}
+
+
+def copy_dependencies(exe, prefix):
+    libraries = {path.name.lower(): path for path in (prefix / "bin").glob("*.dll")}
+    copied = set()
+    pending = [exe]
+    while pending:
+        file = pending.pop()
+        imports = subprocess.check_output(["x86_64-w64-mingw32-objdump", "-p", file],
+                                          env=dict(os.environ, LC_ALL="C"))
+        if b"file format pei-x86-64" not in imports:
+            raise ValueError(f"Expected Windows AMD64 image in {file}")
+        for match in re.findall(rb"DLL Name:\s*(\S+)", imports):
+            name = match.decode("ascii").lower()
+            if name in copied or name in SYSTEM_DLLS or name.startswith("api-ms-win-"):
+                continue
+            if name not in libraries:
+                raise ValueError(f"Unresolved import {name} in {file.name}")
+            path = libraries[name]
+            shutil.copy2(path, exe.parent / path.name)
+            copied.add(name)
+            pending.append(path)
+    return len(copied)
+
+
+def compile_ir(source):
+    # Blood emits MSVC-flavoured IR. Select MinGW for CRT and stack probes.
+    with source.open("rb") as file:
+        if f'target triple = "{TARGET}"'.encode() not in file.read(4096):
+            raise ValueError(f"Unexpected target in {source.name}")
+    subprocess.run(["clang", "--target=x86_64-w64-windows-gnu", "-Wno-override-module",
+                    "-c", source, "-o", source.with_suffix(".o")], check=True)
+
+
+def build(prefix, output):
+    libraries = [prefix / "lib" / f"lib{name}.dll.a" for name in LIBRARIES]
+    for library in libraries:
+        if not library.is_file():
+            raise FileNotFoundError(library)
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"Choose a new output directory: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".miftp-windows-") as tmp:
+        ir = Path(tmp) / "ir"
+        stage = Path(tmp) / "stage"
+        stage.mkdir()
+        exe = stage / "miftp.exe"
+        subprocess.run(["blood", "--frozen", "build", "--target", TARGET,
+                        "--emit", "ir", "-o", ir], cwd=ROOT, check=True,
+                       env=dict(os.environ, BLOOD_CPU="generic", BLOOD_OFFLINE="1"))
+        files = sorted(ir.glob("*.ll"))
+        check_native_sources(ir, TARGET)
+        check_imports(files, TARGET)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(compile_ir, files))
+        for source in [*sorted((ir / "native").rglob("*.c")), ROOT / "packaging/windows_entry.c"]:
+            subprocess.run([GCC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                            "-I", prefix / "include", "-c", source,
+                            "-o", ir / f"native-{source.stem}.o"], check=True)
+        subprocess.run([GCC, "-municode", "-fuse-ld=lld", "-o", exe, *sorted(ir.glob("*.o")),
+                        *libraries, "-lws2_32", "-lbcrypt", "-lsynchronization"], check=True)
+        count = copy_dependencies(exe, prefix)
+        shutil.copytree(ROOT / "assets/sol", stage / "assets/sol")
+        stage.rename(output)
+    print(f"Built {output / 'miftp.exe'} with {count} runtime DLLs and Sol assets")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prefix", type=Path, required=True, help="Verified MSYS2 ucrt64 directory")
+    parser.add_argument("--output", type=Path, default=ROOT / "build/windows-x86_64",
+                        help="New local directory for testing only")
+    args = parser.parse_args()
+    build(args.prefix.resolve(), args.output.absolute())
