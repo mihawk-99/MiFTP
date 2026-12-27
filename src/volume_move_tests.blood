@@ -35,3 +35,44 @@ test "Local moves between filesystems preserve trees and fail safely on an incom
         if (try move_local("$dst/photos", "$src/returned")) is .Err(FtpError { msg }) { std.sys.Stdio.eprintln(msg); assert false }
     }
 }
+
+priv fn late_move_edit(source_edit: bool)
+    needs { LocalFiles, SecureIO, std.sys.Fs, std.tasks.Tasks }
+{
+    assert (try std.test.with_temp_dir_in("/tmp", "miftp-late-move") { root =>
+        let src = "$root/source"
+        let dst = "$root/copy"
+        assert (try std.sys.Fs.write_atomic(src, "data")).is_ok()
+        if source_edit {
+            assert (try std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str("$root/alias"))).is_ok()
+        }
+        let result: Option<Vec<MoveEntry>> = try copy_for_move(src, dst)
+        let .Some(entries) = result else { assert false; return }
+        let initial: Option<()> = try check_move(src, dst, entries)
+        assert initial is .Some(_)
+        // Simulate the earlier removal of a sibling hard link during
+        // cleanup. Its legitimate ctime change must not mask a later edit.
+        if source_edit { assert (try std.sys.Fs.remove("$root/alias")).is_ok() }
+        let file = if source_edit { src.clone() } else { dst.clone() }
+        let .Ok(st) = try std.sys.Fs.lstat(file) else { assert false; return }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+        {
+            let .Ok(fd) = try std.sys.Fs.open(file, .WriteOnlyNoFollow) else { assert false; return }
+            defer std.sys.Fs.close_quiet(move fd)
+            assert (try std.sys.Fs.write_at(fd, 0, "edit")).ok() == .Some(4)
+        }
+        assert (try std.sys.Fs.set_times_nofollow(file, .Omit, .At { value: st.modified })).is_ok()
+        let removed: Option<()> = try remove_copied_sources(src, dst, entries)
+        assert removed is .None
+        assert (try std.sys.Fs.read_text(src)).ok() == .Some(if source_edit { "edit" } else { "data" })
+        assert (try std.sys.Fs.read_text(dst)).ok() == .Some(if source_edit { "data" } else { "edit" })
+    }).is_ok()
+}
+
+test "Local moves between filesystems keep originals after a same-size destination edit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { late_move_edit(false) }
+}
+
+test "Local moves between filesystems keep edited hard links after a preserved-time save" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } { late_move_edit(true) }
+}

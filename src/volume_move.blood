@@ -9,6 +9,7 @@ priv struct MoveEntry {
     relative: str
     before: std.sys.Stat
     after: std.sys.Stat
+    digest: str = ""
 }
 
 priv fn move_path(root: str, relative: str) -> str {
@@ -23,7 +24,11 @@ priv fn intact_node(a: std.sys.Stat, b: std.sys.Stat) -> bool {
     same_node(a, b) && a.mode == b.mode && a.len == b.len && a.modified.ns == b.modified.ns
 }
 
-priv fn copy_checked_file(src: str, dst: str, before: std.sys.Stat)
+priv fn intact_copy(expected: std.sys.Stat, current: std.sys.Stat) -> bool {
+    intact_node(expected, current) && (!(current.kind is .File) || current.changed.ns == expected.changed.ns)
+}
+
+priv fn copy_checked_file(src: str, dst: str, before: std.sys.Stat) -> str
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, FtpError }
 {
     let input = std.sys.Fs.open(src, .ReadNonBlockNoFollow)?
@@ -49,9 +54,11 @@ priv fn copy_checked_file(src: str, dst: str, before: std.sys.Stat)
         }
         std.sys.Fs.sync(output, .Stable)?
     }
-    if compute_local_sha256(dst)? != hex_of_digest(hash.finish()) {
+    let digest = hex_of_digest(hash.finish())
+    if compute_local_sha256(dst)? != digest {
         fail FtpError { msg: "SHA-256 verification failed: $src" }
     }
+    digest
 }
 
 priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
@@ -60,7 +67,7 @@ priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
     let dev = std.sys.Fs.lstat(source)?.dev
     let pending: Vec<str> = [""]
     let entries: Vec<MoveEntry> = []
-    let hardlinks = std.Map.new<str, str>()
+    let hardlinks = std.Map.new<str, u64>()
     let space = local_capacity(parent_remote_dir(stage))
     let total = 0u64
     scope {
@@ -69,6 +76,7 @@ priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
             let src = move_path(source, relative)
             let dst = move_path(stage, relative)
             let st = std.sys.Fs.lstat(src)?
+            let digest = ""
             if st.dev != dev { fail FtpError { msg: "Cannot move a nested mount: $src" } }
             if st.kind is .Dir {
                 std.sys.Fs.create_dir_mode(dst, 0o700)?
@@ -83,15 +91,20 @@ priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
             } else if st.kind is .File {
                 let key = "${st.inode_hi}/${st.inode}"
                 if st.nlink > 1 && hardlinks.get_cloned_str(key) is .Some(first) {
-                    std.sys.Fs.link_os(std.path.OsPath.from_str(first), std.path.OsPath.from_str(dst))?
+                    let previous = move_path(stage, entries[first].relative)
+                    std.sys.Fs.link_os(std.path.OsPath.from_str(previous), std.path.OsPath.from_str(dst))?
+                    digest = entries[first].digest.clone()
                 } else {
                     total = add_size(total, st.len)
                     require_space(space, total, false)?
-                    copy_checked_file(src, dst, st)?
-                    if st.nlink > 1 { hardlinks.insert(key, dst.clone()) }
+                    let checked = copy_checked_file(src, dst, st)?
+                    // Publishing a single file and unlinking other names of
+                    // a hard link both change ctime. Retain evidence for them.
+                    if relative.is_empty() || st.nlink > 1 { digest = move checked }
+                    if st.nlink > 1 { hardlinks.insert(key, entries.len()) }
                 }
             } else { fail FtpError { msg: "Cannot move a special file between drives: $src" } }
-            entries.push(MoveEntry { relative, before: st, after: std.sys.Fs.lstat(dst)? })
+            entries.push(MoveEntry { relative, before: st, after: std.sys.Fs.lstat(dst)?, digest })
         }
         // Apply directory times and permissions after populating them.
         for n in 0..entries.len() {
@@ -99,6 +112,12 @@ priv fn copy_for_move(source: str, stage: str) -> Vec<MoveEntry>
             let i = entries.len() - n - 1
             let dst = move_path(stage, entries[i].relative)
             let st = entries[i].before
+            // Applying metadata twice to a shared inode invalidates the
+            // change time recorded for the previous name.
+            if st.kind is .File && st.nlink > 1 && hardlinks.remove("${st.inode_hi}/${st.inode}") is .None {
+                entries[i].after = std.sys.Fs.lstat(dst)?
+                continue
+            }
             std.sys.Fs.set_times_nofollow(dst, .Omit, .At { value: st.modified })?
             if !(st.kind is .Symlink) {
                 let mode = st.mode.to_u32() & 0o777
@@ -125,7 +144,7 @@ priv fn check_move(source: str, target: str, entries: Vec<MoveEntry>)
                 fail FtpError { msg: "An entry changed during the move: $src. Originals kept." }
             }
             let result = std.sys.Fs.lstat(dst)?
-            if !intact_node(entry.after, result) {
+            if !intact_copy(entry.after, result) {
                 fail FtpError { msg: "Destination changed during the move: $dst. Originals kept." }
             }
         }
@@ -141,10 +160,18 @@ priv fn remove_copied_sources(source: str, target: str, entries: Vec<MoveEntry>)
         let src = move_path(source, entry.relative)
         let dst = move_path(target, entry.relative)
         let current = std.sys.Fs.lstat(src)?
+        let result = std.sys.Fs.lstat(dst)?
         if !same_node(entry.before, current) || (!(current.kind is .Dir) && !intact_node(entry.before, current)) ||
            (entry.before.nlink == 1 && !(current.kind is .Dir) && current.changed.ns != entry.before.changed.ns) ||
-           !intact_node(entry.after, std.sys.Fs.lstat(dst)?) {
+           !intact_copy(entry.after, result) {
             fail FtpError { msg: "File changed after copying. Kept $src" }
+        }
+        if current.kind is .File && entry.before.nlink > 1 && current.changed.ns != entry.before.changed.ns {
+            if current.nlink >= entry.before.nlink || compute_local_sha256(src)? != entry.digest {
+                fail FtpError { msg: "File changed after copying. Kept $src" }
+            }
+            check_local_guard(src, .Some(current))?
+            check_local_guard(dst, .Some(result))?
         }
         std.sys.Fs.remove(src)?
     }
@@ -171,6 +198,14 @@ priv fn move_between_volumes(source: str, target: str)
         // Verify identity before reapplying the original timestamp.
         if entries[0].before.kind is .Dir && same_node(entries[0].after, std.sys.Fs.lstat(target)?) {
             std.sys.Fs.set_times_nofollow(target, .Omit, .At { value: entries[0].before.modified })?
+        }
+        if entries[0].before.kind is .File {
+            let current = std.sys.Fs.lstat(target)?
+            if !intact_node(entries[0].after, current) ||
+               (current.changed.ns != entries[0].after.changed.ns && compute_local_sha256(target)? != entries[0].digest) {
+                fail FtpError { msg: "Destination changed during the move: $target. Originals kept." }
+            }
+            entries[0].after = current
         }
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
         check_move(source, target, entries)?
