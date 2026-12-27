@@ -294,6 +294,24 @@ priv fn standard_file(
     checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first)?
 }
 
+// A verified skip checks the current bytes. Keep SFTP's live LSTAT
+// and prefer a targeted probe for size-only skips. A LIST-only server
+// can use the validated inventory without re-listing every sibling.
+priv fn existing_upload_size(mut cli: FtpClient, job: FileJob, listed: Option<u64>, verify: bool) -> u64
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.sftp != 0 { return cli.file_size(job.remote_path)? }
+    if verify && listed == .Some(job.size) { return job.size }
+    if cli.feat.size || !cli.feat.mlst {
+        if optional_size(mut cli, job.remote_path)? is .Some(length) { return length }
+        // A permanent refusal affects every file. A 550 can instead
+        // mean this one name disappeared, so confirm it on the server.
+        if cli.size_unsupported && listed is .Some(length) { return length }
+    }
+    if upload_info(mut cli, job.remote_path)? is .Some(entry) { return entry.size }
+    fail FtpError { msg: "Cannot confirm the existing remote file: ${job.remote_path}" }
+}
+
 priv fn checked_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
     upload: bool, opts: EngineOptions, before: Option<std.sys.Stat>, guard: RemoteGuard, mut first_remote: str,
@@ -313,8 +331,14 @@ priv fn checked_file(
     // must fail the live check at publication, even if its size matches.
     if !job.must_create && (opts.conflict is .Resume | .SkipSameSize) {
         let existing: Option<u64> = .None
-        if upload { existing = (try cli.file_size(job.remote_path)).ok() }
-        else if (try std.sys.Fs.lstat(job.local_path)).ok() is .Some(st) && st.kind is .File {
+        if upload {
+            let verify = opts.verify_sha256 || opts.conflict is .Resume
+            let bytes = existing_upload_size(mut cli, job, guard.size, verify)?
+            if guard.size is .Some(expected) && bytes != expected {
+                fail FtpError { msg: "Remote file changed during transfer: ${job.remote_path}" }
+            }
+            existing = .Some(bytes)
+        } else if (try std.sys.Fs.lstat(job.local_path)).ok() is .Some(st) && st.kind is .File {
             existing = .Some(st.len)
         }
         if existing is .Some(bytes) {

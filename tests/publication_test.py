@@ -499,6 +499,130 @@ class PublicationTest(unittest.TestCase):
                 self.assertTrue(any(path.endswith(".part") for path in commands), commands)
                 self.assertEqual(list(self.remote.iterdir()), [self.target])
 
+    def test_matching_uploads_without_size_leave_existing_files_alone(self):
+        write(self.client, b"client", MIDDLE)
+        for profile in ("list", "mlst", "mlsd"):
+            for flags in (["--skip"], ["--skip", "--verify"], ["--resume"]):
+                with self.subTest(profile=profile, flags=flags):
+                    original = b"server" if flags == ["--skip"] else b"client"
+                    write(self.target, original, EARLY)
+                    commands = []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            fact = {"list": "", "mlst": " MLST type*;size*;modify*;\r\n",
+                                    "mlsd": " MLSD\r\n"}[profile]
+                            self.respond(f"211-Features\r\n{fact}211 End")
+
+                        def ftp_SIZE(self, path):
+                            self.respond("502 SIZE unsupported.")
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            commands.append(cmd)
+                            return super().process_command(cmd, *args, **kwargs)
+
+                    with server(self.remote, Handler) as run:
+                        result = run(*flags, "upload", self.client, "/")
+                    self.assertEqual(self.target.read_bytes(), original, result)
+                    self.assertEqual(self.target.stat().st_mtime, EARLY, result)
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertIn("skipped=1", result.stdout)
+                    self.assertNotIn("STOR", commands)
+                    self.assertNotIn("RNTO", commands)
+                    self.assertEqual(commands.count("RETR"), int(flags != ["--skip"]), commands)
+                    self.assertLessEqual(commands.count("LIST"), 1, commands)
+                    self.assertLessEqual(commands.count("MLSD"), 1, commands)
+
+    def test_skip_never_overwrites_after_an_inconclusive_size_reply(self):
+        write(self.client, b"client", MIDDLE)
+        for reply in ("450 Busy", "350 Pending", "213 ???", "213 3"):
+            with self.subTest(reply=reply):
+                write(self.target, b"server", EARLY)
+                stores = []
+
+                class Handler(FTPHandler):
+                    def ftp_SIZE(self, path):
+                        if Path(path).name == "report":
+                            return self.respond(reply)
+                        return super().ftp_SIZE(path)
+
+                    def ftp_STOR(self, path, mode="w"):
+                        stores.append(path)
+                        return super().ftp_STOR(path, mode)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--skip", "upload", self.client, "/")
+                self.assertEqual(self.target.read_bytes(), b"server", result)
+                self.assertFalse(stores)
+                self.assertEqual(result.returncode, 1, result)
+
+    def test_skip_rechecks_a_name_after_size_550(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for advertised in (False, True):
+            for case in ("removed", "hidden", "changed", "unsupported"):
+                with self.subTest(advertised=advertised, case=case):
+                    write(target, b"server", EARLY)
+                    commands = []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            if advertised:
+                                return self.respond("211-Features\r\n SIZE\r\n211 End")
+                            self.respond("211 End")
+
+                        def ftp_SIZE(self, path):
+                            commands.append("SIZE")
+                            if case == "removed":
+                                target.unlink()
+                            if case == "changed":
+                                write(target, b"server edit", LATE)
+                            self.respond("550 SIZE unavailable.")
+
+                        def ftp_LIST(self, path):
+                            commands.append("LIST")
+                            if case == "hidden" and "SIZE" in commands:
+                                return self.push_dtp_data(b"", cmd="LIST")
+                            return super().ftp_LIST(path)
+
+                        def ftp_STOR(self, path, mode="w"):
+                            commands.append("STOR")
+                            return super().ftp_STOR(path, mode)
+
+                    with server(self.remote, Handler) as run:
+                        result = run("--skip", "upload", self.client, "/")
+                    self.assertEqual(commands, ["LIST", "SIZE", "LIST"], result)
+                    self.assertEqual(result.returncode, int(case != "unsupported"), result)
+                    self.assertIn("skipped=" + str(int(case == "unsupported")), result.stdout)
+                    if case == "removed":
+                        self.assertFalse(target.exists())
+                    else:
+                        self.assertEqual(target.read_bytes(), b"server edit" if case == "changed" else b"server")
+
+    def test_mlst_errors_cannot_authorize_skips_or_publication(self):
+        write(self.client, b"client", MIDDLE)
+        for flags in ([], ["--skip"]):
+            for code in (150, 200, 250, 350, 450, 530, 550, 502):
+                with self.subTest(flags=flags, code=code):
+                    write(self.target, b"server", EARLY)
+                    commands = []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            self.respond("211-Features\r\n MLST type*;size*;modify*;\r\n211 End")
+
+                        def ftp_MLST(self, path):
+                            commands.append(Path(path).name)
+                            self.respond(f"{code} No file facts.")
+
+                    with server(self.remote, Handler) as run:
+                        result = run(*flags, "upload", self.client, "/")
+                    ok = code in (502, 550)
+                    self.assertTrue(commands, result)
+                    self.assertEqual(self.target.read_bytes(), b"client" if ok and not flags else b"server", result)
+                    self.assertEqual(result.returncode, int(not ok), result)
+                    self.assertEqual(list(self.remote.iterdir()), [self.target])
+
     def test_upload_without_advertised_size_or_mlst(self):
         write(self.client, b"client", MIDDLE)
         target = self.target
