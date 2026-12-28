@@ -3,7 +3,12 @@
 
 // Native one-file distribution. The read-only manifest and compressed data
 // are linked in at build time. Never load a runtime from a previous launch.
+#ifdef __APPLE__
+// The Apple SDK hides mkdtemp in its strict POSIX namespace.
+#define _DARWIN_C_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
