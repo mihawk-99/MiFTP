@@ -68,3 +68,6 @@ if grep -q 'def test_transfer_type(' tests/first_launch_test.py; then
     desktop_tests+=(FirstLaunchTest.test_transfer_type)
 fi
 MIFTP_BIN="$PWD/$exe" python3 tests/first_launch_test.py "${desktop_tests[@]}"
+if [[ -f tests/browsing_test.py ]] && grep -q 'def test_live_directory_' tests/browsing_test.py; then
+    MIFTP_BIN="$PWD/$exe" python3 tests/browsing_test.py -k live_directory
+fi

@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A link in either view wins in merge_entry. Never turn a conflicting
+// type or identity into a traversable folder.
+priv fn keep_display_entry(mut item: RemoteEntry, other: RemoteEntry, mut limited: bool) -> bool {
+    if merge_entry(mut item, other) { return true }
+    limited = true
+    if item.is_dir != other.is_dir ||
+       (item.stamp is .Remote(a) && other.stamp is .Remote(b) && a != b) { return false }
+    // Keep an agreed byte count when only the permissions or timestamp
+    // changed. Never guess the size of a live file.
+    if !item.size_known || !other.size_known || item.size != other.size {
+        item.size = 0
+        item.size_known = false
+        item.joined_size = false
+    }
+    item.modify = ""
+    item.epoch_seconds = false
+    item.mode = ""
+    item.stamp = .Missing
+    true
+}
+
+// Display only. Transfers, synchronization and file operations continue
+// to request fresh, strict listings or check their exact destination names.
+// Both replies have already passed parsing, name and duplicate checks.
+priv fn display_rows(path: str, move primary: Vec<RemoteEntry>, legacy: Vec<RemoteEntry>,
+                     mut limited: bool) -> Vec<RemoteEntry> fails { FtpError } {
+    // A live file usually changes in place. Reuse the primary storage
+    // and only index the suffix where the names go out of order.
+    let prefix = 0u64
+    while prefix < primary.len() && prefix < legacy.len() && primary[prefix].name == legacy[prefix].name {
+        prefix += 1
+    }
+    let index = std.Map.new<str, u64>()
+    index.reserve(legacy.len()-prefix)
+    for i in prefix..legacy.len() { index.insert_str_view(legacy[i].name, i) }
+    let kept = 0u64
+    for i in 0..primary.len() {
+        let partner: Option<u64> = if i < prefix { .Some(i) } else { index.remove(primary[i].name) }
+        let .Some(j) = partner else { limited = true; continue }
+        if !keep_display_entry(mut primary[i], legacy[j], mut limited) { continue }
+        if kept != i { primary.swap(kept, i) }
+        kept += 1
+    }
+    if !index.is_empty() { limited = true }
+    if limited && kept == 0 { fail FtpError { msg: "Cannot confirm the contents of $path. Refresh and try again." } }
+    primary.truncate(kept)
+    move primary
+}
+
+// Only a disagreement between two successfully parsed replies reaches
+// this retry. A truncated, malformed or refused reply still fails closed.
+priv fn refresh_display_listing(mut cli: FtpClient, path: str, mut mode: str, mut limited: bool)
+    -> Vec<RemoteEntry> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let error = "Cannot confirm the contents of $path. Refresh and try again."
+    let .Some(first) = move ftp_listing(mut cli, path, true, .Required, mut mode, true)? else {
+        fail FtpError { msg: error }
+    }
+    let other_mode = ""
+    let .Some(second) = move ftp_listing(mut cli, path, false, .Required, mut other_mode, true)? else {
+        fail FtpError { msg: error }
+    }
+    if first.is_empty() != second.is_empty() {
+        // Some servers acknowledge an unsupported command with an empty
+        // data stream. Require a complete independent set of child names.
+        let rows = if first.is_empty() { move second } else { move first }
+        let .Some(names) = move listing_text(mut cli, path, false, .Required, true)? else {
+            fail FtpError { msg: error }
+        }
+        if !match_listing_names(path, names, rows) { fail FtpError { msg: error } }
+        limited = true
+        mode = ""
+        return move rows
+    }
+    let rows = display_rows(path, move first, second, mut limited)?
+    if limited { mode = ""; return move rows }
+    if mode.is_empty() { mode = move other_mode }
+    sized_listing(mut cli, path, move rows)?
+}

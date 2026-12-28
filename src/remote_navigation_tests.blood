@@ -3,6 +3,68 @@
 
 namespace miftp
 
+test "A partial FTP pane keeps agreed names and kinds without trusting disputed facts" {
+    let first: Vec<RemoteEntry> = [
+        RemoteEntry { name: "stable", is_dir: true, mode: "0755" },
+        RemoteEntry { name: "growing", size: 4, modify: "20261228201900", stamp: .Remote("a") },
+        RemoteEntry { name: "alias", is_dir: true },
+        RemoteEntry { name: "mode", size: 13, mode: "0644" },
+        RemoteEntry { name: "replaced", stamp: .Remote("old") },
+        RemoteEntry { name: "changed", is_dir: true },
+        RemoteEntry { name: "Only" },
+    ]
+    let second: Vec<RemoteEntry> = [
+        RemoteEntry { name: "only" },
+        RemoteEntry { name: "changed" },
+        RemoteEntry { name: "replaced", stamp: .Remote("new") },
+        RemoteEntry { name: "mode", size: 13, mode: "-rw-------" },
+        RemoteEntry { name: "alias", is_symlink: true },
+        RemoteEntry { name: "growing", size: 5 },
+        RemoteEntry { name: "stable", is_dir: true, mode: "drwxr-xr-x" },
+    ]
+    let strict = first.clone()
+    assert (try reconcile_listing("/data", mut strict, second)).is_err()
+    let limited = false
+    let rows = (try display_rows("/data", move first, second, mut limited)).ok() ?? []
+    assert limited && rows.len() == 4
+    assert rows[0].name == "stable" && rows[0].is_dir && rows[0].mode == "0755"
+    assert rows[1].name == "growing" && !rows[1].size_known && rows[1].modify.is_empty() && rows[1].stamp is .Missing
+    assert rows[2].name == "alias" && rows[2].is_symlink && !rows[2].is_dir
+    assert rows[3].name == "mode" && rows[3].mode.is_empty() && rows[3].size_known && rows[3].size == 13
+    let a: Vec<RemoteEntry> = [RemoteEntry { name: "node", is_dir: true }]
+    let b: Vec<RemoteEntry> = [RemoteEntry { name: "node" }]
+    limited = false
+    assert (try display_rows("/data", move a, b, mut limited)).is_err()
+}
+
+test "An uncertain folder never proves a missing peer or an empty subtree and a complete refresh clears the notice" {
+    let s = SolState { connected: true, busy: .Remote, remote_rows: 10, compare: true }
+    let pane = Browser { path: "/data", limited: true, items: [RemoteEntry { name: "live", size_known: false }] }
+    finish_job(mut s, SolReply { remote: .Some(move pane) })
+    assert !s.error && s.remote.limited && s.remote.path == "/data"
+    assert s.log.len() == 1 && s.log[0].text == s.status && s.status.contains("/data") && s.status.contains("could not be confirmed")
+    assert !s.remote_tree.nodes[1].leaf && !missing_peer(s, .Local, RemoteEntry { name: "absent" })
+    s.busy = .Refresh
+    finish_job(mut s, SolReply { remote: .Some(Browser { path: "/data" }) })
+    assert !s.error && !s.remote.limited && s.remote_tree.nodes[1].leaf
+    assert s.log.len() == 2 && s.log[1].text == "Directory listing of /data successful"
+    assert missing_peer(s, .Local, RemoteEntry { name: "absent" })
+}
+
+test "A display retry compacts type conflicts and missing rows across an out-of-order suffix" {
+    let first: Vec<RemoteEntry> = [
+        RemoteEntry { name: "a", is_dir: true }, RemoteEntry { name: "b" },
+        RemoteEntry { name: "c" }, RemoteEntry { name: "d" }, RemoteEntry { name: "e" },
+    ]
+    let second: Vec<RemoteEntry> = [
+        RemoteEntry { name: "a" }, RemoteEntry { name: "b" },
+        RemoteEntry { name: "e" }, RemoteEntry { name: "d" }, RemoteEntry { name: "f" },
+    ]
+    let limited = false
+    let rows = (try display_rows("/", move first, second, mut limited)).ok() ?? []
+    assert limited && rows.len() == 3 && rows[0].name == "b" && rows[1].name == "d" && rows[2].name == "e"
+}
+
 priv fn wide_remote_listing(n: u64) -> Browser {
     let pane = Browser { path: "/big/long" }
     pane.items.reserve(n)

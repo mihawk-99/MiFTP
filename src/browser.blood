@@ -118,6 +118,9 @@ priv struct Browser {
     compared: Vec<PeerAnswer> = []
     path: str = "/"
     folder_mode: str = ""
+    // An interactive refresh may show agreed names while a server is
+    // changing. Never infer absence or complete totals from this view.
+    limited: bool = false
     folder_stamp: LocalStamp = LocalStamp {}
     items: Vec<RemoteEntry> = []
     // Keep focus and the Shift anchor separate from the set of selected names.
@@ -899,18 +902,23 @@ priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply) -> boo
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let folder_mode = ""
+    let limited = false
     let folder = if job.remote.is_empty() { cli.pwd()? } else { job.remote.clone() }
     let items = try { list_with_mode(mut cli, folder, mut folder_mode)? } catch {
         FtpError { msg } => {
             // Another upload may start or finish between the two views.
             // Retry only the display refresh, never a transfer, a cut
             // confirmation or a decision about replacing a file.
-            if !(job.op is .Upload) || job.cut || job.opts.max_retries == 0 || std.tasks.scope_cancelled() ||
+            if job.cut || std.tasks.scope_cancelled() ||
                msg != "MLSD and LIST disagree about the directory listing for $folder" {
                 fail FtpError { msg }
             }
             folder_mode = ""
-            list_with_mode(mut cli, folder, mut folder_mode)?
+            if job.op is .Connect | .Remote | .ExpandRemote | .Refresh {
+                refresh_display_listing(mut cli, folder, mut folder_mode, mut limited)?
+            } else if job.op is .Upload && job.opts.max_retries > 0 {
+                list_with_mode(mut cli, folder, mut folder_mode)?
+            } else { fail FtpError { msg } }
         }
     }
     sort_items(mut items)
@@ -921,7 +929,7 @@ priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply) -> boo
     if cli.sftp != 0 && job.op is .Upload { verify_ssh_host(cli.ssh, job.cfg, mut reply.ssh_prompt)? }
     if job.op is .Connect { reply.certificate = certificate_summary(cli.control_tls) }
     reply.feat = cli.feat
-    reply.remote = .Some(Browser { path: folder, items, free: space.available, total: space.total, space_known: disk is .Some(_), folder_mode })
+    reply.remote = .Some(Browser { path: folder, items, free: space.available, total: space.total, space_known: disk is .Some(_), folder_mode, limited })
     !cli.incomplete_space
 }
 

@@ -35,8 +35,13 @@ class BrowseTest(DesktopTest):
         self.start(1280, 800, 1)
         self.delay = .04 if self._testMethodName == "test_timing" else 0
         self.folder = self.home / "remote"
-        (self.folder / "photos").mkdir(parents=True)
+        if self._testMethodName.startswith("test_live_directory"):
+            (self.folder / "data/stable").mkdir(parents=True)
+            (self.folder / "data/status.log").write_bytes(b"live")
+        else:
+            (self.folder / "photos").mkdir(parents=True)
         self.commands = []
+        self.requests = []
         self.listed = []
         self.closed = 0
         self.expire = 0
@@ -45,6 +50,7 @@ class BrowseTest(DesktopTest):
         self.closed_port = False
         self.break_list = False
         self.invalid = None
+        self.root_changes = self._testMethodName == "test_live_directory_on_initial_connection"
         self.rejected = 0
         self.incomplete = False
         case = self
@@ -62,6 +68,32 @@ class BrowseTest(DesktopTest):
 
             def pre_process_command(self, line, cmd, arg):
                 case.commands.append(cmd)
+                if cmd in ("MLSD", "LIST", "NLST"):
+                    case.requests.append((cmd, arg))
+                if case.root_changes and cmd == "LIST" and arg == "/":
+                    return self.push_dtp_data(
+                        b"drwxr-xr-x 2 0 0 65536 Dec 28 20:19 data\r\n"
+                        b"-rw-r--r-- 1 0 0 7 Dec 28 20:19 vanished\r\n", cmd=cmd)
+                if arg == "/data" and cmd == "MLSD" and case.invalid == "empty-primary":
+                    return self.push_dtp_data(b"", cmd=cmd)
+                if arg == "/data" and cmd == "NLST" and case.invalid == "bad-names":
+                    return self.push_dtp_data(b"stable\r\nother\r\n", cmd=cmd)
+                if arg == "/data" and cmd == "LIST" and case.invalid not in (None, "empty-primary"):
+                    directory = b"drwxrwxrwx 2 0 0 65536 Dec 28 20:19 stable\r\n"
+                    if case.invalid in ("empty", "bad-names"):
+                        return self.push_dtp_data(b"", cmd=cmd)
+                    if case.requests.count((cmd, arg)) == 2:
+                        if case.invalid == "duplicate":
+                            return self.push_dtp_data(directory * 2, cmd=cmd)
+                        if case.invalid == "truncated":
+                            return self.push_dtp_data(directory + b"-rw-r--", cmd=cmd)
+                    if case.invalid == "transient":
+                        case.invalid = None
+                    # A live log grows between commands. Another name is
+                    # visible in only one of the two complete responses.
+                    return self.push_dtp_data(directory +
+                        b"-rw-r--r-- 1 0 0 5 Dec 28 20:19 status.log\r\n"
+                        b"-rw-r--r-- 1 0 0 7 Dec 28 20:19 vanished\r\n", cmd=cmd)
                 if case.delay:
                     time.sleep(case.delay)
                 if cmd == "EPSV" and case.invalid == "passive":
@@ -276,6 +308,89 @@ class BrowseTest(DesktopTest):
 
     def test_disputed_listing_does_not_reconnect(self):
         self.check_invalid("dispute")
+
+    def enter_live_folder(self, fault):
+        self.invalid = fault
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: len(self.listed) == 2 or self.closed)
+        self.assertEqual(len(self.listed), 2, self.requests)
+        self.assertEqual(self.requests.count(("MLSD", "/data")), 2)
+        self.assertEqual(self.requests.count(("LIST", "/data")), 2)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.assertNotIn("STOR", self.commands)
+        self.assertNotIn("RETR", self.commands)
+
+    def test_live_directory_allows_navigation_around_a_changing_file(self):
+        self.enter_live_folder("persistent")
+        self.capture("live-directory")
+        self.tool("key", "Right", "Home", "Return")
+        self.wait_for(lambda: len(self.listed) == 3)
+        self.assertIn(("MLSD", "/data/stable"), self.requests)
+        self.assertEqual(self.commands.count("USER"), 1)
+
+    def test_live_directory_on_initial_connection(self):
+        self.assertEqual(self.requests.count(("MLSD", "/")), 2)
+        self.assertEqual(self.requests.count(("LIST", "/")), 2)
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: len(self.listed) == 2)
+        self.assertEqual(self.requests.count(("MLSD", "/data")), 1)
+        self.assertEqual(self.requests.count(("LIST", "/data")), 1)
+        self.assertEqual(self.commands.count("USER"), 1)
+
+    def test_live_directory_recovers_a_transient_mismatch(self):
+        self.enter_live_folder("transient")
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 3)
+        self.assertEqual(self.requests.count(("MLSD", "/data")), 3)
+        self.assertEqual(self.requests.count(("LIST", "/data")), 3)
+
+    def test_live_directory_recovers_then_downloads_with_a_fresh_check(self):
+        self.enter_live_folder("persistent")
+        self.invalid = None
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 3)
+        self.assertEqual(self.requests.count(("LIST", "/data")), 3)
+        self.capture("live-directory-refreshed")
+        self.tool("key", "Right", "End", "Return")
+        target = self.local / "status.log"
+        self.wait_for(lambda: target.is_file())
+        self.assertEqual(target.read_bytes(), b"live")
+        self.assertGreaterEqual(self.requests.count(("LIST", "/data")), 4)
+        self.assertEqual(self.commands.count("RETR"), 1)
+
+    def test_live_directory_changed_file_cannot_bypass_download_checks(self):
+        self.enter_live_folder("persistent")
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: self.closed)
+        self.assertGreaterEqual(self.requests.count(("LIST", "/data")), 3)
+        self.assertNotIn("RETR", self.commands)
+        self.assertFalse((self.local / "status.log").exists())
+
+    def test_live_directory_empty_secondary_needs_independent_names(self):
+        self.enter_live_folder("empty")
+        self.assertEqual(self.requests.count(("NLST", "/data")), 1)
+
+    def test_live_directory_empty_primary_needs_independent_names(self):
+        self.enter_live_folder("empty-primary")
+        self.assertEqual(self.requests.count(("NLST", "/data")), 1)
+
+    def reject_live_folder(self, fault):
+        self.invalid = fault
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: self.closed or len(self.listed) > 1)
+        self.assertEqual(len(self.listed), 1)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.assertEqual(self.requests.count(("LIST", "/data")), 2)
+        self.assertEqual(self.requests.count(("NLST", "/data")), int(fault == "bad-names"))
+
+    def test_live_directory_rejects_unconfirmed_names(self):
+        self.reject_live_folder("bad-names")
+
+    def test_live_directory_rejects_truncated_retry(self):
+        self.reject_live_folder("truncated")
+
+    def test_live_directory_rejects_duplicate_retry(self):
+        self.reject_live_folder("duplicate")
 
     def test_unconfirmed_listing_does_not_reconnect(self):
         self.break_list = True

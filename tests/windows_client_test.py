@@ -39,8 +39,27 @@ def round_trip():
         auth = DummyAuthorizer()
         auth.add_user("fixture", "fixture", remote, perm="elradfmwMT")
         auth.add_user("browser", "loopback", remote, perm="elradfmwMT")
-        FTPHandler.authorizer = auth
-        server = FTPServer(("127.0.0.1", 0), FTPHandler)
+        listed = set()
+
+        class LiveDirectoryHandler(FTPHandler):
+            authorizer = auth
+
+            def pre_process_command(self, line, cmd, arg):
+                super().pre_process_command(line, cmd, arg)
+                if cmd == "XQUOTA":
+                    listed.add(arg)
+
+            def ftp_LIST(self, path):
+                if Path(path) == Path(remote, "data"):
+                    # The log grew between MLSD and LIST. The sibling
+                    # directory must still be reachable in the Windows UI.
+                    self.push_dtp_data(
+                        b"drwxr-xr-x 2 0 0 65536 Dec 28 20:19 stable\r\n"
+                        b"-rw-r--r-- 1 0 0 5 Dec 28 20:19 status.log\r\n", cmd="LIST")
+                    return path
+                return super().ftp_LIST(path)
+
+        server = FTPServer(("127.0.0.1", 0), LiveDirectoryHandler)
         port = server.socket.getsockname()[1]
         thread = threading.Thread(target=server.serve_forever,
                                   kwargs={"timeout": .05, "handle_exit": False}, daemon=True)
@@ -58,7 +77,7 @@ def round_trip():
                 wine(*options, "download", "/" + name, base + slash + "back")
                 if (Path(local) / "back" / name).read_bytes() != data:
                     raise RuntimeError(f"Download mismatch for {name}")
-            desktop(profile, Path(remote), port)
+            desktop(profile, Path(remote), port, listed)
         finally:
             server.close_all()
             thread.join(timeout=2)
@@ -194,7 +213,7 @@ def ftps(local, remote):
     print("PASS Wine FTPS unknown certificate and hostname rejection, verified folder replacement")
 
 
-def desktop_transfers(window, profile, local, remote, port):
+def desktop_transfers(window, profile, local, remote, port, listed):
     def key(*keys):
         subprocess.run(["xdotool", "key", "--delay", "100", *keys], check=True, timeout=5)
 
@@ -263,10 +282,22 @@ def desktop_transfers(window, profile, local, remote, port):
     if contents(remote) != server | uploaded or any(local.rglob(".miftp-*")) or any(remote.rglob(".miftp-*")):
         raise RuntimeError("Unexpected remote files or unfinished desktop transfers")
 
+    key("Tab", "Home", "Return")
+    wait_for(lambda: "/data" in listed, "open /data with a growing log")
+    key("Home", "Return")
+    wait_for(lambda: "/data/stable" in listed, "open confirmed directory /data/stable")
+    key("End", "Return")
+    wait_for(lambda: contents(target) == uploaded | moved | {"proof.bin": b"confirmed"},
+             "download from /data/stable next to a growing log")
 
-def desktop(profile, remote, port):
+
+def desktop(profile, remote, port, listed):
     local = profile / "Xenon Córdoba"
     (local / "folder").mkdir(parents=True)
+    (remote / "data/stable").mkdir(parents=True)
+    (remote / "data/stable").chmod(0o755)
+    (remote / "data/status.log").write_bytes(b"live")
+    (remote / "data/stable/proof.bin").write_bytes(b"confirmed")
     for directory, names in [(local, ("alpha.bin", "da.dat", "día β.bin", "dough 水.bin", "end.bin")),
                              (remote, ("victory.bin", "wán.bin", "x água.bin", "yard.bin"))]:
         for name in names:
@@ -281,7 +312,7 @@ def desktop(profile, remote, port):
                     break
                 if result.returncode == 0 and result.stdout.strip():
                     window = result.stdout.splitlines()[0]
-                    desktop_transfers(window, profile, local, remote, port)
+                    desktop_transfers(window, profile, local, remote, port, listed)
                     subprocess.run(["xdotool", "windowfocus", window, "key", "alt+F4"],
                                    check=True, timeout=5)
                     if app.wait(timeout=15) == 0:
@@ -334,7 +365,7 @@ def inside(secure):
         xvfb.terminate()
         xvfb.wait(timeout=10)
     print("PASS isolated Wine CLI, verified Unicode FTP round trips, desktop Quickconnect, "
-          "range transfers and local copy/move")
+          "range transfers, local copy/move and browsing past an inconsistent listing")
 
 
 def run(root, app, tools, secure):

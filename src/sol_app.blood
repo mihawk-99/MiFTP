@@ -708,6 +708,11 @@ priv fn apply_name(mut s: SolState) {
     begin_job(mut s, move job)
 }
 
+priv fn partial_listing_notice(mut s: SolState, path: str) {
+    s.status = tr_value(s, "Some names or details in %1 could not be confirmed.", path)
+    log_line(mut s, false, s.status.clone())
+}
+
 priv fn finish_job(mut s: SolState, move reply: SolReply) {
     let op = s.busy
     s.busy = .Idle
@@ -752,6 +757,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         s.status = tr(s, "Waiting for your choice")
         return
     }
+    let partial = if reply.remote is .Some(folder) && folder.limited { folder.path.clone() } else { "" }
     if op is .ExpandLocal | .ExpandRemote {
         if move reply.local is .Some(pane) {
             detach_local_branch(mut s, pane.path)
@@ -759,6 +765,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         }
         if move reply.remote is .Some(pane) { populate_tree(mut s.remote_tree, pane, false) }
         if !reply.error.is_empty() { problem(mut s, reply.error) }
+        else if !partial.is_empty() { partial_listing_notice(mut s, partial) }
         else { s.status = tr(s, "Ready") }
         return
     }
@@ -838,12 +845,14 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         else { problem(mut s, reply.error) }
     }
     if !s.error && !(op is .Local) {
-        let message = if op is .Remote | .Refresh { tr_value(s, "Directory listing of %1 successful", s.remote.path) } else { s.status.clone() }
-        log_line(mut s, false, message)
+        if !(op is .Remote | .Refresh) { log_line(mut s, false, s.status.clone()) }
         if op is .Connect && !reply.certificate.is_empty() {
             log_line(mut s, false, tr_value(s, "Verified certificate   ·   Protocol, cipher and expiry   ·   %1", reply.certificate))
         }
-        if op is .Connect { log_line(mut s, false, tr_value(s, "Directory listing of %1 successful", s.remote.path)) }
+        if !partial.is_empty() { partial_listing_notice(mut s, partial) }
+        else if op is .Connect | .Remote | .Refresh {
+            log_line(mut s, false, tr_value(s, "Directory listing of %1 successful", s.remote.path))
+        }
     }
     if copying(op) {
         // Archive the stable category. Keep any file-specific worker error.
