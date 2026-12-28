@@ -138,3 +138,40 @@ test "A stale queue row target cannot open a menu for a hidden transfer" {
         assert s.queue_choice is .None && !queue_selected(s, 0)
     }
 }
+
+test "Duplicate queue paths keep single marks across many unrelated waiting jobs" {
+    provide { std.sys.Host } {
+        let s = fixture()
+        s.running = [recovered_inventory(s)]
+        sync_queue_rows(mut s)
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 128u64 }
+        for i in 0..count {
+            let job = queue_test_job(s, .Upload, "/src/same", "/dest", 2)
+            job.tab_id = i+1
+            s.queue.push_back(move job)
+        }
+        s.offline = [recovered_inventory(s), recovered_inventory(s)]
+        for i in [0u64, count+1] { expand_transfer(mut s, i) }
+        select_queue(mut s, count, false, false)
+        select_queue(mut s, count+1, false, false)
+        let start = std.perf.now_ns()
+        for _ in 0..3 {
+            queue_key(mut s, KEY_HOME, false, false, false)
+            assert queue_selected(s, 0) && queue_marked(s) == 1
+            queue_key(mut s, KEY_END, false, false, false)
+            assert queue_selected(s, count+2) && queue_marked(s) == 1
+        }
+        if count > 10000 {
+            std.sys.Stdio.eprintln("Six Home and End keys over $count waiting jobs: ${(std.perf.now_ns()-start)/1000} us")
+        }
+        for i in 0..count {
+            let .Some(job) = s.queue.get(i) else { assert false; return }
+            assert job.tab_id == i+1 && job.picks.is_empty()
+            assert job.endpoints.anchor is .None && job.endpoints.caret is .None
+        }
+        queue_key(mut s, KEY_UP, false, false, false)
+        queue_key(mut s, KEY_UP, false, false, false)
+        assert queue_selected(s, count) && queue_marked(s) == 1
+        assert !s.offline[0].selected && !s.offline[1].selected
+    }
+}

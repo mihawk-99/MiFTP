@@ -174,34 +174,39 @@ priv fn mark_job(mut job: SolJob, search: QueueSearch, range: QueueRange, base: 
     }
 }
 
-priv fn set_waiting_mark(mut s: SolState, i: u64, selected: bool, cursor: Option<QueueEndpoints>, offline: u64) {
+priv fn set_waiting_mark(mut s: SolState, i: u64, selected: bool, cursor: Option<QueueEndpoints>, offline: u64) -> bool {
     if i < s.pending_rows.len() {
         s.running[s.pending_rows[i]].selected = selected
         mark_endpoint(mut s.running[s.pending_rows[i]], cursor, i)
     } else if i >= offline {
         s.offline[i-offline].selected = selected
         mark_endpoint(mut s.offline[i-offline], cursor, i)
-    }
+    } else { return false }
+    true
 }
 
+@derive(Copy)
+priv enum WaitingWalk { All, Jobs, Done }
+
 // Arrows, clicks and typing usually replace at most one mark. Fall back
-// to a complete walk for ranges and toggles. Job picks are handled separately.
-priv fn replace_waiting_mark(mut s: SolState, range: QueueRange, cursor: Option<QueueEndpoints>) -> bool {
+// to a complete walk for ranges and toggles. Only rotate queued jobs if one of
+// the two marks belongs to a job. A saved account can own many batches.
+priv fn replace_waiting_mark(mut s: SolState, range: QueueRange, cursor: Option<QueueEndpoints>) -> WaitingWalk {
     let previous = std.mem.replace(mut s.waiting_mark, .None)
-    if range.keep || range.toggle || range.end > range.start+1 { return false }
+    if range.keep || range.toggle || range.end > range.start+1 { return .All }
     let rows = waiting_count(s)
-    if range.end > rows { return false }
+    if range.end > rows { return .All }
     let next = WaitingMark { revision: s.queue_revision, rows }
     if in_selection(s.queue_search, range, false, range.start) { next.row = .Some(range.start) }
-    let fast = false
+    let walk = WaitingWalk.All
     if previous is .Some(old) && current_mark(s, old, rows) {
         let offline = next.rows-s.offline.len()
-        if old.row is .Some(i) { set_waiting_mark(mut s, i, false, cursor, offline) }
-        if next.row is .Some(i) { set_waiting_mark(mut s, i, true, cursor, offline) }
-        fast = true
+        walk = .Done
+        if old.row is .Some(i) && !set_waiting_mark(mut s, i, false, cursor, offline) { walk = .Jobs }
+        if next.row is .Some(i) && !set_waiting_mark(mut s, i, true, cursor, offline) { walk = .Jobs }
     }
     s.waiting_mark = .Some(move next)
-    fast
+    walk
 }
 
 priv fn mark_queue_rows(mut s: SolState, range: QueueRange, cursor: Option<QueueEndpoints> = .None) {
@@ -209,7 +214,8 @@ priv fn mark_queue_rows(mut s: SolState, range: QueueRange, cursor: Option<Queue
         if s.chosen_tab is .Failed { return mark_history(mut s.failed, s.queue_search, range, .Failed, mut s.history_marks) }
         return mark_history(mut s.succeeded, s.queue_search, range, .Successful, mut s.history_marks)
     }
-    let fast = replace_waiting_mark(mut s, range, cursor)
+    let walk = replace_waiting_mark(mut s, range, cursor)
+    if walk is .Done { return }
     let base = s.pending_rows.len()
     let n = s.queue.len()
     for _ in 0..n {
@@ -219,7 +225,7 @@ priv fn mark_queue_rows(mut s: SolState, range: QueueRange, cursor: Option<Queue
         base = end
         s.queue.push_back(move job)
     }
-    if fast { return }
+    if walk is .Jobs { return }
     // Select all and filter refreshes leave focus intact. Decode explicit
     // changes once, outside the loops over live and offline transfers.
     let endpoints = cursor ?? QueueEndpoints {}
