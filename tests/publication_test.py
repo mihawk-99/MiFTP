@@ -1626,6 +1626,67 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result)
                 changed[0].unlink()
 
+    def test_permission_confirmation_keeps_a_changed_stage_on_the_same_inode(self):
+        write(self.client, b"client", MIDDLE)
+        for case in ("edit", "verify-edit", "strict-edit", "touch", "fraction",
+                     "equal", "omitted", "omitted-edit", "listed", "lost"):
+            with self.subTest(case=case):
+                write(self.target, b"original", EARLY)
+                self.target.chmod(0o600)
+                stages, commands = [], []
+
+                class Handler(FTPHandler):
+                    def process_command(self, cmd, *args, **kwargs):
+                        commands.append(cmd)
+                        return super().process_command(cmd, *args, **kwargs)
+
+                    def on_file_received(self, path):
+                        Path(path).chmod(0o644)
+
+                    def ftp_SITE_CHMOD(self, path, mode):
+                        stages.append(Path(path))
+                        if case.endswith("edit"):
+                            write(stages[-1], b"edited", LATE)
+                        if case == "touch":
+                            os.utime(path, (LATE, LATE))
+                        return super().ftp_SITE_CHMOD(path, mode)
+
+                    def ftp_MLST(self, path):
+                        if not path.endswith(".part"):
+                            return super().ftp_MLST(path)
+                        if case in ("equal", "fraction"):
+                            fraction = "10" if not stages else "1" if case == "equal" else "2"
+                            mode = Path(path).stat().st_mode & 0o777
+                            facts = f"type=file;size=6;modify=20200101000000.{fraction};unique=x;unix.mode={mode:o};"
+                            return self.respond(f"250-Listing\r\n {facts} {self.fs.fs2ftp(path)}\r\n250 End")
+                        facts = self._current_facts
+                        if stages and case in ("omitted", "omitted-edit", "listed", "lost"):
+                            self._current_facts = [f for f in facts if f != "modify"]
+                        result = super().ftp_MLST(path)
+                        if case != "lost":
+                            self._current_facts = facts
+                        return result
+
+                    def ftp_MDTM(self, path):
+                        if case in ("lost", "listed") and stages:
+                            return self.respond("550 Permission denied.")
+                        return super().ftp_MDTM(path)
+
+                flags = {"verify-edit": ["--verify"], "strict-edit": ["--verify-existing"]}.get(case, [])
+                with server(self.remote, Handler) as run:
+                    result = run(*flags, "--retries", "1", "upload", self.client, "/")
+                self.assertEqual(len(stages), 1, result)
+                ok = case in ("equal", "omitted", "listed")
+                self.assertEqual(result.returncode, int(not ok), result)
+                self.assertEqual(self.target.read_bytes(), b"client" if ok else b"original")
+                self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(commands.count("RNTO"), int(ok), commands)
+                self.assertNotIn("DELE", commands)
+                if not ok:
+                    self.assertEqual(stages[0].read_bytes(), b"edited" if case.endswith("edit") else b"client")
+                    self.assertIn(stages[0].name, result.stderr)
+                    stages[0].unlink()
+
     def test_verified_upload_rechecks_mlst_unique(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"original", EARLY)
@@ -1886,11 +1947,11 @@ class PublicationTest(unittest.TestCase):
 
     def test_verified_upload_checks_content_after_metadata_changes(self):
         write(self.client, b"client", MIDDLE)
-        for change in ("MFMT", "CHMOD"):
+        for change in ("MFMT", "CHMOD", "CHMOD-preserved"):
             with self.subTest(change=change):
                 write(self.target, b"original", EARLY)
                 self.target.chmod(0o600)
-                commands = []
+                commands, stages = [], []
 
                 class Handler(FTPHandler):
                     def on_file_received(self, path):
@@ -1904,8 +1965,12 @@ class PublicationTest(unittest.TestCase):
 
                     def ftp_SITE_CHMOD(self, path, mode):
                         commands.append("CHMOD")
+                        stages.append(Path(path))
                         if change == "CHMOD":
                             Path(path).write_bytes(b"edited")
+                        if change == "CHMOD-preserved":
+                            # Exercise the readback even when Modify is unchanged.
+                            write(Path(path), b"edited", Path(path).stat().st_mtime)
                         return super().ftp_SITE_CHMOD(path, mode)
 
                     def ftp_RETR(self, path):
@@ -1914,8 +1979,12 @@ class PublicationTest(unittest.TestCase):
 
                 with server(self.remote, Handler) as run:
                     result = run("--verify", "upload", self.client, "/")
-                self.assertEqual(commands.count("RETR"), 1, commands)
-                self.assertIn(change, commands)
+                self.assertEqual(commands.count("RETR"), int(change != "CHMOD"), commands)
+                self.assertIn(change.split("-")[0], commands)
+                if change == "CHMOD":
+                    self.assertEqual(stages[0].read_bytes(), b"edited", result)
+                    self.assertIn(stages[0].name, result.stderr)
+                    stages[0].unlink()
                 self.assertEqual(self.target.read_bytes(), b"original", result)
                 self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(self.target.stat().st_mtime, EARLY)
@@ -2632,7 +2701,8 @@ class PublicationTest(unittest.TestCase):
                             if case == "ignored":
                                 return self.respond("200 Command acknowledged.")
                             if case == "verified":
-                                Path(path).write_bytes(b"edited")
+                                # Exercise the readback even when Modify is unchanged.
+                                write(Path(path), b"edited", Path(path).stat().st_mtime)
                             return super().ftp_SITE_CHMOD(path, mode)
 
                     with server(self.remote, Handler) as run:

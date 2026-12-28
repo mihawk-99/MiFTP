@@ -272,9 +272,10 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
             if desired != current {
                 set_upload_access(mut cli, stage.remote_path, desired)?
                 let (updated, confirmed) = staged_access(mut cli, stage.remote_path, job.size, expected_time, mut unique)?
-                // CHMOD can finish on a replacement with the same size,
-                // permissions and timestamp. Keep the first MLST identity.
-                if entry.stamp is .Remote(_) && confirmed.stamp != entry.stamp {
+                // CHMOD can finish on a different object or after an in-place
+                // edit of the same length. Retain both pieces of evidence.
+                if (entry.stamp is .Remote(_) && confirmed.stamp != entry.stamp) ||
+                   (cli.sftp == 0 && (try same_chmod_time(mut cli, stage.remote_path, entry, confirmed)).ok() != .Some(true)) {
                     owned = false
                     fail FtpError { msg: "Partial upload changed while setting permissions. Left unchanged: ${stage.remote_path}" }
                 }
@@ -323,6 +324,21 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
     } else { list = true }
     if list { return .Listed(ListedStage { name: basename_of(stage.remote_path), size: job.size, mode: guard.mode, previous }) }
     if before_hash { .Length } else { .Ready }
+}
+
+// Preserve a known UTC time even when a second MLST omits Modify. A
+// contradictory time is final. Only an omitted fact permits a fallback.
+priv fn same_chmod_time(mut cli: FtpClient, path: str, before: RemoteEntry, after: RemoteEntry) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if before.modify == after.modify { return true }
+    let .Some(expected) = remote_time_ns(before.modify) else { return true }
+    if remote_time_ns(after.modify) is .Some(now) { return expected == now }
+    if remote_modified(mut cli, path)? is .Some(now) { return expected == now }
+    if remote_child(mut cli, path, false)? is .Some(current) {
+        return !conflicting_upload(after, current) && remote_time_ns(current.modify) == .Some(expected)
+    }
+    false
 }
 
 test "Remote replacement preserves ordinary permissions without copying special bits" {
