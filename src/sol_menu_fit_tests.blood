@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Desktop menu fit preserves implicit FTPS ports in the saved sites list" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1920, 1272)
+        defer Sol.drop_surface(surface)
+        let s = fixture()
+        s.sites.push(Site { name: "Studio", protocol: "ftps-implicit", port: "65535", host: "example.test" })
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for fr in [false, true] {
+                s.prefs.french = fr
+                let hits: Vec<Target> = []
+                draw_menu(c, layout_for(960, 636), s, mut hits, Popup { menu: .Sites, x: 900.0, y: 600.0 })
+                let r = fit_target(hits, .History(0))
+                assert r.x + r.w < 960.0 && r.y + r.h < 636.0
+                assert hit(hits, r.x + r.w - 9.0, r.y + r.h*0.5).action == .History(0)
+                assert Sol.ellipsized(c.layout) == 0
+            }
+        }
+    }
+}
+
+test "Desktop menu fit shows Ctrl+J on the command that keyboard focus will run" {
+    provide { Sol } {
+        for focus in [false, true] {
+            for selected in [false, true] {
+                let s = fixture()
+                s.connected = true
+                s.remote.path = "/data"
+                s.paused = true
+                enqueue(mut s, .Upload, ["/tmp/a"], "/data")
+                if selected { select_queue(mut s, 0, false, false) }
+                s.queue_focus = focus
+                let expected = if !focus { ScheduleAction.Files } else if selected { ScheduleAction.Queue } else { ScheduleAction.Completion }
+                let count = 0u64
+                for item in menu_entries(s, .Transfer) {
+                    if item.key == "Ctrl+J" {
+                        assert item.action == .Schedule(expected)
+                        count += 1
+                    }
+                }
+                assert count == 1
+                handle_key(mut s, 'j', 0x40, false)
+                assert s.page is .Schedule && s.schedule.source == expected
+            }
+        }
+    }
+}
+
+test "Desktop menu fit only advertises Escape for cancellation when it cancels transfers" {
+    provide { Sol } {
+        for focus in [false, true] {
+            let s = fixture()
+            s.busy = .Upload
+            s.queue_focus = focus
+            let found = false
+            for item in menu_entries(s, if focus { .Queue } else { .Transfer }) {
+                if item.action is .Cancel {
+                    assert item.key.is_empty() == focus
+                    found = true
+                }
+            }
+            assert found
+            handle_key(mut s, 27, 0, false)
+            assert s.cancel != focus
+        }
+    }
+}
+
+test "Desktop menu fit keeps queue captions and shortcuts separate across scales" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1920, 1272)
+        defer Sol.drop_surface(surface)
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        enqueue(mut s, .Upload, ["/tmp/a"], "/data")
+        select_queue(mut s, 0, false, false)
+        s.queue_choice = choose_waiting(s, 0)
+        s.busy = .Upload
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for fr in [false, true] {
+                s.prefs.french = fr
+                for menu in [Menu.Queue, .Transfer] {
+                    s.queue_focus = menu is .Queue
+                    let hits: Vec<Target> = []
+                    draw_menu(c, layout_for(960, 636), s, mut hits, Popup { menu, x: 20.0, y: 26.0 })
+                    for item in menu_entries(s, menu) {
+                        let row = fit_target(hits, item.action)
+                        let (caption, key) = menu_columns(c, row, item.key)
+                        assert ui_width(c, item.caption) <= caption.w
+                        if item.key.is_empty() { continue }
+                        assert caption.x + caption.w + 8.0 <= key.x
+                        assert ui_width(c, item.key) <= key.w
+                    }
+                }
+            }
+        }
+    }
+}

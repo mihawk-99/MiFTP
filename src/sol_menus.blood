@@ -94,7 +94,8 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
             for i in quick_sites(s.sites) {
                 let site = s.sites[i]
                 let title = if site.name.is_empty() { "${site.user}@${site.host}" } else { library_title(site) }
-                menu_item(mut items, if site.favorite { "★ $title" } else { title }, "${to_upper_ascii(site.protocol)}  ${site.port}", .History(i))
+                let protocol = if site.protocol == "ftps-implicit" { tr(s, "Implicit FTPS") } else { to_upper_ascii(site.protocol) }
+                menu_item(mut items, if site.favorite { "★ $title" } else { title }, "$protocol  ${site.port}", .History(i))
             }
             if s.connected && (idle || copying(s.busy)) && !tab_in_use(s, s.tab_id) { menu_item(mut items, tr(s, "Disconnect"), "Ctrl+D", .Disconnect) }
             if menu is .File { menu_item(mut items, tr(s, "Exit"), "Ctrl+Q", .Quit) }
@@ -120,11 +121,18 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
                 if !s.local.marked.is_empty() { menu_item(mut items, tr(s, "Upload selected"), "", .Transfer(.Upload)) }
                 if !s.remote.marked.is_empty() { menu_item(mut items, tr(s, "Download selected"), "", .Transfer(.Download)) }
             }
-            let schedule_queue = s.chosen_tab is .Waiting && queue_marked(s) > 0
-            if schedule_queue { menu_item(mut items, tr(s, "Schedule queued transfers…"), "Ctrl+J", .Schedule(.Queue)) }
-            if menu is .Transfer && copy { menu_item(mut items, tr(s, "Schedule selected files…"), if schedule_queue { "" } else { "Ctrl+J" }, .Schedule(.Files)) }
-            if menu is .Transfer || !schedule_queue { menu_item(mut items, tr(s, "Queue completion…"), "", .Schedule(.Completion)) }
-            let selected = if menu is .Queue { queue_marked(s) } else { 0u64 }
+            let selected = if menu is .Queue || s.chosen_tab is .Waiting { queue_marked(s) } else { 0u64 }
+            let queued = s.chosen_tab is .Waiting && selected > 0
+            let shortcut = schedule_shortcut(s, queued)
+            if queued {
+                menu_item(mut items, tr(s, "Schedule queued transfers…"), if shortcut is .Queue { "Ctrl+J" } else { "" }, .Schedule(.Queue))
+            }
+            if menu is .Transfer && copy {
+                menu_item(mut items, tr(s, "Schedule selected files…"), if shortcut is .Files { "Ctrl+J" } else { "" }, .Schedule(.Files))
+            }
+            if menu is .Transfer || !queued {
+                menu_item(mut items, tr(s, "Queue completion…"), if shortcut is .Completion { "Ctrl+J" } else { "" }, .Schedule(.Completion))
+            }
             if menu is .Queue && s.queue_choice is .Some(row) {
                 menu_item(mut items, if selected > 1 { if row.paused { if s.prefs.french { "Reprendre $selected transferts" } else { "Resume $selected transfers" } } else { if s.prefs.french { "Suspendre $selected transferts" } else { "Pause $selected transfers" } } } else if row.paused { tr(s, "Resume transfer") } else { tr(s, "Pause transfer") }, "", .Adjust(.Pause))
                 menu_item(mut items, if selected > 1 { if s.prefs.french { "Annuler $selected transferts" } else { "Cancel $selected transfers" } } else { tr(s, "Cancel this transfer") }, tr(s, "Del"), .Adjust(.Cancel))
@@ -146,7 +154,10 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
             }
             if !s.failed.is_empty() { menu_item(mut items, tr(s, "Retry all failed transfers"), "", .RetryAll) }
             checked(mut items, tr(s, "Process queue"), !s.paused, .Pause)
-            if copying(s.busy) { menu_item(mut items, tr(s, "Cancel all active transfers"), tr(s, "Esc"), .Cancel) }
+            if copying(s.busy) {
+                // Escape in the queue clears its selection.
+                menu_item(mut items, tr(s, "Cancel all active transfers"), if s.queue_focus { "" } else { tr(s, "Esc") }, .Cancel)
+            }
             if !s.queue.is_empty() || !s.offline.is_empty() { menu_item(mut items, tr(s, "Clear waiting transfers"), "", .ClearQueue) }
             if !(s.chosen_tab is .Waiting) { menu_item(mut items, tr(s, "Clear this history"), "", .ClearHistory) }
             menu_item(mut items, tr(s, "Transfer settings…"), "", .Page(.Settings))
@@ -189,6 +200,15 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
     items
 }
 
+// A short shortcut leaves room for the command. Saved sites need the
+// full protocol and port, while bookmark hosts can be arbitrarily long.
+priv fn menu_columns(c: Canvas, row: Rect, key: str) -> (Rect, Rect) needs { Sol } {
+    let width = if key.is_empty() { 0.0 } else { std.f64.min(row.w*0.56, ui_width(c, key) + 1.0) }
+    let gap = if key.is_empty() { 0.0 } else { 12.0 }
+    let caption = box(row.x + 10.0, row.y, row.w - 19.0 - width - gap, row.h)
+    (caption, box(row.x + row.w - width - 9.0, row.y, width, row.h))
+}
+
 priv fn draw_menu(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, origin: Popup) needs { Sol } {
     let items = menu_entries(s, origin.menu)
     if items.is_empty() { return }
@@ -211,12 +231,10 @@ priv fn draw_menu(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, orig
         }
         let row = box(x + 4.0, y + 4.0 + i.to_f64()*row_h, w - 8.0, row_h)
         if over { fill(c.cr, row, 2.0, p.hovered, 1.0) }
-        let keys = if item.key.is_empty() { 0.0 } else { 103.0 }
+        let (caption, key) = menu_columns(c, row, item.key)
         let align = if origin.menu is .LocalPath | .RemotePath { Align.Path } else { Align.Left }
-        ui_text(c, item.caption, box(row.x + 10.0, row.y, row.w - 18.0 - keys, row.h), p.text, align)
-        if keys > 0.0 {
-            ui_text(c, item.key, box(row.x + row.w - keys - 9.0, row.y, keys, row.h), p.muted, .Right)
-        }
+        ui_text(c, item.caption, caption, p.text, align)
+        if key.w > 0.0 { ui_text(c, item.key, key, p.muted, .Right) }
         target(mut hits, row, item.action)
     }
 }

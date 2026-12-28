@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Queue child hover reveals clipped paths without changing the parent selection or controls" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        for scale in [1.0f64, 2.0] {
+            let w = (960.0*scale).to_i32()
+            let h = (636.0*scale).to_i32()
+            let surface = Sol.surface(0, w, h)
+            defer Sol.drop_surface(surface)
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+            let s = fixture()
+            preview_server(mut s)
+            s.prefs.french = scale > 1.0
+            d.layout = scaled_layout(w, h, s.prefs, false, scale)
+            sync_rows(mut s, d.layout)
+            let row = recovered_inventory(s)
+            row.children[0].name = "research/reports/drafts/Évaluation annuelle.pdf"
+            s.running.push(move row)
+            sync_queue_rows(mut s)
+            expand_transfer(mut s, 0)
+            select_queue(mut s, 0, false, false)
+            draw_dashboard(c, d.layout, s, mut d.hits)
+            let action = Action.ChildControl { parent: 0, index: 0, cancel: false }
+            let r = fit_target(d.hits, action)
+            let x = 75.0
+            let y = r.y + r.h*0.5
+            mouse_event(mut d, mut s, 0x400, 0, x, y)
+            tick_tip(mut d, d.tip.due)
+            draw_tip(c, d.layout, s, d.hits, d.tip)
+            if std.sys.Env.var("MIFTP_TEST_DIR") is .Some(dir) {
+                let path = "$dir/queue-child-$w.png"
+                assert Sol.save_png(surface, terminated(path)) == 0
+                preview_license(path)
+            }
+            assert d.tip.visible && queue_marked(s) == 1
+            let target = hit(d.hits, x, y)
+            assert target.action is .None
+            let tip = tip_box(d.layout, target.bounds, x, 540.0, 2)
+            assert tip.y + tip.h < target.bounds.y
+            assert hit(d.hits, r.x + 5.0, y).action == action
+            mouse_event(mut d, mut s, 0x400, 0, r.x + 5.0, y)
+            assert !d.tip.visible && d.tip.action == action
+            mouse_event(mut d, mut s, 0x401, 0x010101, x, y)
+            assert queue_marked(s) == 0 && s.running[0].children[0].paused
+        }
+    }
+}
+
+test "Queue child hover follows filtered and saved inventories without exposing server replies" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 960, 636)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let v = layout_for(960, 636)
+        for group in 0..5 {
+            let s = fixture()
+            s.prefs.french = group%2 == 1
+            let parent = recovered_inventory(s)
+            let name = "research/reports/annual/budget.pdf"
+            parent.user = "private-user"
+            parent.children[2].name = name.clone()
+            parent.children[2].error = "Timed out on server private-reply"
+            parent.children[2].outcome = FILE_FAILED
+            if group == 0 { s.running.push(move parent); sync_queue_rows(mut s) }
+            else if group == 1 { s.queue.push_back(row_job(s, parent)) }
+            else if group == 2 { s.offline.push(move parent) }
+            else if group == 3 { s.failed.push(move parent); s.chosen_tab = .Failed }
+            else { s.succeeded.push(move parent); s.chosen_tab = .Successful }
+            sync_rows(mut s, v)
+            apply_query(mut s, "budget", .All)
+            assert queue_lines(s) == 2
+            let hits: Vec<Target> = []
+            queue_view(c, v, s, mut hits)
+            let child = hit(hits, 80.0, v.queue.y + 32.0 + 1.5*LINE_H)
+            assert child.action is .None && !(child.child is .None)
+            let lines = tip_lines(c, v, s, child.action, child.child)
+            assert lines.len() == if group == 3 { 3 } else { 2 }
+            assert lines[0] == "${tr(s, "Local site:")} /target/renamed/$name"
+            assert lines[1] == "${tr(s, "Remote site:")} /remote/tree/$name"
+            for line in lines { assert !line.contains("private-") }
+            if group == 3 { assert lines[2] == tr(s, "Timed out") }
+            let empty = SolState {}
+            assert child_tip(empty, child.child).is_empty()
+        }
+    }
+}

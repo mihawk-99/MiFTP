@@ -3,11 +3,22 @@
 
 namespace miftp
 
+// A folder's files are informational rows. Keep only the indices from
+// the drawn slice, never copies of the inventory or command bindings.
+@derive(Copy, Eq)
+priv enum ChildHint {
+    None
+    Parent(u64, u64)
+    Batch(u64, u64)
+    Offline(u64, u64)
+}
+
 // Entering an icon arms the delay. In a long row, the pointer may
 // settle anywhere, including near the edge of the display.
 @derive(Copy)
 priv struct HoverTip {
     action: Action = .None
+    child: ChildHint = .None
     x: f64 = 0.0
     y: f64 = 0.0
     due: u64 = 0
@@ -22,17 +33,17 @@ priv fn clear_tip(mut d: Desktop) {
 priv fn track_tip(mut d: Desktop, s: SolState, target: Target, x: f64, y: f64, now: u64) {
     let a = target.action
     if modal_open(s) || s.menu is .Some(_) || s.drag is .Some(_) || !s.queue_notice.is_empty() ||
-       a is .None | .Pane(_) | .Scroll(_) | .QueueScroll | .Edit(_) {
+       (a is .None && target.child is .None) || a is .Pane(_) | .Scroll(_) | .QueueScroll | .Edit(_) {
         clear_tip(mut d)
         return
     }
     // Controls with no hint need no timer and no extra frame.
-    let row = a is .Row { .. } | .QueueItem(_) | .Split(_)
-    if d.tip.action == a && inside(target.bounds, d.tip.x, d.tip.y) &&
+    let row = !(target.child is .None) || a is .Row { .. } | .QueueItem(_) | .Split(_)
+    if d.tip.action == a && d.tip.child == target.child && inside(target.bounds, d.tip.x, d.tip.y) &&
        (!row || (std.f64.abs(d.tip.x-x) < 6.0 && std.f64.abs(d.tip.y-y) < 6.0)) { return }
     clear_tip(mut d)
     if !row && action_hint(s, a).is_empty() { return }
-    d.tip = HoverTip { action: a, x, y, due: now + 500000000 }
+    d.tip = HoverTip { action: a, child: target.child, x, y, due: now + 500000000 }
 }
 
 // Wake for the hint even when animations are disabled. A queue search
@@ -68,12 +79,38 @@ priv fn transfer_tip(s: SolState, index: u64) -> Vec<str> {
     move lines
 }
 
-priv fn tip_lines(c: Canvas, v: Layout, s: SolState, action: Action) -> Vec<str> needs { Sol } {
-    if action is .QueueItem(index) {
-        let lines = transfer_tip(s, index)
+priv fn child_paths(s: SolState, parent: TransferRow, files: Vec<ChildFile>, i: u64) -> Vec<str> {
+    if i >= files.len() { return [] }
+    let row = child_row(parent, files[i])
+    let lines: Vec<str> = [terminal.sanitize_visible(row.local), terminal.sanitize_visible(row.remote)]
+    if row.outcome == FILE_FAILED && s.chosen_tab is .Failed { lines.push(tr(s, failure_hint(row.status))) }
+    move lines
+}
+
+priv fn child_tip(s: SolState, hint: ChildHint) -> Vec<str> {
+    if hint is .Parent(i, child) {
+        let count = if s.chosen_tab is .Waiting { s.pending_rows.len() } else { tab_count(s, s.chosen_tab) }
+        if i >= count { return [] }
+        let row = queue_parent(s, i)
+        return child_paths(s, row, row.children, child)
+    }
+    if !(s.chosen_tab is .Waiting) { return [] }
+    if hint is .Offline(i, child) && i < s.offline.len() {
+        return child_paths(s, s.offline[i], s.offline[i].children, child)
+    }
+    if hint is .Batch(i, child) && s.queue.get(i) is .Some(job) && !job.paths.is_empty() && job.resume_tree is .Some(tree) {
+        return child_paths(s, transfer_header(job, 0), tree.files, child)
+    }
+    []
+}
+
+priv fn tip_lines(c: Canvas, v: Layout, s: SolState, action: Action, child: ChildHint = .None) -> Vec<str> needs { Sol } {
+    if action is .QueueItem(_) || !(child is .None) {
+        let lines = if action is .QueueItem(index) { transfer_tip(s, index) } else { child_tip(s, child) }
         if lines.len() < 2 { return [] }
         let cols = queue_columns(v.w, s.prefs.transfer_cols)
-        if lines.len() == 2 && ui_width(c, lines[0]) <= cols.local-30.0 &&
+        let margin = if child is .None { 30.0 } else { 43.0 }
+        if lines.len() == 2 && ui_width(c, lines[0]) <= cols.local-margin &&
            ui_width(c, lines[1]) <= cols.remote-9.0 { return [] }
         lines[0] = "${tr(s, "Local site:")} ${lines[0]}"
         lines[1] = "${tr(s, "Remote site:")} ${lines[1]}"
@@ -93,7 +130,10 @@ priv fn tip_box(v: Layout, target: Rect, pointer: f64, width: f64, count: u64) -
     let w = std.f64.min(width + 24.0, v.w - 16.0)
     let h = 10.0 + count.to_f64()*21.0
     let below = target.y + target.h + 6.0
-    let y = if below + h <= v.h - 8.0 { below } else { target.y - 6.0 - h }
+    // Put hints from the lowest transfers above the row so they leave
+    // the tab counts, search bar and overall progress visible.
+    let bottom = if v.queue.h > 0.0 && target.y >= v.queue.y { v.queue.y + v.queue.h - TAB_H } else { v.h - 8.0 }
+    let y = if below + h <= bottom { below } else { target.y - 6.0 - h }
     let x = std.f64.clamp(pointer - 12.0, 8.0, v.w - w - 8.0)
     box(x, std.f64.max(8.0, y), w, h)
 }
@@ -104,8 +144,8 @@ priv fn draw_tip(c: Canvas, v: Layout, s: SolState, hits: Vec<Target>, tip: Hove
     if !tip.visible || s.hover != tip.action || modal_open(s) || s.menu is .Some(_) ||
        s.drag is .Some(_) || !s.queue_notice.is_empty() { return }
     let anchor = hit(hits, tip.x, tip.y)
-    if anchor.action != tip.action { return }
-    let lines = tip_lines(c, v, s, tip.action)
+    if anchor.action != tip.action || anchor.child != tip.child { return }
+    let lines = tip_lines(c, v, s, tip.action, tip.child)
     if lines.is_empty() { return }
     let width = 0.0f64
     for line in lines { width = std.f64.max(width, ui_width(c, line)) }
