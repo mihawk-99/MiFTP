@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Sol sync preview keeps exact sizes beside the time in both languages" {
+    let s = fixture()
+    let item = TreeItem { path: "archive", dir: false, size: 24576310, modified: "20261222110000" }
+    assert sync_evidence(s, .Some(item.clone())) == "24,576,310 B  ·  2026-12-22 11:00:00 UTC"
+    s.prefs.french = true
+    assert sync_evidence(s, .Some(item)) == "24 576 310 o  ·  2026-12-22 11:00:00 UTC"
+}
+
+test "Sol sync preview keeps the replacement count visible after large totals" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let a = Sol.surface(0, 1920, 80)
+        let b = Sol.surface(0, 1920, 80)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        let v = layout_for(960, 636)
+        let s = fixture()
+        s.connected = true
+        open_scan(mut s, true)
+        s.scan.totals = SyncTotals {
+            uploads: 1000000, downloads: 1000000, folders: 1000000,
+            bytes_up: std.u64.MAX, bytes_down: std.u64.MAX,
+        }
+        let hits: Vec<Target> = []
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let first = canvas(a, art, scale)
+            let second = canvas(b, art, scale)
+            defer { drop_canvas(first); drop_canvas(second) }
+            for fr in [false, true] {
+                s.prefs.french = fr
+                for (c, replacements) in [(first, 1000001u64), (second, 1000002u64)] {
+                    s.scan.totals.overwrites = replacements
+                    Sol.save(c.cr)
+                    Sol.translate(c.cr, 0.0, -((v.h - 608.0)*0.5 + 490.0))
+                    draw_sync(c, v, s, mut hits)
+                    Sol.restore(c.cr)
+                }
+                assert !equal_focus_frames(a, b)
+            }
+        }
+    }
+}
+
+test "Sol sync preview shows units for very large sizes and complete UTC times" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1764, 64)
+        defer Sol.drop_surface(surface)
+        let item = TreeItem { path: "archive", dir: false, size: std.u64.MAX, modified: "20261222110000" }
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for fr in [false, true] {
+                let s = fixture()
+                s.prefs.french = fr
+                let r = box(0.0, 0.0, 112.0, 28.0)
+                sync_size_cell(c, s, r, .Some(item.clone()))
+                assert Sol.ellipsized(c.layout) == 0
+                let row = Difference { path: "archive", local: .Some(item.clone()), remote: .Some(item.clone()) }
+                sync_details(c, s, row, 0.0, 0.0)
+                assert Sol.ellipsized(c.layout) == 0
+            }
+        }
+    }
+}

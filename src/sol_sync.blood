@@ -3,8 +3,14 @@
 
 namespace miftp
 
-priv fn sync_label(n: u64, word: str) -> str {
-    if n == 1 { "1 $word" } else { "$n ${word}s" }
+priv fn sync_label(n: u64, word: str, french: bool = false) -> str {
+    if n == 1 { "1 $word" } else { "${grouped(n, french)} ${word}s" }
+}
+
+// The comparison must retain exact byte counts even when two files
+// have the same rounded size in the rows above.
+priv fn sync_bytes(n: u64, french: bool) -> str {
+    if french { "${grouped(n, true)} o" } else { "${grouped(n, false)} B" }
 }
 
 priv fn sync_evidence(s: SolState, item: Option<TreeItem>) -> str {
@@ -15,7 +21,29 @@ priv fn sync_evidence(s: SolState, item: Option<TreeItem>) -> str {
     let when = if remote_time_ns(t) is .Some(_) {
         "${t[0..4]}-${t[4..6]}-${t[6..8]} ${t[8..10]}:${t[10..12]}:${t[12..14]} UTC"
     } else { tr(s, "Time unknown") }
-    "${e.size} B  ·  $when"
+    "${sync_bytes(e.size, s.prefs.french)}  ·  $when"
+}
+
+priv fn sync_size_cell(c: Canvas, s: SolState, r: Rect, entry: Option<TreeItem>) needs { Sol } {
+    let fg = palette(s).muted
+    if entry is .Some(item) && !item.dir && item.size >= 1099511627776 {
+        scaled_size_cell(c, r, item.size, fg, "", s.prefs.french)
+    } else { cell(c, r, hint_size(s, entry), fg, .Right) }
+}
+
+// Match the type size across the two sides, including wide fallback
+// fonts. Dropping the UTC suffix can make the timestamp ambiguous.
+priv fn sync_details(c: Canvas, s: SolState, row: Difference, x: f64, y: f64) needs { Sol } {
+    let local = "Local   ${sync_evidence(s, row.local)}"
+    let remote = tr_value(s, "Remote   %1", sync_evidence(s, row.remote))
+    let font = c.art.regular
+    let size = 14.3f64
+    while size > 12.0 && (font_width(c, local, font, size) > 434.0 || font_width(c, remote, font, size) > 442.0) {
+        size = std.f64.max(12.0, size - 1.0)
+    }
+    let fg = palette(s).muted
+    type_line(c, local, box(x, y, 434.0, 24.0), size, font, fg, .Left)
+    type_line(c, remote, box(x + 440.0, y, 442.0, 24.0), size, font, fg, .Left)
 }
 
 priv fn draw_sync(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
@@ -72,8 +100,8 @@ priv fn draw_sync(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) need
         let name = if row.blocked { tr(s, "Blocked") } else if op is .Upload { tr(s, "→ Upload") }
                    else if op is .Download { tr(s, "← Download") } else { tr(s, "Skip") }
         cell(c, box(x, y, 337.0, 28.0), row.path, p.text, .Path)
-        cell(c, box(x + 337.0, y, 112.0, 28.0), hint_size(s, row.local), p.muted, .Right)
-        cell(c, box(x + 449.0, y, 112.0, 28.0), hint_size(s, row.remote), p.muted, .Right)
+        sync_size_cell(c, s, box(x + 337.0, y, 112.0, 28.0), row.local)
+        sync_size_cell(c, s, box(x + 449.0, y, 112.0, 28.0), row.remote)
         cell(c, box(x + 577.0, y, 167.0, 28.0), tr(s, row.reason), if sync_scope(row) is .Conflicts { p.error } else { p.text }, .Left)
         cell(c, box(x + 744.0, y, 138.0, 28.0), name, if op is .Idle { p.muted } else { p.accent }, .Left)
         y += 28.0
@@ -88,24 +116,31 @@ priv fn draw_sync(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) need
     }
     y = r.y + 435.0
     if focus < count {
-        let row = a.report.differences[sync_index(a, focus)]
-        ui_text(c, "Local   ${sync_evidence(s, row.local)}", box(x, y, 434.0, 24.0), p.muted, .Left)
-        ui_text(c, tr_value(s, "Remote   %1", sync_evidence(s, row.remote)), box(x + 440.0, y, 442.0, 24.0), p.muted, .Left)
+        sync_details(c, s, a.report.differences[sync_index(a, focus)], x, y)
     }
     y += 26.0
     ui_text(c, a.note, box(x, y, 882.0, 24.0), if a.outcome is .Failed { p.error } else { p.muted }, .Left)
     y += 29.0
     segment(c.cr, x, y, x + 882.0, y, p.border, 1.0)
     let n = a.totals
-    let up = sync_label(n.uploads, tr(s, "file"))
-    let down = sync_label(n.downloads, tr(s, "file"))
-    let folders = sync_label(n.folders, tr(s, "folder"))
-    let overwrites = sync_label(n.overwrites, tr(s, "replacement"))
-    let totals = "↑ $up  ·  ${n.bytes_up} B       ↓ $down  ·  ${n.bytes_down} B       $folders       $overwrites"
-    ui_text(c, totals, box(x, y + 3.0, 882.0, 27.0), p.text, .Left)
+    let fr = s.prefs.french
+    let up = sync_label(n.uploads, tr(s, "file"), fr)
+    let down = sync_label(n.downloads, tr(s, "file"), fr)
+    let folders = sync_label(n.folders, tr(s, "folder"), fr)
+    let overwrites = sync_label(n.overwrites, tr(s, "replacement"), fr)
+    let files = "↑ $up  ·  ${sync_bytes(n.bytes_up, fr)}       ↓ $down  ·  ${sync_bytes(n.bytes_down, fr)}"
+    let changes = "$folders       $overwrites"
+    let totals = "$files       $changes"
+    // Wrap between groups so the count of replacements cannot disappear
+    // behind a pair of long byte totals. Keep the controls in place.
+    let wrap = ui_width(c, totals) > 882.0
+    if wrap {
+        ui_text(c, files, box(x, y + 1.0, 882.0, 20.0), p.text, .Left)
+        ui_text(c, changes, box(x, y + 21.0, 882.0, 20.0), p.text, .Left)
+    } else { ui_text(c, totals, box(x, y + 3.0, 882.0, 27.0), p.text, .Left) }
     let help = if !a.report.differences.is_empty() { tr(s, "Click a row or press Space to change its action. Selections apply across all views.") }
                else { tr(s, "1–3  Direction      4  New only      Enter  Compare      Ctrl+Enter  Queue") }
-    ui_text(c, help, box(x, y + 30.0, 882.0, 24.0), p.muted, .Left)
+    ui_text(c, help, box(x, y + if wrap { 40.0 } else { 30.0 }, 882.0, 22.0), p.muted, .Left)
     y += 64.0
     if count > 0 {
         if count > SCAN_ROWS {
