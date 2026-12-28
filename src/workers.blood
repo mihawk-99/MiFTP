@@ -400,11 +400,10 @@ priv fn file_worker(
         let wanted = if job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
                      else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
-        // A speculative login or a recursive scan may be competing with
-        // an existing worker for the last allowed login, even in fixed mode.
-        opening = extra == 0 && session is .None && !job.suspended &&
-                  job.login_retries < opts.max_retries &&
-                  (slots.adaptive.load(.Acquire) || speculative || peer || (!pool.upload && scanning))
+        // Even two cold fixed workers can race for the last permitted
+        // login before either is online. Keep a successful session until
+        // every peer with a retry has had the chance to hand it a file.
+        opening = extra == 0 && session is .None && !job.suspended && job.login_retries < opts.max_retries
         if opening { let _ = pool.opening.fetch_add(1, .Release) }
         let _ = pool.next.fetch_add(1, .Release)
         let first = saved ?? AttemptGuard {}
@@ -464,7 +463,9 @@ priv fn file_worker(
                                 if adaptive {
                                     refused_login(lane(slots, meter.quota, pool.upload), std.perf.now_ns(),
                                                   attempts + job.login_retries + 1)
-                                } else if speculative || (opening && attempts == 0) {
+                                } else if attempts == 0 && (opening || speculative || worker_ceiling(slots, meter.quota) > 1) {
+                                    // No retries left means this file has failed, but
+                                    // untouched files can still use a successful peer.
                                     postpone(pool.retry_after, std.perf.now_ns() + retry_millis(job.login_retries + 1)*1000000)
                                 }
                                 if !opening && meter.scanning.load(.Acquire) {

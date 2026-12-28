@@ -642,6 +642,23 @@ def scan_retry_budget(tmp):
     print("PASS interrupted listings and failed logins share the scanner retry budget")
 
 
+def busy_cold_start(tmp, retries):
+    # Without FEAT the scanner closes and both workers start their own
+    # login. One succeeds and stays busy beyond the first retry delay.
+    root = tmp / "server"
+    source = root / "batch"
+    source.mkdir(parents=True)
+    for i in range(10):
+        (source / str(i)).write_bytes(str(i).encode())
+    with ftp(root, "127.0.0.1", login_limit=(2, "421 No session available"), delay_download=.1) as (port, events):
+        run("127.0.0.1", port, "--fixed-workers", "--retries", str(retries), "-j", "2", "download", "/batch", tmp,
+            failure=None if retries else "421 No session available")
+    copies = list((tmp / "batch").iterdir())
+    assert events.count("USER") >= 3 and events.count("RETR") == len(copies) == (10 if retries else 9), events
+    assert all(p.read_bytes() == (source / p.name).read_bytes() for p in copies)
+    print("PASS a fixed worker can drain its cold peer's queue after a refusal with", retries, "retries")
+
+
 def busy_download_start(tmp, staggered=False, fixed=False, retries=1):
     # Refusals can arrive together before LIST finishes, or staggered
     # after RETR. No overlapping login may spend another file's retry.
@@ -772,6 +789,8 @@ def main():
         busy_retry_listing(tmp / "retry-nested", 1, nested=True)
         busy_retry_listing(tmp / "retry-upload", 1, upload=True)
         scan_retry_budget(tmp / "retry-budget")
+        for retries in (0, 1):
+            busy_cold_start(tmp / f"cold-{retries}", retries)
         busy_download_start(tmp / "warm-busy")
         busy_download_start(tmp / "late-busy", staggered=True)
         busy_download_start(tmp / "late-fixed", staggered=True, fixed=True)
