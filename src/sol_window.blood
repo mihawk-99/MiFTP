@@ -12,6 +12,9 @@ priv fn has_display(os: std.os.Os) -> bool needs { std.sys.Env } {
     false
 }
 
+@derive(Copy)
+priv enum IncomingDrop { Idle, Tracking, Discard }
+
 priv struct Desktop {
     // SDL may have read the Shift/Ctrl release before we process the
     // preceding click. Apply modifier changes in event order.
@@ -47,7 +50,7 @@ priv struct Desktop {
     selecting: Option<TextDrag> = .None
     grab: f64 = 0.0
     drops: Vec<str> = []
-    discard_drop: bool = false
+    incoming: IncomingDrop = .Idle
     scroll_time: u64 = 0
     scroll_step: f64 = 0.0
     scroll_side: ActivePane = .Local
@@ -434,9 +437,12 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
     // SDL sends a drop as a sequence. Never accept only the files that
     // happened to arrive outside the queue handoff.
     if ev.kind >= 0x1000 && ev.kind <= 0x1004 {
-        if ev.kind == 0x1002 { d.discard_drop = false }
-        if d.discard_drop || !s.queue_notice.is_empty() {
-            d.discard_drop = ev.kind != 0x1003
+        if ev.kind == 0x1002 { d.incoming = .Idle }
+        // Escape, focus loss or a refreshed destination can cancel the
+        // gesture before SDL sends its file paths and final completion.
+        let interrupted = d.incoming is .Tracking && !(s.drag is .Some(drag) && drag.external)
+        if interrupted || d.incoming is .Discard || !s.queue_notice.is_empty() {
+            d.incoming = if ev.kind == 0x1003 { .Idle } else { .Discard }
             d.drops.clear()
             return
         }
@@ -520,7 +526,10 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
             }
         },
         0x1000 | 0x1002 | 0x1003 | 0x1004 => {
-            if d.outgoing is .None { file_drop(mut d, mut s, ev) }
+            if d.outgoing is .None {
+                file_drop(mut d, mut s, ev)
+                d.incoming = if s.drag is .Some(drag) && drag.external { .Tracking } else { .Idle }
+            }
         },
         0x403 => {
             d.pressed_row = ""
@@ -735,7 +744,7 @@ priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep
 {
     if !d.drops.is_empty() || (s.drag is .Some(drag) && drag.external) {
         d.drops.clear()
-        d.discard_drop = true
+        d.incoming = .Discard
     }
     let reading = step is .Load { .. }
     let label = match step {

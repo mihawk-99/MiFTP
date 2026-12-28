@@ -194,3 +194,45 @@ test "File pane input cannot redirect an active drag into a refreshed folder" {
         assert s.queue.get(0) is .Some(job) && job.destination == std.path.join(path, "other")
     }
 }
+
+test "Interrupted desktop drops cannot restart over another remote folder" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        for escape in [true, false] {
+            let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+            let s = fixture()
+            s.connected = true
+            s.paused = true
+            s.remote = Browser { path: "/remote", items: [RemoteEntry { name: "wanted", is_dir: true }] }
+            let ev: SdlEvent = std.Default.default()
+            ev.kind = 0x1002
+            event(mut d, mut s, ev)
+            ev.kind = 0x1004
+            ev.device_id = std.f32.to_bits(((d.layout.remote.x + 40.0)*d.layout.scale).to_f32())
+            ev.a = std.f32.to_bits(((d.layout.remote.y + LIST_TOP + 10.0)*d.layout.scale).to_f32())
+            event(mut d, mut s, ev)
+            assert s.drag is .Some(drag) && drag.external && drop_path(s, .Remote, drag) == "/remote/wanted"
+            if escape {
+                let key: SdlEvent = std.Default.default()
+                key.kind = 0x300
+                key.b = 27
+                event(mut d, mut s, key)
+            } else {
+                let next = Browser { path: "/remote", items: [RemoteEntry { name: "unexpected", is_dir: true }] }
+                refresh_file_pane(mut s, .Remote, move next)
+            }
+            let path = SolTest.dup(terminated("/drop/stale"))
+            defer Sol.free(path)
+            ev.kind = 0x1000
+            ev.e = (path & 0xffffffff).to_u32()
+            ev.padding[0] = (path >> 32).to_u32()
+            event(mut d, mut s, ev)
+            ev.kind = 0x1003
+            event(mut d, mut s, ev)
+            assert s.drag is .None && d.drops.is_empty() && s.queue.is_empty()
+            test_native_drop(mut d, mut s, "/drop/fresh")
+            assert s.queue.len() == 1 && s.queue.front() is .Some(job) && job.paths == ["/drop/fresh"]
+        }
+    }
+}
