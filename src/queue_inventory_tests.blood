@@ -251,3 +251,31 @@ test "Saved inventory stays collapsed under a universal wildcard" {
     apply_query(mut s, "*", .All)
     assert queue_lines(s) == 2 && s.queue_search.order == [0u64, 1u64]
 }
+
+test "Expanding a filtered folder keeps live, saved and offline hits on their source" {
+    let s = fixture()
+    s.running.push(recovered_inventory(s))
+    sync_queue_rows(mut s)
+    s.queue.push_back(row_job(s, recovered_inventory(s)))
+    s.offline.push(recovered_inventory(s))
+    apply_query(mut s, "tree", .Downloads)
+    queue_key(mut s, KEY_END, false, false, false)
+    for index in [1u64, 0, 2, 0, 1, 2] {
+        expand_transfer(mut s, index)
+        assert !s.queue_search.dirty && s.queue_search.order == [0u64, 1, 2]
+        assert s.queue_caret == .Some(2) && queue_marked(s) == 1 && queue_selected(s, 2)
+        let full = queue_projection(mut s)
+        assert queue_lines(s) == full.lines.len()
+        for j in 0..full.lines.len() {
+            let a = s.queue_search.lines[j]
+            let b = full.lines[j]
+            assert a.index == b.index && a.child == b.child && a.offset == b.offset
+            assert a.job == b.job && a.offline == b.offline
+        }
+    }
+    // State filters can exclude individual children of a matching parent.
+    apply_query(mut s, "tree", .Queued)
+    expand_transfer(mut s, 1)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 4 && s.queue_search.lines[2].child == .Some(2)
+}

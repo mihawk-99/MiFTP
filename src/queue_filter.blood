@@ -523,6 +523,32 @@ priv fn finish_queue_search(mut s: SolState) {
     refresh_matches(mut s)
 }
 
+// A directly matched parent in a static scope shows all its children when
+// open. Keep the order, marks and any unfinished history scan intact.
+// State filters can hide individual children, so reproject those normally.
+priv fn resize_matching_folder(mut search: QueueSearch, index: u64, count: u64) -> bool {
+    if !filtering(search) || search.mode is .Active | .Paused | .Queued | .Errors | .Skipped { return false }
+    let line = filtered_position(search, index, true)
+    if line >= search.lines.len() || search.lines[line].index != index || search.lines[line].revealed { return false }
+    let parent = search.lines[line]
+    let start = line+1
+    let next = filtered_position(search, index+1, true)
+    let target = start+count
+    let tail = search.lines.len()-next
+    if target > next {
+        search.lines.reserve(target-next)
+        for _ in next..target { search.lines.push(parent) }
+    }
+    search.lines.copy_within(target, next, tail)
+    if target < next { search.lines.truncate(target+tail) }
+    for i in 0..count {
+        let child = parent
+        child.child = .Some(i)
+        search.lines[start+i] = child
+    }
+    true
+}
+
 priv fn invalidate_history(mut search: QueueSearch) {
     search.scanning = false
     search.dirty = true

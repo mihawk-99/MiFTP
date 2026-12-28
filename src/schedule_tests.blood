@@ -274,3 +274,47 @@ test "Schedule rejects malformed clipboard text without keeping the previous tim
         }
     }
 }
+
+test "Expanded queue shows a scheduled drop between saved folders and offline rows" {
+    provide { Sol } {
+        for filtered in [false, true] {
+            let s = fixture()
+            s.connected = true
+            s.remote.path = "/data"
+            s.active = .Local
+            s.queue_visible = 2
+            s.queue.push_back(row_job(s, recovered_inventory(s)))
+            expand_transfer(mut s, 0)
+            for _ in 0..6 { s.offline.push(recovered_inventory(s)) }
+            if filtered { apply_query(mut s, "*.txt", .All) }
+            select_row(mut s.local, 1, s.local_rows)
+            open_schedule(mut s, .Files)
+            apply_schedule(mut s, false)
+            assert s.queue.get(1) is .Some(job) && job.start_utc > 0
+            assert !filtering(s.queue_search) && s.chosen_tab is .Waiting
+            // The previous folder has a header and three child lines.
+            assert s.queue_top <= 4 && 4 < s.queue_top+s.queue_visible
+        }
+    }
+}
+
+test "Expanded queue review starts on the current run after pruning older history" {
+    provide { Sol } {
+        for failed in [false, true] {
+            let s = fixture()
+            s.prefs.review_queue = true
+            let tab = if failed { TransferTab.Failed } else { TransferTab.Successful }
+            s.chosen_tab = tab
+            for _ in 0..2 { archive_row(mut s, recovered_inventory(s), failed, "") }
+            expand_transfer(mut s, 1)
+            select_queue(mut s, 0, false, false)
+            remove_selected(mut s)
+            apply_query(mut s, "*.txt", .All)
+            s.running = [recovered_inventory(s), recovered_inventory(s)]
+            archive_transfer(mut s, failed, "")
+            review_completion(mut s, 2, 2)
+            assert s.chosen_tab == tab && !filtering(s.queue_search)
+            assert s.queue_top == 4
+        }
+    }
+}

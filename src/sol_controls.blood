@@ -217,14 +217,14 @@ priv fn expanded_files(job: SolJob) -> u64 {
     0
 }
 
-priv fn expansion_changed(mut s: SolState) {
+priv fn expansion_changed(mut s: SolState, index: u64, children: u64) {
     // Invalidate mouse targets. The logical parent order did not change.
     if std.mem.replace(mut s.waiting_mark, .None) is .Some(mark) && mark.revision == s.queue_revision {
         mark.revision += 1
         s.waiting_mark = .Some(move mark)
     }
     s.queue_revision += 1
-    invalidate_history(mut s.queue_search)
+    if !resize_matching_folder(mut s.queue_search, index, children) { invalidate_history(mut s.queue_search) }
 }
 
 priv fn expand_saved(mut s: SolState, index: u64) {
@@ -235,6 +235,7 @@ priv fn expand_saved(mut s: SolState, index: u64) {
         if index < base + job.paths.len() {
             if !(job.resume_tree is .Some(tree) && !tree.files.is_empty()) { return }
             let opening = !job.expanded
+            let children = if opening && job.resume_tree is .Some(tree) { tree.files.len() } else { 0u64 }
             // VecDeque.get borrows the job. Rotate to update it in place
             // without cloning its file list or changing dispatch order.
             for k in 0..n {
@@ -242,7 +243,7 @@ priv fn expand_saved(mut s: SolState, index: u64) {
                 if k == j { item.expanded = opening }
                 s.queue.push_back(move item)
             }
-            expansion_changed(mut s)
+            expansion_changed(mut s, index, children)
             return
         }
         base += job.paths.len()
@@ -251,8 +252,9 @@ priv fn expand_saved(mut s: SolState, index: u64) {
     if i >= s.offline.len() || s.offline[i].children.is_empty() { return }
     let opening = !s.offline[i].expanded
     s.offline[i].expanded = opening
-    set_folder(mut s.queue_folders.offline, i, if opening { s.offline[i].children.len() } else { 0 })
-    expansion_changed(mut s)
+    let count = if opening { s.offline[i].children.len() } else { 0u64 }
+    set_folder(mut s.queue_folders.offline, i, count)
+    expansion_changed(mut s, index, count)
 }
 
 priv fn expand_transfer(mut s: SolState, index: u64) {
@@ -283,5 +285,5 @@ priv fn expand_transfer(mut s: SolState, index: u64) {
         set_folder(mut s.queue_folders.succeeded, index, count)
     }
     // A folder opened during discovery can gain its first children later.
-    if children > 0 { expansion_changed(mut s) }
+    if children > 0 { expansion_changed(mut s, index, count) }
 }
