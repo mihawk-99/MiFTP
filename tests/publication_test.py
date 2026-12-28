@@ -1687,6 +1687,69 @@ class PublicationTest(unittest.TestCase):
                     self.assertIn(stages[0].name, result.stderr)
                     stages[0].unlink()
 
+    def test_stage_rechecks_accept_only_equivalent_modify_padding(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for profile in ("checked", "listed", "denied"):
+            denied = profile == "denied"
+            for before, after, same in ((".10", ".1", True), ("", ".000", True),
+                                        (".1234567891", ".12345678910", True), (".1234567891", ".1234567892", False),
+                                        (".1", ".100000001", False), (".1", "", False)):
+                with self.subTest(profile=profile, before=before, after=after):
+                    write(target, b"original", EARLY)
+                    target.chmod(0o600)
+                    stages, probes, commands = [], [], []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            if profile == "listed":
+                                return self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n MFMT\r\n211 End")
+                            return super().ftp_FEAT(line)
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            commands.append(cmd)
+                            return super().process_command(cmd, *args, **kwargs)
+
+                        def on_file_received(self, path):
+                            stages.append(Path(path))
+                            stages[-1].chmod(0o644)
+
+                        def stage_facts(self):
+                            probes.append(stages[-1])
+                            # The post-CHMOD observation precedes readback.
+                            fraction = before if len(probes) <= 2 else after
+                            mode = stages[-1].stat().st_mode & 0o777
+                            return f"type=file;size=6;modify=20200101000000{fraction};unique=x;unix.mode={mode:o};"
+
+                        def ftp_MLST(self, path):
+                            if stages and denied and Path(path) == target:
+                                return self.respond("550 Permission denied.")
+                            if not stages or Path(path) != stages[-1]:
+                                return super().ftp_MLST(path)
+                            self.respond(f"250-Listing\r\n {self.stage_facts()} {self.fs.fs2ftp(path)}\r\n250 End")
+
+                        def ftp_MLSD(self, path):
+                            if stages and denied:
+                                return self.respond("550 Permission denied.")
+                            if profile == "listed":
+                                rows = "type=file;size=8;modify=20150101000000; report\r\n"
+                                if stages:
+                                    rows += f"{self.stage_facts()} {stages[-1].name}\r\n"
+                                return self.push_dtp_data(rows.encode(), cmd="MLSD")
+                            return super().ftp_MLSD(path)
+
+                    with server(self.remote, Handler) as run:
+                        flags = [] if denied else ["--verify"]
+                        result = run(*flags, "upload", self.client, "/")
+                    self.assertGreaterEqual(len(probes), 3, result)
+                    self.assertEqual(result.returncode, int(denied or not same), result)
+                    self.assertEqual(target.read_bytes(), b"client" if same and not denied else b"original")
+                    self.assertEqual(commands.count("DELE"), int(denied and same), commands)
+                    self.assertEqual(stages[0].exists(), not same, result)
+                    if not same:
+                        self.assertIn(stages[0].name, result.stderr)
+                        stages[0].unlink()
+
     def test_verified_upload_rechecks_mlst_unique(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"original", EARLY)

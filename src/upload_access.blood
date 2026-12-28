@@ -18,12 +18,26 @@ priv struct UploadSnapshot {
     unique: str
 }
 
+// MLST and MLSD may pad the same UTC fraction differently between
+// probes. Remove only trailing zeros from internal upload snapshots.
+// Preserve all significant digits, even beyond nanosecond precision.
+priv fn upload_version(move entry: RemoteEntry) -> RemoteEntry {
+    let end = entry.modify.len()
+    if end > 15 && entry.modify.byte(14) == '.' && entry.modify.byte(end-1) == '0' &&
+       remote_time_ns(entry.modify) is .Some(_) {
+        while end > 15 && entry.modify.byte(end-1) == '0' { end -= 1 }
+        if end == 15 { end = 14 }
+        entry.modify = entry.modify[0..end].clone()
+    }
+    move entry
+}
+
 priv fn upload_snapshot(mut cli: FtpClient, path: str) -> Option<UploadSnapshot>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let unique = ""
     let .Some(entry) = probe_upload_info(mut cli, path, mut unique)? else { return .None }
-    .Some(UploadSnapshot { entry, unique })
+    .Some(UploadSnapshot { entry: upload_version(move entry), unique })
 }
 
 priv fn probe_upload_info(mut cli: FtpClient, path: str, mut unique: str) -> Option<RemoteEntry>
@@ -233,7 +247,7 @@ priv fn upload_still_matches(mut cli: FtpClient, stage: FileJob, proof: UploadCh
         .Ready | .Observed(_) | .Listed(_) => true,
         .Length => optional_size(mut cli, stage.remote_path)? == .Some(stage.size),
         .Inspected(expected) => upload_snapshot(mut cli, stage.remote_path)? is .Some(current) && current == expected,
-        .Legacy(expected) => remote_child(mut cli, stage.remote_path, false)? is .Some(current) && current == expected,
+        .Legacy(expected) => remote_child(mut cli, stage.remote_path, false)? is .Some(current) && upload_version(move current) == expected,
     }
 }
 
@@ -258,7 +272,7 @@ priv fn verified_pair(mut cli: FtpClient, path: str, saved: RemoteEntry, exact: 
     for e in move entries {
         if e.name == name { target = .Some(move e) }
         else if e.name == sibling {
-            if exact { matched = e == saved; continue }
+            if exact { matched = upload_version(move e) == saved; continue }
             // A fallback LIST cannot erase the identity or timestamp
             // recorded before the readback. Confirm omitted facts now.
             let file = join_remote_path(parent_remote_dir(path), sibling)
@@ -313,6 +327,7 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
                     fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
                 }
             }
+            let entry = upload_version(move entry)
             if !before_hash {
                 if cli.sftp == 0 && cli.feat.unix_mode { return .Observed(UploadSnapshot { entry, unique }) }
                 return .Ready
