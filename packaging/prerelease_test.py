@@ -7,6 +7,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -18,7 +19,7 @@ import build_macos
 import retry_preview
 import sign_macos
 from portable import manifest
-from prerelease import ASSETS, prepare, publish, pushed, release_files
+from prerelease import ASSETS, download_links, prepare, preview_name, publish, pushed, release_files, revisions
 from smoke_server import serving
 
 
@@ -139,52 +140,119 @@ class Prerelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             release_files(self.root)
 
-    def simulate(self, existing=None, corrupt=False):
+    def test_preview_order_uses_source_time_and_history_even_with_identical_seconds(self):
+        def name(sha, epoch, depth):
+            with patch("prerelease.command", side_effect=['    version: "1.0.0"', str(epoch), str(depth)]):
+                return preview_name(sha)
+
+        earlier, _ = name(self.other, 1798487366, 484)
+        later, title = name(self.head, 1798489143, 485)
+        simultaneous, _ = name("0" * 40, 1798489143, 486)
+        self.assertLess(earlier, later)
+        self.assertLess(later, simultaneous)
+        self.assertTrue(later.startswith("v1.0.0-preview.20261228201903.485.g"))
+        self.assertIn("2026-12-28 20:19 UTC", title)
+        self.assertIn(self.head[:12], title)
+        notes = download_links("example/MiFTP", later, self.head)
+        base = f"https://github.com/example/MiFTP/releases/download/{later}/"
+        self.assertEqual(notes.count(base), len(ASSETS) + 1)
+        for asset in [*ASSETS, "SHA256SUMS"]:
+            self.assertIn(f"({base}{asset})", notes)
+
+    def simulate(self, existing=None, corrupt=None, interrupt=None, legacy=False):
         state = {"targetCommitish": self.head, "isDraft": True, "isPrerelease": True, "url": "test"}
+        present = existing is not None
+        files = []
+        tag = "preview-" + self.head if legacy else "v1.0.0-preview.1.2.g" + self.head
         if existing:
             state.update(existing)
 
         def run(args, **kwargs):
+            nonlocal present
             self.assertEqual(args[:2], ["gh", "release"])
             self.steps.append(args[2])
             if args[2] == "view":
-                return subprocess.CompletedProcess(args, 0 if existing else 1, json.dumps(state))
+                if interrupt == "late" and self.steps[-2:] in (["create", "view"], ["edit", "view"]):
+                    return subprocess.CompletedProcess(args, 1, "", "release not found\n")
+                if interrupt == "denied":
+                    return subprocess.CompletedProcess(args, 1, "", "HTTP 403: denied")
+                if interrupt == "unavailable":
+                    return subprocess.CompletedProcess(args, 1, "", "HTTP 503")
+                if not present or args[3] != tag:
+                    return subprocess.CompletedProcess(args, 1, "", "release not found\n")
+                return subprocess.CompletedProcess(args, 0, json.dumps(state))
+            self.assertEqual(args[3], tag)
             if args[2] in ("create", "upload"):
                 if args[2] == "create":
                     self.assertIn("--draft", args)
                     self.assertIn("--prerelease", args)
-                state["assets"] = [{"name": path.name, "size": path.stat().st_size}
-                                   for path in args if isinstance(path, Path)]
-                if corrupt:
+                    self.assertFalse(present)
+                    present = True
+                self.assertTrue(state["isDraft"])
+                files[:] = [path for path in args if isinstance(path, Path)]
+                state["assets"] = [{"name": path.name, "size": path.stat().st_size} for path in files]
+                if corrupt == "digest":
                     state["assets"][0]["digest"] = "sha256:" + "0" * 64
+            elif args[2] == "download":
+                self.assertTrue(state["isDraft"])
+                directory = args[args.index("--dir") + 1]
+                for path in files:
+                    if corrupt != "missing" or path != files[0]:
+                        shutil.copyfile(path, directory / path.name)
+                if corrupt in ("binary", "checksums"):
+                    victim = files[-1] if corrupt == "checksums" else files[0]
+                    (directory / victim.name).write_bytes(b"changed")
             elif args[2] == "edit":
                 self.assertIn("--latest=false", args)
                 self.assertIn("--prerelease", args)
                 state["isDraft"] = False
             else:
                 self.fail("Unexpected release operation")
+            if interrupt == "timeout" and args[2] == "create":
+                raise subprocess.TimeoutExpired(args, 120)
+            if interrupt == args[2] and self.steps.count(args[2]) == 1:
+                return subprocess.CompletedProcess(args, 1, "", "connection reset by peer")
             return subprocess.CompletedProcess(args, 0)
 
         self.steps = []
-        with patch.dict(os.environ, GITHUB_REPOSITORY="local/test"), \
+        with patch.dict(os.environ, GITHUB_REPOSITORY="local/test", GITHUB_STEP_SUMMARY=""), \
                 patch("prerelease.subprocess.run", side_effect=run), \
-                patch("prerelease.command", side_effect=lambda *_: json.dumps(state)), patch("builtins.print"):
+                patch("prerelease.preview_name", return_value=("v1.0.0-preview.1.2.g" + self.head, "preview")), \
+                patch("prerelease.time.sleep"), patch("builtins.print"):
             publish(self.head, self.root)
 
     def test_draft_upload_verification_and_retry(self):
         self.packages()
         self.simulate()
-        self.assertEqual(self.steps, ["view", "create", "edit"])
+        self.assertEqual(self.steps, ["view", "view", "create", "view", "download", "edit", "view"])
         self.simulate({"isDraft": True})
-        self.assertEqual(self.steps, ["view", "upload", "edit"])
+        self.assertEqual(self.steps, ["view", "upload", "view", "download", "edit", "view"])
         self.simulate({"isDraft": False})
         self.assertEqual(self.steps, ["view"])
+        self.simulate({"isDraft": False}, legacy=True)
+        self.assertEqual(self.steps, ["view", "view"])
+        self.simulate({"isDraft": True}, legacy=True)
+        self.assertEqual(self.steps, ["view", "view", "upload", "view", "download", "edit", "view"])
         with self.assertRaises(ValueError):
             self.simulate({"targetCommitish": self.other})
         self.assertEqual(self.steps, ["view"])
-        with self.assertRaises(ValueError):
-            self.simulate(corrupt=True)
-        self.assertEqual(self.steps, ["view", "create"])
+        for fault in ("digest", "binary", "checksums", "missing"):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                self.simulate(corrupt=fault)
+            self.assertNotIn("edit", self.steps)
+
+    def test_reconcile_lost_responses_without_publishing_twice(self):
+        self.packages()
+        for step in ("create", "download", "edit", "timeout", "late"):
+            with self.subTest(step=step):
+                self.simulate(interrupt=step)
+                self.assertEqual(self.steps.count("create"), 1)
+                self.assertEqual(self.steps.count("edit"), 1)
+                self.assertEqual(self.steps.count("upload"), int(step in ("create", "download", "timeout")))
+        for cause, attempts in [("denied", 1), ("unavailable", 3)]:
+            with self.assertRaises(RuntimeError):
+                self.simulate(interrupt=cause)
+            self.assertEqual(self.steps, ["view"] * attempts)
 
 
 class RunnerRecovery(unittest.TestCase):
@@ -199,7 +267,7 @@ class RunnerRecovery(unittest.TestCase):
                            message="The job was not acquired by Runner of type hosted even after multiple attempts")
 
     def exercise(self, jobs, event=None, current=None, reason=None):
-        def read(args):
+        def read(args, **kwargs):
             if args[-1].endswith("/jobs?per_page=100"):
                 return json.dumps([{"jobs": [{"conclusion": "success"}]},
                                    {"jobs": [*jobs, {"conclusion": "skipped"}]}])
@@ -239,6 +307,64 @@ class RunnerRecovery(unittest.TestCase):
             self.exercise([self.missed], current=dict(self.run, **change)).assert_not_called()
         second = dict(self.run, run_attempt=2)
         self.exercise([self.missed], event=second, current=second).assert_called_once()
+
+    def test_first_new_builder_can_restore_only_a_verified_capacity_failure(self):
+        old = dict(self.run, head_branch="main", run_attempt=3, created_at="2026-12-28T14:00:00Z",
+                   updated_at="2026-12-28T14:47:00Z")
+        previous = dict(old, id=24, head_sha="b" * 40, conclusion="success", created_at="2026-12-28T14:30:00Z")
+        current = dict(previous, id=25, head_sha="c" * 40, created_at="2026-12-28T15:00:00Z")
+
+        def choose(failed=old, prev=previous, tagged=False, ancestor=True, changed=True, jobs=None):
+            history = {"workflow_runs": [current, prev, failed]}
+
+            def read(args, **kwargs):
+                if args[:2] == ["gh", "api"]:
+                    return json.dumps(history)
+                self.assertEqual(args[:3], ["git", "tag", "--list"])
+                return b"preview" if tagged else b""
+
+            def git(args):
+                self.assertIn(args[1], ("merge-base", "diff"))
+                code = int(not ancestor if args[1] == "merge-base" else changed)
+                return subprocess.CompletedProcess(args, code)
+
+            with patch.object(subprocess, "check_output", side_effect=read), \
+                    patch.object(subprocess, "run", side_effect=git), \
+                    patch.object(retry_preview, "unassigned_jobs", side_effect=jobs or [[88]] * 3) as check:
+                result = retry_preview.missed_push(self.repo, current["id"], current["head_sha"])
+                if result:
+                    self.assertEqual([call.args[0]["run_attempt"] for call in check.call_args_list], [1, 2, 3])
+                return result
+
+        self.assertEqual(choose(), old["head_sha"])
+        self.assertEqual(choose(prev=old), old["head_sha"])
+        for options in (dict(tagged=True), dict(ancestor=False), dict(changed=False), dict(jobs=[[88], None]),
+                        dict(prev=dict(previous, created_at="2026-12-28T14:49:00Z")),
+                        dict(failed=dict(old, conclusion="cancelled")), dict(failed=dict(old, run_attempt=2)),
+                        dict(failed=dict(old, head_branch="topic")), dict(failed=dict(old, event="workflow_dispatch"))):
+            with self.subTest(options=options):
+                self.assertIsNone(choose(**options))
+
+    def test_history_outage_never_blocks_current_push_or_changes_manual_builds(self):
+        head = "d" * 40
+        event = {"before": "0" * 40, "commits": [{"id": head}]}
+        env = dict(GITHUB_EVENT_NAME="push", GITHUB_RUN_ATTEMPT="1", GITHUB_REF="refs/heads/main",
+                   GITHUB_RUN_ID="65", GITHUB_REPOSITORY=self.repo)
+        with patch.dict(os.environ, env), patch("prerelease.missed_push") as check, patch("builtins.print"):
+            check.side_effect = subprocess.TimeoutExpired("gh", 20)
+            self.assertEqual(revisions(event, head), [head])
+            check.side_effect = None
+            check.return_value = self.run["head_sha"]
+            self.assertEqual(revisions(event, head), [head, self.run["head_sha"]])
+            check.return_value = head
+            self.assertEqual(revisions(event, head), [head])
+            check.reset_mock()
+            for values in (dict(GITHUB_EVENT_NAME="workflow_dispatch"), dict(GITHUB_RUN_ATTEMPT="2"),
+                           dict(GITHUB_REF="refs/heads/topic")):
+                with patch.dict(os.environ, values):
+                    self.assertEqual(revisions(event, head), [head])
+            self.assertEqual(revisions({"deleted": True}, head), [])
+            check.assert_not_called()
 
 
 class SmokeServer(unittest.TestCase):

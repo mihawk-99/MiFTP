@@ -5,7 +5,7 @@
 
 ## Choose your download
 
-Open [Releases](https://github.com/mihawk-99/MiFTP/releases), choose a preview and download **one file**. Each includes the app, artwork and its runtime libraries. You can keep the file anywhere you have permission to run it.
+Open [Releases](https://github.com/mihawk-99/MiFTP/releases) and choose **one file** from the download table in the newest preview. The date in the title is the source commit time in UTC. Each download includes the app, artwork and its runtime libraries. You can keep the file anywhere you have permission to run it.
 
 | Computer | Download |
 | --- | --- |
@@ -28,9 +28,13 @@ The Linux jobs use the locked Blood toolchain and Debian 13. Windows and Mac bui
 
 If GitHub cannot assign a hosted runner, the [recovery workflow](../.github/workflows/recover-preview.yml) checks the failed push, job assignments and GitHub's own annotations. It retries only jobs that never received a machine and their dependents, preserving successful outputs. The Mac build uses macOS 26 first, macOS 15 on the second attempt and macOS 26 on the third. Recovery stops after two retries. A manual cancellation, publisher request, build failure or failed test stops the automatic retry. Recovery uses the default branch's code and has no permission to publish a release.
 
+When all three attempts miss a runner, the next push to `main` can restore one missed preview using updated build tools. It checks the ten most recent main pushes and requires a missing preview tag, a commit in the current branch history, changed packaging or build instructions, and a confirmed runner shortage on every attempt. That commit goes through the full build and test process again. Later pushes do not keep retrying it. A failure to read the build history leaves the current push free to build.
+
 Each runner moves a copy of its finished download into an empty folder, loads the artwork and replays desktop gestures through SDL. After the headless rendering test it opens a platform window using X11 under Xvfb, Windows or Cocoa. The checks cover file selection by letter, Shift, Unicode, dragging and cancelling, settings and queue tabs. Each download must preserve bytes and dates in FTP, handle native line endings in Auto and ASCII, reject untrusted FTPS and SFTP servers before login and complete verified uploads and downloads on loopback. Linux also exercises the menus on a virtual display.
 
-Only the publishing job can write releases. It checks the eight filenames, executable formats and architectures, uploads a draft, verifies the assets and publishes a prerelease tagged `preview-<full commit SHA>`. Rerunning the job can finish a matching draft and leaves an existing published release alone.
+Only the publishing job can write releases. It checks the eight filenames, executable formats and architectures, then uploads a draft. It downloads all eight files and `SHA256SUMS` from GitHub and compares the bytes with the tested files before publishing. A mismatch leaves the draft unpublished. A temporary network error allows two further attempts. Each one checks the release state first to avoid publishing twice.
+
+Preview tags include the version, source time in UTC, commit count and full commit ID. This keeps same-day builds in order when an older build takes longer. The release page and Actions summary link directly to each download. Earlier `preview-<full commit SHA>` links still work. Reruns can finish matching drafts and leave published releases alone.
 
 To rebuild a failed preview after a packaging fix, use **Actions → MiFTP prereleases → Run workflow** and enter the full source commit SHA. The workflow checks that it belongs to the selected branch and uses that revision’s application, resources, dependency lock and tests with the current packaging tools.
 

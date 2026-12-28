@@ -14,23 +14,22 @@ MAX_ATTEMPTS = 3
 NO_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
 
 
-def eligible(run, repo):
+def eligible(run, repo, *, exhausted=False):
+    attempts = (MAX_ATTEMPTS,) if exhausted else range(1, MAX_ATTEMPTS)
     return (run.get("path") == ".github/workflows/prerelease.yml" and
             run.get("event") == "push" and run.get("status") == "completed" and
             run.get("conclusion") == "failure" and
             (run.get("head_repository") or {}).get("full_name") == repo and
             type(run.get("id")) is int and run["id"] > 0 and
-            type(run.get("run_attempt")) is int and 1 <= run["run_attempt"] < MAX_ATTEMPTS and
+            type(run.get("run_attempt")) is int and run["run_attempt"] in attempts and
             re.fullmatch("[0-9a-f]{40}", run.get("head_sha", "")) is not None)
 
 
 def pages(path):
-    return json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", path]))
+    return json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", path], timeout=20))
 
 
-def recover(event, repo):
-    if not eligible(event, repo):
-        return None
+def unassigned_jobs(event, repo):
     run = event["id"]
     attempt = event["run_attempt"]
     root = f"repos/{repo}"
@@ -51,10 +50,46 @@ def recover(event, repo):
                        for items in notes for note in items):
                 return None
             failed.append(job_id)
+    return failed
+
+
+def missed_push(repo, current_id, head):
+    """Give one missed main preview a single chance on a newer build recipe."""
+    path = f"repos/{repo}/actions/workflows/prerelease.yml/runs?branch=main&event=push&per_page=10"
+    recent = json.loads(subprocess.check_output(["gh", "api", path], timeout=20))["workflow_runs"]
+    pushes = sorted((run for run in recent if run["id"] <= current_id and run["head_branch"] == "main"),
+                    key=lambda run: run["id"], reverse=True)
+    if len(pushes) < 2 or pushes[0]["id"] != current_id or pushes[0]["head_sha"] != head:
+        return None
+    # Only the first push after the outage can claim it. A later build or
+    # test failure must not make us repeat this work on every future push.
+    for run in pushes[1:]:
+        if not (eligible(run, repo, exhausted=True) and
+                pushes[1]["created_at"] < run["updated_at"] <= pushes[0]["created_at"]):
+            continue
+        sha = run["head_sha"]
+        if (sha == head or subprocess.run(["git", "merge-base", "--is-ancestor", sha, head]).returncode or
+                subprocess.check_output(["git", "tag", "--list", "preview-" + sha, "v*-preview.*.g" + sha]) or
+                subprocess.run(["git", "diff", "--quiet", sha, head, "--",
+                                ".github/workflows/build-preview.yml", "packaging"]).returncode != 1):
+            continue
+        if all(unassigned_jobs(dict(run, run_attempt=n), repo) for n in range(1, MAX_ATTEMPTS + 1)):
+            return sha
+    return None
+
+
+def recover(event, repo):
+    if not eligible(event, repo):
+        return None
+    failed = unassigned_jobs(event, repo)
     if not failed:
         return None
 
     # Another attempt might already have started since the completion event.
+    run = event["id"]
+    attempt = event["run_attempt"]
+    root = f"repos/{repo}"
+    base = f"{root}/actions/runs/{run}"
     current = json.loads(subprocess.check_output(["gh", "api", base]))
     if not eligible(current, repo) or any(current[key] != event[key] for key in ("id", "run_attempt", "head_sha")):
         return None
