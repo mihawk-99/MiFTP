@@ -54,13 +54,15 @@ priv fn refresh_file_pane(mut s: SolState, side: ActivePane, move pane: Browser)
     let path = if s.drag is .Some(drag) && drag.target == .Some(side) && (!drag.external || side is .Remote) {
         drop_path(s, side, drag)
     } else { "" }
-    if side is .Local {
-        replace_listing(mut s.local, move pane, s.local_rows)
-        populate_tree(mut s.local_tree, s.local, true)
-    } else {
-        replace_listing(mut s.remote, move pane, s.remote_rows)
-        populate_tree(mut s.remote_tree, s.remote, true)
+    let previous = if side is .Local { swap_listing(mut s.local, move pane, s.local_rows) }
+                   else { swap_listing(mut s.remote, move pane, s.remote_rows) }
+    // Both panes share one slot. A rapid sequence of refreshes cannot
+    // accumulate an unbounded backlog of old listings.
+    if previous.len() > BACKGROUND_ROWS && s.retired_listing.is_empty() {
+        s.retired_listing = move previous
     }
+    if side is .Local { populate_tree(mut s.local_tree, s.local, true) }
+    else { populate_tree(mut s.remote_tree, s.remote, true) }
     if path.is_empty() { return }
     let .Some(drag) = std.mem.replace(mut s.drag, .None) else { return }
     if side is .Local { resolve_slot(mut drag, s.local, s.local_tree) }
@@ -75,14 +77,14 @@ priv struct FileSweep {
     anchor: u64
     end: u64
     can_drop: bool
-    keep: std.Set<str> = std.Set.new<str>()
+    keep: FileMarks = FileMarks {}
 }
 
 priv fn start_sweep(pane: Browser, i: u64, mods: u16) -> Option<FileSweep> {
     let ctrl = (mods & 0xc0) != 0
     let shift = (mods & 3) != 0
     let blank = i == pane.items.len()
-    if !blank && !ctrl && !shift && pane.marked.contains_str(pane.items[i].name) { return .None }
+    if !blank && !ctrl && !shift && pane.marked.has_row(pane.items[i].name) { return .None }
     let sweep = FileSweep { top: pane.top, anchor: if shift { pane.anchor } else { i }, end: i,
                             can_drop: !blank && !ctrl && !shift }
     if ctrl && shift { sweep.keep = pane.marked.clone() }
@@ -109,7 +111,7 @@ priv fn sweep_rows(mut pane: Browser, mut sweep: FileSweep, v: Layout, r: Rect, 
     // reversing direction. Ctrl toggles it back on the return trip.
     for i in std.num.min(next, sweep.end)..std.num.max(next, sweep.end) {
         let j = if i < sweep.anchor { i } else { i + 1 }
-        if j < count && !sweep.keep.contains_str(pane.items[j].name) { toggle_mark(mut pane, j) }
+        if j < count && !sweep.keep.has_row(pane.items[j].name) { toggle_mark(mut pane, j) }
     }
     sweep.end = next
     pane.selected = std.num.min(next, count - 1)
@@ -152,7 +154,7 @@ priv fn update_drag(mut s: SolState, v: Layout, x: f64, y: f64) {
         else { resolve_slot(mut drag, s.remote, s.remote_tree) }
         if !drag.external && side == drag.source {
             let destination = drop_path(s, side, drag)
-            let valid = if local { move_target(s.local, destination) } else { move_target(s.remote, destination) }
+            let valid = if local { move_target(s.local, destination, drag.folder) } else { move_target(s.remote, destination, drag.folder) }
             if !valid { drag.target = .None }
         }
     }
@@ -188,7 +190,7 @@ priv fn row_press(mut pane: Browser, i: u64, rows: u64, mods: u16) -> bool {
     let shift = (mods & 3) != 0
     // Wait for button-up before collapsing a multi-selection. Otherwise a
     // drag starting on one of its rows would transfer just that row.
-    if !ctrl && !shift && pane.marked.len() > 1 && pane.marked.contains_str(pane.items[i].name) {
+    if !ctrl && !shift && pane.marked.len() > 1 && pane.marked.has_row(pane.items[i].name) {
         pane.selected = i
         return true
     }
@@ -212,8 +214,8 @@ priv fn begin_drag(mut s: SolState, side: ActivePane, i: u64, x: f64, y: f64, mo
     }
     let collapse = if side is .Local { row_press(mut s.local, i, s.local_rows, mods) }
                    else { row_press(mut s.remote, i, s.remote_rows, mods) }
-    let selected = if side is .Local { s.local.marked.contains_str(s.local.items[i].name) }
-                   else { s.remote.marked.contains_str(s.remote.items[i].name) }
+    let selected = if side is .Local { s.local.marked.has_row(s.local.items[i].name) }
+                   else { s.remote.marked.has_row(s.remote.items[i].name) }
     if selected || sweep is .Some(_) {
         s.drag = .Some(Drag { source: side, index: i, start_x: x, start_y: y, x, y, collapse, sweep: move sweep })
     }
@@ -299,11 +301,11 @@ priv fn context_menu(mut s: SolState, a: Action, x: f64, y: f64) {
         s.active = pane
         if pane is .Local {
             if index >= s.local.items.len() { return }
-            if !s.local.marked.contains_str(s.local.items[index].name) { select_row(mut s.local, index, s.local_rows) }
+            if !s.local.marked.has_row(s.local.items[index].name) { select_row(mut s.local, index, s.local_rows) }
             else { s.local.selected = index }
         } else {
             if index >= s.remote.items.len() { return }
-            if !s.remote.marked.contains_str(s.remote.items[index].name) { select_row(mut s.remote, index, s.remote_rows) }
+            if !s.remote.marked.has_row(s.remote.items[index].name) { select_row(mut s.remote, index, s.remote_rows) }
             else { s.remote.selected = index }
         }
     } else if a is .Tree { pane, index, .. } {

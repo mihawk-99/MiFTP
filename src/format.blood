@@ -7,11 +7,19 @@ priv fn is_ftps(value: str) -> bool {
     value == "ftps" || value == "ftps-implicit"
 }
 
+priv fn transport_kind(name: str) -> Option<Transport> {
+    match name {
+        "ftp" => .Some(.Ftp), "ftps" => .Some(.Ftps), "ftps-implicit" => .Some(.Implicit),
+        "sftp" => .Some(.Sftp), _ => .None,
+    }
+}
+
 priv fn valid_protocol(value: str) -> bool {
-    value == "ftp" || is_ftps(value) || value == "sftp"
+    transport_kind(value) is .Some(_)
 }
 
 /// FTP server connection settings.
+@derive(Eq)
 pub struct ServerConfig {
     pub timeout: u64 = 30
     pub port_wait: u64 = 135
@@ -76,6 +84,7 @@ pub struct RemoteEntry {
     pub name: str
     pub is_dir: bool = false
     pub is_symlink: bool = false
+    priv multiple_links: bool = false
     pub size: u64 = 0
     pub size_known: bool = true
     priv joined_size: bool = false
@@ -350,18 +359,25 @@ pub fn fmt_bytes(b: u64) -> str {
     }
 }
 
-/// Format throughput as `XX.XX MiB/s (XXX.X Mbps)` given bytes and elapsed nanoseconds.
-pub fn fmt_speed(bytes: u64, elapsed_ns: u64) -> str {
+priv fn bytes_per_second(bytes: u64, elapsed_ns: u64) -> u64 {
     let ns: u64 = if elapsed_ns < 1_000_000 { 1_000_000 } else { elapsed_ns }
     // bytes per second = bytes * 1e9 / ns (avoid u64 overflow on multi-GB)
     let ms: u64 = ns / 1_000_000
-    let bps = if bytes/ms > std.u64.MAX/1000 { std.u64.MAX }
-              else { add_size((bytes/ms)*1000, ((bytes%ms)*1000)/ms) }
-    let mibs_str = fmt_fixed2(bps, 1024 * 1024)
+    if bytes/ms > std.u64.MAX/1000 { std.u64.MAX }
+    else { add_size((bytes/ms)*1000, ((bytes%ms)*1000)/ms) }
+}
+
+priv fn mib_rate(bps: u64) -> str {
+    "${fmt_fixed2(bps, 1024 * 1024)} MiB/s"
+}
+
+/// Format throughput as `XX.XX MiB/s (XXX.X Mbps)` given bytes and elapsed nanoseconds.
+pub fn fmt_speed(bytes: u64, elapsed_ns: u64) -> str {
+    let bps = bytes_per_second(bytes, elapsed_ns)
     let mbps_x10: u64 = bps / 12_500
     let mbps_w: u64 = mbps_x10 / 10
     let mbps_f: u64 = mbps_x10 % 10
-    "$mibs_str MiB/s ($mbps_w.$mbps_f Mbps)"
+    "${mib_rate(bps)} ($mbps_w.$mbps_f Mbps)"
 }
 
 /// Format lowercase hex for a 32-byte SHA-256 digest.

@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv struct IdleControl {
+    first: str
+    last: str = ""
+    sent: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    reads: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    opened: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+// The control handle is a local file. A fresh connection attempt is
+// counted and refused here, so a regression cannot contact a server.
+priv layer Net.IdleControl(probe: IdleControl, closed: std.sync.WaitFlag): std.sys.Net needs { std.sys.Net, std.sys.Fs } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = probe.opened.fetch_add(1, .Relaxed)
+        fail std.sys.IoError { kind: .WouldBlock, path: "" }
+    }
+    fn send_from(fd: std.os.Fd, bytes: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        assert (try bytes.to_str()) is .Ok("PASV\r\n")
+        let _ = probe.sent.fetch_add(1, .Relaxed)
+        bytes.len() - offset
+    }
+    fn recv_upto(fd: std.os.Fd, mut buf: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        let part = probe.reads.fetch_add(1, .Relaxed)
+        if part == 0 { buf.push_str(probe.first); return probe.first.len() }
+        if part == 1 { buf.push_str(probe.last); return probe.last.len() }
+        0
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close_quiet(move fd)
+        closed.notify_all()
+    }
+    ..
+}
+
+priv enum LoginCheck { Replace, Reject, Fresh, Cancel, Changed }
+
+priv fn check_idle_control(probe: IdleControl, check: LoginCheck, login: BrowserLogin, closed: std.sync.WaitFlag)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, SecureIO, std.tasks.Tasks }
+{
+    let .Ok(peer) = try std.sys.SocketAddr.parse_ip("127.0.0.1", 21) else { assert false; return }
+    let .Ok(fd) = try std.sys.Fs.open("package.blood", .Read) else { assert false; return }
+    let job = SolJob { cfg: ServerConfig {}, opts: EngineOptions { max_retries: 0 },
+                       feat: ServerFeatures { probed: true, mlsd: true, mlst: true },
+                       op: .Refresh, local: "/", remote: "/" }
+    let cli = FtpClient { cfg: job.cfg.clone(), feat: job.feat, peer, ctrl_fd: move fd,
+                          rx_buf: std.bytes.Bytes.new(), rx_pos: 0, io_buf: std.bytes.Bytes.new() }
+    let reply = SolReply {}
+    provide { Net.IdleControl(probe, closed) } {
+        if check is .Cancel | .Changed {
+            if check is .Changed { cli.cfg.port = 2121 }
+            let previous = login.session.with { mut saved => std.mem.replace(mut saved, .Some(move cli)) }
+            if move previous is .Some(old) { FtpClient.close(move old); assert false }
+            if check is .Changed {
+                if move transfer_login(job, .Some(login), true) is .Some(old) {
+                    FtpClient.close(move old)
+                    assert false
+                }
+            } else {
+                scope {
+                    let token = std.tasks.scope_token()
+                    // Wait for the old handle to close. A sleep here could
+                    // cancel the original command before it sees the 421.
+                    let cancel = fork {
+                        let _ = closed.wait_timeout(1000000000)
+                        token.cancel()
+                    }
+                    let result = try fetch_remote(job, mut reply, .Some(login))
+                    std.tasks.Task.join_ok(move cancel)
+                    assert result is .Err(FtpError { msg }) && msg == "Cancelled"
+                }
+                assert !std.tasks.scope_cancelled()
+            }
+        } else {
+            cli.idle_browser = !(check is .Fresh)
+            let result = try fetch_listing(move cli, job, mut reply, .None)
+            if check is .Replace { assert result is .Ok(false) }
+            else { assert result.is_err() }
+        }
+        assert reply.remote is .None
+        assert probe.sent.load(.Relaxed) == (if check is .Changed { 0 } else { 1 })
+        assert probe.opened.load(.Relaxed) == 0
+        assert closed.is_set()
+    }
+}
+
+priv fn check_browser_login(move probe: IdleControl, check: LoginCheck)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, SecureIO, std.tasks.Tasks }
+{
+    let login = BrowserLogin {}
+    defer close_login(move login)
+    let closed = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move closed)
+    check_idle_control(probe, check, login, closed)
+}
+
+test "Idle browser accepts a complete expiration across control reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        check_browser_login(IdleControl { first: "530-Idle\r\n530 Not logged", last: " in.\r\n" }, .Replace)
+        check_browser_login(IdleControl { first: "421 Closing.\r\n" }, .Replace)
+        check_browser_login(IdleControl { first: "" }, .Replace)
+    }
+}
+
+test "Idle browser rejects truncated, malformed and additional replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        for input in ["421 Closing", "530-Idle\r\n", "530x Invalid.\r\n", "530 Signed out.\r\n200 More.\r\n",
+                      "150 Opening.\r\n", "350 Waiting.\r\n"] {
+            check_browser_login(IdleControl { first: input.clone() }, .Reject)
+        }
+    }
+}
+
+test "Idle browser does not replace a fresh connection a second time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        check_browser_login(IdleControl { first: "421 Closing.\r\n" }, .Fresh)
+    }
+}
+
+test "Idle browser cancellation on close prevents the replacement login" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        check_browser_login(IdleControl { first: "421 Closing.\r\n" }, .Cancel)
+    }
+}
+
+test "Idle browser drops a connection with changed settings before sending a command" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        check_browser_login(IdleControl { first: "" }, .Changed)
+    }
+}

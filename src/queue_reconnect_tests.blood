@@ -50,9 +50,9 @@ test "Reconnect a flat queue only merges compatible adjacent paths" {
     s.offline[8].local = "/target/alternate"
     s.offline[9].start_utc = 42
     s.offline[10].preserve_time = false
-    s.offline[11].filters = row_slot(TransferFilters { files: "*.bak" })
+    s.offline[11].extras = row_extras(row_slot(TransferFilters { files: "*.bak" }), [], [])
     s.offline[12].policy = .Resume
-    s.offline[13].encoding = "SHIFT_JIS"
+    s.offline[13].encoding = encoding_id("SHIFT_JIS")
     s.offline[14].stage_id = "7-5"
     let expected: Vec<TransferRow> = []
     for r in s.offline {
@@ -84,7 +84,7 @@ test "Reconnect long paths in either direction without copying each source and d
             let name = "document-avec-un-nom-très-long-$i"
             row.local = if upload { "$root/$name" } else { "/$name" }
             row.remote = if upload { "/$name" } else { "$root/$name" }
-            row.origin = .Some(QueueOrigin { dir: false, modified: .Some(i.to_i64()) })
+            row.origin = row_origin(.Some(QueueOrigin { dir: false, modified: .Some(i.to_i64()) }))
             row.selected = i == count-1
             s.offline.push(move row)
         }
@@ -105,7 +105,7 @@ test "Reconnect long paths in either direction without copying each source and d
             assert row.local == (if upload { "$root/$name" } else { "/$name" })
             assert row.remote == (if upload { "/$name" } else { "$root/$name" })
             assert row.selected == (i == count-1)
-            assert row.origin is .Some(origin) && origin.modified == .Some(i.to_i64())
+            assert saved_origin(row.origin) is .Some(origin) && origin.modified == .Some(i.to_i64())
         }
     }
 }
@@ -173,4 +173,23 @@ test "Reconnect keeps nested filename globs through folder dispatch" {
     begin_job(mut s, move job)
     refresh_matches(mut s)
     assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(0)
+}
+
+test "Preparing a restored flat selection reuses the journaled stage identifier" {
+    provide { std.sys.Host } {
+        let n = 4096u64
+        let s = fixture()
+        let job = new_job(s, .Upload)
+        let serial = 1000000000000000000u64 + n
+        job.stage_id = "$serial-$serial"
+        job.destination = "/target"
+        for i in 0..n { job.paths.push("/incoming/file-$i") }
+        s.running = transfer_rows(job)
+        sync_queue_rows(mut s)
+        let before = std.perf.heap_allocs()
+        let .Some(batch) = move prepare_batch(mut s, move job, 0) else { assert false; return }
+        assert std.perf.heap_allocs()-before < n
+        assert batch.meter.reuse_stage && batch.meter.rows.len() == n
+        for row in s.running { assert row.stage_id == batch.job.stage_id }
+    }
 }

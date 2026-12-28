@@ -208,7 +208,7 @@ test "Sol loads the blue butterfly and renders the desktop offscreen" {
         s.running[0].started = true
         s.running[0].transferred = 354334801
         s.running[0].progress = s.progress
-        s.running[0].speed = s.speed.clone()
+        s.running[0].speed_bps = .Some((8448u64*1048576+99)/100)
         s.running[1].outcome = FILE_OK
         s.running[2].outcome = FILE_OK
         sync_queue_rows(mut s)
@@ -399,26 +399,26 @@ test "Type to select cycles, wraps, scrolls, and keeps each pane independent" {
         s.local_rows = 2
         clear_marks(mut s.local)
         handle_key(mut s, 'D', 0, false)
-        assert s.local.selected == 0 && s.local.marked.contains_str("Desktop")
+        assert s.local.selected == 0 && s.local.marked.has_row("Desktop")
         handle_key(mut s, 'd', 0, false)
-        assert s.local.selected == 1 && s.local.marked.contains_str("Documents")
+        assert s.local.selected == 1 && s.local.marked.has_row("Documents")
         handle_key(mut s, 'd', 1, false)
         assert s.local.selected == 2 && s.local.top == 1 && s.local.anchor == 2
         handle_key(mut s, 'd', 0, false)
         assert s.local.selected == 0 && s.local.top == 0
         handle_key(mut s, 'z', 0, false)
-        assert s.local.marked.len() == 1 && s.local.marked.contains_str("Desktop")
+        assert s.local.marked.len() == 1 && s.local.marked.has_row("Desktop")
         handle_key(mut s, 'a', 0, false)
         assert s.local.selected == 4 && s.local.bytes == 536870912 && s.local.anchor == 4
         handle_key(mut s, KEY_DOWN, 1, false)
-        assert s.local.marked.len() == 2 && s.local.marked.contains_str("notes.txt")
+        assert s.local.marked.len() == 2 && s.local.marked.has_row("notes.txt")
         s.connected = true
         s.remote.items = [RemoteEntry { name: "Delta" }, RemoteEntry { name: "drop.zip" }]
         handle_key(mut s, KEY_RIGHT, 0, false)
         handle_key(mut s, 'd', 0, false)
-        assert s.remote.marked.contains_str("Delta")
+        assert s.remote.marked.has_row("Delta")
         handle_key(mut s, 'd', 0, false)
-        assert s.remote.marked.contains_str("drop.zip") && s.remote.marked.len() == 1
+        assert s.remote.marked.has_row("drop.zip") && s.remote.marked.len() == 1
         assert s.local.marked.len() == 2 && s.pending is .None && waiting_count(s) == 0
         edit(mut s, .RemotePath)
         handle_key(mut s, 'd', 0, false)
@@ -496,6 +496,8 @@ test "Sol and the commander share worker limits and transfer flags" {
 }
 
 priv extern service SolTest {
+    fn software(surface: u64) -> u64 = "SDL_CreateSoftwareRenderer"
+    fn blend(texture: u64, mode: u32) -> bool = "SDL_SetTextureBlendMode"
     fn dup(@ptr text: [u8]) -> u64 = "SDL_strdup"
     fn hint(key: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetHint"
     fn window_size(win: u64, w: i32, h: i32) -> bool = "SDL_SetWindowSize"
@@ -760,7 +762,7 @@ test "Sol desktop window and file actions" {
                 assert std.perf.now_ns() - start < 3000000000
                 assert s.pending is .Some(reload) && reload.op is .Remote && reload.remote == "$root/remote"
                 test_job(mut d, mut s)
-                assert s.remote.marked.contains_str("MiFTP test.bin") && s.remote.items.len() == 1
+                assert s.remote.marked.has_row("MiFTP test.bin") && s.remote.items.len() == 1
             }
             choose_transfer(mut d, mut s, .Download)
             test_job(mut d, mut s)
@@ -1018,7 +1020,7 @@ priv fn desktop_batches(mut d: Desktop, mut s: SolState, root: str)
     modifier.kind = 0x301
     modifier.c = 0
     event(mut d, mut s, modifier)
-    assert s.local.marked.len() == 3 && !s.local.marked.contains_str("b.bin")
+    assert s.local.marked.len() == 3 && !s.local.marked.has_row("b.bin")
     let local = d.layout.local
     let remote = d.layout.remote
     drag_between(mut d, mut s, local, remote)
@@ -1420,7 +1422,7 @@ test "A completed drop stays in aggregate progress and leaves the waiting tab ex
 }
 
 test "Sol reads local modification dates on files and folders and preserves selection on date sort" {
-    provide { std.sys.Host, Sol } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Sol } {
         assert epoch_to_mfmt_utc(-1) == "19691231235959"
         assert display_time("Dec 20 15:20") == "Dec 20 15:20"
         assert display_time("20261220152000").len() == 16

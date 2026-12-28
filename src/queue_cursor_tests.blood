@@ -209,3 +209,81 @@ test "Indexed batches preserve duplicate identities when navigating the end of a
         }
     }
 }
+
+test "Short queue ranges and Ctrl clicks agree with a full walk across live, waiting and saved transfers" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/src/a.txt", "/src/hidden.bin", "/src/b.txt"], "/dest")
+    for _ in 0..5 {
+        let job = new_job(s, .Upload)
+        job.destination = "/dest"
+        for i in 0..31 { job.paths.push(if i%4 == 2 { "/src/hidden.bin" } else { "/src/same.txt" }) }
+        s.queue.push_back(move job)
+    }
+    for _ in 0..3 {
+        s.offline.push(TransferRow { op: .Upload, host: "other", port: 21, local: "/src/same.txt", remote: "/same.txt" })
+    }
+    for term in ["", "*.txt"] {
+        apply_query(mut s, term, .Queued)
+        let last = waiting_count(s)-1
+        let picked: Vec<bool> = []
+        for _ in 0..last+1 { picked.push(false) }
+        let anchor = 0u64
+        for (index, ctrl, shift) in [
+            (0u64,false,false), (2,true,false), (last,true,false), (last,true,false),
+            (last-2,true,true), (22,true,false), (36,true,true), (10,false,true),
+            (last,false,true), (0,false,false), (127,false,true), (128,false,true),
+            (last,false,false), (last,true,false), (2,true,false), (0,false,true),
+        ] {
+            select_queue(mut s, index, ctrl, shift)
+            if !shift { anchor = index }
+            let count = 0u64
+            for i in 0..last+1 {
+                if i >= std.num.min(anchor,index) && i <= std.num.max(anchor,index) {
+                    picked[i] = includes_parent(s.queue_search, i) && (shift || !ctrl || !picked[i])
+                } else if !ctrl { picked[i] = false }
+                if picked[i] { count += 1 }
+                assert queue_selected(s, i) == picked[i]
+                if i < 3 {
+                    assert s.running[i].anchored == (i == anchor) && s.running[i].focused == (i == index)
+                } else if i >= last-2 {
+                    assert s.offline[i-(last-2)].anchored == (i == anchor)
+                    assert s.offline[i-(last-2)].focused == (i == index)
+                } else {
+                    let .Some(job) = s.queue.get((i-3)/31) else { assert false; return }
+                    assert (job.endpoints.anchor == .Some((i-3)%31)) == (i == anchor)
+                    assert (job.endpoints.caret == .Some((i-3)%31)) == (i == index)
+                }
+            }
+            assert queue_marked(s) == count && s.queue_anchor == .Some(anchor) && s.queue_caret == .Some(index)
+        }
+        queue_key(mut s, 27, false, false, false)
+        assert queue_marked(s) == 0 && s.queue_anchor is .None && s.queue_caret is .None
+    }
+}
+
+test "Queued reorder followed by Ctrl Space before the next meter sample retires old endpoints" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    job.paths = ["/src/a", "/src/b", "/src/c", "/src/d", "/src/e"]
+    s.running = transfer_rows(job)
+    sync_queue_rows(mut s)
+    select_queue(mut s, 0, false, false)
+    s.queue_choice = choose_waiting(s, 0)
+    adjust_chosen(mut s, .Last)
+    assert s.queue_order_dirty
+    queue_key(mut s, KEY_HOME, false, false, false)
+    queue_key(mut s, 32, true, false, false)
+    assert queue_marked(s) == 0 && s.running[0].focused
+    update_pending_rows(mut s, RowChanges {})
+    refresh_matches(mut s)
+    assert s.pending_rows[4] == 0 && s.queue_caret == .Some(4)
+    queue_key(mut s, KEY_HOME, false, false, false)
+    assert queue_marked(s) == 1 && s.running[1].selected && s.running[1].focused
+    assert !s.running[0].anchored && !s.running[0].focused
+    s.running[1].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [1u64] })
+    refresh_matches(mut s)
+    assert s.queue_anchor is .None && s.queue_caret is .None
+}

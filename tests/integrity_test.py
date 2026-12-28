@@ -26,6 +26,56 @@ def write(file, payload, stamp):
     os.utime(file, (stamp, stamp))
 
 
+class StrictUploadRace:
+    """Edit one file during comparison, keeping the same size and mtime."""
+
+    def __init__(self, source, folder, edit_stage):
+        self.target = folder / source.name
+        self.edit_stage = edit_stage
+        self.stage = None
+        self.edited = None
+        self.stores = []
+        self.data = b"A" * (256 * 1024 + 11)
+        self.original = b"original"
+        write(source, self.data, MIDDLE)
+        write(self.target, self.original, EARLY)
+
+    def edit(self, path):
+        if self.edited is not None:
+            return
+        # Preserve the inode, size, mtime and both ends of the file.
+        before = path.stat()
+        with path.open("r+b") as stream:
+            stream.seek(before.st_size // 2)
+            stream.write(b"!")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert path.stat().st_mtime_ns == before.st_mtime_ns
+        payload = self.data if self.edit_stage else self.original
+        middle = len(payload) // 2
+        self.edited = payload[:middle] + b"!" + payload[middle + 1:]
+        assert path.read_bytes() == self.edited
+
+    def reading(self, path):
+        if path.suffix == ".part":
+            self.stage = path
+        elif path == self.target and self.stage and self.edit_stage:
+            self.edit(self.stage)
+
+    def sent(self, path):
+        # The old bytes have left the server, but the rename has not begun.
+        if path == self.target and self.stage and not self.edit_stage:
+            self.edit(self.target)
+
+    def check(self):
+        assert self.edited is not None, "Comparison was never reached"
+        assert self.stores == [self.stage], self.stores
+        assert self.target.read_bytes() == (self.original if self.edit_stage else self.edited)
+        if self.edit_stage:
+            assert self.stage.read_bytes() == self.edited
+        elif self.stage.exists():
+            assert self.stage.read_bytes() == self.data
+
+
 @contextmanager
 def server(root, handler):
     handler.authorizer = DummyAuthorizer()

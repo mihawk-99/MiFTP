@@ -249,13 +249,34 @@ def integration(root):
                         value = stream.read(1)[0]
                         stream.seek(0)
                         stream.write(bytes([value ^ 1]))
+                damaged = partial(remote)[0]
+                damaged_bytes = damaged.read_bytes()
+                damaged_time = damaged.stat().st_mtime_ns
+                down_offset = partial(local)[0].stat().st_size
             offsets.clear()
             child = start()
             try:
-                wait_for(child, lambda: len(saved()) == 2 and all(r["outcome"] == 1 for r in saved()),
-                         "both transfers in successful history")
+                wait_for(child, lambda: len(saved()) == 2 and all(r["outcome"] for r in saved()),
+                         "both transfers in history")
             finally:
                 stop(child)
+            results = {r["remote"]: r for r in saved()}
+            assert results["/down"]["outcome"] == 1, results
+            assert (local / "down").read_bytes() == (remote / "down").read_bytes()
+            assert not partial(local)
+            if mode == "corrupt":
+                # The local prefix was checked and the download restarted.
+                # A changed remote checkpoint could belong to another writer.
+                assert offsets == [down_offset], offsets
+                assert results["/up"]["outcome"] == 4, results
+                assert results["/up"]["reason"] == "Partial upload changed. Check the .part file before retrying.", results
+                assert (remote / "up").read_bytes() == OLD
+                assert partial(remote) == [damaged]
+                assert damaged.read_bytes() == damaged_bytes and damaged.stat().st_mtime_ns == damaged_time
+                damaged.unlink()
+                print("PASS corrupt download prefix recovered and changed upload checkpoint preserved")
+                continue
+            assert results["/up"]["outcome"] == 1, results
             resumed[mode] = (sorted(offsets), sorted(lengths))
             assert not partial(local) and not partial(remote)
             for name in ("up", "down"):

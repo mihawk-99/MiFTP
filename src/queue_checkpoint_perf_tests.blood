@@ -11,7 +11,7 @@ priv fn measure_flat_checkpoint(root: str, count: u64) needs { std.tasks.Tasks, 
             local: "/local/data/item-$i.txt", remote: "/archive/files/item-$i.txt", op: .Upload,
             host: "127.0.0.1", user: "anonymous", port: 21, size: 25,
             stage_id: "12345-123456789", policy: .Resume, verify: true,
-            origin: .Some(QueueOrigin { dir: false, modified: .Some(1700000000000000000) }),
+            origin: row_origin(.Some(QueueOrigin { dir: false, modified: .Some(1700000000000000000) })),
         })
     }
     let start = std.perf.now_ns()
@@ -82,6 +82,57 @@ test "Flat running checkpoint preserves paged history and pending rows" {
                 else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1500u64 }
         for count in [50u64, n] {
             assert (try std.test.with_temp_dir_in(root, "miftp-checkpoint") { path => measure_flat_checkpoint(path, count) }).is_ok()
+        }
+    }
+}
+
+test "Profile flat queue saves with changing dates and identical exclusions" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1537u64 }
+        for filtered in [false, true] {
+            for completed in [false, true] {
+                let tmp = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+                assert (try std.test.with_temp_dir_in(tmp, "miftp-pages") { root =>
+                    let s = delta_state(root, n)
+                    for i in 0..n {
+                        s.running[i].local = "/incoming/long name in the long parent folder/$i.txt"
+                        s.running[i].remote = "/remote/long name in the long parent folder/$i.txt"
+                        s.running[i].size = i * 7610
+                        s.running[i].origin = row_origin(.Some(QueueOrigin { dir: false, modified: .Some(i.to_i64() + 1766000000000000000) }))
+                        s.running[i].priority = (i%3+1).to_u8()
+                        s.running[i].started = true
+                        s.running[i].stage_id = "12345-1749279649000000000"
+                        if filtered {
+                            let rules = TransferFilters { files: "*.rej;*.bak", folders: ".cache" }
+                            s.running[i].extras = row_extras(row_slot(move rules), [], [])
+                        }
+                        if completed { s.running[i].outcome = if i%50 == 0 { FILE_SKIPPED } else { FILE_OK } }
+                    }
+                    if completed { archive_transfer(mut s, false, "") }
+                    let before = std.perf.heap_bytes()
+                    let heap = std.perf.heap_allocs()
+                    let start = std.perf.now_ns()
+                    checkpoint_queue(mut s, true)
+                    let duration = (std.perf.now_ns()-start)/1000
+                    let memory = std.perf.heap_bytes()-before
+                    let allocations = std.perf.heap_allocs()-heap
+                    let size = 0u64
+                    for key in s.queue_parts.keys_view() {
+                        if s.queue_parts.get_cloned_str(key) is .Some(st) { size += st.len }
+                    }
+                    assert !s.queue_dirty && !s.queue_save_error
+                    let restored = SolState {}
+                    let load = std.perf.now_ns()
+                    load_queue(mut restored, s.queue_path)
+                    let read = (std.perf.now_ns()-load)/1000
+                    assert restored.offline.len()+restored.succeeded.len() == n
+                    assert restored.succeeded.len() == (if completed { n } else { 0u64 })
+                    assert queue_text(restored) == queue_text(s)
+                    if n > 10000 {
+                        std.sys.Stdio.eprintln("Queue $n files, filters $filtered, history $completed, write $duration us, load $read us, $size page bytes, $allocations allocations of $memory bytes")
+                    }
+                }).is_ok()
+            }
         }
     }
 }

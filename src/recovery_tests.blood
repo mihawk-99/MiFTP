@@ -128,6 +128,14 @@ test "Interrupted backpressure counts the next source exactly once" {
             assert result is .Err(FtpError { msg }) && msg == "Scan interrupted"
         }
         assert report.unqueued == 1 && meter.scan_results.load(.Acquire) == 1
+        // The next selection can fail before it reaches a worker. A
+        // regular file as its parent guarantees the source cannot exist.
+        let missing = new_job(fixture(), .Upload)
+        missing.paths = ["package.blood/missing"]
+        let entries = std.Map.new<str, ListedSource>()
+        let result = try scan_source(mut scanner, missing, 0, entries, queue, meter, transfer_slots(1), startup, notices, mut report)
+        assert result is .Err(FtpError { msg }) && msg.starts_with("Cannot stat")
+        assert report.unqueued == 2 && meter.scan_results.load(.Acquire) == 2
         assert std.sync.Mutex.into_inner(move queue).files.len() == READY_LIMIT
         let _ = std.sync.Mutex.into_inner(move notices)
     }
@@ -277,10 +285,45 @@ test "Cancel one stalled socket without interrupting the rest of the queue" {
     }
 }
 
+test "Late cancellation cannot hide a published upload warning after restart" {
+    let s = fixture()
+    let job = queue_test_job(s, .Upload, "/home/mihawk/report", "/data", 2)
+    let file = transfer_row(job, 0)
+    file.cancelled = true
+    file.outcome = FILE_FAILED
+    file.status = "Published file differs from the source. Check it before retrying. /private/report"
+    archive_row(mut s, move file, true, "Failed")
+    assert s.failed[0].status.starts_with("Published file")
+    let folder = transfer_row(queue_test_job(s, .Upload, "/home/mihawk/notes", "/data", 2), 0)
+    folder.children = [ChildFile { name: "letter", size: 8, outcome: FILE_FAILED, cancelled: true,
+        error: "Published file could not be verified. Check it before retrying. /private/letter" }]
+    folder.outcome = FILE_FAILED
+    archive_row(mut s, move folder, true, "Failed")
+    s.chosen_tab = .Failed
+    s.failed[0].selected = true
+    s.failed[1].selected = true
+    let report = queue_details(s)
+    assert report.contains("Published file differs from the source. Check it before retrying.") && report.contains("Published file could not be verified. Check it before retrying.")
+    let text = queue_text(s)
+    assert !text.contains("/private/")
+    let t = fixture()
+    assert restore_queue(mut t, text) && t.failed.len() == 2
+    t.prefs.french = true
+    t.chosen_tab = .Failed
+    t.failed[0].selected = true
+    t.failed[1].selected = true
+    let french = queue_details(t)
+    assert french.contains("Le fichier distant diffère de la source. Vérifiez-le avant de réessayer.") && french.contains("Impossible de vérifier le fichier distant. Vérifiez-le avant de réessayer.")
+    assert t.failed[1].children[0].cancelled && only_cancelled_left(t.failed[1])
+    assert inventory_status(t, t.failed[1], t.failed[1].children[0], true).contains("Impossible de vérifier le fichier distant. Vérifiez-le avant de réessayer.")
+}
+
 test "Transfer conflicts keep a safe specific reason in either language after restart" {
     let s = fixture()
     s.prefs.french = true
     for (message, expected) in [
+        ("Published file differs from the source. Check it before retrying. /private/item", "Published file differs from the source. Check it before retrying."),
+        ("Published file could not be verified. Check it before retrying. /private/item 451 Insufficient space", "Published file could not be verified. Check it before retrying."),
         ("Local file changed during transfer. Left unchanged: /private/name", "Local file changed"),
         ("Upload source changed: /private/name", "Local file changed"),
         ("Remote modification time changed during transfer: /private/name", "Remote file changed"),
@@ -290,6 +333,11 @@ test "Transfer conflicts keep a safe specific reason in either language after re
         ("MLSD and LIST disagree about the directory listing for /private/name", "Server listings disagree. Refresh and retry."),
         ("Cannot verify directory listing: /private/name", "Cannot verify the directory listing"),
         ("Cannot confirm listed size of /private/name. Server error.", "Cannot verify the directory listing"),
+        ("Partial upload changed. Check the .part file before retrying. /private/name",
+         "Partial upload changed. Check the .part file before retrying."),
+        ("Partial upload may have another name. Left unchanged: /private/name",
+         "The partial upload may be linked to another file. Check it before retrying."),
+        ("Rename not confirmed. Check the destination before retrying. /private/item 451 Insufficient space", "Rename not confirmed. Check the destination before retrying."),
         ("Partial upload changed while paused. Left unchanged: /private/name", "Partial file changed"),
         ("Cannot verify the original file. Left unchanged. Server response: private", "Cannot verify the original file"),
         ("private/name changed since comparison. Compare again.", "Compare the folders again"),
@@ -297,6 +345,7 @@ test "Transfer conflicts keep a safe specific reason in either language after re
         let hint = failure_hint(message)
         assert hint == expected
         assert failure_hint(hint) == hint
+        assert failure_label(s, hint) == tr(s, hint)
         assert tr(s, hint) != hint
         let saved = save_child(ChildFile { name: "child", size: 1, error: message.clone(), outcome: FILE_FAILED })
         assert saved.error == hint && !saved.error.contains("private")
@@ -326,7 +375,7 @@ test "An interrupted folder keeps its discovery stack and completed children thr
     enqueue(mut s, .Upload, ["/home/mihawk/Project"], "/data")
     s.running[0].stage_id = "13-15"
     s.running[0].scanned = true
-    s.running[0].remaining_dirs = ["pending", "pending-2"]
+    set_remaining_dirs(mut s.running[0], ["pending", "pending-2"])
     s.running[0].children = [
         ChildFile { name: "done/a", size: 123, transferred: 123, outcome: FILE_OK, modified: .Some(451) },
         ChildFile { name: "b", size: 7, transferred: 3, active: true },
@@ -342,7 +391,7 @@ test "An interrupted folder keeps its discovery stack and completed children thr
     let .Some(item) = t.queue.get(0) else { assert false; return }
     assert item.recovering && item.stage_id == "13-15"
     let row = transfer_row(item, 0)
-    assert row.scanned && row.remaining_dirs.len() == 2 && row.remaining_dirs[1] == "pending-2"
+    assert row.scanned && row.extras[0].dirs.len() == 2 && row.extras[0].dirs[1] == "pending-2"
     assert row.children.len() == 2 && row.children[0].outcome == FILE_OK && row.children[0].modified == .Some(451)
     assert row.children[1].outcome == 0 && !row.children[1].active
 }
@@ -359,12 +408,12 @@ priv fn page_roundtrip(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
     }
     checkpoint_queue(mut s, true)
     assert !s.queue_dirty && s.queue_parts.len() == 3
-    let before = s.running[0].checkpoint.keys[0].children.clone()
+    let before = s.running[0].extras[0].keys[0].children.clone()
     s.running[0].children[801].outcome = FILE_OK
     dirty_children(mut s.running[0], 801)
     s.queue_dirty = true
     checkpoint_queue(mut s, true)
-    let after = s.running[0].checkpoint.keys[0].children
+    let after = s.running[0].extras[0].keys[0].children
     assert !s.queue_dirty && after[0] == before[0] && after[2] == before[2] && after[1] != before[1]
     assert (try std.sys.Fs.exists("$root/queue.json.parts/${before[1]}")).ok() == .Some(false)
     let other = fixture()
@@ -403,19 +452,19 @@ priv fn page_roundtrip(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
     checkpoint_queue(mut many, true)
     assert many.queue_parts.len() == 3
     for i in 0..many.running.len() {
-        assert many.running[i].checkpoint.keys.len() == (if i % PAGE_ROWS == 0 { 1u64 } else { 0u64 })
-        assert many.running[i].filters.is_empty()
+        assert many.running[i].extras.len() == (if i % PAGE_ROWS == 0 { 1u64 } else { 0u64 })
+        assert !has_transfer_options(many.running[i])
     }
-    let original = many.running[0].checkpoint.keys[0].page.clone()
+    let original = many.running[0].extras[0].keys[0].page.clone()
     adjust_waiting(mut many, 1200, .Pause)
     checkpoint_queue(mut many, true)
-    assert many.running[0].checkpoint.keys[0].page == original
+    assert many.running[0].extras[0].keys[0].page == original
     let restored = fixture()
     load_queue(mut restored, many.queue_path)
     assert restored.offline.len() == 1500 && restored.offline[1200].paused
     assert !restored.offline[1201].paused
     // After a shift former page heads must not accumulate stale keys.
-    restored.offline[7].filters = row_slot(TransferFilters { folders: ".cache", files: "*.tmp" })
+    restored.offline[7].extras = row_extras(row_slot(TransferFilters { folders: ".cache", files: "*.tmp" }), [], [])
     // Both folders will lead a page after the first removal. Only the
     // larger folder needs cached child pages after it moves off the boundary.
     for i in [PAGE_ROWS + 1, 2*PAGE_ROWS + 1] {
@@ -434,16 +483,20 @@ priv fn page_roundtrip(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
         for i in 0..restored.offline.len() {
             let row: view TransferRow = restored.offline[i]
             if row.children.len() > PAGE_ROWS {
-                assert row.checkpoint.keys[0].children.len() == 2
-                assert row.checkpoint.keys[0].page.is_empty() == (i % PAGE_ROWS != 0)
-            } else { assert row.checkpoint.keys.is_empty() == (i % PAGE_ROWS != 0) }
+                assert row.extras[0].keys[0].children.len() == 2
+                assert row.extras[0].keys[0].page.is_empty() == (i % PAGE_ROWS != 0)
+            } else {
+                let head = !row.extras.is_empty() && !row.extras[0].keys.is_empty()
+                assert head == (i % PAGE_ROWS == 0)
+                if !head && !has_transfer_options(row) { assert row.extras.is_empty() }
+            }
         }
     }
     let shifted = fixture()
     load_queue(mut shifted, restored.queue_path)
     assert shifted.offline.len() == 1497 && shifted.offline[1197].paused
-    assert shifted.offline[4].filters == restored.offline[4].filters && shifted.offline[4].filters.cap() == 1
-    assert shifted.offline[3].filters.is_empty() && shifted.offline[5].filters.is_empty()
+    assert shifted.offline[4].extras[0].filters == restored.offline[4].extras[0].filters && shifted.offline[4].extras[0].filters.cap() == 1
+    assert shifted.offline[3].extras.is_empty() && shifted.offline[5].extras.is_empty()
     assert shifted.offline[PAGE_ROWS-2].children[0].name == "leaf0"
     assert shifted.offline[2*PAGE_ROWS-2].children[PAGE_ROWS].name == "leaf$PAGE_ROWS"
 }
@@ -612,7 +665,7 @@ priv fn waiting_write_failure(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
     let restored = fixture()
     load_queue(mut restored, s.queue_path)
     assert restored.offline.len() == 2 && restored.offline[0].remote == "/data/b" && restored.offline[1].remote == "/data/c"
-    assert restored.offline[0].children.len() == 1025 && restored.offline[0].remaining_dirs == ["last"]
+    assert restored.offline[0].children.len() == 1025 && restored.offline[0].extras[0].dirs == ["last"]
 }
 
 test "A blocked checkpoint leaves every waiting job in order and retries all child pages" {
@@ -697,7 +750,7 @@ test "Windows queue recovery rejects ambiguous local paths and inventory aliases
     enqueue(mut s, .Download, ["/remote/folder"], "D:/data")
     s.running[0].stage_id = "13-15"
     s.running[0].scanned = true
-    s.running[0].remaining_dirs = ["pending"]
+    set_remaining_dirs(mut s.running[0], ["pending"])
     s.running[0].children = [ChildFile { name: "done/first", size: 1 }, ChildFile { name: "done/second", size: 2 }]
     let text = queue_text(s)
     for bad in ["D:relative", "D:/", "/dir/file", "D:/../file", "D:/data//file", "D:/a/./file",
@@ -750,4 +803,127 @@ test "Queue recovery checks canonical paths without allocating for each transfer
     let before = std.perf.heap_allocs()
     for path in paths { assert valid_queue_path(path) }
     assert std.perf.heap_allocs() - before < 64
+}
+
+// The fixture holds a scanner or peer MDTM response for five seconds. Simulate
+// the desktop while its scanner is waiting for that outstanding reply.
+priv fn control_date_scan(root: str, port: u16, pause: bool, workers: u64 = 2)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let meter = TransferMeter {}
+    let job = new_job(fixture(), .Download)
+    job.cfg = ServerConfig { host: "127.0.0.1", port, user: "client", pass: "loopback-test", timeout: 5 }
+    job.feat = ServerFeatures { probed: true, size: true, mlsd: true, mlst: true, mdtm: true, epsv: true }
+    job.opts = EngineOptions { conflict: .Newer, max_workers: workers, prefer_turbo: false, max_retries: 0, show_progress: false }
+    job.paths = ["/batch"]
+    job.destination = root.clone()
+    let slots = transfer_slots(workers)
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    scope {
+        let reading = fork { stream_selection(job, slots, meter, notices) }
+        let marker = if workers == 1 { "$root/solo" } else if pause { "$root/first" } else { "$root/second" }
+        let begin = std.perf.now_ns()
+        while (try std.sys.Fs.lstat(marker)).is_err() && std.perf.now_ns() - begin < 3000000000 {
+            let _ = try std.tasks.sleep(std.time.millis(5))
+        }
+        let began = (try std.sys.Fs.lstat(marker)).is_ok()
+        meter.batch.paused.store(pause, .Release)
+        meter.batch.cancelled.store(!pause, .Release)
+        let stop = std.perf.now_ns()
+        while (meter.scanning.load(.Acquire) || slots.active.load(.Acquire) > 0) && std.perf.now_ns() - stop < 2000000000 {
+            let _ = try std.tasks.sleep(std.time.millis(5))
+        }
+        let released = !meter.scanning.load(.Acquire) && slots.active.load(.Acquire) == 0
+        meter.batch.paused.store(false, .Release)
+        let _ = meter.reorder.fetch_add(1, .Release)
+        let result = std.tasks.Task.join_ok(move reading)
+        assert began && released
+        let expected = if pause { result.skipped_files == 12 && result.failed_files == 0 } else { result.failed_files > 0 }
+        assert expected
+        assert slots.active.load(.Acquire) == 0 && slots.streams.load(.Acquire) == 0
+    }
+    let _ = std.sync.Mutex.into_inner(move notices)
+}
+
+test "Pause and cancel interrupt outstanding discovery dates without claiming an absent peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_DATES_PORT") is .Some(value) {
+            let root = std.sys.Env.var("MIFTP_DATES_ROOT") ?? ""
+            let port = ((try std.num.parse_u64(value)).ok() ?? 0).to_u16()
+            assert port > 0 && root.starts_with("/tmp/miftp-date-controls-")
+            control_date_scan(root, port, false, 1)
+            control_date_scan(root, port, true)
+            control_date_scan(root, port, false)
+        } else {
+            assert std.sys.Env.var("MIFTP_DATES_ROOT") is .None
+            std.test.skip("Requires tests/network_test.py --date-controls")
+        }
+    }
+}
+
+test "Missing recovery folder contributes one failure before its saved child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let job = new_job(fixture(), .Upload)
+        job.destination = "/"
+        // A regular file in place of the saved directory fails before
+        // any child can be revalidated or dispatched.
+        job.paths = ["package.blood"]
+        job.opts = EngineOptions { max_retries: 0, show_progress: false, conflict: .Resume }
+        job.recovering = true
+        job.resume_tree = .Some(FolderResume { files: [ChildFile { name: "data", size: 5 }], dirs: [] })
+        let meter = TransferMeter { rows: [FileMeter {}] }
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        let .Ok(peer) = try std.sys.SocketAddr.parse_ip("127.0.0.1", 21) else { assert false; return }
+        let .Ok(fd) = try std.sys.Fs.open("package.blood", .Read) else { assert false; return }
+        let cli = FtpClient { cfg: job.cfg.clone(), feat: job.feat, peer, ctrl_fd: move fd,
+            rx_buf: std.bytes.Bytes.new(), rx_pos: 0, io_buf: std.bytes.Bytes.new() }
+        let sum = stream_with_session(job, transfer_slots(1), meter, notices, .Some(move cli))
+        let _ = std.sync.Mutex.into_inner(move notices)
+        let reading = batch_totals(meter)
+        assert sum.failed_files == 1 && sum.completed_files == 0 && sum.total_files == 1
+        assert reading.files == 1 && reading.finished == 1 && reading.scan_results == 1
+        assert discovery_failed(meter.rows[0]) && read_meter(meter.rows[0]).outcome == FILE_FAILED
+    }
+}
+
+test "Folder discovery counts a failed subfolder separately from a settled child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let .Ok(st) = try std.sys.Fs.lstat("src/feed.blood") else { assert false; return }
+        for partial in [false, true] {
+            let job = new_job(fixture(), .Upload)
+            job.destination = "/"
+            job.paths = ["src"]
+            job.opts = EngineOptions { conflict: .SkipSameSize, show_progress: false }
+            job.recovering = true
+            let dirs: Vec<str> = if partial { ["engine.blood"] } else { [] }
+            job.resume_tree = .Some(FolderResume { files: [ChildFile { name: "feed.blood", size: st.len }], dirs })
+            let meter = TransferMeter { rows: [FileMeter {}] }
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            let startup = UploadStart {}
+            defer close_startup(move startup)
+            let ready = ReadyFiles {}
+            let folders = NameIndex {}
+            folders.entries.insert("src", RemoteEntry { name: "src", is_dir: true })
+            ready.listings.insert("/", move folders)
+            let children = NameIndex {}
+            children.entries.insert("feed.blood", RemoteEntry { name: "feed.blood", size: st.len, modify: "20261109101112" })
+            ready.listings.insert("/src", move children)
+            let queue = std.sync.Mutex.new(move ready)
+            let .Ok(peer) = try std.sys.SocketAddr.parse_ip("127.0.0.1", 21) else { assert false; return }
+            let .Ok(fd) = try std.sys.Fs.open("package.blood", .Read) else { assert false; return }
+            let cli = FtpClient { cfg: job.cfg.clone(), feat: job.feat, peer, ctrl_fd: move fd,
+                rx_buf: std.bytes.Bytes.new(), rx_pos: 0, io_buf: std.bytes.Bytes.new() }
+            let report = ScanReport {}
+            let result = try produce_files(job, queue, meter, transfer_slots(1), notices, mut report, .Some(move cli), startup)
+            assert result.is_ok()
+            assert std.sync.Mutex.into_inner(move queue).files.is_empty()
+            let _ = std.sync.Mutex.into_inner(move notices)
+            let reading = batch_totals(meter)
+            let failures = if partial { 1u64 } else { 0u64 }
+            assert report.ignored == 1 && report.issues.len() == failures
+            assert report.unqueued == failures && reading.files == 1 + failures && reading.finished == reading.files
+            assert discovery_failed(meter.rows[0]) == partial
+            assert read_meter(meter.rows[0]).outcome == (if partial { FILE_FAILED } else { FILE_SKIPPED })
+        }
+    }
 }

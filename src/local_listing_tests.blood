@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Local listing preserves fresh metadata and bounds allocations for long names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-rows") { root =>
+            let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 4097u64 } else { 1025u64 }
+            for i in 0..n {
+                let leaf = "monthly-backup-report-${i+10000}.txt"
+                let path = std.path.join(root, leaf)
+                assert (try std.sys.Fs.write_atomic(path, "row")).is_ok()
+                let stamp = std.time.Timestamp { ns: 1600000000000000000i64 + i.to_i64() }
+                assert (try std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: stamp })).is_ok()
+            }
+            assert (try std.sys.Fs.make_dir_all("$root/z")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$root/.secret", "hidden")).is_ok()
+            assert (try std.sys.Fs.symlink(".secret", "$root/a")).is_ok()
+            let before = std.perf.heap_bytes()
+            let .Ok(items) = move (try read_local_items(root, false)) else { assert false; return }
+            let bytes = std.perf.heap_bytes()-before
+            assert items.len() == n+2 && items[0].name == "z" && items[0].is_dir
+            assert items[1].name == "a" && items[1].is_symlink
+            for i in 0..items.len() {
+                let row = items[i]
+                if i >= 2 { assert row.name == "monthly-backup-report-${i+9998}.txt" }
+                let .Ok(st) = try std.sys.Fs.lstat(std.path.join(root, row.name)) else { assert false; return }
+                assert row.stamp == .Local(local_stamp(st))
+                assert row.size_known && row.size == (if row.is_dir { 0u64 } else { st.len })
+                assert row.mode == mode_text(st.mode.to_u32())
+                assert row.modify == epoch_to_mfmt_utc(whole_seconds(st.modified.ns))
+            }
+            // The allocation counter is per-thread. Enforce this on the serial path.
+            if n < 4096 { assert bytes < 420*n + 16*root.len() }
+            scope {
+                let task = fork { try read_local_items(root, true) }
+                let .Ok(all_rows) = move std.tasks.Task.join_ok(move task) else { assert false; return }
+                assert all_rows.len() == n+3 && all_rows[1].name == ".secret"
+                assert all_rows[0] == items[0]
+                for i in 1..items.len() { assert all_rows[i+1] == items[i] }
+            }
+        }).is_ok()
+    }
+}
+
+test "Local listing leaves vanished rows unstamped beside a dangling link and an epoch file" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-vanished") { dir =>
+            assert (try std.sys.Fs.symlink("gone", "$dir/dangling")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$dir/epoch", "old")).is_ok()
+            let at = std.time.Timestamp { ns: 0i64 }
+            assert (try std.sys.Fs.set_times_nofollow("$dir/epoch", .Omit, .At { value: at })).is_ok()
+            let rows = [RemoteEntry { name: "epoch" }, RemoteEntry { name: "gone" },
+                        RemoteEntry { name: "dangling", is_symlink: true }]
+            fill_local_items("$dir/", mut rows)
+            assert rows[0].stamp is .Local(_) && rows[0].size == 3 && rows[0].modify == "19700101000000"
+            assert rows[1].stamp is .Missing && !rows[1].size_known
+            assert rows[1].mode.is_empty() && rows[1].modify.is_empty()
+            let .Ok(st) = try std.sys.Fs.lstat("$dir/dangling") else { assert false; return }
+            assert rows[2].stamp == .Local(local_stamp(st)) && rows[2].is_symlink && rows[2].size == st.len
+        }).is_ok()
+    }
+}

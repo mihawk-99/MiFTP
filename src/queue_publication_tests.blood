@@ -1,0 +1,288 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn interrupt_publication(root: str, background: bool, replace: bool) needs { std.tasks.Tasks, std.sys.Fs } {
+    let s = delta_state(root, PAGE_ROWS+1)
+    periodic_save(mut s)
+    let path = s.queue_path.clone()
+    let .Some(before) = (try std.sys.Fs.read_text(path)).ok() else { assert false; return }
+    let key = s.running[0].extras[0].keys[0].page.clone()
+    let file = "$path.parts/$key"
+    adjust_waiting(mut s, PAGE_ROWS, .Pause)
+    let .Some(job) = move start_checkpoint(mut s, true, background) else { assert false; return }
+    // The first page was reusable at capture time. The second page is
+    // either already installed or still waiting in the worker buffer.
+    assert job.writer.manifest.pages[0] == key && job.writer.buffer.is_empty() != background
+    let tail = job.writer.manifest.pages[1].clone()
+    if replace { assert (try std.sys.Fs.write_atomic(file, "unrelated")).is_ok() }
+    else { assert (try std.sys.Fs.remove(file)).is_ok() }
+    save_snapshot(mut job)
+    finish_checkpoint(mut s, move job)
+    assert s.queue_dirty && s.queue_save_error
+    assert (try std.sys.Fs.read_text(path)).ok() == .Some(before)
+    assert (try std.sys.Fs.exists("$path.parts/$tail")).ok() == .Some(false)
+    if replace {
+        assert (try std.sys.Fs.read_text(file)).ok() == .Some("unrelated")
+        assert (try std.sys.Fs.remove(file)).is_ok()
+    }
+    periodic_save(mut s)
+    let t = SolState {}
+    load_queue(mut t, path)
+    assert t.offline.len() == PAGE_ROWS+1 && t.offline[PAGE_ROWS].paused
+    assert t.offline[0].local == "/incoming/0.bin" && !t.offline[0].paused
+}
+
+test "Synchronous queue publication rejects missing or replaced pages and can repair them" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        for replace in [false, true] {
+            assert (try std.test.with_temp_dir_in(root, "miftp-publish") { dir => interrupt_publication(dir, false, replace) }).is_ok()
+        }
+    }
+}
+
+test "Background queue publication rejects replaced or missing pages and can repair them" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        for replace in [true, false] {
+            assert (try std.test.with_temp_dir_in(root, "miftp-publish") { dir => interrupt_publication(dir, true, replace) }).is_ok()
+        }
+    }
+}
+
+test "A newly installed page lost before publication leaves the previous queue readable" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-publish-new") { dir =>
+            let s = delta_state(dir, 2*PAGE_ROWS)
+            periodic_save(mut s)
+            adjust_waiting(mut s, PAGE_ROWS, .Pause)
+            let .Some(job) = move start_checkpoint(mut s, true, false) else { assert false; return }
+            let key = job.writer.manifest.pages[1].clone()
+            assert (try std.sys.Fs.remove("${s.queue_path}.parts/$key")).is_ok()
+            save_snapshot(mut job)
+            finish_checkpoint(mut s, move job)
+            assert s.queue_dirty && s.queue_save_error
+            let old = SolState {}
+            load_queue(mut old, s.queue_path)
+            assert old.offline.len() == 2*PAGE_ROWS && !old.offline[PAGE_ROWS].paused
+            periodic_save(mut s)
+            let repaired = SolState {}
+            load_queue(mut repaired, s.queue_path)
+            assert repaired.offline.len() == 2*PAGE_ROWS && repaired.offline[PAGE_ROWS].paused
+        }).is_ok()
+    }
+}
+
+test "Queue publication checks the folder and its child inventory again before saving" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        for background in [false, true] {
+            for substitute in [false, true] {
+                assert (try std.test.with_temp_dir_in(root, "miftp-publish-child") { dir =>
+                    let s = cached_folder(dir)
+                    let .Some(job) = move start_checkpoint(mut s, true, background) else { assert false; return }
+                    let key = s.running[0].extras[0].keys[0].children[1].clone()
+                    let folder = "${s.queue_path}.parts"
+                    if substitute {
+                        assert (try std.sys.Fs.rename(folder, "$dir/stored")).is_ok()
+                        assert (try std.sys.Fs.symlink("stored", folder)).is_ok()
+                    } else { assert (try std.sys.Fs.remove("$folder/$key")).is_ok() }
+                    save_snapshot(mut job)
+                    finish_checkpoint(mut s, move job)
+                    assert s.queue_dirty && s.queue_save_error
+                    if substitute {
+                        assert (try std.sys.Fs.remove(folder)).is_ok()
+                        assert (try std.sys.Fs.rename("$dir/stored", folder)).is_ok()
+                    }
+                    periodic_save(mut s)
+                    let repaired = SolState {}
+                    load_queue(mut repaired, s.queue_path)
+                    assert repaired.offline.len() == 1 && repaired.offline[0].children.len() == PAGE_ROWS+1 && repaired.paused
+                }).is_ok()
+            }
+        }
+    }
+}
+
+// Directory metadata need not change for two updates on the same clock
+// tick. Leave the actual page files, directory listing and writes intact.
+priv layer Fs.UnchangedPageDirectory(folder: str, stamp: std.sys.Stat): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == folder { return stamp }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "A missing queue page is repaired even when the directory metadata stays unchanged" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-same-tick") { dir =>
+            let s = delta_state(dir, PAGE_ROWS+1)
+            periodic_save(mut s)
+            let folder = "${s.queue_path}.parts"
+            let .Ok(stamp) = try std.sys.Fs.lstat(folder) else { assert false; return }
+            let key = s.running[0].extras[0].keys[0].page.clone()
+            assert (try std.sys.Fs.remove("$folder/$key")).is_ok()
+            assert (try std.sys.Fs.write_atomic("$folder/other", "keep")).is_ok()
+            adjust_waiting(mut s, PAGE_ROWS, .Pause)
+            provide { Fs.UnchangedPageDirectory(folder, stamp) } {
+                assert (try std.sys.Fs.lstat(folder)).ok() == .Some(stamp)
+                periodic_save(mut s)
+            }
+            let t = SolState {}
+            load_queue(mut t, s.queue_path)
+            assert t.offline.len() == PAGE_ROWS+1 && t.offline[PAGE_ROWS].paused
+            assert (try std.sys.Fs.read_text("$folder/other")).ok() == .Some("keep")
+        }).is_ok()
+    }
+}
+
+test "Changing a page inode preserves identical bytes and leaves unrelated files alone" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-replaced") { dir =>
+            let s = delta_state(dir, PAGE_ROWS+1)
+            periodic_save(mut s)
+            let folder = "${s.queue_path}.parts"
+            let key = s.running[0].extras[0].keys[0].page.clone()
+            let path = "$folder/$key"
+            let .Some(data) = read_part(s.queue_path, key) else { assert false; return }
+            let ignored = page_hash("this is unrelated")
+            assert (try std.sys.Fs.write_atomic("$folder/$ignored", "this is unrelated")).is_ok()
+            for background in [false, true] {
+                let .Ok(before) = try std.sys.Fs.lstat(path) else { assert false; return }
+                if !background { assert (try std.sys.Fs.write_atomic(path, data)).is_ok() }
+                adjust_waiting(mut s, PAGE_ROWS, .Pause)
+                let .Some(job) = move start_checkpoint(mut s, true, background) else { assert false; return }
+                if background { assert (try std.sys.Fs.write_atomic(path, data)).is_ok() }
+                let .Ok(after) = try std.sys.Fs.lstat(path) else { assert false; return }
+                assert after != before
+                assert (try std.sys.Fs.write_atomic("$folder/unrelated", "keep")).is_ok()
+                save_snapshot(mut job)
+                finish_checkpoint(mut s, move job)
+                assert !s.queue_dirty && !s.queue_save_error && s.queue_parts.get_cloned_str(key) == .Some(after)
+                let t = SolState {}
+                load_queue(mut t, s.queue_path)
+                assert t.offline.len() == PAGE_ROWS+1 && t.offline[PAGE_ROWS].paused != background
+                assert (try std.sys.Fs.read_text("$folder/unrelated")).ok() == .Some("keep")
+                assert (try std.sys.Fs.read_text("$folder/$ignored")).ok() == .Some("this is unrelated")
+                assert s.queue_parts.len() == 2
+            }
+        }).is_ok()
+    }
+}
+
+priv layer Fs.ReplaceNewQueuePage(target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.lstat(path)?
+        if path == target && st.kind is .File {
+            let copy = std.text.repeat("x", st.len)
+            if (try std.sys.Fs.read_text(path)).ok() != .Some(copy.clone()) {
+                std.sys.Fs.write_atomic(path, copy)?
+            }
+        }
+        std.sys.Fs.lstat(path)?
+    }
+    ..
+}
+
+test "An equal-length replacement before a new page is inspected cannot displace the previous queue" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        for existing in [false, true] {
+            assert (try std.test.with_temp_dir_in(root, "miftp-publish-size") { dir =>
+                let s = delta_state(dir, PAGE_ROWS+1)
+                periodic_save(mut s)
+                let path = s.queue_path.clone()
+                let .Some(prior) = (try std.sys.Fs.read_text(path)).ok() else { assert false; return }
+                adjust_waiting(mut s, PAGE_ROWS, .Pause)
+                let .Some(job) = move start_checkpoint(mut s, true, true) else { assert false; return }
+                let key = job.writer.manifest.pages[1].clone()
+                let file = "$path.parts/$key"
+                if existing {
+                    assert (try std.sys.Fs.write_atomic(file, job.writer.buffer[0].bytes.view_of())).is_ok()
+                    provide { Fs.ReplaceQueuePageDuringRead(file) } { save_snapshot(mut job) }
+                } else {
+                    provide { Fs.ReplaceNewQueuePage(file) } { save_snapshot(mut job) }
+                }
+                finish_checkpoint(mut s, move job)
+                assert read_part(path, key) is .None
+                assert (try std.sys.Fs.exists("$path.parts/$key")).ok() == .Some(true)
+                let restored = SolState {}
+                load_queue(mut restored, path)
+                assert s.queue_dirty && s.queue_save_error
+                assert (try std.sys.Fs.read_text(path)).ok() == .Some(prior)
+                assert restored.offline.len() == PAGE_ROWS+1
+            }).is_ok()
+        }
+    }
+}
+
+priv layer Fs.ReplaceQueuePageDuringRead(target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if (try std.sys.Fs.lstat(target)).ok() == .Some(st) {
+            std.sys.Fs.write_atomic(target, std.text.repeat("x", st.len))?
+        }
+        st
+    }
+    ..
+}
+
+test "Queue recovery never attaches an old page digest to a replacement inode" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-page-inode") { dir =>
+            let s = delta_state(dir, PAGE_ROWS+1)
+            periodic_save(mut s)
+            let path = s.queue_path.clone()
+            let key = s.running[0].extras[0].keys[0].page.clone()
+            let file = "$path.parts/$key"
+            let loaded = SolState {}
+            provide { Fs.ReplaceQueuePageDuringRead(file) } {
+                load_queue(mut loaded, path)
+            }
+            let .Some(text) = (try std.sys.Fs.read_text(file)).ok() else { assert false; return }
+            assert text.starts_with("xxx")
+            assert loaded.queue_path == "$path.new" && loaded.offline.is_empty() && loaded.queue_parts.is_empty()
+            loaded.queue_dirty = true
+            periodic_save(mut loaded)
+            assert (try std.sys.Fs.read_text(file)).ok() == .Some(text)
+        }).is_ok()
+    }
+}
+
+test "Rollback after a failed queue save keeps a page replaced during cleanup" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-publish-rollback") { dir =>
+            let s = delta_state(dir, PAGE_ROWS+1)
+            periodic_save(mut s)
+            let path = s.queue_path.clone()
+            adjust_waiting(mut s, PAGE_ROWS, .Pause)
+            let .Some(job) = move start_checkpoint(mut s, true, false) else { assert false; return }
+            let key = job.writer.manifest.pages[1].clone()
+            let file = "$path.parts/$key"
+            assert (try std.sys.Fs.rename(path, "$dir/before")).is_ok()
+            assert (try std.sys.Fs.create_dir(path)).is_ok()
+            provide { Fs.ReplaceQueuePageDuringRead(file) } { save_snapshot(mut job) }
+            assert !job.saved && !job.cleaned
+            finish_checkpoint(mut s, move job)
+            assert s.queue_dirty && s.queue_save_error
+            let .Some(text) = (try std.sys.Fs.read_text(file)).ok() else { assert false; return }
+            assert text.starts_with("xxx")
+        }).is_ok()
+    }
+}
+
+priv fn replace_page_during_restore(mut pending: SolState, path: str, key: str, data: str)
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    provide { Fs.ReplaceQueuePageDuringRead("$path.parts/$key") } {
+        assert !restore_disk_queue(mut pending, path, data)
+    }
+}

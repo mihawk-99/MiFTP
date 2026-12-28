@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn label_strip(c: Canvas, s: SolState, shift: u64, long_path: str) -> f64 needs { Sol } {
+    let p = palette(s)
+    tint(c.cr, p.body, 1.0)
+    Sol.paint(c.cr)
+
+    // All five names start at slot 511 with xxh64 seed 0. Exercise
+    // wraparound, a full probe and different paint order on the next frame.
+    let names = ["row-0263", "row-0503", "row-0845", "row-0977", "row-0985"]
+    for i in 0..names.len() {
+        ui_text(c, names[(i+shift)%names.len()], box(i.to_f64()*96.0, 0.0, 96.0, 26.0), p.text, .Center)
+    }
+    let hits: Vec<Target> = []
+    let row = box(0.0, 26.25, 480.0, LINE_H)
+    file_list_row(c, s, .Local, s.local, 1, row, columns(row, true, s.prefs), mut hits)
+
+    // Same text, different ellipses and widths. The first accent combines
+    // with the preceding letter. The suffix of the long path changes too.
+    let path = "/Café/東京/مشروع/archives/édition finale.txt"
+    ui_text(c, path, box(0.0, 56.0, 130.0, 26.0), p.text, .Path)
+    ui_text(c, path, box(135.0, 56.0, 130.0, 26.0), p.text, .MiddleEllipsis)
+    ui_text(c, path, box(270.0, 56.0, 130.0, 26.0), p.text, .Left)
+    ui_text(c, path, box(405.0, 56.0, 70.0, 26.0), p.text, .Left)
+    let text = "MiFTP 17"
+    label(c, text, box(0.0, 82.0, 112.0, 30.0), 13.0, false, p.text, .Left)
+    label(c, text, box(120.0, 82.0, 112.0, 30.0), 13.0, true, p.text, .Left)
+    label(c, text, box(240.0, 82.0, 112.0, 30.0), 19.0, true, p.text, .Right)
+    title(c, text, box(360.0, 82.0, 55.0, 30.0), 19.0, p.accent, .Center)
+    ui_text(c, long_path, box(4.0, 112.0, 470.0, 27.0), p.text, .Path)
+    ui_width(c, s.local.items[1].name)
+}
+
+test "Sol cached labels match direct painting across collisions and changing rows" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        let prefix = std.text.repeat("/archive", 68)
+        for scale in [1.0f64, 1.25, 2.0] {
+            let w = (480.0*scale).to_i32()
+            let h = (140.0*scale).to_i32()
+            let direct = Sol.surface(0, w, h)
+            let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0,
+                              pixels_w: w, pixels_h: h, base: Sol.surface(0, w, h) }
+            defer { Sol.drop_surface(direct); destroy_layers(d) }
+            assert Sol.status(direct) == 0 && Sol.status(d.base) == 0
+            for shift in [0u64, 0, 1, 2, 0] {
+                s.prefs.light = shift == 2
+                s.prefs.french = shift != 0
+                s.local.items[1] = RemoteEntry { name: "Résumé final $shift.txt", size: 1234567 + shift }
+                let path = "$prefix/édition-$shift.txt"
+                let expected = canvas(direct, art, scale)
+                let actual = canvas(d.base, art, scale)
+                defer { drop_canvas(expected); drop_canvas(actual) }
+                let width = label_strip(expected, s, shift, path)
+                begin_labels(mut actual, mut d)
+                let cached = label_strip(actual, s, shift, path)
+                finish_labels(mut actual, mut d)
+                assert Sol.context_status(expected.cr) == 0 && Sol.context_status(actual.cr) == 0
+                assert width == cached && equal_focus_frames(direct, d.base)
+                // Verify we actually exercised the cache and its wraparound.
+                for offset in 0..4 { assert d.labels[(511+offset)%LABEL_SLOTS].get().layout != 0 }
+            }
+            // A blank repaint retires all the previous frame's layouts.
+            let blank = canvas(d.base, art, scale)
+            defer drop_canvas(blank)
+            begin_labels(mut blank, mut d)
+            finish_labels(mut blank, mut d)
+            for i in 0..d.labels.len() { assert d.labels[i].get().layout == 0 }
+        }
+    }
+}

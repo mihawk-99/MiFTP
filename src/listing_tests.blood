@@ -17,6 +17,16 @@ test "Listing rejects the whole result when a single child cannot be parsed" {
     assert (try parse_directory_listing("  \r\n", false, mut mode)).is_err()
 }
 
+test "Keep link counts for resume without hiding hard-linked files" {
+    let .Some(primary) = parse_mlsd_line("type=file;size=3; backup") else { assert false; return }
+    let .Some(info) = parse_list_line("-rw------- 2 owner group 3 Jul 23 2014 backup") else { assert false; return }
+    assert !primary.multiple_links && info.multiple_links && !info.is_symlink
+    assert merge_entry(mut primary, info) && primary.multiple_links
+    assert parse_mlsd_line("type=file;size=3;UNIX.nlink=2; a") is .Some(e) && e.multiple_links
+    assert parse_list_line("-rw-r--r-- 1 1000 1000 3 Jul 23 2014 b") is .Some(e) && !e.multiple_links
+    assert parse_list_line("drwxr-xr-x 4 user staff 0 Jul 23 2014 c") is .Some(e) && !e.multiple_links
+}
+
 test "Listing keeps only requested siblings after validating every record" {
     let mode = ""
     let first = "type=cdir;unix.mode=0750; .\r\ntype=file;size=8; .stage\n"
@@ -174,7 +184,7 @@ test "Listing rejects contradictory access or precise times and preserves extra 
 
 test "Named download index keeps reconciled link, type, size, mode and time facts" {
     let rows: Vec<RemoteEntry> = [
-        RemoteEntry { name: "file", size: 81, modify: "20261226073022" },
+        RemoteEntry { name: "file", size: 81, modify: "20261226073022", stamp: .Remote("original") },
         RemoteEntry { name: "dir", is_dir: true },
         RemoteEntry { name: "link", size: 81 },
     ]
@@ -184,11 +194,93 @@ test "Named download index keeps reconciled link, type, size, mode and time fact
         RemoteEntry { name: "dir", is_dir: true },
     ]
     assert (try reconcile_listing("/source", mut rows, legacy)).is_ok()
-    let entries = index_sources(move rows)
+    let entries = index_sources(move rows, true)
     assert entries.len() == 3 && !entries.contains_str("missing")
     assert entries.get_view_str("link") is .Some(link) && link.is_symlink
     assert entries.get_view_str("dir") is .Some(folder) && folder.is_dir && !folder.is_symlink
     let .Some(file) = entries.get_view_str("file") else { assert false; return }
     assert !file.is_symlink && !file.is_dir && file.size == 81
-    assert file.mode == "-rw-r-----" && file.modify == "20261226073022"
+    assert file.mode == .Some(0o640) && file.modify == "20261226073022" && file.identity == "original"
+}
+
+test "Download inventories keep sparse identities and distinguish no permissions from mode zero" {
+    let sources: Vec<ChildSource> = []
+    remember_source(mut sources, 0, RemoteEntry { name: "unnamed-facts" }, true)
+    assert sources.is_empty()
+    remember_source(mut sources, 1, RemoteEntry { name: "middle", mode: "0640", stamp: .Remote("id-1") }, false)
+    remember_source(mut sources, 2, RemoteEntry { name: "end", mode: "0000", stamp: .Remote("id-2") }, true)
+    assert sources.len() == 3
+    assert sources[0].mode is .None && sources[0].identity.is_empty()
+    assert sources[1].mode is .None && sources[1].identity == "id-1"
+    assert sources[2].mode == .Some(0) && sources[2].identity == "id-2"
+    let entries = index_sources([RemoteEntry { name: "full", mode: "0777" }, RemoteEntry { name: "none" }], true)
+    assert entries.get_view_str("full") is .Some(full) && full.mode == .Some(0o777)
+    assert entries.get_view_str("none") is .Some(none) && none.mode is .None
+}
+
+test "Listing merges ordered and reordered second views without accepting repeated or missing names" {
+    let primary: Vec<RemoteEntry> = [RemoteEntry { name: "a", size_known: false },
+        RemoteEntry { name: "b", size: 2 }, RemoteEntry { name: "c", size: 3 }]
+    let a = "type=file;size=1; a\n"
+    let b = "type=file;size=2; b\n"
+    let c = "type=file;size=3; c\n"
+    let d = "type=file;size=4; d\n"
+    let here = "type=cdir;unix.mode=0750; .\n"
+    for text in ["$a$b$c", "$a$c$b", "$c$a$b"] {
+        let rows = primary.clone()
+        let mode = ""
+        assert (try parse_listing_rows("$here$text", true, mut mode, "", "", mut rows, .Some("/"))).is_ok()
+        assert mode == "0750" && rows[0].name == "a" && rows[0].size_known && rows[0].size == 1 &&
+               rows[1].name == "b" && rows[2].name == "c"
+    }
+    for text in ["$a$b$a", "$c$a$a", "$d$d", "$here$here", "$a$b$c$c"] {
+        let rows = primary.clone()
+        let mode = "old"
+        assert (try parse_listing_rows(text, true, mut mode, "", "", mut rows, .Some("/"))) is
+               .Err(FtpError { msg }) && msg.starts_with("Duplicate name") && mode == "old"
+    }
+    for text in ["$a$b", "$a$b$d", "$a$b$c$d", "type=file;size=9; b\n$a$c", "$a$b\n", "$a$b$c$here???"] {
+        let rows = primary.clone()
+        let mode = "old"
+        assert (try parse_listing_rows(text, true, mut mode, "", "", mut rows, .Some("/"))).is_err()
+        assert mode == "old"
+    }
+}
+
+test "Listing Unix keeps the original tail beyond the metadata window" {
+    let name = "  one two three four five six seven eight nine ten\televen twelve  "
+    let row = "-rw-r--r--+ 2 1000 4000 42 Oct 15 7:04 $name"
+    assert parse_list_line(row) is .Some(e) && e.name == name && e.size_known && e.size == 42 &&
+        e.multiple_links && e.mode == "-rw-r--r--+" && e.modify == "Oct 15 7:04"
+    let link = "lrwxrwxrwx@ 1 alice staff 9 Oct 15 24:00 $name -> /a/b"
+    assert parse_list_line(link) is .Some(e) && e.name == name && e.is_symlink && !e.multiple_links
+    assert parse_list_line("$link -> /other") is .None
+    // Both 123 and 2025 can be read as the size before a valid date.
+    assert parse_list_line("-rw-r--r-- 1 123 May 20 2025 1 2 2020 name") is .None
+}
+
+test "Listing short clocks enforce exact digits and the midnight boundary" {
+    for clock in ["0:00", "7:09", "12:59", "23:59", "24:00"] { assert listing_clock(clock) }
+    for clock in ["7:9", "7:60", "7::9", "01:0", ":01:", "1:2a", "1:é", "24:01", "25:00"] {
+        assert !listing_clock(clock)
+    }
+}
+
+test "Machine listings preserve mixed case facts and long names after reading the next row" {
+    let mode = ""
+    let wire = "TyPe=FiLe;SiZe=12;unIX.moDe=0o7;UnIx.NlinK=2;Unique=Aa-Bb;Modify=20000229235959;ext=αβ;   Montréal-目录-2026 (1).txt \r\n"
+    wire.push("tyPE=dIR;UniqUe=目录; \tsecond folder\r\n")
+    let .Ok(rows) = try parse_directory_listing(wire, true, mut mode) else { assert false; return }
+    assert rows.len() == 2 && rows[0].name == "  Montréal-目录-2026 (1).txt "
+    assert rows[0].size == 12 && rows[0].mode == "007" && rows[0].multiple_links
+    assert rows[0].modify == "20000229235959" && rows[0].stamp == .Remote("Aa-Bb")
+    assert rows[1].is_dir && rows[1].name == "\tsecond folder" && rows[1].stamp == .Remote("目录")
+}
+
+test "FTP SIZE requires a complete reply code before the byte count" {
+    for text in ["2130 6", "213ok 6", "213-Size\n213 6", "213 6 bytes", "213 6 3", "213 18446744073709551616"] {
+        assert (try size_reply(FtpReply { code: 213, text: text.clone() })).is_err()
+    }
+    assert (try size_reply(FtpReply { code: 213, text: "213 0" })).ok() == .Some(0)
+    assert (try size_reply(FtpReply { code: 213, text: "213   0006  " })).ok() == .Some(6)
 }

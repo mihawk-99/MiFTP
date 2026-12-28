@@ -5,7 +5,8 @@
 
 import argparse
 import asyncio
-from collections import Counter
+from collections import Counter, deque
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,74 @@ HOST = "127.0.0.1"
 USER = "loopback"
 PASSWORD = "loopback-only"
 STAMP = 1612325106
+
+
+async def together(*coroutines):
+    tasks = [asyncio.create_task(coro) for coro in coroutines]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def pipe(reader, writer, latency):
+    # Schedule each chunk on arrival. Sleeping once per write would
+    # serialize traffic and hide the benefit of concurrent SFTP requests.
+    pending = asyncio.Queue(64)
+    loop = asyncio.get_running_loop()
+
+    async def receive():
+        while True:
+            data = await reader.read(65536)
+            await pending.put((loop.time() + latency, data))
+            if not data:
+                return
+
+    async def send():
+        while True:
+            due, data = await pending.get()
+            if due > loop.time():
+                await asyncio.sleep(due - loop.time())
+            if not data:
+                writer.write_eof()
+                break
+            writer.write(data)
+            await writer.drain()
+
+    await together(receive(), send())
+
+
+@asynccontextmanager
+async def delayed_port(port, rtt):
+    if not rtt:
+        yield port
+        return
+
+    tasks = set()
+
+    async def relay(reader, writer):
+        tasks.add(asyncio.current_task())
+        peer = None
+        try:
+            source, peer = await asyncio.open_connection(HOST, port)
+            await together(pipe(reader, peer, rtt / 2000), pipe(source, writer, rtt / 2000))
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+            if peer is not None:
+                peer.close()
+            tasks.discard(asyncio.current_task())
+
+    try:
+        async with await asyncio.start_server(relay, HOST, 0) as proxy:
+            yield proxy.sockets[0].getsockname()[1]
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def trial(opts, root, binary, direction):
@@ -54,6 +123,15 @@ async def trial(opts, root, binary, direction):
 
     class Files(asyncssh.SFTPServer):
         def read(self, file_obj, offset, size):
+            # Count arrivals on this session within one added round trip.
+            if opts.rtt:
+                if not hasattr(self, "recent_reads"):
+                    self.recent_reads = deque()
+                now = time.monotonic()
+                while self.recent_reads and self.recent_reads[0] <= now - opts.rtt / 1000:
+                    self.recent_reads.popleft()
+                self.recent_reads.append(now)
+                stats["peak_reads_per_rtt"] = max(stats["peak_reads_per_rtt"], len(self.recent_reads))
             stats["reads"] += 1
             stats["requested"] += size
             return super().read(file_obj, offset, size)
@@ -87,14 +165,14 @@ async def trial(opts, root, binary, direction):
     async with await asyncssh.create_server(
         Server, HOST, 0, server_host_keys=[host_key],
         sftp_factory=lambda ch: Files(ch, chroot=os.fsencode(server_root)),
-    ) as server:
-        port = server.get_port()
+    ) as server, delayed_port(server.get_port(), opts.rtt) as port:
         hosts = root / "known_hosts"
         hosts.write_bytes(f"[{HOST}]:{port} ".encode() + host_key.export_public_key())
         paths = ["/data", target] if direction == "download" else [folder, "/"]
         args = [binary.resolve(), "--sftp", "--known-hosts", hosts, "-H", HOST, "-P", str(port), "-u", USER,
                 "-p", PASSWORD, "-j", str(opts.workers), "-q", "--fixed-workers", "--no-turbo", "--retries", "0",
-                *(["--verify"] if opts.verify else []), direction, *paths]
+                *(["--verify"] if opts.verify else []),
+                *(["--download-limit", str(opts.download_limit)] if opts.download_limit else []), direction, *paths]
         start_cpu = time.process_time()
         start = time.monotonic()
         p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -120,7 +198,8 @@ async def trial(opts, root, binary, direction):
     assert stats["opens"] == stats["closes"] == streams, stats
     assert 1 <= stats["sessions"] <= opts.workers + 1, stats
     return dict(binary=str(binary), direction=direction, files=opts.files, size=opts.size, workers=opts.workers,
-                folders=opts.folders, delay=opts.delay, verify=opts.verify, private=opts.private,
+                folders=opts.folders, delay=opts.delay, rtt=opts.rtt, verify=opts.verify, private=opts.private,
+                download_limit=opts.download_limit,
                 wall=round(wall, 6), server_cpu=round(server_cpu, 6), **stats)
 
 
@@ -133,14 +212,18 @@ async def main():
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--folders", type=int, default=0)
     ap.add_argument("--delay", type=float, default=0, help="Milliseconds added to each LSTAT and OPEN")
+    ap.add_argument("--rtt", type=float, default=0, help="Round-trip milliseconds added to the SSH stream")
+    ap.add_argument("--download-limit", type=int, default=0, help="MiFTP download limit in KiB/s")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--private", action="store_true", help="Upload mode 0600 files and check destination modes")
     opts = ap.parse_args()
+    if opts.download_limit < 0:
+        ap.error("--download-limit cannot be negative")
     if opts.private and opts.direction != "upload":
         ap.error("--private requires --direction upload")
-    if opts.files < 1 or min(opts.size, opts.folders, opts.delay) < 0 or opts.runs < 1 or not 1 <= opts.workers <= 128:
-        ap.error("Check file count, size, folder count, delay, runs and worker limit")
+    if opts.files < 1 or min(opts.size, opts.folders, opts.delay, opts.rtt) < 0 or opts.runs < 1 or not 1 <= opts.workers <= 128:
+        ap.error("Check file count, size, folder count, delay, RTT, runs and worker limit")
     for direction in ([opts.direction] if opts.direction else ["download", "upload"]):
         times = {b: [] for b in opts.binaries}
         for run in range(opts.runs):

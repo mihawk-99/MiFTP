@@ -14,17 +14,15 @@ priv fn numbered_copy(name: str, n: u64) -> str {
     "$name ($n)"
 }
 
-priv fn utc_stamp(value: str) -> Option<u64> {
-    if value.len() < 14 { return .None }
-    for i in 0..14 {
-        if value.byte(i) < '0' || value.byte(i) > '9' { return .None }
-    }
-    (try std.num.parse_u64(value[0..14])).ok()
+priv struct StageInventory {
+    machine: bool
+    entries: std.Map<str, RemoteEntry>
 }
 
 // One index per directory, owned by this transfer batch. Never hold the
 // ready queue lock while reading the network or building a large index.
 priv struct NameIndex {
+    machine: bool = false
     entries: std.Map<str, RemoteEntry> = std.Map.new<str, RemoteEntry>()
     check: ListingCheck = ListingCheck {}
     unsized: bool = false
@@ -50,24 +48,36 @@ priv fn indexed_name(index: NameIndex, id: str, name: str, remote: str, local: s
     .Found { entry: index.entries.get_cloned_str(name), sibling }
 }
 
-priv fn cached_entry(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str, local: str = "") -> Option<RemoteEntry>
-    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+priv fn cached_entry(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str, local: str = "",
+                     selection: Option<view SolJob> = .None) -> Option<RemoteEntry>
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    let .Found { entry, sibling } = move cached_candidate(mut cli, queue, path, local)? else {
+    let .Found { entry, sibling } = move cached_candidate(mut cli, queue, path, local, selection)? else {
         fail FtpError { msg: "MLSD and LIST disagree about the directory listing for ${parent_remote_dir(path)}" }
     }
     // Confirm the journaled sibling even when the final name is absent.
     if move sibling is .Some(stage) {
         let file = join_remote_path(parent_remote_dir(path), stage.name)
         require_listing_size(mut cli, file, mut stage)?
+        // Keep the exact size for the worker, including a legacy LIST
+        // with no usable byte count until this SIZE reply.
+        let folder = parent_remote_dir(path)
+        queue.with { mut ready =>
+            if move ready.listings.remove(folder) is .Some(index) {
+                let name = stage.name.clone()
+                index.entries.insert(move name, move stage)
+                ready.listings.insert(move folder, move index)
+            }
+        }
     }
     let .Some(entry) = move entry else { return .None }
     require_listing_size(mut cli, path, mut entry)?
     .Some(move entry)
 }
 
-priv fn cached_candidate(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str, local: str) -> ListingLookup
-    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+priv fn cached_candidate(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str, local: str,
+                         selection: Option<view SolJob> = .None) -> ListingLookup
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let dir = parent_remote_dir(path)
     let name = basename_of(path)
@@ -78,7 +88,7 @@ priv fn cached_candidate(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
                 indexed_name(index, ready.restored_stage, name, path, local)
             } else if ready.rejected.contains_str(dir) { ListingLookup.Rejected }
             else if ready.loading.insert(dir.clone()) {
-                ListingLookup.Load { by_name: ready.by_name || (!ready.restored_stage.is_empty() && !local.is_empty()) }
+                ListingLookup.Load { by_name: ready.by_name || (!ready.restored_stage.is_empty() && !local.is_empty() && selection is .Some(_)) }
             }
             else { ListingLookup.Wait }
         }
@@ -95,12 +105,15 @@ priv fn cached_candidate(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
         // Other names still use the same, fully parsed pair.
         if !ready.listings.contains_str(dir) { let _ = ready.rejected.insert(dir.clone()) }
     }
-    for e in move lookup_rows(mut cli, dir, mut index.check)? {
+    let listed = lookup_rows(mut cli, dir, mut index.check)?
+    let rows = restore_view(mut cli, dir, move listed, index.check, selection)?
+    for e in move rows {
         if index.entries.contains_str(e.name) { fail FtpError { msg: "Ambiguous entry: ${e.name}" } }
         if !e.size_known && !e.is_dir && !e.is_symlink { index.unsized = true }
         let key = e.name.clone()
         index.entries.insert(move key, move e)
     }
+    index.machine = cli.feat.mlsd
     queue.with { mut ready =>
         let result = indexed_name(index, ready.restored_stage, name, path, local)
         ready.listings.insert_str_view(dir, move index)
@@ -285,7 +298,7 @@ priv fn defer_edited_conflict(mut s: SolState, move job: SolJob) {
         if row.selected { batches[n].picks.set(batches[n].paths.len(), true) }
         batches[n].paths.push(paths[i].clone())
         batches[n].sizes.push(row.size)
-        batches[n].origins.push(row.origin)
+        batches[n].origins.push(saved_origin(row.origin))
     }
     s.status = if batches.is_empty() { tr(s, "Transfer cancelled") }
                else if s.paused { tr(s, "Queue paused") } else { tr(s, "Ready to transfer") }

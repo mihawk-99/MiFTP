@@ -15,15 +15,24 @@ pub linear struct FtpClient {
     priv ssh: u64 = 0
     priv sftp: u64 = 0
     priv small_sftp_reads: bool = false
+    priv facts_pending: bool = false
     priv list_unsupported: bool = false
     priv awaiting_completion: bool = false
+    // Metadata helpers wrap errors with the affected path. Preserve
+    // session loss independently of how they describe a failed command.
+    priv control_lost: bool = false
+    priv idle_browser: bool = false
+    priv incomplete_space: bool = false
     priv quick_ack: bool = false
+    priv early_turbo_fin: bool = false
     priv listing_denied: bool = false
+    priv close_probes: u8 = 4
     priv epsv_unsupported: bool = false
     priv allo_unsupported: bool = false
     priv size_unsupported: bool = false
     priv tls_ctx: u64 = 0
     priv control_tls: u64 = 0
+    priv ca_stamp: Option<std.sys.Stat> = .None
     priv rx_buf: std.bytes.Bytes
     priv rx_pos: u64
     priv io_buf: std.bytes.Bytes
@@ -106,7 +115,8 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
 
 // A prompt is an authenticated local result of inspecting the host key,
 // never a message supplied by a remote service or a proxy.
-priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt: Option<SshHostPin>) -> FtpClient
+priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt: Option<SshHostPin>,
+                        download_peer: bool = false) -> FtpClient
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
     fails { FtpError }
 {
@@ -202,11 +212,16 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
                 cli.feat.probed = true
             }
         }
+        cli.early_turbo_fin = !proxy && cli.feat.turbo && cli.feat.pretr &&
+                              banner.text.starts_with("220-Welcome to ftpsrv.elf running on pid ")
         // OPTS changes this connection only, even when FEAT was cached.
         if cli.feat.request_mode {
-            let facts = cli.optional_command("OPTS MLST type;size;modify;perm;unique;unix.mode;")?
-            cli.feat.unix_mode = facts.ok()
+            cli.facts_pending = true
+            cli.feat.unix_mode = false
+            if !download_peer { request_listing_facts(mut cli)? }
         }
+        // Even ASCII requests can receive localized replies. Negotiate
+        // the encoding on each connection before starting a transfer.
         if cli.feat.utf8 {
             let utf = cfg.encoding == "UTF-8"
             let reply = cli.optional_command(if utf { "OPTS UTF8 ON" } else { "OPTS UTF8 OFF" })?
@@ -223,6 +238,18 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
     }
     let _ = init_res
     move cli
+}
+
+// A peer taking fresh downloads often issues only EPSV and RETR. If
+// verification or a changed target needs facts, negotiate them before
+// MLST or before opening a passive socket for MLSD.
+priv fn request_listing_facts(mut cli: FtpClient)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if !cli.facts_pending { return }
+    let facts = cli.optional_command("OPTS MLST type;size;modify;perm;unique;unix.mode;")?
+    cli.feat.unix_mode = facts.ok()
+    cli.facts_pending = false
 }
 
 /// Close the FTP control socket and release buffers.
@@ -276,6 +303,8 @@ priv fn FtpClient.read_line(mut cli: FtpClient, continuation: bool = false) -> s
             }
         }
         let split = continuation || line.len() != 0
+        // Losing the remainder of a reply is not a silent idle timeout.
+        errdefer { if split { cli.idle_browser = false } }
         if split && cli.quick_ack { cli.ack_control() }
         // Time a blocking control read, never the data transfer. Only
         // request immediate ACKs on connections that actually stalled.
@@ -330,6 +359,7 @@ pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
     fails { FtpError }
 {
     if cli.sftp != 0 { fail FtpError { msg: "FTP command unavailable over SFTP" } }
+    if cli.incomplete_space { fail FtpError { msg: "Incomplete FTP storage reply" } }
     if cmd.contains("\r") || cmd.contains("\n") || cmd.contains("\0") {
         fail FtpError { msg: "Unsupported control character in FTP command" }
     }
@@ -347,8 +377,23 @@ pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
     }
     wire.push_byte('\r')
     wire.push_byte('\n')
+    errdefer { cli.control_lost = true }
     wire_send(cli.ctrl_fd, cli.control_tls, wire, cli.cfg.timeout)?
     let reply = cli.read_reply()?
+    if reply.code == 421 { cli.control_lost = true }
+    // Only the first command of a read-only navigation may replace an
+    // expired idle login. Disarm before any data reply or listing parser.
+    if cli.idle_browser {
+        // A server can sign out an idle user without closing the socket.
+        if reply.code == 421 || reply.code == 530 {
+            let line: [u8] = reply.text
+            if cli.rx_pos != cli.rx_buf.len() || line.len() < 4 || (line[3] != ' ' && line[3] != '-') {
+                fail FtpError { msg: "Malformed FTP reply: ${reply.text}" }
+            }
+            fail FtpError { msg: "FTP session expired" }
+        }
+        cli.idle_browser = false
+    }
     // A preliminary transfer reply is followed by a completion reply.
     if (reply.code == 125 || reply.code == 150) && cli.rx_pos == cli.rx_buf.len() {
         cli.awaiting_completion = true
@@ -367,6 +412,27 @@ priv fn FtpClient.optional_command(mut cli: FtpClient, cmd: str) -> FtpReply
         fail FtpError { msg: "Incomplete FTP reply (${reply.code}) for $cmd" }
     }
     reply
+}
+
+// Missing timestamps are allowed. An unfinished command or a closing
+// connection cannot be used for the next file's date.
+priv fn date_reply(mut cli: FtpClient, path: str) -> FtpReply
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let r = cli.optional_command("MDTM $path")?
+    if r.code == 421 { fail FtpError { msg: "Cannot check modification time for $path (${r.text})" } }
+    move r
+}
+
+// A terminal refusal simply means space is unknown. A failed or
+// unfinished exchange leaves the session unsuitable even for cleanup.
+priv fn space_reply(mut cli: FtpClient, command: str) -> Option<FtpReply>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    errdefer { cli.incomplete_space = true }
+    let reply = cli.optional_command(command)?
+    if reply.code == 421 { fail FtpError { msg: "Storage check failed: ${reply.text}" } }
+    if reply.code == 213 { .Some(move reply) } else { .None }
 }
 
 priv fn passive_data(cli: FtpClient, port: u16) -> std.os.Fd
@@ -417,7 +483,7 @@ priv fn start_data(mut cli: FtpClient, command: str, label: str, upload: bool, o
     let pending = cli.open_data_socket()?
     {
         errdefer std.sys.Net.close_quiet(move pending)
-        if !upload { prepare_receiver(cli, pending) }
+        if !upload && cli.early_turbo_fin { prepare_receiver(cli, pending) }
         if offset != 0 {
             let restart = cli.send_command("REST $offset")?
             if restart.code != 350 { fail FtpError { msg: "REST failed: ${restart.text}" } }
@@ -427,10 +493,11 @@ priv fn start_data(mut cli: FtpClient, command: str, label: str, upload: bool, o
             fail FtpError { msg: "$label rejected: ${reply.text}" }
         }
     }
+    if !upload && !cli.early_turbo_fin { prepare_receiver(cli, pending) }
     connected_data(cli, move pending)?
 }
 
-pub fn FtpClient.pwd(mut cli: FtpClient) -> str
+pub fn FtpClient.pwd(mut cli: FtpClient, allow_root: bool = true) -> str
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
@@ -449,7 +516,12 @@ pub fn FtpClient.pwd(mut cli: FtpClient) -> str
         }
     }
     let r = cli.send_command("PWD")?
-    if r.code == 500 || r.code == 502 || r.code == 504 { return "/" }
+    if r.code == 500 || r.code == 502 || r.code == 504 {
+        // Browsing may start at an explicit root. Never assume it is
+        // the working directory for a relative operation.
+        if allow_root { return "/" }
+        fail FtpError { msg: "Cannot determine the server's working directory. Use a remote path starting with /." }
+    }
     if r.code != 257 { fail FtpError { msg: "PWD failed: ${r.text}" } }
     parse_working_directory(r.text)?
 }
@@ -514,7 +586,7 @@ pub fn FtpClient.remove_recursive(mut cli: FtpClient, requested: str)
     fails { FtpError }
 {
     let path = if requested.starts_with("/") { requested.clone() }
-               else { join_remote_path(cli.pwd()?, requested) }
+               else { join_remote_path(cli.pwd(false)?, requested) }
     if !valid_queue_path(path) || path == "/" || requested.is_empty() {
         fail FtpError { msg: "Select a file or folder inside the server root." }
     }
@@ -554,11 +626,12 @@ priv fn size_reply(r: FtpReply) -> u64 fails { FtpError } {
     if r.code != 213 {
         fail FtpError { msg: "SIZE failed: ${r.text}" }
     }
-    let sp = (try r.text.find(" ")).ok() ?? 0
-    if sp == 0 || sp + 1 >= r.text.len() {
+    // read_reply decodes only the first three digits. A later space
+    // cannot make a malformed status line proof of a file's length.
+    if !r.text.starts_with("213 ") || r.text.len() <= 4 {
         fail FtpError { msg: "Invalid SIZE reply: ${r.text}" }
     }
-    let .Some(sz) = listing_uint(r.text[(sp + 1)..].trim()) else {
+    let .Some(sz) = listing_uint(r.text[4..].trim()) else {
         fail FtpError { msg: "Bad SIZE number: ${r.text}" }
     }
     sz
@@ -582,7 +655,7 @@ priv fn optional_size(mut cli: FtpClient, path: str) -> Option<u64>
 pub fn FtpClient.available_space(mut cli: FtpClient, path: str) -> (u64, u64)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
 {
-    if storage(mut cli, path) is .Some(space) { return (space.available, space.total) }
+    if (try storage(mut cli, path)) is .Ok(.Some(space)) { return (space.available, space.total) }
     (0, 0)
 }
 
@@ -616,6 +689,24 @@ priv fn verification_size(mut cli: FtpClient, path: str, expected: Option<u64>) 
     fail FtpError { msg: "Cannot confirm file size before verification: $path" }
 }
 
+// Fill a bounded verification block, or return false after reading EOF.
+// Charge every socket read to the same limiter as a regular download.
+priv fn verification_block(data: std.os.Fd, mut buf: std.bytes.Bytes, slots: TransferSlots,
+                           slot: FileMeter, timeout: u64, path: str, required: u64, mut size: u64) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO } fails { FtpError }
+{
+    buf.clear()
+    while buf.len() < DATA_CHUNK_BYTES {
+        let cap = io_chunk(slots.receive, DATA_CHUNK_BYTES - buf.len())
+        let got = read_wire(data, 0, mut buf, cap, slot, timeout)?
+        if std.tasks.scope_cancelled() || !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
+        if got == 0 { return false }
+        if got > required - size { fail FtpError { msg: "Verification size changed: $path" } }
+        size += got
+    }
+    true
+}
+
 // A server may report success after sending only a prefix. Never use
 // two equal prefixes as evidence that an existing destination is intact.
 priv fn hash_remote_size(mut cli: FtpClient, path: str, expected: Option<u64>, slots: TransferSlots, slot: FileMeter) -> str
@@ -634,14 +725,42 @@ priv fn hash_remote_size(mut cli: FtpClient, path: str, expected: Option<u64>, s
             defer std.sys.Net.close_quiet(move data)
             let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
             defer close_tls(tls)
-            loop {
-                cli.io_buf.clear()
-                let got = read_wire(data, tls, mut cli.io_buf, io_chunk(slots.receive, DATA_CHUNK_BYTES), slot, cli.cfg.timeout)?
-                if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
-                if got == 0 { break }
-                size += got
-                if size > required { fail FtpError { msg: "Verification size changed: $path" } }
-                hash.update(cli.io_buf.view_of())
+            if tls == 0 && required >= DATA_CHUNK_BYTES * 4 && slots.active.load(.Relaxed) <= 1 &&
+               std.tasks.Tasks.width() >= 3 && slots.receive.rate.load(.Relaxed) == 0 {
+                let timeout = cli.cfg.timeout
+                let more = verification_block(data, mut cli.io_buf, slots, slot, timeout, path, required, mut size)?
+                // One task owns the digest, another the socket. Both finish
+                // before we swap the buffers, even if the next read fails.
+                let spare = std.bytes.Bytes.with_capacity(DATA_CHUNK_BYTES)
+                while more {
+                    hash = scope {
+                        let block = cli.io_buf.view_of()
+                        let task = fork {
+                            let next = hash
+                            next.update(block)
+                            next
+                        }
+                        let read = try verification_block(data, mut spare, slots, slot, timeout, path, required, mut size)
+                        let next = std.tasks.Task.join_ok(move task)
+                        more = match read {
+                            .Ok(full) => full,
+                            .Err(FtpError { msg }) => fail FtpError { msg },
+                        }
+                        next
+                    }
+                    spare = std.mem.replace(mut cli.io_buf, move spare)
+                }
+                if cli.io_buf.len() != 0 { hash.update(cli.io_buf.view_of()) }
+            } else {
+                loop {
+                    cli.io_buf.clear()
+                    let got = read_wire(data, tls, mut cli.io_buf, io_chunk(slots.receive, DATA_CHUNK_BYTES), slot, cli.cfg.timeout)?
+                    if std.tasks.scope_cancelled() || !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
+                    if got == 0 { break }
+                    if got > required - size { fail FtpError { msg: "Verification size changed: $path" } }
+                    size += got
+                    hash.update(cli.io_buf.view_of())
+                }
             }
         }
         let finish = cli.read_reply()?
@@ -702,7 +821,7 @@ priv fn probe_read(mut cli: FtpClient, path: str, offset: u64, length: u64)
         SecureIO.seek(h, offset)
         cli.io_buf.clear()
         while cli.io_buf.len() < length {
-            let left = length - cli.io_buf.len()
+            let left = std.num.min(SFTP_TAIL_BYTES, length - cli.io_buf.len())
             if sftp_read(cli.ctrl_fd, cli.ssh, h, mut cli.io_buf, left, false, FileMeter {}, cli.cfg.timeout)? == 0 {
                 fail FtpError { msg: "Short SFTP probe" }
             }
@@ -734,11 +853,10 @@ pub fn FtpClient.list_dir(mut cli: FtpClient, path: str) -> Vec<RemoteEntry>
     list_with_mode(mut cli, path, mut folder_mode)?
 }
 
-// Each passive RETR / PRETR / MLSD connection of the tuned plaintext
-// server sends bytes in only one direction. Finish our unused write side
-// first, so short downloads don't occupy the server's entire passive port
-// range in TIME_WAIT. Still consume the complete stream and final reply.
-// Other servers and TLS keep the normal bidirectional handshake.
+// Finish the unused write side first to spare the server's passive
+// ports from TIME_WAIT. Only ftpsrv.elf waits for the transfer command
+// before accepting the passive socket. Other Turbo servers may discard
+// a socket that reaches EOF before its command. Wait for 125/150 there.
 priv fn prepare_receiver(cli: FtpClient, data: std.os.Fd) needs { std.sys.Net } {
     if !cli.cfg.active && cli.feat.turbo && cli.tls_ctx == 0 && cli.sftp == 0 {
         let _ = try std.sys.Net.shutdown_write(data)
@@ -765,16 +883,14 @@ priv enum ListingPolicy { Required, Optional, ExistingCheckpoint, MissingCheckpo
 
 // An explicit refusal of a command is distinct from a successful empty
 // listing. Transport, completion, decoding and parser errors always fail.
-priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy, mut folder_mode: str,
-                    defer_sizes: bool = false, name: str = "", sibling: str = "")
-    -> Option<Vec<RemoteEntry>>
-    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
-    fails { FtpError }
+priv fn listing_text(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy)
+    -> Option<str> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     cli.listing_denied = false
     if !use_mlsd && cli.list_unsupported { return .None }
+    if use_mlsd { request_listing_facts(mut cli)? }
     let pending = cli.open_data_socket()?
-    prepare_receiver(cli, pending)
+    if cli.early_turbo_fin { prepare_receiver(cli, pending) }
     let cmd: str = if use_mlsd {
         if path.is_empty() { "MLSD" } else { "MLSD $path" }
     } else {
@@ -791,6 +907,30 @@ priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: Listi
     }
 
     if r.code != 150 && r.code != 125 {
+        // A negative LIST reply can arrive before the server retires
+        // the passive connection. Starting the next EPSV immediately
+        // can strand a concurrent transfer. Only drain this specific
+        // recovery probe, never ordinary files or encrypted channels.
+        if policy is .MissingCheckpoint && r.code == 550 && !cli.cfg.active &&
+           cli.tls_ctx == 0 && cli.cfg.proxy.kind == "direct" && !cli.feat.turbo &&
+           cli.close_probes != 0 && !(std.os.target() is .Windows) &&
+           (try std.sys.Net.shutdown_write(pending)).is_ok() {
+            let batch = std.os.poll_batch_fd(pending.borrow(), std.os.POLLIN)
+            let started = std.perf.now_ns()
+            let prompt = loop {
+                match try SecureIO.poll(mut batch, std.ffi.CNfds.from_u64(1), 1) {
+                    .Ok(n) => if n > 0 { break true },
+                    .Err(_) => break false,
+                }
+                if std.perf.now_ns() - started >= 50000000 ||
+                   (try std.tasks.sleep(std.time.millis(1))).is_err() { break false }
+            }
+            // Stop waiting on consistently slow peers. Give one that
+            // normally closes promptly more leeway under a burst of load.
+            if !prompt { cli.close_probes /= 2 }
+            else if std.perf.now_ns() - started > 2000000 { cli.close_probes -= 1 }
+            else if cli.close_probes < 16 { cli.close_probes += 1 }
+        }
         std.sys.Net.close_quiet(move pending)
         if r.code == 500 || r.code == 502 || r.code == 504 {
             if use_mlsd { cli.feat.mlsd = false } else { cli.list_unsupported = true }
@@ -800,12 +940,13 @@ priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: Listi
         if r.code == 550 && !(policy is .Required) {
             // Only for a single checkpoint already reported absent. A
             // generic 550 may mean LIST only accepts directory names.
-            if policy is .MissingCheckpoint && ftp_reports_missing(cli.feat, r) { return .Some([]) }
+            if policy is .MissingCheckpoint && ftp_reports_missing(cli.feat, r) { return .Some("") }
             return .None
         }
         fail FtpError { msg: "$cmd failed: ${r.text}" }
     }
 
+    if !cli.early_turbo_fin { prepare_receiver(cli, pending) }
     let data_fd = connected_data(cli, move pending)?
     let data_tls = try {
         negotiate_tls(data_fd, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
@@ -841,19 +982,30 @@ priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: Listi
         fail FtpError { msg: "List completion error: ${fin.text}" }
     }
 
-    let text = decode_ftp(move raw, cli.cfg.encoding, "directory listing")?
-    // Some servers return the same machine-readable records for both
-    // commands. In that case require every LIST row to use that format.
-    if !use_mlsd && cli.feat.mlsd && (try text.find("\n")).ok() is .Some(end) &&
-        mlsd_row(text[0..end].clone()) is .Some(_) {
-        return .Some(parse_directory_listing(text, true, mut folder_mode, name, sibling)?)
-    }
-    let rows = parse_directory_listing(text, use_mlsd, mut folder_mode, name, sibling)?
+    .Some(decode_ftp(move raw, cli.cfg.encoding, "directory listing")?)
+}
+
+// Some servers return the same machine-readable records for both
+// commands. In that case require every LIST row to use that format.
+priv fn machine_listing(text: str) -> bool {
+    (try text.find("\n")).ok() is .Some(end) && mlsd_row(text[0..end].clone()) is .Some(_)
+}
+
+priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy, mut folder_mode: str,
+                    defer_sizes: bool = false, name: str = "", sibling: str = "",
+                    names: Option<view std.Set<str>> = .None)
+    -> Option<Vec<RemoteEntry>>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+    fails { FtpError }
+{
+    let .Some(text) = move listing_text(mut cli, path, use_mlsd, policy)? else { return .None }
+    let machine = use_mlsd || (cli.feat.mlsd && machine_listing(text))
+    let rows = parse_directory_listing(text, machine, mut folder_mode, name, sibling, names)?
     // A joined group/size field has no trustworthy split on its own.
     // Direct stage and change checks consume these rows immediately.
     // Paired views reconcile names and conflicts first, then confirm
     // exact sizes for every file they actually use.
-    if !use_mlsd && !defer_sizes {
+    if !machine && !defer_sizes {
         let single = policy is .ExistingCheckpoint || policy is .MissingCheckpoint
         for i in 0..rows.len() {
             if !rows[i].joined_size { continue }
@@ -943,18 +1095,74 @@ priv fn write_download(fd: std.os.Fd, at: u64, buf: [u8], mut saved: Option<std.
     if written != buf.len() { fail FtpError { msg: "Incomplete local write" } }
 }
 
+// A scoped Blood task needs a nonblocking socket for native sendfile.
+// Yield on backpressure and return to positional reads at the exact
+// byte count if the file system lacks support or a rate limit starts.
+priv fn send_file_range(local: std.os.Fd, data: std.os.Fd, p: Payload,
+                        slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+                        mut progress: u64, timeout: u64)
+    needs { std.sys.Net, std.sys.Fs, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let .Some(file) = std.sys.Fs.native_fd(local) else { return }
+    if (try std.sys.Net.set_nonblocking(data, true)).is_err() { return }
+    let start = std.perf.now_ns()
+    while progress < p.length {
+        if slots.limit.load(.Acquire) == 0 {
+            if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
+            // A global pause is not a stalled socket.
+            start = std.perf.now_ns()
+        }
+        if file_stopped(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+        if slots.send.rate.load(.Acquire) != 0 { break }
+        let want = std.num.min(DATA_CHUNK_BYTES, p.length - progress)
+        match try std.sys.Net.try_sendfile_os(data, file, p.offset + progress, want) {
+            .Ok(.Some(got)) => {
+                if got == 0 { fail FtpError { msg: "Unexpected EOF reading local file" } }
+                progress += got
+                record_bytes(slot, current, got)
+                start = std.perf.now_ns()
+            },
+            .Ok(.None) => break,
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    // Poll briefly for a fast receiver. On repeated stalls lend
+                    // the worker to other tasks, keeping the last wait short.
+                    let idle_ms = (std.perf.now_ns() - start) / 1000000
+                    if idle_ms >= 2 && idle_ms + 16 < timeout * 1000 {
+                        await_socket(start, timeout, std.num.min(idle_ms, 16).to_i64())?
+                        check_socket_wait(start, timeout)?
+                    } else {
+                        await_secure(data, false, true, "FTP", start, timeout)?
+                    }
+                    continue
+                }
+                if e.kind is .Invalid | .Denied { break }
+                if e.kind is .Other { code } && (code == std.os.ENOTSUP || code == std.os.ENOSYS) { break }
+                fail FtpError { msg: "File send failed: $e" }
+            },
+        }
+    }
+    if progress < p.length && (try std.sys.Net.set_nonblocking(data, false)).is_err() {
+        fail FtpError { msg: "Cannot restore blocking FTP data socket" }
+    }
+}
+
 priv fn pump_payload(
     mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, ssh: u64, h: u64, mut p: Payload,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64, timeout: u64,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
     buf.clear()
     if p.upload {
-        // Use a smaller working set for concurrent large FTP uploads.
         // Keep single-buffer files intact as evidence for stage cleanup.
-        let block = if p.length > DATA_CHUNK_BYTES && std.os.target() is .Linux && h == 0 && tls == 0 &&
-                       !p.ranged && slots.outgoing.active.load(.Relaxed) >= 4 {
-            512u64 * 1024
-        } else { DATA_CHUNK_BYTES }
+        // Keep single-file latency low and reserve sendfile for busy
+        // upload queues, where it saves client CPU time.
+        let active = if p.length > DATA_CHUNK_BYTES && std.os.target() is .Linux && h == 0 && tls == 0 && !p.ranged {
+            slots.outgoing.active.load(.Relaxed)
+        } else { 0u64 }
+        if active > 8 && slots.send.rate.load(.Acquire) == 0 {
+            send_file_range(local, data, p, slot, slots, current, mut progress, timeout)?
+        }
+        let block = if active >= 4 { 512u64 * 1024 } else { DATA_CHUNK_BYTES }
         while progress < p.length {
             let want = io_chunk(slots.send, std.num.min(block, p.length - progress))
             buf.clear()
@@ -1002,9 +1210,9 @@ priv fn pump_payload(
                 } else {
                     ranges.with { mut saved => write_download(local, at, buf.view_of(), mut saved)? }
                 }
-            } else if p.verify && buf.len() == DATA_CHUNK_BYTES && h == 0 && tls == 0 &&
+            } else if p.verify && buf.len() == DATA_CHUNK_BYTES && h == 0 &&
                       slots.active.load(.Relaxed) <= 1 && std.tasks.Tasks.width() > 1 {
-                // Use spare CPU for a single verified FTP download. The caller
+                // Use spare CPU for a single verified FTP or FTPS download. The caller
                 // keeps the write checkpoint and joins before reusing the buffer.
                 hash = scope {
                     let chunk = buf.view_of()

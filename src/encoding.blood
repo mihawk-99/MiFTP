@@ -5,9 +5,33 @@ namespace miftp
 
 // Limit iconv to stateless, ASCII-compatible codecs. A custom suffix such
 // as //IGNORE would let two distinct paths silently refer to the same file.
+priv const ENCODINGS: [str; 12] = [
+    "UTF-8", "ISO-8859-1", "WINDOWS-1252", "WINDOWS-1251", "CP437", "CP850",
+    "SHIFT_JIS", "EUC-JP", "GB18030", "BIG5", "EUC-KR", "CP949",
+]
+
+// Queue rows only hold this index in memory. Disk and wire formats use
+// names, so reordering the menu cannot change the meaning of a saved row.
+@derive(Copy, Eq)
+priv struct EncodingId { index: u8 }
+
+priv fn encoding_id(name: str, protocol: str = "ftp") -> Option<EncodingId> {
+    if protocol == "sftp" && name != "UTF-8" { return .None }
+    for i in 0..ENCODINGS.len {
+        if ENCODINGS[i] == name { return .Some(EncodingId { index: i.to_u8() }) }
+    }
+    .None
+}
+
+priv fn encoding_name(index: Option<EncodingId>) -> str {
+    let .Some(i) = index else { return "" }
+    ENCODINGS[i.index.to_u64()].clone()
+}
+
 priv fn ftp_encodings() -> Vec<str> {
-    ["UTF-8", "ISO-8859-1", "WINDOWS-1252", "WINDOWS-1251", "CP437", "CP850",
-     "SHIFT_JIS", "EUC-JP", "GB18030", "BIG5", "EUC-KR", "CP949"]
+    let names = Vec.with_capacity<str>(ENCODINGS.len)
+    for name in ENCODINGS { names.push(name.clone()) }
+    names
 }
 
 priv fn ftp_encoding(label: str) -> Option<str> {
@@ -17,14 +41,12 @@ priv fn ftp_encoding(label: str) -> Option<str> {
     if key == "CP1252" { return .Some("WINDOWS-1252") }
     if key == "CP1251" { return .Some("WINDOWS-1251") }
     if key == "SJIS" || key == "SHIFT-JIS" { return .Some("SHIFT_JIS") }
-    for name in ftp_encodings() {
-        if key == name { return .Some(key) }
-    }
+    if encoding_id(key) is .Some(_) { return .Some(key) }
     .None
 }
 
 priv fn valid_encoding(protocol: str, name: str) -> bool {
-    name == "UTF-8" || (protocol != "sftp" && ftp_encoding(name) is .Some(canonical) && name == canonical)
+    encoding_id(name, protocol) is .Some(_)
 }
 
 priv fn convert_ftp(raw: std.bytes.Bytes, from: str, to: str) -> std.bytes.Bytes

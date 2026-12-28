@@ -68,6 +68,9 @@ test "A worker reassigned to a different child cannot leak its speed or progress
     assert s.running[0].children[0].transferred == 5120
     assert s.active_rates.len() == 2 && s.active_rates[1].child == .Some(0)
     assert s.active_rates[1].done == 1024 && s.active_rates[1].left == 3072
+    let next: Vec<ScreenRate> = []
+    sample_rates(mut next, s.active_rates, s.running, batch, 3*start)
+    assert next.len() == 2 && next[1].recent.bytes == 0
     work.child_index = 1
     batch.meter.with { m =>
         settle_child(m.rows[0], m.controls[0])
@@ -78,4 +81,49 @@ test "A worker reassigned to a different child cannot leak its speed or progress
     }
     assert s.running[0].children[0].transferred == 5120
     release_monitor(move batch)
+}
+
+priv fn sustained_rates(n: u64) needs { std.sys.Stdio } {
+    let start = 1000000000u64
+    let s = delta_state("/unused", n)
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    let samples = BatchSamples {}
+    for i in 0..n {
+        s.running[i].started = true
+        s.running[i].transferred = i+1
+        start_file(meter.rows[i], start)
+        samples.pending.push(i)
+    }
+    let batch = LiveBatch { id: 7, first: 0, count: n, meter: std.sync.Shared.new(move meter), samples: move samples }
+    let prior: Vec<ScreenRate> = []
+    sample_rates(mut prior, [], s.running, batch, 2*start)
+    assert prior.len() == n
+    // The first row is new and the first previous rate is from a
+    // finished peer. The next two gaps leave later windows intact.
+    prior[0].batch = 3
+    s.running[1].paused = true
+    s.running[4].cancelled = true
+    batch.meter.with { m => sample_test_start(m.rows[9], 2*start) }
+    for i in 0..n { s.running[i].transferred += 100 }
+    let bytes = std.perf.heap_bytes()
+    let tick = std.perf.now_ns()
+    sample_rates(mut s.active_rates, prior, s.running, batch, 3*start)
+    let elapsed = std.perf.now_ns()-tick
+    let used = std.perf.heap_bytes()-bytes
+    if n > 4096 { std.sys.Stdio.eprintln("Refresh $n started rows in ${elapsed/1000} us, $used bytes") }
+    release_monitor(move batch)
+    assert s.active_rates.len() == n-2
+    for item in s.active_rates {
+        assert item.row != 1 && item.row != 4
+        let expected = if item.row == 0 || item.row == 9 { item.done } else { 100u64 }
+        assert item.recent.bytes == expected
+    }
+    assert used < n*std.mem.size_of<ScreenRate>()*3/2
+}
+
+test "Live transfer rates retain the right window across resumed rows and gaps" {
+    provide { std.sys.Host } {
+        sustained_rates(if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 4096u64 })
+    }
 }

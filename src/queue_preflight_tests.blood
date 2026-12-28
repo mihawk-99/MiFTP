@@ -86,3 +86,35 @@ test "A deferred parallel conflict checkpoints the remaining live batch first" {
         }).is_ok()
     }
 }
+
+test "Desktop drop saved before dispatch still journals every new stage" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-pre-stage") { dir =>
+            let s = fixture()
+            s.connected = true
+            s.queue_path = "$dir/queue.json"
+            s.opts.conflict = .Resume
+            s.remote = Browser { path: "/collection" }
+            for i in 0..1025 { s.remote.items.push(RemoteEntry { name: "item-$i", size: i }) }
+            select_all(mut s.remote)
+            // A direct desktop drop arrives in poll_outgoing just before
+            // the periodic desktop checkpoint, while dispatch is pending.
+            send_selection(mut s, .Download, dir)
+            let .Some(save) = move start_checkpoint(mut s, false, true) else { assert false; return }
+            save_snapshot(mut save)
+            finish_checkpoint(mut s, move save)
+            assert !s.queue_dirty && s.running[0].stage_id.is_empty()
+            let .Some(job) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+            let .Some(batch) = move prepare_batch(mut s, move job, 0) else { assert false; return }
+            assert !batch.job.stage_id.is_empty() && !s.queue_dirty
+            let restored = SolState {}
+            load_queue(mut restored, s.queue_path)
+            assert restored.offline.len() == 1025
+            for row in restored.offline {
+                assert row.stage_id == batch.job.stage_id
+                assert row.recovering
+            }
+        }).is_ok()
+    }
+}

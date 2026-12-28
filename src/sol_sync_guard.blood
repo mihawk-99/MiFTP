@@ -99,8 +99,8 @@ priv fn mlst_entry(reply: FtpReply, path: str) -> RemoteEntry fails { FtpError }
 // An incomplete MLST may need a listing, or a legacy LIST may need
 // MLST for the original Unique. Neither can undo a known conflict.
 priv fn check_partial_target(path: str, entry: RemoteEntry, guard: RemoteGuard) fails { FtpError } {
-    if entry.is_symlink || entry.is_dir || (entry.size_known && guard.size != .Some(entry.size)) ||
-       (entry.stamp is .Remote(id) && id != guard.identity) ||
+    if entry.is_symlink || entry.is_dir || (entry.size_known && guard.size is .Some(size) && size != entry.size) ||
+       (!guard.identity.is_empty() && entry.stamp is .Remote(id) && id != guard.identity) ||
        (guard.stamp is .Some(ns) && remote_time_ns(entry.modify) is .Some(time) && time != ns) ||
        (guard.mode is .Some(bits) && access_bits(entry.mode) is .Some(now) && now != bits) {
         fail FtpError { msg: "Remote file changed during transfer: $path" }
@@ -118,6 +118,7 @@ priv enum MlstProbe {
 priv fn probe_mlst(mut cli: FtpClient, path: str) -> MlstProbe
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
+    request_listing_facts(mut cli)?
     let reply = cli.send_command("MLST $path")?
     if reply.code == 250 { return .Found(move mlst_entry(reply, path)?) }
     if mlst_absent(cli.feat, reply) { return .Missing }
@@ -145,7 +146,9 @@ priv fn probe_remote_entry(mut cli: FtpClient, path: str, mut unique: str, proof
             if item.is_dir || item.is_symlink || (item.size_known && (guard.identity.is_empty() || !unique.is_empty())) {
                 return .Some(move item)
             }
-            if !guard.identity.is_empty() { check_partial_target(path, item, guard)? }
+            // Even an incomplete reply can contradict a known size,
+            // timestamp or mode on a server without Unique.
+            check_partial_target(path, item, guard)?
         } else { denied = cli.feat.mlst }
     }
     unique = ""

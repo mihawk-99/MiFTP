@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy)
+priv enum ScanDateTest { Cancel, Pause, Incomplete, Closing, Success, Slow, Timeout }
+
+// Use an ordinary local file as an inert handle. Only this layer sees
+// the scanner's commands, and no socket or external server is involved.
+priv layer Net.ScanDate(slot: FileMeter, action: ScanDateTest, peers: std.sync.WaitFlag,
+                        sent: std.sync.Atomic<u64>, start: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, bytes: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        if sent.fetch_add(1, .Relaxed) == 0 {
+            if action is .Pause { slot.paused.store(true, .Release) }
+            if action is .Cancel { slot.cancelled.store(true, .Release) }
+        }
+        bytes.len() - offset
+    }
+    fn recv_upto(fd: std.os.Fd, mut buf: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        // The paused scanner must release the other logins before this
+        // reply. Cancellation has no reply at all.
+        if action is .Cancel | .Timeout || (action is .Pause && !peers.is_set()) ||
+           (action is .Slow && std.perf.now_ns()-start < 600000000) {
+            fail std.sys.IoError { kind: .WouldBlock, path: "" }
+        }
+        let reply = if action is .Incomplete { "350 Incomplete\r\n" }
+                    else if action is .Closing { "421 Closing\r\n" }
+                    else { "213 20250718123456\r\n" }
+        buf.push_str(reply)
+        reply.len()
+    }
+    ..
+}
+
+priv fn scanner_date_test(slot: FileMeter, action: ScanDateTest, sent: std.sync.Atomic<u64>, startup: UploadStart)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, SecureIO, std.tasks.Tasks }
+{
+    let .Ok(peer) = try std.sys.SocketAddr.parse_ip("127.0.0.1", 21) else { assert false; return }
+    let .Ok(fd) = try std.sys.Fs.open("package.blood", .Read) else { assert false; return }
+    let cli = FtpClient { cfg: ServerConfig { timeout: 1 }, feat: ServerFeatures { mdtm: true }, peer,
+                         ctrl_fd: move fd, rx_buf: std.bytes.Bytes.new(), rx_pos: 0, io_buf: std.bytes.Bytes.new() }
+    defer {
+        let FtpClient { ctrl_fd, .. } = move cli
+        std.sys.Fs.close_quiet(move ctrl_fd)
+    }
+    let files: Vec<ChildFile> = []
+    let missing: Vec<DateProbe> = []
+    for i in 0..8 {
+        files.push(ChildFile { name: "item-$i", size: 2 })
+        missing.push(DateProbe { file: i, path: "/test/item-$i" })
+    }
+    let start = std.perf.now_ns()
+    provide { Net.ScanDate(slot, action, startup.peers, sent, start) } {
+        let result = try gather_dates(mut cli, startup, slot, move missing, mut files)
+        let elapsed = std.perf.now_ns()-start
+        assert !std.tasks.scope_cancelled()
+        if action is .Pause | .Success | .Slow {
+            assert startup.peers.is_set() == (action is .Pause)
+            assert result.is_ok() && sent.load(.Acquire) == 8
+            for file in files { assert file.modified == remote_time_ns("20250718123456") }
+        } else {
+            assert sent.load(.Acquire) == 1
+            for file in files { assert file.modified is .None }
+            let .Err(FtpError { msg }) = result else { assert false; return }
+            if action is .Cancel { assert msg == "Cancelled" && elapsed < 500000000 }
+            if action is .Incomplete { assert msg.starts_with("Incomplete FTP reply") }
+            if action is .Closing { assert msg.contains("421 Closing") }
+            if action is .Timeout { assert msg == "Timed out waiting for the server" && elapsed >= 1000000000 }
+        }
+    }
+}
+
+test "Stopping a row during the scanner's own date request recalls peers or cancels only this scan" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        for action in [ScanDateTest.Cancel, .Pause, .Incomplete, .Closing, .Success, .Slow, .Timeout] {
+            let startup = UploadStart {}
+            defer close_startup(move startup)
+            scanner_date_test(FileMeter {}, action, std.sync.Atomic.new<u64>(0), startup)
+        }
+    }
+}

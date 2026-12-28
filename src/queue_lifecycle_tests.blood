@@ -165,6 +165,53 @@ test "Retry after a failed reconnect keeps all unfinished children and their pau
     assert t.queue.get(2) is .Some(held) && held.paused && held.recovering
 }
 
+test "Retry after a complete scan excludes individually cancelled children" {
+    for outcome in [0u8, FILE_FAILED] {
+        let s = interrupted_retry([])
+        s.failed[0].children[2].cancelled = true
+        s.failed[0].children[2].outcome = outcome
+        let t = fixture()
+        assert restore_queue(mut t, queue_text(s))
+        retry_failed(mut t, false)
+        assert t.failed.is_empty() && t.offline.len() == 2
+        assert t.offline[0].local == "/source/tree/failed"
+        assert t.offline[1].local == "/source/tree/held" && t.offline[1].paused
+        s.paused = true
+        retry_row(mut s, 0)
+        assert s.queue.len() == 2
+        assert s.queue.get(0) is .Some(next) && next.paths == ["/source/tree/failed"]
+        assert s.queue.get(1) is .Some(held) && held.paths == ["/source/tree/held"] && held.paused
+    }
+}
+
+test "Retry after cancelling every unfinished child keeps the history and selection" {
+    let s = interrupted_retry([])
+    s.failed[0].children[1].cancelled = true
+    s.failed[0].children[2].cancelled = true
+    s.failed[0].children[3].outcome = FILE_SKIPPED
+    s.failed[0].children[3].paused = false
+    s.chosen_tab = .Failed
+    select_queue(mut s, 0, false, false)
+    retry_failed(mut s, true)
+    assert s.chosen_tab is .Failed && single_history(s) == .Some(0)
+    assert s.pending is .None && waiting_count(s) == 0
+    assert s.status == "No files to retry. Cancelled files stay cancelled." && s.last_result == s.status
+    s.prefs.french = true
+    retry_failed(mut s, false)
+    assert s.chosen_tab is .Failed && single_history(s) == .Some(0)
+    assert s.pending is .None && waiting_count(s) == 0
+    assert s.status.contains("annulés") && s.last_result == s.status
+    let another = queue_test_job(s, .Upload, "/source/other", "/target", 2)
+    let row = transfer_row(another, 0)
+    row.cancelled = true
+    archive_row(mut s, move row, true, "Cancelled")
+    select_queue(mut s, 1, true, false)
+    s.paused = true
+    retry_failed(mut s, true)
+    assert s.chosen_tab is .Waiting && s.failed.len() == 1 && !s.failed[0].selected
+    assert s.queue.len() == 1 && s.queue.get(0) is .Some(job) && job.paths == ["/source/other"]
+}
+
 test "Retry after a failed reconnect keeps child controls and folders awaiting discovery" {
     let s = interrupted_retry(["unscanned"])
     s.failed[0].stage_id = "12-35"
@@ -175,7 +222,7 @@ test "Retry after a failed reconnect keeps child controls and folders awaiting d
     assert t.offline.len() == 1 && t.offline[0].local == "/source/tree"
     let row = t.offline[0]
     assert row.children.len() == 4 && row.children[2].cancelled && row.children[3].paused
-    assert row.remaining_dirs == ["unscanned"] && row.recovering && row.scanned
+    assert row.extras[0].dirs == ["unscanned"] && row.recovering && row.scanned
     t.connected = true
     restore_connected_queue(mut t)
     assert t.queue.get(0) is .Some(job) && job.stage_id == "12-35" && job.resume_tree is .Some(tree) &&
@@ -396,4 +443,159 @@ test "Queue save failure pauses dispatch and preserves every unsent job" {
             }
         }).is_ok()
     }
+}
+
+test "Retry during incomplete discovery releases only requested publication warnings" {
+    let s = interrupted_retry(["unscanned"])
+    s.failed[0].children[1].error = PUBLISHED_MISMATCH
+    s.failed[0].children[2].outcome = FILE_FAILED
+    s.failed[0].children[2].error = PUBLISHED_UNVERIFIED
+    s.failed[0].children[2].cancelled = true
+    s.connected = false
+    retry_row(mut s, 0)
+    let t = fixture()
+    assert restore_queue(mut t, queue_text(s))
+    let row = t.offline[0]
+    assert row.scanned && row.recovering && remaining_dirs(row) == ["unscanned"]
+    assert row.children[1].outcome == 0 && row.children[1].error.is_empty()
+    assert row.children[2].cancelled && row.children[2].error == PUBLISHED_UNVERIFIED
+    assert row.children[0].outcome == FILE_OK && row.children[3].paused
+}
+
+test "FTP service outage keeps unattempted files and child controls retryable after restart" {
+    let s = fixture()
+    s.prefs.french = true
+    let job = queue_test_job(s, .Download, "/remote/done", "/local", 2)
+    job.paths = ["/remote/done", "/remote/held", "/remote/next", "/remote/tree"]
+    begin_job(mut s, move job)
+    s.pending = .None
+    s.running[0].outcome = FILE_OK
+    s.running[1].paused = true
+    s.running[3].scanned = true
+    s.running[3].children = [
+        ChildFile { name: "done", size: 2, outcome: FILE_OK },
+        ChildFile { name: "failed", size: 2, outcome: FILE_FAILED, error: "Connection lost" },
+        ChildFile { name: "waiting", size: 3 },
+        ChildFile { name: "held", size: 4, paused: true },
+        ChildFile { name: "cancelled", size: 5, cancelled: true },
+    ]
+    let sum = TransferSummary { total_files: 8, completed_files: 2, failed_files: 6,
+                                errors: ["$FTP_UNAVAILABLE. 421 private server text"] }
+    finish_job(mut s, SolReply { summary: .Some(move sum) })
+    assert s.error && s.status.contains("indisponible") && !s.status.contains("private")
+    assert s.failed.len() == 3 && s.succeeded.len() == 1 && s.succeeded[0].remote == "/remote/done"
+    let saved = queue_text(s)
+    assert !saved.contains("private")
+    let t = fixture()
+    assert restore_queue(mut t, saved) && t.failed.len() == 3 && t.succeeded.len() == 1
+    for row in t.failed { assert row.status == FTP_UNAVAILABLE }
+    assert t.failed[2].children.len() == 5 && t.failed[2].children[2].outcome == 0
+    retry_failed(mut t, false)
+    assert t.failed.is_empty() && t.offline.len() == 5
+    assert t.offline[0].remote == "/remote/held" && t.offline[0].paused
+    assert t.offline[1].remote == "/remote/next" && !t.offline[1].paused
+    assert t.offline[2].remote == "/remote/tree/failed"
+    assert t.offline[3].remote == "/remote/tree/waiting" && t.offline[3].recovering
+    assert t.offline[4].remote == "/remote/tree/held" && t.offline[4].paused
+}
+
+priv fn outage_retry_state(folder: bool, timer: bool, hold: bool) -> SolState {
+    let s = fixture()
+    s.connected = true
+    s.cfg.pass = "private-fixture"
+    let job = queue_test_job(s, .Download, "/remote/item", "/local", 2)
+    job.paths.push("/remote/blocked")
+    job.stage_id = "1-23"
+    begin_job(mut s, move job)
+    s.pending = .None
+    s.running[0].started = true
+    s.running[0].transferred = 2
+    if folder {
+        s.running[0].scanned = true
+        s.running[0].children = [ChildFile { name: "held", size: 6, transferred: 2, paused: true }]
+        set_remaining_dirs(mut s.running[0], ["unseen"])
+        s.running[0].incomplete_scan = true
+    }
+    adjust_waiting(mut s, 0, .Pause)
+    if timer {
+        select_queue(mut s, 0, false, false)
+        assert schedule_rows(mut s, 2000)
+        if hold { adjust_waiting(mut s, 0, .Pause) }
+    }
+    let sum = TransferSummary { total_files: 2, failed_files: 2, errors: ["$FTP_UNAVAILABLE. 2 pending."] }
+    finish_job(mut s, SolReply { summary: .Some(move sum) })
+    assert !queue_text(s).contains("private-fixture")
+    move s
+}
+
+test "Desktop outage preserves interrupted scans and paused transfers until Resume" {
+    for folder in [false, true] {
+        for restart in [false, true] {
+            let s = outage_retry_state(folder, false, true)
+            if restart {
+                let saved = queue_text(s)
+                s = fixture()
+                assert restore_queue(mut s, saved)
+            }
+            s.connected = false
+            retry_failed(mut s, false)
+            assert s.offline.len() == 2 && s.offline[0].paused && s.offline[0].recovering
+            assert s.offline[0].stage_id == "1-23"
+            let t = fixture()
+            assert restore_queue(mut t, queue_text(s))
+            t.connected = true
+            restore_connected_queue(mut t)
+            assert next_ready(mut t) is .Some(other) && other.paths == ["/remote/blocked"] && !other.recovering
+            assert next_ready(mut t) is .None
+            adjust_waiting(mut t, 0, .Pause)
+            let .Some(job) = next_ready(mut t) else { assert false; return }
+            assert job.paths == ["/remote/item"] && job.stage_id == "1-23"
+            if folder {
+                assert job.resume_tree is .Some(tree) && tree.dirs == ["unseen"] && tree.files[0].paused
+            } else { assert job.resume_tree is .None }
+        }
+    }
+}
+
+test "Desktop outage preserves scheduled starts and independent pauses after restart" {
+    for hold in [true, false] {
+        let s = outage_retry_state(true, true, hold)
+        assert waiting_count(s) == 1 && ready_job(s) is .None && s.failed.len() == 1
+        let t = fixture()
+        assert restore_queue(mut t, queue_text(s))
+        retry_failed(mut t, false)
+        assert t.offline.len() == 2 && t.offline[0].start_utc == 2000 && t.offline[0].paused == hold
+        t.connected = true
+        restore_connected_queue(mut t)
+        assert next_ready(mut t) is .Some(other) && other.paths == ["/remote/blocked"]
+        assert !release_due(mut t, 1999) && ready_job(t) is .None
+        assert release_due(mut t, 2000)
+        if hold {
+            assert ready_job(t) is .None
+            adjust_waiting(mut t, 0, .Pause)
+        }
+        let .Some(job) = next_ready(mut t) else { assert false; return }
+        assert job.paths == ["/remote/item"] && job.stage_id == "1-23"
+        assert job.resume_tree is .Some(tree) && tree.dirs == ["unseen"] && tree.files[0].paused
+    }
+}
+
+test "Desktop outage keeps the stage of paused children after a complete scan" {
+    let s = fixture()
+    let job = queue_test_job(s, .Upload, "/source/tree", "/remote", 2)
+    job.stage_id = "15-34"
+    begin_job(mut s, move job)
+    s.pending = .None
+    s.running[0].scanned = true
+    s.running[0].children = [
+        ChildFile { name: "partial", size: 4, transferred: 2, paused: true },
+        ChildFile { name: "failed", size: 4, outcome: FILE_FAILED, error: "Connection lost" },
+    ]
+    let sum = TransferSummary { total_files: 2, failed_files: 2, errors: ["$FTP_UNAVAILABLE. 1 pending."] }
+    finish_job(mut s, SolReply { summary: .Some(move sum) })
+    let t = fixture()
+    assert restore_queue(mut t, queue_text(s))
+    retry_failed(mut t, false)
+    assert t.offline.len() == 2 && t.offline[0].paused && t.offline[0].recovering
+    assert t.offline[0].stage_id == "15-34" && t.offline[1].stage_id.is_empty()
 }

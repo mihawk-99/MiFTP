@@ -187,6 +187,7 @@ priv struct SolState {
     busy: Operation = .Idle
     queue: WaitingJobs = WaitingJobs {}
     retired_jobs: Vec<WaitingJobs> = []
+    retired_listing: Vec<RemoteEntry> = []
     held: Option<SolJob> = .None
     conflicts: Vec<str> = []
     alternatives: std.Map<str, str> = std.Map.new<str, str>()
@@ -273,6 +274,10 @@ priv fn path_field(side: ActivePane, connected: bool) -> Field {
 
 priv fn field_value(s: SolState, field: Field) -> str {
     if field == s.field { return s.input.clone() }
+    unedited_field_value(s, field)
+}
+
+priv fn unedited_field_value(s: SolState, field: Field) -> str {
     match field {
         .ScheduleTime => s.schedule.value.clone(),
         .QueueSearch => s.queue_search.phrase.clone(),
@@ -297,6 +302,10 @@ priv fn field_value(s: SolState, field: Field) -> str {
 }
 
 priv fn blur(mut s: SolState) {
+    // Tab and dialog dismissal must not save temporary command-line limits.
+    if s.field is .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit {
+        if s.input == unedited_field_value(s, s.field) { s.field = .None }
+    }
     match s.field {
         .ScheduleTime => s.schedule.value = s.input.trim(),
         .QueueSearch => {
@@ -767,6 +776,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     // Several replies can arrive between progress samples. Only this
     // batch's summary distinguishes a failed refresh from a failed copy.
     let copied = reply.summary is .Some(sum) && sum.failed_files == 0
+    let unavailable = reply.summary is .Some(sum) && service_unavailable(sum)
     if move reply.summary is .Some(summary) {
         let verb = if op is .Upload { tr(s, "Uploaded") } else { tr(s, "Downloaded") }
         let count = summary.completed_files - summary.skipped_files - summary.restored_files
@@ -776,7 +786,8 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         if summary.skipped_files > 0 { s.status.push(tr_value(s, "  ·  %1 skipped", "${summary.skipped_files}")) }
         if summary.transferred_bytes > 0 { s.speed = short_speed(summary.transferred_bytes, summary.elapsed_ns) }
         if summary.failed_files > 0 {
-            let reason = if summary.errors.is_empty() { tr(s, "Transfer failed") } else { summary.errors[0].clone() }
+            let reason = if unavailable { tr(s, FTP_UNAVAILABLE) }
+                         else if summary.errors.is_empty() { tr(s, "Transfer failed") } else { summary.errors[0].clone() }
             problem(mut s, if s.prefs.french { "Échecs : ${summary.failed_files}  ·  $reason" } else { "${summary.failed_files} failed  ·  $reason" })
         } else { s.progress = 1.0 }
         s.last_result = s.status.clone()
@@ -820,14 +831,13 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         if op is .Connect { log_line(mut s, false, tr_value(s, "Directory listing of %1 successful", s.remote.path)) }
     }
     if copying(op) {
-        let result = if s.error { s.status.clone() } else { tr(s, "Successful") }
+        // Archive the stable category. Keep any file-specific worker error.
+        let result = if unavailable { FTP_UNAVAILABLE } else if s.error { s.status.clone() } else { tr(s, "Successful") }
         let failed = s.error && !copied
         archive_transfer(mut s, failed, result)
     }
 }
 
 priv fn short_speed(bytes: u64, ns: u64) -> str {
-    let full = fmt_speed(bytes, ns)
-    if (try full.split_once(" (")).ok() is .Some(parts) { return parts.before }
-    full
+    mib_rate(bytes_per_second(bytes, ns))
 }

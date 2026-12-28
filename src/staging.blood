@@ -3,6 +3,10 @@
 
 namespace miftp
 
+priv const RENAME_UNCONFIRMED: str = "Rename not confirmed. Check the destination before retrying."
+priv const PUBLISHED_MISMATCH: str = "Published file differs from the source. Check it before retrying."
+priv const PUBLISHED_UNVERIFIED: str = "Published file could not be verified. Check it before retrying."
+
 // A transfer writes a private sibling first. Only a complete file is
 // renamed over the destination. In particular, a preallocated Turbo file
 // must never be mistaken for a completed file by a later resume.
@@ -297,9 +301,17 @@ priv fn denied_stage_version(proof: UploadCheck) -> Option<UploadSnapshot> {
     .None
 }
 
+// MLST can omit Modify or round away fractions available from MDTM.
+// Keep that evidence through a pause, readback retry or failed publication.
+priv fn resume_stamp_matches(mut cli: FtpClient, path: str, saved: Option<i64>) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+{
+    saved is .None || (try download_stamp(mut cli, path, .Some(""))).ok() == .Some(saved)
+}
+
 priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
                        guard: RemoteGuard, mut proof: UploadCheck, slots: TransferSlots, slot: FileMeter,
-                       first: AttemptGuard, mut owned: bool)
+                       mut first: AttemptGuard, strict_source: str, mut owned: bool)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio, std.sys.Fs } fails { FtpError }
 {
     cli.listing_denied = false
@@ -316,7 +328,29 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
     if !job.comparison.is_empty() {
         if proof is .Listed(check) { let _ = check_listed_stage(mut cli, job.remote_path, check, mut owned)? }
         check_sync_file(mut cli, job, true, true, slots, slot)?
-    } else { check_remote_digest(mut cli, job.remote_path, guard, slots, slot)? }
+    } else {
+        check_remote_digest(mut cli, job.remote_path, guard, slots, slot)?
+        // Checking either name may span a rewrite of the other, even
+        // when timestamps and sizes match. For explicit Check originals,
+        // compare the pair again and keep the user's original last.
+        // FTP server-side resume already checks the final published bytes.
+        if !strict_source.is_empty() && !guard.digest.is_empty() && !first.resume_target {
+            let .Ok(live) = try hash_remote_size(mut cli, stage.remote_path, .Some(job.size), slots, slot) else {
+                if deferred_file(slot) { fail FtpError { msg: "Cancelled" } }
+                owned = false
+                fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+            }
+            if live != strict_source {
+                owned = false
+                fail FtpError { msg: "Partial upload changed during verification. Left unchanged: ${stage.remote_path}" }
+            }
+            check_remote_digest(mut cli, job.remote_path, guard, slots, slot)?
+        }
+    }
+    if !resume_stamp_matches(mut cli, stage.remote_path, first.resume_stamp) {
+        owned = false
+        fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+    }
     if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
     // Readbacks can complete on an old descriptor. Compare the current
     // temporary name with the one inspected before verification.
@@ -347,7 +381,12 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
     }
     // The caller retains the completed payload or its verification
     // evidence. A rename error never turns a complete file into a prefix.
-    if renamed is .Err(FtpError { msg }) { fail FtpError { msg } }
+    if renamed is .Err(FtpError { msg }) {
+        // Only a real rename failure can reuse the verified SFTP checkpoint.
+        // A failed source, staging or destination check must never authorize it.
+        first.retry_rename = cli.sftp != 0 && proof is .Inspected(_)
+        fail FtpError { msg }
+    }
 }
 
 // Some servers (including the PS5 server) run CPTO in the background.
@@ -379,6 +418,9 @@ priv fn upload_prefix_size(mut cli: FtpClient, path: str, mut saved: Option<Uplo
         if optional_size(mut cli, path)? is .Some(size) { return .Some(size) }
     }
     let current = upload_snapshot(mut cli, path)?
+    if current is .Some(now) && now.entry.multiple_links {
+        fail FtpError { msg: "Partial upload may have another name. Left unchanged: $path" }
+    }
     if saved is .Some(_) && saved != current {
         fail FtpError { msg: "Partial upload changed before resume. Left unchanged: $path" }
     }
@@ -394,6 +436,7 @@ priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bo
     if size == 0 || size >= job.size || !cli.feat.rest_stream { return 0 }
     if upload {
         if !cli.feat.site_copy { return 0 }
+        check_missing_stage(mut cli, stage, mut first)?
         copy_remote(mut cli, job.remote_path, stage.remote_path)?
         let .Ok(.Some(bytes)) = try upload_prefix_size(mut cli, stage.remote_path, mut first.partial) else {
             fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
@@ -420,7 +463,7 @@ priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bo
 // discarding an existing FTP checkpoint, require a current LIST of its
 // own name. Directory-only servers can still confirm the entry. SFTP
 // already uses LSTAT. An unavailable LIST cannot prove the type.
-priv fn confirm_ftp_stage(mut cli: FtpClient, path: str, size: Option<u64>) -> bool
+priv fn confirm_ftp_stage(mut cli: FtpClient, path: str, size: Option<u64>, listed: ListedPrefix = .Unknown) -> bool
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if cli.sftp != 0 { return true }
@@ -440,44 +483,106 @@ priv fn confirm_ftp_stage(mut cli: FtpClient, path: str, size: Option<u64>) -> b
     let name = basename_of(path)
     for e in entries {
         if e.name == name {
-            return size is .Some(_) && !e.is_symlink && !e.is_dir && (!e.size_known || size == .Some(e.size))
+            if listed is .Present(saved, _) && conflicting_upload(saved, e) { return false }
+            return size is .Some(_) && !e.is_symlink && !e.is_dir && !e.multiple_links &&
+                   (!e.size_known || size == .Some(e.size))
         }
     }
-    size is .None
+    if size is .Some(_) { return false }
+    // A folder-only LIST may hide dotfiles. Confirm the exact name
+    // again after that fallback instead of trusting the earlier probe.
+    if cli.feat.mlst { return probe_mlst(mut cli, path)? is .Missing }
+    if cli.size_unsupported { return false }
+    let reply = cli.send_command("SIZE $path")?
+    ftp_reports_missing(cli.feat, reply)
+}
+
+// An intervening SIZE or free-space check must not let an arriving
+// draft take the place of an absent checkpoint. Leave the required
+// direct LIST until immediately before CPTO or STOR.
+priv fn check_missing_stage(mut cli: FtpClient, stage: FileJob, mut first: AttemptGuard)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if !first.check_missing { return }
+    if !confirm_ftp_stage(mut cli, stage.remote_path, .None)? {
+        fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+    }
+    first.check_missing = false
+}
+
+priv fn confirm_upload_prefix(mut cli: FtpClient, stage: FileJob, size: u64, mut first: AttemptGuard)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if (try upload_prefix_size(mut cli, stage.remote_path, mut first.partial)).ok() != .Some(.Some(size)) ||
+       (try confirm_ftp_stage(mut cli, stage.remote_path, .Some(size), first.listed)).ok() != .Some(true) {
+        fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+    }
+    // A targeted stat can report fewer facts than the inventory.
+    // Re-list only if that stat lost a previously observed identity.
+    if first.listed is .Present(saved, _) && saved.stamp is .Remote(_) &&
+       !(first.partial is .Some(live) && live.entry.stamp == saved.stamp) {
+        if !(remote_child(mut cli, stage.remote_path, false)? is .Some(entry) &&
+             entry.stamp == saved.stamp && !conflicting_upload(saved, entry)) {
+            fail FtpError { msg: "Partial upload changed since listing. Left unchanged: ${stage.remote_path}" }
+        }
+    }
 }
 
 // Destination checks and free-space probes can run after the first
 // observation. Keep that evidence across failures until the handoff.
-priv fn claim_prefix(mut cli: FtpClient, stage: FileJob, upload: bool, size: u64, mut first: AttemptGuard)
+priv fn claim_prefix(mut cli: FtpClient, stage: FileJob, upload: bool, size: u64, mut first: AttemptGuard,
+                     slots: TransferSlots, slot: FileMeter, discarding: bool = false)
     needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if upload {
-        if (try upload_prefix_size(mut cli, stage.remote_path, mut first.partial)).ok() != .Some(.Some(size)) ||
-           (try confirm_ftp_stage(mut cli, stage.remote_path, .Some(size))).ok() != .Some(true) {
-            fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+        confirm_upload_prefix(mut cli, stage, size, mut first)?
+        // Unique cannot detect an in-place save with the same timestamp.
+        // Check even an identified prefix before appending or discarding.
+        // Only defer a paused readback if verification will follow.
+        // A Newer skip goes straight to deletion instead.
+        if stage.reuse_stage && !first.claimed_stage && size > 0 &&
+           first.prefix_digest.is_empty() && (discarding || first.paused_readback is .None) {
+            first.prefix_digest = hash_local_bytes(stage.local_path, slot, .Some(size))?
         }
-        first.partial = .None
+        if !first.prefix_digest.is_empty() {
+            if hash_remote_size(mut cli, stage.remote_path, .Some(size), slots, slot)? != first.prefix_digest {
+                fail FtpError { msg: "Partial upload changed. Check the .part file before retrying. ${stage.remote_path}" }
+            }
+            // RETR can outlive a rename. Confirm the same name again.
+            confirm_upload_prefix(mut cli, stage, size, mut first)?
+        }
+        if !resume_stamp_matches(mut cli, stage.remote_path, first.resume_stamp) {
+            fail FtpError { msg: "Partial upload changed while paused. Left unchanged: ${stage.remote_path}" }
+        }
+        first.prefix_digest = ""
+        first.paused_prefix = ""
+        // Keep the original verified identity when a readback is paused again.
+        if first.paused_readback is .None { first.partial = .None }
     } else {
         if (try std.sys.Fs.lstat(stage.local_path)).ok() != first.local_partial {
             fail FtpError { msg: "Partial download changed before resume. Left unchanged: ${stage.local_path}" }
         }
         first.local_partial = .None
     }
+    // Future attempts must compare with this session's own writes.
+    first.listed = .Unknown
     first.claimed_stage = true
 }
 
 // Reuse a sequential prefix from a previous desktop process or a paused
 // worker. Reject links and use only the sibling derived for this file.
 // Complete-length preallocations still have to pass the content check.
-priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, mut first: AttemptGuard) -> u64
+priv fn previous_stage(mut cli: FtpClient, stage: FileJob, upload: bool, mut first: AttemptGuard,
+                       slots: TransferSlots, slot: FileMeter, defer_missing: bool = false) -> u64
     needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if job.stage_id.is_empty() { return 0 }
+    if stage.stage_id.is_empty() { return 0 }
     // The same queue entry derives the same private name on retries.
     // Once we claimed it or saw it absent, a new occupant cannot be
     // treated as another checkpoint from the previous process.
     if first.claimed_stage {
         if upload {
+            first.check_missing = defer_missing && stage.reuse_stage
             if (try require_remote_absent(mut cli, stage.remote_path)).is_err() {
                 fail FtpError { msg: "Partial upload changed before retry. Left unchanged: ${stage.remote_path}" }
             }
@@ -486,15 +591,42 @@ priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload:
         }
         return 0
     }
-    if !job.reuse_stage { first.claimed_stage = true; return 0 }
+    if first.listed is .Changed {
+        fail FtpError { msg: "Partial upload changed since listing. Left unchanged: ${stage.remote_path}" }
+    }
+    if !stage.reuse_stage { first.claimed_stage = true; return 0 }
     let size = 0u64
     if upload {
         let .Some(length) = upload_prefix_size(mut cli, stage.remote_path, mut first.partial)? else {
-            if !confirm_ftp_stage(mut cli, stage.remote_path, .None)? {
+            first.check_missing = defer_missing
+            if first.listed is .Present(_, _) || (!defer_missing && !confirm_ftp_stage(mut cli, stage.remote_path, .None)?) {
                 fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
             }
+            first.listed = .Unknown
             first.claimed_stage = true
             return 0
+        }
+        if first.listed is .Absent || (first.listed is .Present(saved, _) && (saved.size != length ||
+            (first.partial is .Some(live) && conflicting_upload(saved, live.entry)))) {
+            fail FtpError { msg: "Partial upload changed since listing. Left unchanged: ${stage.remote_path}" }
+        }
+        if length > stage.size {
+            fail FtpError { msg: "Partial upload changed. Check the .part file before retrying. ${stage.remote_path}" }
+        }
+        // A legacy LIST can hide dotfiles or show a size and a coarse
+        // local date without an identity. In either case verify the
+        // original prefix and keep the digest until the final claim.
+        let weak = first.listed is .Present(_, identified) && !identified && cli.sftp == 0
+        if first.listed is .Unlisted || weak {
+            if length == 0 || !confirm_ftp_stage(mut cli, stage.remote_path, .Some(length))? {
+                fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+            }
+            let digest = hash_remote_size(mut cli, stage.remote_path, .Some(length), slots, slot)?
+            if (!first.prefix_digest.is_empty() && digest != first.prefix_digest) ||
+               digest != hash_local_bytes(stage.local_path, slot, .Some(length))? {
+                fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+            }
+            first.prefix_digest = move digest
         }
         size = length
     } else {
@@ -509,13 +641,14 @@ priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload:
         }
         size = st.len
     }
-    if size != 0 && size <= job.size && (cli.feat.rest_stream || size == job.size) { return size }
+    if size != 0 && size <= stage.size && (cli.feat.rest_stream || size == stage.size) { return size }
     if upload { require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))? }
-    claim_prefix(mut cli, stage, upload, size, mut first)?
+    claim_prefix(mut cli, stage, upload, size, mut first, slots, slot)?
     if upload {
         if (try cli.remove_file(stage.remote_path)).is_err() {
             fail FtpError { msg: "Partial upload changed or could not be removed. Check before retrying: ${stage.remote_path}" }
         }
+        first.check_missing = defer_missing
     } else if (try std.sys.Fs.remove(stage.local_path)).is_err() {
         fail FtpError { msg: "Partial download changed or could not be removed. Check before retrying: ${stage.local_path}" }
     }
@@ -526,8 +659,8 @@ priv fn previous_stage(mut cli: FtpClient, job: FileJob, stage: FileJob, upload:
 // at the temporary name. Do not delete or retry unless the same session
 // can still confirm the upload. Length alone does not establish ownership.
 priv fn release_checked_upload(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>,
-                               proof: UploadCheck, keep: bool, observed: str, verified: bool,
-                               slots: TransferSlots, slot: FileMeter) -> bool
+                               proof: UploadCheck, keep: bool, source_sha: str,
+                               slots: TransferSlots, slot: FileMeter, stamp: Option<i64> = .None) -> bool
     needs { std.sys.Net, std.sys.Fs, SecureIO, std.sys.Stdio, std.tasks.Tasks }
 {
     let identified = match proof {
@@ -541,12 +674,14 @@ priv fn release_checked_upload(mut cli: FtpClient, stage: FileJob, before: Optio
     // destination check or failed rename, keeping even Unique and Modify.
     // An editor may also save again locally. Retain its approved draft.
     let draft = !stage.previous_hash.is_empty() && !stage.expected_hash.is_empty()
-    if draft || (!observed.is_empty() && (verified || !identified)) {
+    // A mismatching readback can itself describe an in-place edit.
+    // Only the original source digest can authorize removing the stage.
+    if draft || !source_sha.is_empty() {
         if file_stopped(slot) || (try require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))).is_err() { return false }
         if (try upload_still_matches(mut cli, stage, proof)).ok() != .Some(true) { return false }
         let .Ok(current) = try hash_remote_size(mut cli, stage.remote_path, .Some(stage.size), slots, slot) else { return false }
-        if current != (if draft { stage.expected_hash } else { observed }) { return false }
-    } else if observed.is_empty() {
+        if current != (if draft { stage.expected_hash } else { source_sha }) { return false }
+    } else {
         // A failed verification produced no content evidence. Even a
         // matching Unique and modification time can hide an in-place
         // edit. Require a bounded read matching the original source.
@@ -559,14 +694,19 @@ priv fn release_checked_upload(mut cli: FtpClient, stage: FileJob, before: Optio
     }
     if (try require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))).is_err() { return false }
     if (try upload_still_matches(mut cli, stage, proof)).ok() != .Some(true) { return false }
+    if !resume_stamp_matches(mut cli, stage.remote_path, stamp) { return false }
     keep || (try cli.remove_file(stage.remote_path)).is_ok()
 }
 
-priv fn discard_partial(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool)
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+priv fn discard_partial(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bool, size: u64, mut first: AttemptGuard,
+                        slots: TransferSlots, slot: FileMeter)
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
+    // A folder check can take several network round trips. Claim the
+    // original checkpoint only after that check, immediately before DELE.
+    if upload && (try require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))).is_err() { return }
+    claim_prefix(mut cli, stage, upload, size, mut first, slots, slot, true)?
     if upload {
-        if (try require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))).is_err() { return }
         // A failed DELE can still have taken effect. Never retry by name.
         let _ = try cli.remove_file(stage.remote_path)
     } else if stage.local_path != job.local_path {
@@ -620,11 +760,72 @@ priv fn transfer_parent(path: str, saved: Option<FolderIdentity>) -> FolderIdent
     current
 }
 
+// A restored name is checked by the producer before a worker is
+// allowed to resume or discard it. A missing name is evidence too.
+// Present records whether the first inventory identified this file.
+// A later Unique helps guard the handoff but cannot identify a file
+// that was replaced between that inventory and the next observation.
+priv enum ListedPrefix { Unknown, Absent, Unlisted, Present(RemoteEntry, bool), Changed }
+
+priv fn prefix_entry(entries: std.Map<str, RemoteEntry>, machine: bool, name: str) -> ListedPrefix {
+    if entries.get_cloned_str(name) is .Some(entry) {
+        if entry.multiple_links { return .Changed }
+        let identified = entry.stamp is .Remote(_)
+        return .Present(move entry, identified)
+    }
+    if machine { .Absent } else { .Unlisted }
+}
+
+// A later listing can add evidence but must never replace a different
+// observation. A missing dotfile is inconclusive only on LIST alone.
+priv fn merge_prefix(previous: ListedPrefix, move current: ListedPrefix) -> ListedPrefix {
+    if previous is .Unknown { return move current }
+    if previous is .Present(saved, identified) {
+        if move current is .Present(entry, _) && !conflicting_upload(saved, entry) {
+            complete_stage_facts(mut entry, saved)
+            return .Present(move entry, identified)
+        }
+        return .Changed
+    }
+    if previous is .Changed || current is .Changed | .Present(_, _) { return .Changed }
+    if previous is .Absent || current is .Absent { .Absent } else { .Unlisted }
+}
+
+priv fn listed_prefix(queue: std.sync.Mutex<ReadyFiles>, job: FileJob) -> ListedPrefix {
+    let folder = parent_remote_dir(job.remote_path)
+    let name = journal_leaf(job.stage_id, true, job.local_path, job.remote_path)
+    queue.with { mut ready =>
+        if ready.listings.get_view_str(folder) is .Some(index) {
+            if index.check.disputed.contains_str(name) { ListedPrefix.Changed }
+            else {
+                let current = prefix_entry(index.entries, index.machine, name)
+                // Preflight only lists the selection's parent. Children
+                // use the inventory collected for their own directory.
+                if job.child.is_empty() && ready.stages is .Some(stages) {
+                    merge_prefix(prefix_entry(stages.entries, stages.machine, name), move current)
+                } else { move current }
+            }
+        } else { ListedPrefix.Unknown }
+    }
+}
+
 priv struct AttemptGuard {
+    listed: ListedPrefix = .Unknown
+    prefix_digest: str = ""
+    check_missing: bool = false
+    retries_left: u64 = 0
+    // Some("") means the local read stopped before its digest was ready.
+    // The original local snapshot still has to match on resume.
+    paused_readback: Option<str> = .None
+    paused_small_reads: bool = false
+    retry_rename: bool = false
+    paused_prefix: str = ""
     local_parent: Option<FolderIdentity> = .None
     remote_parent: str = ""
     local: Option<Option<std.sys.Stat>> = .None
     remote: str = ""
+    resume_target: bool = false
+    resume_stamp: Option<i64> = .None
     unconfirmed_target: bool = false
     unconfirmed_partial: bool = false
     claimed_stage: bool = false
@@ -645,18 +846,38 @@ priv fn paused_upload_info(cfg: ServerConfig, feat: ServerFeatures, path: str) -
     (try upload_snapshot(mut cli, path)).ok() ?? .None
 }
 
-priv fn discard_paused_upload(cfg: ServerConfig, feat: ServerFeatures, path: str, saved: Option<UploadSnapshot>)
-    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
+// The first remote snapshot after STOR may already describe another
+// writer's edit. Keep a bounded digest from the original source so even
+// a failed destination or source check cannot authorize deleting that edit.
+priv fn paused_source_prefix(job: FileJob, first: AttemptGuard, slot: FileMeter) -> str
+    needs { std.sys.Fs } fails { FtpError }
 {
-    let .Some(snapshot) = saved else { return }
-    if snapshot.entry.modify.is_empty() { return }
+    let .Some(saved) = first.partial else { return "" }
+    let .Some(before) = first.local else { return "" }
+    let size = saved.entry.size
+    if size == 0 || size > DATA_CHUNK_BYTES || size > job.size || saved.entry.modify.is_empty() { return "" }
+    check_local_guard(job.local_path, before)?
+    let fd = open_hash_input(job.local_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let digest = hash_open_file(fd, slot, .Some(size), 0, true)?
+    check_local_guard(job.local_path, before)?
+    move digest
+}
+
+priv fn discard_paused_upload(cfg: ServerConfig, feat: ServerFeatures, stage: FileJob,
+                              slots: TransferSlots, slot: FileMeter, mut first: AttemptGuard)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Fs }
+{
+    let .Some(saved) = first.partial else { return }
+    if first.paused_prefix.is_empty() || file_stopped(slot) { return }
+    let size = saved.entry.size
     let .Ok(cli) = try FtpClient.connect(cfg, feat) else { return }
     defer FtpClient.close(move cli)
-    if (try require_remote_folder(mut cli, parent_remote_dir(path))).is_err() { return }
-    if (try upload_snapshot(mut cli, path)) is .Ok(current) && current == saved {
-        if (try cli.remove_file(path)).is_err() && cfg.verbose {
-            std.sys.Stdio.eprintln("Could not discard paused upload: $path")
-        }
+    if (try require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))).is_err() { return }
+    first.prefix_digest = first.paused_prefix.clone()
+    if (try claim_prefix(mut cli, stage, true, size, mut first, slots, slot, true)).is_err() || file_stopped(slot) { return }
+    if (try cli.remove_file(stage.remote_path)).is_err() && cfg.verbose {
+        std.sys.Stdio.eprintln("Could not discard paused upload: ${stage.remote_path}")
     }
 }
 
@@ -701,9 +922,13 @@ priv fn batch_file(
         defer { let _ = std.sync.Mutex.into_inner(move fresh) }
         let ready = job.clone()
         let saved = ChildFile { name: job.child.clone(), size: job.size, modified: job.source_ns }
-        let result = try { revalidate_file(mut cli, fresh, slot, slots, mut ready, saved, upload, true, opts)? }
+        let matches: Vec<RecoveryMatch> = []
+        let result = try { revalidate_file(mut cli, fresh, slot, slots, mut ready, saved, upload, true, opts, mut matches)? }
                      catch { FtpError { msg } => fail FtpError { msg: "Recovery failed: $msg" } }
         if result == FILE_SKIPPED { credit_existing(slot, job.size); return true }
+        if upload && job.reuse_stage && cli.sftp == 0 && !first.claimed_stage {
+            first.listed = merge_prefix(first.listed, listed_prefix(fresh, ready))
+        }
         return transfer_checked_batch(mut cli, ready, slot, slots, current, upload, opts, fresh, before, mut first)?
     }
     transfer_checked_batch(mut cli, job, slot, slots, current, upload, opts, queue, before, mut first)?
@@ -717,12 +942,13 @@ priv fn transfer_checked_batch(
     if (opts.conflict is .Newer || job.revalidate) &&
        !source_is_newer(mut cli, job, upload, queue, before, mut guard, slots, slot, mut first)? {
         if job.revalidate { fail FtpError { msg: "Destination changed during recovery. Original kept." } }
-        if job.reuse_stage {
+        // A skipped transfer has nothing to clean up at a name that
+        // was absent during discovery. Never adopt a later arrival.
+        if job.reuse_stage && !(first.listed is .Absent | .Unlisted) {
             let stage = stage_job(job, upload)
-            let size = previous_stage(mut cli, job, stage, upload, mut first)?
+            let size = previous_stage(mut cli, stage, upload, mut first, slots, slot)?
             if size > 0 {
-                claim_prefix(mut cli, stage, upload, size, mut first)?
-                discard_partial(mut cli, job, stage, upload)
+                discard_partial(mut cli, job, stage, upload, size, mut first, slots, slot)?
             }
         }
         credit_existing(slot, job.size)
@@ -755,7 +981,7 @@ priv fn transfer_checked_batch(
         if upload { guard.digest = move digest }
         else { guard.source_digest = move digest }
     }
-    checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first)?
+    checked_file(mut cli, job, slot, slots, current, upload, opts, before, move guard, mut first)?
 }
 
 priv fn standard_file(
@@ -764,7 +990,7 @@ priv fn standard_file(
     let first = AttemptGuard {}
     let before = attempt_local_guard(job, upload, mut first)?
     let guard = if upload { remote_guard(job) } else { download_guard(job, before is .Some(_), opts.conflict) }
-    try { checked_file(mut cli, job, slot, slots, current, upload, opts, before, guard, mut first)? }
+    try { checked_file(mut cli, job, slot, slots, current, upload, opts, before, move guard, mut first)? }
     catch {
         FtpError { msg } => {
             if !first.partial_error.is_empty() { fail FtpError { msg: "${first.partial_error}. $msg" } }
@@ -793,11 +1019,11 @@ priv fn existing_upload_size(mut cli: FtpClient, job: FileJob, listed: Option<u6
 
 // Even two matching streams can describe an obsolete version if the
 // source changed as the server closed the last read. Retain the scan's
-// size and any available timestamp for a fresh verified download.
+// size, timestamp and server identity for a fresh verified download.
 priv fn check_verified_source(mut cli: FtpClient, job: FileJob, slots: TransferSlots, slot: FileMeter)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    let source = RemoteGuard { size: .Some(job.size), stamp: job.source_ns }
+    let source = RemoteGuard { size: .Some(job.size), stamp: job.source_ns, identity: job.remote_identity.clone() }
     check_remote_guard(mut cli, job.remote_path, source, .None, slots, slot)?
 }
 
@@ -806,14 +1032,125 @@ priv fn matches_download(path: str, digest: str, slot: FileMeter) -> bool
     (try hash_local(path, slot)) is .Ok(current) && current == digest
 }
 
+// Once STOR and metadata have succeeded, a temporary refusal of RETR
+// should not force a second upload. Only retry a clean refusal, before
+// any data, with the original identity and a full source digest.
+priv fn verify_ftp_upload(mut cli: FtpClient, stage: FileJob, name: str, before: Option<std.sys.Stat>,
+                          proof: UploadCheck, slots: TransferSlots, slot: FileMeter, retries: u64,
+                          mut first: AttemptGuard, mut writing: bool, mut source_sha: str)
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let fd = open_hash_input(stage.local_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let local = ""
+    let retried = false
+    errdefer {
+        if deferred_file(slot) && !stage.stage_id.is_empty() && source_sha.is_empty() &&
+           proof is .Inspected(saved) && !saved.unique.is_empty() && !saved.entry.modify.is_empty() {
+            // The old control connection can have an unfinished RETR.
+            // Carry the pre-read identity and source digest to a new one.
+            first.partial = .Some(saved.clone())
+            first.paused_readback = .Some(local.clone())
+            writing = false
+        } else if retried {
+            // No cleanup by name after a failed retry. Someone else
+            // may have edited the stage during the backoff.
+            writing = false
+            first.partial_error = "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}"
+        }
+    }
+    let result = if stage.size >= 8388608 && slots.active.load(.Relaxed) <= 1 && std.tasks.Tasks.width() > 1 {
+        try parallel_hashes(mut cli, fd, stage.remote_path, stage.size, slots, slot, mut local)
+    } else {
+        local = hash_open_file(fd, slot, .None)?
+        try hash_remote_size(mut cli, stage.remote_path, .Some(stage.size), slots, slot)
+    }
+    loop {
+        match move result {
+            .Ok(digest) => {
+                source_sha = local.clone()
+                if local != digest { fail FtpError { msg: "SHA-256 mismatch on $name" } }
+                return
+            },
+            .Err(FtpError { msg }) => {
+                if first.retries_left == 0 || file_stopped(slot) || local.is_empty() ||
+                   !(msg.starts_with("Verification read rejected: 450 ") || msg.starts_with("Verification read rejected: 451 ")) ||
+                   !(proof is .Inspected(saved) && !saved.unique.is_empty() && !saved.entry.modify.is_empty()) {
+                    fail FtpError { msg }
+                }
+                retried = true
+                first.retries_left -= 1
+                if !retry_delay(retries - first.retries_left) || !wait_ready(slots, slot) {
+                    fail FtpError { msg: "Cancelled" }
+                }
+                check_local_guard(stage.local_path, before)?
+                require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))?
+                if !upload_still_matches(mut cli, stage, proof)? ||
+                   !resume_stamp_matches(mut cli, stage.remote_path, first.resume_stamp) { fail FtpError { msg } }
+                if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+                result = try hash_remote_size(mut cli, stage.remote_path, .Some(stage.size), slots, slot)
+            },
+        }
+    }
+}
+
+// SFTP can return a short packet or pipelined EOF after a complete
+// upload. Retry only the readback on a new handle, keeping the original
+// source digest and the same pre-read stage snapshot through publication.
+priv fn sftp_upload_digest(mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>, proof: UploadCheck,
+                           slots: TransferSlots, slot: FileMeter, source: str, mut first: AttemptGuard, mut writing: bool)
+    -> str needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let retried = false
+    let reading = true
+    errdefer {
+        if reading && deferred_file(slot) && !stage.stage_id.is_empty() && stage.size > 0 &&
+           proof is .Inspected(saved) && !saved.entry.modify.is_empty() {
+            // SFTP has no Unique fact. Keep the pre-read metadata and
+            // require the complete approved digest again after Resume.
+            first.partial = .Some(saved.clone())
+            first.paused_readback = .Some(source.clone())
+            first.paused_small_reads = cli.small_sftp_reads
+            writing = false
+        } else if retried {
+            writing = false
+            first.partial_error = "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}"
+        }
+    }
+    match try sftp_digest(mut cli, stage.remote_path, stage.size, slots, slot) {
+        .Ok(digest) => return move digest,
+        .Err(FtpError { msg }) => {
+            if first.retries_left == 0 || file_stopped(slot) || cli.small_sftp_reads ||
+               !(msg == "SFTP read failed (-31)" || msg.starts_with("Incomplete verification read: ")) ||
+               !(proof is .Inspected(saved) && !saved.entry.modify.is_empty()) { fail FtpError { msg } }
+        },
+    }
+    retried = true
+    first.retries_left -= 1
+    if !wait_ready(slots, slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+    reading = false
+    check_local_guard(stage.local_path, before)?
+    require_remote_folder(mut cli, parent_remote_dir(stage.remote_path))?
+    if !upload_still_matches(mut cli, stage, proof)? {
+        fail FtpError { msg: "Temporary file changed before SFTP readback" }
+    }
+    cli.small_sftp_reads = true
+    reading = true
+    let digest = sftp_digest(mut cli, stage.remote_path, stage.size, slots, slot)?
+    reading = false
+    if digest != source { fail FtpError { msg: "SHA-256 mismatch on ${stage.remote_path}" } }
+    move digest
+}
+
 priv fn checked_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-    upload: bool, opts: EngineOptions, before: Option<std.sys.Stat>, guard: RemoteGuard, mut first: AttemptGuard,
+    upload: bool, opts: EngineOptions, before: Option<std.sys.Stat>, move guard: RemoteGuard, mut first: AttemptGuard,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     validate_ftp_path(cli.cfg, job.remote_path)?
     if !job.comparison.is_empty() { check_sync_file(mut cli, job, upload, false, slots, slot)? }
     let stage = stage_job(job, upload)
-    let offset = previous_stage(mut cli, job, stage, upload, mut first)?
+    let offset = previous_stage(mut cli, stage, upload, mut first, slots, slot, upload)?
+    let wrong_prefix = false
     // Keep every completed source hash across retries. A resumed prefix
     // triggers verification even without --verify. Sync pins its own version.
     let pin_download = !upload && job.comparison.is_empty()
@@ -826,8 +1163,9 @@ priv fn checked_file(
     let sent = false
     let seeded = PartialProof.Source
     let received = ""
-    let observed = ""
+    let source_sha = ""
     let verified = false
+    let hashing_source = false
     errdefer {
         let keep = !job.stage_id.is_empty() && !file_cancelled(slot) &&
                    (slots.preserve.load(.Acquire) || slot.paused.load(.Acquire))
@@ -854,10 +1192,47 @@ priv fn checked_file(
             if uncertain { first.partial_error = "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
             writing = false
         }
-        if writing && checked_upload {
-            if !release_checked_upload(mut cli, stage, before, pending, keep, observed, verified, slots, slot) {
+        // The final name checks can also span a pause after a successful
+        // readback. Revalidate the same stage and bytes before publishing.
+        // A pause during the first SFTP source hash has no new digest
+        // yet. Preserve any earlier approval and rehash after Resume.
+        let sftp_stage = cli.sftp != 0 && stage.size > 0
+        // A refused SFTP rename need not resend a verified payload. On
+        // the next connection require the same name, metadata and digest
+        // before another rename. A lost success reply must not trigger a resend.
+        let refused = first.retry_rename
+        let retry = refused && verified && first.retries_left > 0 && !job.stage_id.is_empty() && !file_stopped(slot)
+        first.retry_rename = false
+        if writing && checked_upload && (verified || (sftp_stage && hashing_source)) &&
+           ((keep && deferred_file(slot)) || retry) && pending is .Inspected(saved) &&
+           (!saved.unique.is_empty() || sftp_stage) && !saved.entry.modify.is_empty() {
+            first.retry_rename = refused
+            first.partial = .Some(saved.clone())
+            first.paused_readback = .Some(if verified { source_sha.clone() } else { job.expected_hash.clone() })
+            first.paused_small_reads = cli.small_sftp_reads
+            writing = false
+        }
+        if writing && first.paused_readback is .Some(_) && !verified {
+            // Keep the pre-read identity and digest through another explicit
+            // pause. A completed mismatch must still fail without cleanup.
+            writing = false
+            if !deferred_file(slot) || !source_sha.is_empty() || first.partial is .None {
                 first.partial_error = "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}"
             }
+        }
+        if writing && checked_upload {
+            if !release_checked_upload(mut cli, stage, before, pending, keep, source_sha, slots, slot, first.resume_stamp) {
+                if refused {
+                    first.unconfirmed_partial = true
+                    first.partial_error = "$RENAME_UNCONFIRMED ${job.remote_path}"
+                } else { first.partial_error = "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+            } else if !keep {
+                // Confirmed removal invalidates the previous checkpoint.
+                first.paused_readback = .None
+                first.paused_small_reads = false
+                first.partial = .None
+            }
+            if !keep { first.resume_stamp = .None }
             writing = keep && first.partial_error.is_empty()
         }
         // A recovered job reuses this exact name on retry. Preserving
@@ -907,8 +1282,7 @@ priv fn checked_file(
                 }
                 if skip {
                     if offset > 0 {
-                        claim_prefix(mut cli, stage, upload, offset, mut first)?
-                        discard_partial(mut cli, job, stage, upload)
+                        discard_partial(mut cli, job, stage, upload, offset, mut first, slots, slot)?
                     }
                     credit_existing(slot, job.size)
                     return true
@@ -916,9 +1290,26 @@ priv fn checked_file(
             } else if offset == 0 && opts.conflict is .Resume && bytes > 0 && bytes < job.size {
                 if job.size >= 8388608 {
                     let path = if upload { parent_remote_dir(job.remote_path) } else { parent_remote_dir(job.local_path) }
-                    require_space(destination_capacity(mut cli, path, upload), job.size, upload)?
+                    require_space(destination_capacity(mut cli, path, upload)?, job.size, upload)?
                 }
-                offset = seed_resume(mut cli, job, stage, upload, bytes, mut writing, mut first, mut seeded)?
+                // Don't splice unrelated bytes into a private upload. Bind
+                // the existing target to this attempt before SITE CPTO,
+                // including when a bad prefix requires a full upload.
+                if upload && cli.feat.site_copy && cli.feat.rest_stream {
+                    if guard.digest.is_empty() {
+                        first.unconfirmed_target = true
+                        guard.digest = hash_remote_size(mut cli, job.remote_path, .Some(bytes), slots, slot)?
+                        first.unconfirmed_target = false
+                    }
+                    if !first.remote.is_empty() && first.remote != guard.digest {
+                        fail FtpError { msg: "Remote contents changed during transfer: ${job.remote_path}" }
+                    }
+                    if first.remote.is_empty() { first.remote = guard.digest.clone() }
+                    first.resume_target = cli.sftp == 0 && job.previous_hash.is_empty() && job.comparison.is_empty()
+                    wrong_prefix = hash_local_bytes(job.local_path, slot, .Some(bytes))? != guard.digest
+                    check_local_guard(job.local_path, before)?
+                }
+                if !wrong_prefix { offset = seed_resume(mut cli, job, stage, upload, bytes, mut writing, mut first, mut seeded)? }
                 if !upload && offset > 0 { downloaded = first.local_partial }
             }
         }
@@ -926,14 +1317,14 @@ priv fn checked_file(
     // Skipped files are free. A recovered prefix already occupies space.
     if !(opts.conflict is .Overwrite) && job.size - offset >= 8388608 {
         let path = if upload { parent_remote_dir(job.remote_path) } else { parent_remote_dir(job.local_path) }
-        require_space(destination_capacity(mut cli, path, upload), job.size - offset, upload)?
+        require_space(destination_capacity(mut cli, path, upload)?, job.size - offset, upload)?
     }
     if offset > 0 {
         // A space check can run after copying the prefix. Adopt only the
         // version seen when making or recovering the temporary file.
         writing = false
         if !upload { downloaded = first.local_partial }
-        claim_prefix(mut cli, stage, upload, offset, mut first)?
+        claim_prefix(mut cli, stage, upload, offset, mut first, slots, slot)?
         writing = true
     }
     let credited = add_meter_bytes(slot.existing, offset)
@@ -942,11 +1333,15 @@ priv fn checked_file(
         let _ = current.fetch_sub(offset, .Relaxed)
         let _ = slot.existing.fetch_sub(credited, .Relaxed)
     }
-    let verify = opts.verify_sha256 || offset > 0 || !job.expected_hash.is_empty() || !guard.source_digest.is_empty()
+    // A full send after a rejected prefix needs the same verification
+    // as a resumed send, even when no retry was needed to restart it.
+    let verify = opts.verify_sha256 || offset > 0 || wrong_prefix || first.resume_target ||
+                 !job.expected_hash.is_empty() || !guard.source_digest.is_empty()
     if offset == job.size && offset > 0 {
         // The previous process may have stopped between verification and publication.
         if !upload && downloaded is .None { downloaded = local_snapshot(stage.local_path)? }
     } else if upload {
+        check_missing_stage(mut cli, stage, mut first)?
         sending = true
         let limit = guard.mode ?? creation_limit(before)
         cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size,
@@ -962,16 +1357,41 @@ priv fn checked_file(
     errdefer { undo_bytes(slot, current, job.size - offset) }
     if upload {
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-        pending = finish_upload_metadata(mut cli, stage, job, before, guard, opts.preserve_mtime, verify, slots, slot, mut writing)?
+        if cli.sftp != 0 && first.paused_readback is .Some(_) {
+            // The paused upload already has its final metadata. Do not
+            // write to a same-size replacement before checking its bytes.
+            if first.partial is .Some(saved) && offset == job.size && offset > 0 {
+                pending = .Inspected(saved.clone())
+            } else {
+                writing = false
+                fail FtpError { msg: "Partial upload changed while paused. Left unchanged: ${stage.remote_path}" }
+            }
+        } else {
+            pending = finish_upload_metadata(mut cli, stage, job, before, guard, opts.preserve_mtime, verify, slots, slot, mut writing)?
+        }
         checked_upload = verify || !guard.digest.is_empty()
+        if first.resume_target && cli.feat.mdtm {
+            let .Ok(stamp) = try download_stamp(mut cli, stage.remote_path, .Some("")) else {
+                writing = false
+                fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
+            }
+            first.resume_stamp = stamp
+        }
     }
-    if verify {
+    if verify && upload && cli.sftp == 0 && job.expected_hash.is_empty() && guard.source_digest.is_empty() &&
+       (!job.stage_id.is_empty() || job.size >= 8388608 || offset > 0 || wrong_prefix) {
+        verify_ftp_upload(mut cli, stage, job.remote_path, before, pending, slots, slot,
+                          opts.max_retries, mut first, mut writing, mut source_sha)?
+        verified = true
+    } else if verify {
         if !upload && (downloaded is .None || local_snapshot(stage.local_path)? != downloaded) {
             fail FtpError { msg: "Partial download changed during transfer. Left unchanged: ${stage.local_path}" }
         }
         // A fresh download was hashed as it arrived. A resumed file
         // also has an existing prefix that needs to be read locally.
+        hashing_source = upload
         let digest = if received.is_empty() { hash_local(stage.local_path, slot)? } else { received.clone() }
+        hashing_source = false
         if !upload && received.is_empty() { received = digest.clone() }
         if (!job.expected_hash.is_empty() && digest != job.expected_hash) ||
            (!guard.source_digest.is_empty() && digest != guard.source_digest) {
@@ -982,9 +1402,11 @@ priv fn checked_file(
         // A resumed prefix might be damaged, so trust only the full read.
         if pin_download && offset == 0 && first.remote.is_empty() { first.remote = digest.clone() }
         if guard.source_digest.is_empty() || cli.feat.xsha256 {
-            let remote = hash_remote_size(mut cli, stage.remote_path, .Some(job.size), slots, slot)?
+            let remote = if upload && cli.sftp != 0 {
+                sftp_upload_digest(mut cli, stage, before, pending, slots, slot, digest, mut first, mut writing)?
+            } else { hash_remote_size(mut cli, stage.remote_path, .Some(job.size), slots, slot)? }
             if pin_download && first.remote.is_empty() { first.remote = remote.clone() }
-            if upload { observed = remote.clone() }
+            if upload { source_sha = digest.clone() }
             if digest != remote || (pin_download && first.remote != digest) {
                 fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
             }
@@ -993,7 +1415,22 @@ priv fn checked_file(
     }
     if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
     if upload {
-        publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, first, mut writing)?
+        let strict: view str = if opts.verify_existing { source_sha } else { "" }
+        publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, mut first, strict, mut writing)?
+        if first.resume_target {
+            // The original prefix can take a long time to recheck after
+            // verifying the stage. Confirm the published bytes without
+            // delaying replacement after that final destination check.
+            // The stage is gone. Never clean up or retry by either name.
+            writing = false
+            first.unconfirmed_partial = true
+            let path = job.remote_path
+            match try hash_remote_size(mut cli, path, .Some(job.size), slots, slot) {
+                .Ok(digest) => if digest != source_sha { fail FtpError { msg: "$PUBLISHED_MISMATCH $path" } },
+                .Err(FtpError { msg }) => fail FtpError { msg: "$PUBLISHED_UNVERIFIED $path. $msg" },
+            }
+            first.unconfirmed_partial = false
+        }
     } else {
         if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
         else if guard.size is .Some(_) || guard.stamp is .Some(_) {
@@ -1053,7 +1490,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         }
         {
             defer { release_slices(slots, mut extra) }
-            upload_single_turbo(cfg, feat, opts, stage, before, slot, slots, current, mut created, mut allocation)?
+            upload_single_turbo(cfg, feat, opts, stage, before, slot, slots, current, mut created, mut allocation, mut first)?
         }
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let cli = FtpClient.connect(cfg, feat)?
@@ -1064,22 +1501,24 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         }
         let verify = opts.verify_sha256 || !job.expected_hash.is_empty()
         let pending = finish_upload_metadata(mut cli, stage, job, before, guard, opts.preserve_mtime, verify, slots, slot, mut created)?
-        let observed = ""
-        let verified = false
+        let source_sha = ""
         errdefer {
             if created && (verify || !guard.digest.is_empty()) {
-                let _ = release_checked_upload(mut cli, stage, before, pending, false, observed, verified, slots, slot)
+                if !release_checked_upload(mut cli, stage, before, pending, false, source_sha, slots, slot) {
+                    first.partial_error = "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}"
+                    first.unconfirmed_partial = true
+                }
                 created = false
             }
         }
         if verify {
             let fd = open_hash_input(stage.local_path)?
             defer std.sys.Fs.close_quiet(move fd)
-            verify_sha256_parallel(mut cli, fd, stage.remote_path, job.size, job.expected_hash, slots, slot, mut observed)?
-            verified = true
+            verify_sha256_parallel(mut cli, fd, stage.remote_path, job.size, job.expected_hash, slots, slot, mut source_sha)?
         }
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-        publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, first, mut created)?
+        let strict: view str = if opts.verify_existing { source_sha } else { "" }
+        publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, mut first, strict, mut created)?
     } else {
         let downloaded: Option<std.sys.Stat> = .None
         errdefer { discard_owned_download(cfg, stage.local_path, downloaded) }
@@ -1152,16 +1591,16 @@ priv fn finish_turbo_download(cfg: ServerConfig, feat: ServerFeatures, stage: Fi
         } else {
             let cli = FtpClient.connect(cfg, feat)?
             defer FtpClient.close(move cli)
-            let observed = ""
-            verify_sha256_parallel(mut cli, fd, stage.remote_path, stage.size, stage.expected_hash, slots, slot, mut observed)?
-            if stage.comparison.is_empty() && guard.stamp is .None {
+            let source_sha = ""
+            verify_sha256_parallel(mut cli, fd, stage.remote_path, stage.size, stage.expected_hash, slots, slot, mut source_sha)?
+            if stage.comparison.is_empty() && guard.size is .None {
                 check_verified_source(mut cli, stage, slots, slot)?
             }
         }
         downloaded = .Some(st)
     }
     if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-    if !job.comparison.is_empty() || guard.stamp is .Some(_) || !first.remote_parent.is_empty() {
+    if !job.comparison.is_empty() || guard.size is .Some(_) || !first.remote_parent.is_empty() {
         let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
         if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }

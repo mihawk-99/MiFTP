@@ -63,11 +63,16 @@ test "Measure filtered samples during discovery and with a full backlog" {
             report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000+tick*125000000, notices)
             refresh_matches(mut s)
             assert s.pending_rows[if scan { 0u64 } else { n-done-1 }] == n-1
-            for (mode, term, tag) in [(QueueScope.All, "", "none"), (.Active, "", "active"), (.Active, "*.txt", "active-query"), (.All, "*.txt", "text")] {
+            for (mode, term, tag) in [
+                (QueueScope.All, "", "none"), (.Active, "", "active"), (.Active, "*.txt", "active-query"),
+                (.All, "*.txt", "text"), (.Queued, "", "queued"), (.Queued, "*.txt", "queued-query"),
+            ] {
                 apply_query(mut s, term, mode)
                 if mode is .Active { assert queue_lines(s) == 16 }
+                else if mode is .Queued { assert queue_lines(s) == n-done-16 }
                 else { assert queue_lines(s) == n-done }
                 for change in [false, true] {
+                    let bytes = std.perf.heap_bytes()
                     let progress = 0u64
                     let search = 0u64
                     let paint = 0u64
@@ -99,10 +104,13 @@ test "Measure filtered samples during discovery and with a full backlog" {
                         if mode is .Active {
                             assert queue_lines(s) == 16 && s.queue_search.order.len() == 16
                             for i in 0..16 { assert s.pending_rows[s.queue_search.order[i]] == done+i }
+                        } else if mode is .Queued {
+                            assert queue_lines(s) == n-done-16
+                            assert s.pending_rows[s.queue_search.order[if scan { 1u64 } else { 0u64 }]] == done+16
                         } else { assert queue_lines(s) == n-done }
                         assert s.pending_rows[if scan { 0u64 } else { n-done-1 }] == n-1
                     }
-                    std.sys.Stdio.eprintln("Rows $n scanning $scan $tag changes $change, $samples ticks us: sample=${progress/1000}, search=${search/1000}, paint=${paint/1000}")
+                    std.sys.Stdio.eprintln("Rows $n scanning $scan $tag changes $change, $samples ticks us: sample=${progress/1000}, search=${search/1000}, paint=${paint/1000}, alloc=${std.perf.heap_bytes()-bytes}")
                 }
             }
         }

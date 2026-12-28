@@ -38,8 +38,17 @@ priv fn flat_finish(root: str, count: u64, late: u64) needs { std.sys.Fs, std.sy
     }
     let changes = RowChanges {}
     let _ = sample_batch(mut s.running, mut live[0], mut changes, 1000000000)
+    let allocated = std.perf.heap_bytes()
+    let started = std.perf.now_ns()
     update_pending_rows(mut s, move changes)
+    let elapsed = std.perf.now_ns()-started
+    let bytes = std.perf.heap_bytes()-allocated
     assert s.succeeded.len() == settled && s.pending_rows.len() == late
+    if settled > PAGE_ROWS {
+        if count > 10000 { std.sys.Stdio.eprintln("History $settled rows: ${elapsed/1000} us, $bytes bytes") }
+        // Allow the history itself, temporary ordering indices and metadata.
+        assert bytes < settled*(std.mem.size_of<TransferRow>()+128)
+    }
     queue_changed(mut s)
     checkpoint_queue(mut s, true)
     assert !s.queue_dirty
@@ -197,4 +206,54 @@ test "Final sampling counts settled bytes once and includes late and undiscovere
     assert full.done == 24 && full.existing == 10
     assert s.running[1].outcome == FILE_FAILED && s.running[2].outcome == FILE_SKIPPED
     assert s.running[3].outcome == FILE_OK && s.running[3].transferred == 10
+}
+
+test "Concurrent batch preparation allocates the additional rows only once" {
+    provide { std.sys.Host } {
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 2048u64 }
+        let s = fixture()
+        s.running = transfer_rows(queue_test_job(s, .Upload, "/original/item", "/one", 2))
+        sync_queue_rows(mut s)
+        let job = new_job(s, .Upload)
+        job.destination = "/archive"
+        job.paths.reserve(count)
+        for i in 0..count { job.paths.push("/source/item-$i") }
+        let before = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        let .Some(batch) = move prepare_batch(mut s, move job, 1) else { assert false; return }
+        let elapsed = std.perf.now_ns()-start
+        let bytes = std.perf.heap_bytes()-before
+        if count > 10000 { std.sys.Stdio.eprintln("Additional $count rows: ${elapsed/1000} us, $bytes bytes") }
+        assert batch.first == 1 && batch.meter.rows.len() == count
+        assert s.running.len() == count+1 && s.pending_rows.len() == count+1
+        assert s.running[0].local == "/original/item"
+        for i in 0..count {
+            assert s.pending_rows[i+1] == i+1
+            assert s.running[i+1].local == batch.job.paths[i] && s.running[i+1].remote == "/archive/item-$i"
+        }
+        // Allow room for the meter, joined destination, and pending index.
+        assert bytes < count*(std.mem.size_of<TransferRow>()+std.mem.size_of<FileMeter>()+256)
+    }
+}
+
+test "Successful history releases its stage without affecting interrupted folder recovery" {
+    let s = fixture()
+    let job = queue_test_job(s, .Download, "/data/item", "/tmp", 2)
+    job.stage_id = "12345-1749279649000000000"
+    let file = transfer_row(job, 0)
+    file.outcome = FILE_OK
+    archive_row(mut s, move file, false, "")
+    assert s.succeeded[0].stage_id.is_empty()
+    let folder = transfer_row(job, 0)
+    folder.scanned = true
+    folder.incomplete_scan = true
+    folder.outcome = FILE_FAILED
+    set_remaining_dirs(mut folder, ["nested"])
+    archive_row(mut s, move folder, true, "Failed")
+    let restored = fixture()
+    assert restore_queue(mut restored, queue_text(s))
+    assert restored.succeeded[0].stage_id.is_empty()
+    assert restored.failed[0].stage_id == job.stage_id
+    retry_row(mut restored, 0)
+    assert restored.offline[0].recovering && restored.offline[0].stage_id == job.stage_id
 }

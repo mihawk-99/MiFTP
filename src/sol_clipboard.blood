@@ -85,49 +85,98 @@ priv fn external_clipboard(text: str) -> Option<FileClipboard> {
         paths.push(move path)
     }
     if paths.is_empty() { return .None }
-    .Some(FileClipboard { side: .Local, paths, text: text.clone(), source: folder })
+    .Some(FileClipboard { side: .Local, paths, text: "", source: folder })
+}
+
+// A list of paths can easily exceed the short native string buffer.
+// SDL_strlcpy returns the full byte count even when the first copy did
+// not fit. Resize only for file paste and never accept a partial list.
+priv const EXTERNAL_CLIPBOARD_LIMIT: u64 = 67108864
+
+priv fn path_clipboard_text(saved: Option<FileClipboard>) -> str needs { Sol } fails { FtpError } {
+    let p = Sol.clipboard()
+    if p == 0 { return "" }
+    defer Sol.free(p)
+    let bytes = std.bytes.Bytes.zeroed(8192)
+    let n = Sol.copy_string(mut bytes.slice_mut(0, 8192), p, 8192)
+    if n == 0 { return "" }
+    if n >= 8192 {
+        // A larger list is eligible only if it could match this window's
+        // own selection. Windows can add a CR before each separator.
+        let limit = EXTERNAL_CLIPBOARD_LIMIT
+        if saved is .Some(clip) {
+            let expanded = if std.os.target() is .Windows { clip.paths.len() } else { 0u64 }
+            limit = std.num.max(limit, clip.text.len() + expanded)
+        }
+        if n > limit { fail FtpError { msg: "The clipboard file list is too large. Paste a smaller selection." } }
+        bytes = std.bytes.Bytes.zeroed(n+1)
+        if Sol.copy_string(mut bytes.slice_mut(0, n+1), p, n+1) != n { return "" }
+    }
+    bytes.truncate(n)
+    let .Ok(text) = move (try std.bytes.Bytes.into_str(move bytes)) else { return "" }
+    if std.os.target() is .Windows { text = text.replace("\r\n", "\n") }
+    if n > EXTERNAL_CLIPBOARD_LIMIT && !(saved is .Some(clip) && clip.text == text) {
+        fail FtpError { msg: "The clipboard file list is too large. Paste a smaller selection." }
+    }
+    move text
 }
 
 priv fn paste_items(mut s: SolState) needs { Sol } {
-    let p = Sol.clipboard()
-    defer Sol.free(p)
-    // Windows stores multiple paths with CRLF line endings. Match SDL's
-    // round trip without changing the captured selection or its provenance.
-    let text = native_string(p)
-    if std.os.target() is .Windows { text = text.replace("\r\n", "\n") }
-    let data = if s.clipboard is .Some(clip) && clip.text == text { s.clipboard.clone() }
-               else { external_clipboard(text) }
+    let text = try { path_clipboard_text(s.clipboard)? } catch {
+        FtpError { msg } => { s.clipboard = .None; problem(mut s, tr(s, msg)); return }
+    }
+    let own = s.clipboard is .Some(clip) && !text.is_empty() && clip.text == text
+    // Forget a Cut as soon as we observe different clipboard contents.
+    let data = if own { std.mem.replace(mut s.clipboard, .None) }
+               else { s.clipboard = .None; external_clipboard(text) }
     let .Some(clip) = move data else { problem(mut s, tr(s, "Copy or cut files before pasting.")); return }
+    let .Some(job) = move paste_destination(mut s, clip) else {
+        if own { s.clipboard = .Some(move clip) }
+        return
+    }
+    let cross = clip.side != s.active
+    if own && !clip.cut {
+        // Keep the original selection for another Paste. Avoid cloning the
+        // clipboard text and identities nobody will use for a transfer.
+        job.paths = clip.paths.clone()
+        job.sizes = clip.sizes.clone()
+        job.origins = clip.origins.clone()
+        job.change.folders = clip.folders.clone()
+        if !cross { job.change.stamps = clip.stamps.clone() }
+        s.clipboard = .Some(move clip)
+    } else {
+        job.paths = move clip.paths
+        job.sizes = move clip.sizes
+        job.origins = move clip.origins
+        job.change.folders = move clip.folders
+        // Cross-pane cuts retain local identities for the final confirmation.
+        job.change.stamps = move clip.stamps
+    }
+    if cross { queue_selection_job(mut s, move job) }
+    else if copying(s.busy) { s.pending = .Some(move job) }
+    else { begin_job(mut s, move job) }
+}
+
+priv fn paste_destination(mut s: SolState, clip: FileClipboard) -> Option<SolJob> {
     if clip.side is .Remote && (!s.connected || s.cfg.host != clip.host || s.cfg.port != clip.port ||
                                 s.cfg.user != clip.user || s.cfg.protocol != clip.protocol || s.cfg.encoding != clip.encoding) {
         problem(mut s, tr(s, "Reconnect to the original remote site to paste those files."))
-        return
+        return .None
     }
-    let dest = if s.active is .Local { s.local.path.clone() } else { s.remote.path.clone() }
     let cross = clip.side != s.active
-    if cross && !s.connected { problem(mut s, tr(s, "Connect before transferring files.")); return }
+    if cross && !s.connected { problem(mut s, tr(s, "Connect before transferring files.")); return .None }
     let op = if cross { if clip.side is .Local { Operation.Upload } else { Operation.Download } }
              else if clip.cut { Operation.Move } else { Operation.CopyItems }
     let job = new_job(s, op)
     job.side = clip.side
     job.source_parent = clip.source.clone()
-    job.destination = dest
-    job.paths = move clip.paths
-    job.sizes = move clip.sizes
-    job.origins = move clip.origins
-    job.change.folders = move clip.folders
-    // Cross-pane cuts still need the original identities at the second
-    // confirmation. Copy-only jobs never remove the source.
-    if !cross || clip.cut { job.change.stamps = move clip.stamps }
+    job.destination = if s.active is .Local { s.local.path.clone() } else { s.remote.path.clone() }
     job.cut = cross && clip.cut
-    if !cross && paths_in_use(s, job) { problem(mut s, tr(s, "An active transfer is using this selection.")); return }
-    if cross {
-        queue_changed(mut s)
-        if s.paused || copying(s.busy) || !s.queue.is_empty() { s.queue.push_back(move job) }
-        else { begin_job(mut s, move job) }
-    } else if copying(s.busy) { s.pending = .Some(move job) }
-    else { begin_job(mut s, move job) }
-    if clip.cut { s.clipboard = .None }
+    if !cross && selection_in_use(s, job, clip.paths) {
+        problem(mut s, tr(s, "An active transfer is using this selection."))
+        return .None
+    }
+    .Some(move job)
 }
 
 // Cross-pane cuts never delete originals on a failure, a skip or an

@@ -61,7 +61,8 @@ bool SDLCALL SDL_RenderPresent(SDL_Renderer *renderer) {
         if (fd && driver && !strcmp(driver, "dummy")) {
             output = atoi(fd);
             window_id = SDL_GetWindowID(SDL_GetRenderWindow(renderer));
-            SDL_AddTimer(200, tick, NULL);
+            const char *ms = getenv("MIFTP_SCALE_INTERVAL_MS");
+            if (!SDL_AddTimer(ms && !strcmp(ms, "50") ? 50 : 200, tick, NULL)) abort();
         }
     }
     bool ok = present(renderer);

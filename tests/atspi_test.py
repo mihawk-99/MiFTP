@@ -64,7 +64,9 @@ class AnnouncementTest(DesktopTest):
         row = dict(host="NeverReadThis.invalid", port=21, user="NeverReadThis", protocol="ftp",
                    upload=False, local=str(self.home / "private"), remote="/NeverReadThis/report.txt",
                    size=0, priority=2, paused=True, started=False, outcome=0, verify=True, policy="resume")
-        (config / "queue.json").write_text(json.dumps(dict(version=1, rows=[row])))
+        failed = dict(row, remote="/NeverReadThis/draft.txt", paused=False, started=True, outcome=4,
+                      reason="Published file could not be verified. Check it before retrying. NeverReadThis")
+        (config / "queue.json").write_text(json.dumps(dict(version=1, rows=[row, failed])))
         (self.home / "AAA").mkdir()
         (self.home / "BBB").mkdir()
         for name in ("_meta", "meta", "2clair", "éclair"):
@@ -432,6 +434,9 @@ class AnnouncementTest(DesktopTest):
         self.assertFalse(row.get_parent().get_state_set().contains(state.ACTIVE))
         self.assertTrue(self.nodes["queue_tabs"].get_state_set().contains(state.ACTIVE))
         self.assertFalse(self.nodes["waiting"].get_state_set().contains(state.SELECTED))
+        self.tool("key", "Down")
+        self.expect("draft.txt, Selected")
+        self.assertIn("Published file could not be verified", self.active("queue_item").get_name())
         self.tool("key", "ctrl+f")
         self.expect("Search transfers")
         self.active("queue_search")

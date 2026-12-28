@@ -32,32 +32,55 @@ priv fn split_picked(mut job: SolJob) -> SolJob {
     let origins = std.mem.replace(mut job.origins, [])
     let marks = std.mem.replace(mut job.picks, QueuePicks {})
     let endpoints = std.mem.replace(mut job.endpoints, QueueEndpoints {})
-    let picked = job.clone()
-    // Priority and pause change neither name nor endpoint. Carry any
-    // matching path bits with the paths, unless splitting can change
-    // the single-file target name. The disk pages still need rebuilding.
-    let keep = job.target_name.is_empty() && (search.parent || search.names.len() == paths.len())
+    let other = job.clone()
+    // Reuse the original vectors for the larger half. Priority and pause
+    // leave path matches valid unless splitting changes the target name.
+    let n = paths.len()
+    let retain_picked = marks.len() > n/2
+    let small = if retain_picked { n-marks.len() } else { marks.len() }
+    other.paths.reserve(small)
+    other.sizes.reserve(std.num.min(small, sizes.len()))
+    other.origins.reserve(std.num.min(small, origins.len()))
+    let keep = job.target_name.is_empty() && (search.parent || search.names.len() == n)
+    let names = keep && !search.parent
     if keep {
-        job.search = PathMatches { revision: search.revision, parent: search.parent }
-        picked.search = PathMatches { revision: search.revision, parent: search.parent }
+        other.search = PathMatches { revision: search.revision, parent: search.parent }
+        if names { other.search.names.reserve(small) }
     }
-    let i = 0u64
-    for path in move paths {
-        if marks.contains(i) {
-            copy_endpoints(mut picked.endpoints, endpoints, i, picked.paths.len())
-            picked.paths.push(move path)
-            if i < sizes.len() { picked.sizes.push(sizes[i]) }
-            if i < origins.len() { picked.origins.push(origins[i]) }
-            if keep && !search.parent { picked.search.names.push(search.names[i]) }
-        } else {
-            copy_endpoints(mut job.endpoints, endpoints, i, job.paths.len())
-            job.paths.push(move path)
-            if i < sizes.len() { job.sizes.push(sizes[i]) }
-            if i < origins.len() { job.origins.push(origins[i]) }
-            if keep && !search.parent { job.search.names.push(search.names[i]) }
+    // Move paths into earlier vacated slots, preserving both orders.
+    let used = 0u64
+    for i in 0..n {
+        if marks.contains(i) != retain_picked {
+            copy_endpoints(mut other.endpoints, endpoints, i, other.paths.len())
+            other.paths.push(std.mem.replace(mut paths[i], ""))
+            if i < sizes.len() { other.sizes.push(sizes[i]) }
+            if i < origins.len() { other.origins.push(origins[i]) }
+            if names { other.search.names.push(search.names[i]) }
+            continue
         }
-        i += 1
+        copy_endpoints(mut job.endpoints, endpoints, i, used)
+        if used != i {
+            let path = std.mem.replace(mut paths[i], "")
+            paths[used] = move path
+            if i < sizes.len() { sizes[used] = sizes[i] }
+            if i < origins.len() { origins[used] = origins[i] }
+            if names { search.names[used] = search.names[i] }
+        }
+        used += 1
     }
+    paths.truncate(used)
+    // Sizes and origins can each cover just a prefix of the paths.
+    sizes.truncate(std.num.min(n, sizes.len()) - other.sizes.len())
+    origins.truncate(std.num.min(n, origins.len()) - other.origins.len())
+    job.paths = move paths
+    job.sizes = move sizes
+    job.origins = move origins
+    if keep {
+        if names { search.names.truncate(used) } else { search.names.clear() }
+        job.search = move search
+    }
+    // The caller expects the remaining paths in the original slot.
+    let picked = if retain_picked { std.mem.replace(mut job, move other) } else { move other }
     picked.picks = QueuePicks { count: picked.paths.len(), all: true }
     picked
 }
@@ -79,6 +102,7 @@ priv fn adjust_selected(mut s: SolState, command: RowCommand, resume: bool) {
     for i in s.pending_rows {
         if s.running[i].cancelled || s.running[i].outcome != 0 { continue }
         if s.running[i].selected {
+            if !reorder { touch_running(mut s.running_index, i) }
             update_live_row(mut s.running[i], command)
             if command is .Pause { s.running[i].paused = !resume }
             s.queue_edits = true
@@ -105,19 +129,29 @@ priv fn adjust_selected(mut s: SolState, command: RowCommand, resume: bool) {
     if command is .First {
         while (try moved.pop()).ok() is .Some(slot) { link_batch(mut s.queue, slot, true) }
     } else { for slot in moved { link_batch(mut s.queue, slot) } }
-    let offline = std.mem.replace(mut s.offline, [])
-    let rest: Vec<TransferRow> = []
-    for row in move offline {
-        if row.selected {
-            if command is .Cancel { continue }
-            update_live_row(mut row, command)
-            if command is .Pause { row.paused = !resume }
+    if reorder || command is .Cancel {
+        let offline = std.mem.replace(mut s.offline, [])
+        let rest: Vec<TransferRow> = []
+        for row in move offline {
+            if row.selected {
+                if command is .Cancel { continue }
+                update_live_row(mut row, command)
+            }
+            if (command is .First && !row.selected) || (command is .Last && row.selected) { rest.push(move row) }
+            else { s.offline.push(move row) }
         }
-        if (command is .First && !row.selected) || (command is .Last && row.selected) { rest.push(move row) }
-        else { s.offline.push(move row) }
+        for row in move rest { s.offline.push(move row) }
+        rebuild_folders(mut s.queue_folders.offline, s.offline)
+    } else {
+        // Pause and priority edits never move a saved row or its folder.
+        for row in mut s.offline {
+            if !row.selected { continue }
+            s.running_index.offline_count = 0
+            if command is .Pause { row.paused = !resume }
+            else { row.priority = new_priority(row.priority, command) }
+        }
     }
-    for row in move rest { s.offline.push(move row) }
-    if reorder || command is .Cancel { rebuild_folders(mut s.queue_folders.offline, s.offline) }
     if command is .Cancel { end_cancelled_run(mut s) }
-    queue_changed(mut s)
+    // Only First and Last can also change unselected live rows.
+    if reorder { queue_changed(mut s) } else { queue_progress(mut s, true) }
 }

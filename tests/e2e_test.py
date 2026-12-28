@@ -356,7 +356,7 @@ def main() -> int:
         run_miftp(port, "mkdir", f"{remote_base}/a/b/c")
         assert (srv_root / "e2e" / "a" / "b" / "c").is_dir()
 
-        # 2. 32 MiB Turbo 8-stream upload + XSHA256 verify + download
+        # 2. Request eight streams and verify the round trip. turbo_test.py checks the wire commands.
         big_src = src_dir / "big_32m.bin"
         chunk = bytes(((i * 131 + 17) & 0xFF) for i in range(1024 * 1024))
         with big_src.open("wb") as f:
@@ -377,7 +377,7 @@ def main() -> int:
         run_miftp(port, "-j", "16", "-s", "8", "--verify", "download", str(remote_big), str(dl_turbo))
         assert sha256_file(dl_turbo / "big_32m.bin") == expected_sha
         assert int((dl_turbo / "big_32m.bin").stat().st_mtime) == int(remote_big.stat().st_mtime)
-        print("PASS 1/5: 32 MiB Turbo 8-stream PSTOR/PRETR + XSHA256")
+        print("PASS 1/5: verified 32 MiB round trip with eight streams requested")
 
         # 3. Standard RFC 959 (--no-turbo) + --skip + --resume
         std_src = src_dir / "std_12m.bin"

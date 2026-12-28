@@ -53,7 +53,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
       --no-preserve-time    Skip modification time updates
       --verify              Check transferred bytes with SHA-256 (XSHA256 or readback)
       --verify-existing     Include --verify and guard existing files on upload/download.
-                            Without XSHA256 this can read the old upload target twice.
+                            Can read an old upload target three times and the new file twice.
       -q, --quiet           Disable live progress line
       -v, --verbose         Log FTP control commands
 
@@ -244,6 +244,8 @@ priv struct Launch {
     host_given: bool
     streams_given: bool
     workers_given: bool
+    upload_workers_given: bool
+    download_workers_given: bool
     login_given: bool
     help: bool
     version: bool
@@ -278,6 +280,8 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     let host_given = false
     let streams_given = false
     let workers_given = false
+    let upload_workers_given = false
+    let download_workers_given = false
     let login_given = false
     let help = false
     let version = false
@@ -394,8 +398,13 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             let .Some(n) = (try std.num.parse_u64(args[i])).ok() else { option_error = "$a requires a nonnegative integer"; break }
             if a == "--upload-limit" { opts.upload_kib = std.num.min(n, 100000000) }
             else if a == "--download-limit" { opts.download_kib = std.num.min(n, 100000000) }
-            else if a == "--upload-workers" { opts.upload_workers = std.num.min(n, 128) }
-            else { opts.download_workers = std.num.min(n, 128) }
+            else if a == "--upload-workers" {
+                upload_workers_given = true
+                opts.upload_workers = std.num.min(n, 128)
+            } else {
+                download_workers_given = true
+                opts.download_workers = std.num.min(n, 128)
+            }
         } else if a == "--timeout" || a == "--retries" || a == "--port-wait" {
             i += 1
             let value = if i < args.len() { (try std.num.parse_u64(args[i])).ok() ?? std.u64.MAX } else { std.u64.MAX }
@@ -458,7 +467,7 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { option_error }
     if !port_given { cfg.port = protocol_port(cfg.protocol) }
     Launch { cfg, exact_sizes, filters, timeout_given, retries_given, wait_given, opts, pos, error,
-             host_given, workers_given, streams_given, login_given, help, version }
+             host_given, workers_given, upload_workers_given, download_workers_given, streams_given, login_given, help, version }
 }
 
 // Check the entire command before looking up credentials or opening a session.
@@ -559,13 +568,23 @@ priv fn run_cli(launch: Launch) -> u8
         if cmd == "upload" || cmd == "download" {
             let upload = cmd == "upload"
             if opts.verify_existing && upload && !feat.xsha256 {
-                std.sys.Stdio.eprintln("No XSHA256. Checking replacements can download the old destination twice per attempt.")
+                std.sys.Stdio.eprintln("No XSHA256. A successful replacement can download the original three times and the upload twice.")
+            }
+            // A subsequent MLST or a different worker must check exactly
+            // the same object the discovery session inspected.
+            let requested = if upload { pos[2] } else { pos[1] }
+            let remote = if requested.starts_with("/") { requested.clone() } else {
+                match move (try transfer_path(mut first, requested, opts.max_retries)) {
+                    .Ok(path) => move path,
+                    .Err(error) => { FtpClient.close(move first); fail error },
+                }
             }
             let job = SolJob {
                 filters: launch.filters.clone(), op: if upload { .Upload } else { .Download }, cfg: cfg.clone(), feat, opts,
                 local: if upload { browser_parent(pos[1]) } else { pos[2].clone() },
-                remote: if upload { pos[2].clone() } else { parent_remote_dir(pos[1]) },
-                paths: [pos[1].clone()], destination: pos[2].clone(), approved: true,
+                remote: if upload { remote.clone() } else { parent_remote_dir(remote) },
+                paths: [if upload { pos[1].clone() } else { remote.clone() }],
+                destination: if upload { remote.clone() } else { pos[2].clone() }, approved: true,
             }
             let slots = transfer_slots(opts.max_workers)
             update_limits(slots, opts)

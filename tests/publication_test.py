@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from integrity_test import EARLY, FTPHandler, LATE, MIDDLE, config_logging, server, write
+from integrity_test import EARLY, FTPHandler, LATE, MIDDLE, StrictUploadRace, config_logging, server, write
 
 
 def incomplete_reply(command, code, commands):
@@ -35,6 +35,16 @@ class ChecksumHandler(FTPHandler):
 
     def ftp_XSHA256(self, path):
         self.respond("213 " + hashlib.sha256(Path(path).read_bytes()).hexdigest())
+
+
+def record_stage_changes(changes):
+    class Tracked(FTPHandler):
+        def process_command(self, cmd, *args, **kwargs):
+            if cmd in ("DELE", "RNFR", "RNTO"):
+                changes.append((cmd, Path(args[0])))
+            return super().process_command(cmd, *args, **kwargs)
+
+    return Tracked
 
 
 class PublicationTest(unittest.TestCase):
@@ -296,7 +306,9 @@ class PublicationTest(unittest.TestCase):
                         return super().ftp_RETR(path)
 
                     def ftp_MLST(self, path):
-                        if Path(path) == target and reads.count(target) == 2:
+                        # Inject at the final metadata check after both
+                        # content comparisons, independent of any retries.
+                        if Path(path) == target and reads.count(target) >= 2:
                             probes.append(path)
                             if case in ("swap", "omitted-swap"):
                                 # The handle read earlier still named the approved
@@ -366,6 +378,19 @@ class PublicationTest(unittest.TestCase):
             self.assertLessEqual(commands[:readback].count(listing), 2, commands)
             self.assertLessEqual(commands[readback:].count(listing), 1, commands)
 
+    def test_newer_upload_rejects_malformed_mdtm_separator(self):
+        write(self.client, b"client", MIDDLE)
+        write(self.target, b"server", EARLY)
+
+        class Handler(FTPHandler):
+            def ftp_MDTM(self, path):
+                self.respond("213X20150101000000")
+
+        with server(self.remote, Handler) as run:
+            result = run("--newer", "upload", self.client, "/")
+        self.assertEqual(self.target.read_bytes(), b"server", result)
+        self.assertEqual(result.returncode, 1, result)
+
     def test_newer_does_not_trust_stale_mlst_over_mdtm(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"old", EARLY)
@@ -426,6 +451,107 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(self.client.read_bytes(), b"home", result)
                 self.assertEqual(list(self.local.iterdir()), [self.client])
 
+    def test_download_rejects_partial_facts_at_timestamp_fallback(self):
+        # An MLST reply can omit size or Modify. Conflicting facts from
+        # that reply must survive a complete but older directory listing.
+        for first, second in (("modify=20261030123000;", ""),
+                              ("size=6;", "modify=20261030123000;"),
+                              ("size=6;unique=A;", "size=6;unique=B;modify=20260101000000;")):
+            with self.subTest(first=first, second=second):
+                client, target = self.local / "report", self.remote / "report"
+                write(client, b"local", MIDDLE)
+                write(target, b"server", LATE)
+                checks = []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n SIZE\r\n EPSV\r\n211 End")
+
+                    def ftp_MLSD(self, path):
+                        return self.push_dtp_data(b"type=file;size=6;modify=20260101000000; report\r\n", cmd="MLSD")
+
+                    def ftp_MLST(self, path):
+                        checks.append(path)
+                        facts = first if len(checks) == 1 else second
+                        self.respond(f"250-File\r\n type=file;{facts} /report\r\n250 End")
+
+                with server(self.remote, Handler) as run:
+                    result = run("download", "/report", self.local)
+                self.assertEqual(len(checks), 2 if second else 1, result)
+                self.assertEqual(client.read_bytes(), b"local", result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(list(self.local.iterdir()), [client])
+
+    def test_download_rechecks_identity_in_timestamp_fallback(self):
+        for change in (False, True):
+            with self.subTest(changed=change):
+                client, target = self.local / "report", self.remote / "report"
+                write(client, b"local", MIDDLE)
+                write(target, b"server", LATE)
+                checks = []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n SIZE\r\n EPSV\r\n211 End")
+
+                    def ftp_MLST(self, path):
+                        checks.append(path)
+                        if change and len(checks) == 2:
+                            other = target.with_suffix(".new")
+                            write(other, b"edited", LATE)
+                            other.replace(target)
+                        facts = self._current_facts
+                        try:
+                            if len(checks) == 1:
+                                self._current_facts = [key for key in facts if key != "modify"]
+                            return super().ftp_MLST(path)
+                        finally:
+                            self._current_facts = facts
+
+                with server(self.remote, Handler) as run:
+                    result = run("download", "/report", self.local)
+                self.assertEqual(len(checks), 2, result)
+                self.assertEqual(client.read_bytes(), b"local" if change else b"server", result)
+                self.assertEqual(result.returncode, 1 if change else 0, result)
+                self.assertEqual(list(self.local.iterdir()), [client])
+
+    def test_download_preserves_local_file_if_remote_identity_changes(self):
+        for folder in (False, True):
+            for policy in ([], ["--resume"], ["--newer"], ["--skip"], ["--verify"], ["--verify-existing"]):
+                with self.subTest(folder=folder, policy=policy):
+                    base = self.remote / "reports" if folder else self.remote
+                    dest = self.local / "reports" if folder else self.local
+                    base.mkdir(exist_ok=True)
+                    dest.mkdir(exist_ok=True)
+                    target = base / "report"
+                    client = dest / "report"
+                    original = b"se" if policy == ["--resume"] else b"home"
+                    write(client, original, MIDDLE)
+                    write(target, b"server", LATE)
+                    first = target.stat()
+                    reads = []
+
+                    class Handler(FTPHandler):
+                        def ftp_RETR(self, path):
+                            reads.append(path)
+                            if len(reads) == 1:
+                                changed = target.with_suffix(".new")
+                                write(changed, b"secret", LATE)
+                                changed.replace(target)
+                            return super().ftp_RETR(path)
+
+                    with server(self.remote, Handler) as run:
+                        result = run(*policy, "download", "/reports" if folder else "/report", self.local)
+                    self.assertTrue(reads, result)
+                    last = target.stat()
+                    self.assertNotEqual(first.st_ino, last.st_ino)
+                    self.assertEqual((first.st_size, first.st_mtime_ns, first.st_mode),
+                                     (last.st_size, last.st_mtime_ns, last.st_mode))
+                    self.assertEqual(target.read_bytes(), b"secret")
+                    self.assertEqual(client.read_bytes(), original, result)
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertFalse(any(p.name.endswith(".part") for p in dest.iterdir()))
+
     def test_newer_download_mdtm_changed_despite_stale_mlst(self):
         write(self.client, b"client", MIDDLE)
         write(self.target, b"server", LATE)
@@ -473,6 +599,56 @@ class PublicationTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result)
         self.assertNotIn(hashlib.sha256(b"full").hexdigest(), result.stdout)
         self.assertIn("Incomplete verification read", result.stderr)
+
+    def test_verification_blocks_require_ordered_complete_bytes(self):
+        # Distinct blocks detect stale buffers, swaps and misplaced tails.
+        full = b"".join(bytes([i]) * (512 * 1024) for i in range(16))
+        for data in (full, full + b"uneven tail"):
+            with self.subTest(length=len(data)):
+                write(self.target, data, EARLY)
+                with server(self.remote, FTPHandler) as run:
+                    result = run("sha256", "/report")
+                self.assertEqual(result.returncode, 0, result)
+                self.assertIn(hashlib.sha256(data).hexdigest(), result.stdout)
+
+        for readback, reason in ((full, "Incomplete verification read"),
+                                 (full + b"xy", "Verification size changed")):
+            with self.subTest(length=len(readback)):
+                write(self.target, full + b"x", EARLY)
+
+                class Handler(FTPHandler):
+                    def ftp_RETR(self, path):
+                        self.push_dtp_data(readback, cmd="RETR")
+
+                with server(self.remote, Handler) as run:
+                    result = run("sha256", "/report")
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn(reason, result.stderr)
+                self.assertNotIn(hashlib.sha256(readback).hexdigest(), result.stdout)
+
+    def test_wrong_block_in_large_readback_cannot_publish(self):
+        data = b"".join(bytes([i]) * (512 * 1024) for i in range(17)) + b"tail"
+        write(self.client, data, MIDDLE)
+        write(self.target, b"previous", EARLY)
+        target = self.target
+        reads = []
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                if Path(path) != target:
+                    reads.append(Path(path))
+                    where = 6 * 1024 * 1024 - 1
+                    response = data[:where] + b"!" + data[where + 1:]
+                    return self.push_dtp_data(response, cmd="RETR")
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("--verify", "--retries", "0", "upload", self.client, "/")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+        self.assertTrue(reads)
+        self.assertEqual(self.target.read_bytes(), b"previous")
+        self.assertEqual(self.client.read_bytes(), data)
 
     def test_short_verification_read_cannot_authorize_replacement(self):
         write(self.client, b"client", MIDDLE)
@@ -531,6 +707,31 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result)
                 self.assertEqual(list(self.remote.iterdir()), [target])
 
+    def test_strict_upload_keeps_same_time_edits_during_comparison(self):
+        for edit_stage in (True, False):
+            with self.subTest(edit_stage=edit_stage):
+                folder = self.remote / ("stage" if edit_stage else "original")
+                folder.mkdir()
+                race = StrictUploadRace(self.client, folder, edit_stage)
+
+                class Handler(FTPHandler):
+                    def ftp_STOR(self, path, mode="w"):
+                        race.stores.append(Path(path))
+                        return super().ftp_STOR(path, mode)
+
+                    def ftp_RETR(self, path):
+                        race.reading(Path(path))
+                        return super().ftp_RETR(path)
+
+                    def on_file_sent(self, path):
+                        race.sent(Path(path))
+
+                with server(folder, Handler) as run:
+                    result = run("--verify-existing", "--retries", "1", "upload", self.client, "/")
+                race.check()
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn("Partial upload changed" if edit_stage else "Remote contents changed", result.stderr)
+
     def test_verification_read_budget(self):
         target = self.target
         reads = []
@@ -543,11 +744,11 @@ class PublicationTest(unittest.TestCase):
         with server(self.remote, Handler) as run:
             for direction, flags, previous, old_reads, stage_reads in (
                 ("upload", ["--verify"], b"server", 0, 1),
-                ("upload", ["--verify-existing"], b"server", 2, 1),
+                ("upload", ["--verify-existing"], b"server", 3, 2),
                 ("upload", ["--verify-existing"], None, 0, 1),
                 ("upload", ["--verify-existing", "--newer"], b"server", 0, 0),
                 ("upload", ["--verify-existing", "--skip"], b"client", 1, 0),
-                ("upload", ["--verify-existing", "--resume"], b"server", 2, 1),
+                ("upload", ["--verify-existing", "--resume"], b"server", 3, 2),
                 ("download", ["--verify"], b"server", 2, 0),
                 ("download", ["--verify-existing"], b"server", 2, 0),
                 ("download", ["--verify-existing", "--newer"], b"server", 0, 0),
@@ -1045,6 +1246,246 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(stores[0].read_bytes(), b"cl")
                 stores[0].unlink()
 
+    def test_matching_prefix_keeps_the_upload_through_a_temporary_readback_refusal(self):
+        for retries, edit in ((0, None), (1, None), (1, "stage"), (1, "destination")):
+            with self.subTest(retries=retries, edit=edit):
+                self.check_matching_prefix(retries, edit)
+
+    def test_short_resume_keeps_the_upload_through_a_temporary_readback_refusal(self):
+        self.check_matching_prefix(1, None, b"report01")
+
+    def check_matching_prefix(self, retries, edit, prefix=None):
+        prefix = prefix or b"report01" * (1024 * 1024)
+        payload = prefix + b"tail"
+        write(self.client, payload, MIDDLE)
+        target = self.target
+        write(target, prefix, EARLY)
+        stores, offsets, reads, probes = [], [], [], []
+
+        class Handler(FTPHandler):
+            proto_cmds = {**FTPHandler.proto_cmds,
+                          "SITE CPFR": FTPHandler.proto_cmds["RETR"],
+                          "SITE CPTO": FTPHandler.proto_cmds["STOR"]}
+
+            def ftp_FEAT(self, line):
+                self._extra_feats = [*self._extra_feats, "SITE CPTO"]
+                return super().ftp_FEAT(line)
+
+            def ftp_SITE_CPFR(self, path):
+                self.source = Path(path)
+                self.respond("350 Ready.")
+
+            def ftp_SITE_CPTO(self, path):
+                Path(path).write_bytes(self.source.read_bytes())
+                self.respond("250 Copied.")
+
+            def ftp_STOR(self, path, mode="w"):
+                stores.append(Path(path))
+                return super().ftp_STOR(path, mode)
+
+            def ftp_REST(self, arg):
+                offsets.append(int(arg))
+                return super().ftp_REST(arg)
+
+            def ftp_RETR(self, path):
+                if Path(path) == target:
+                    probes.append(Path(path))
+                else:
+                    reads.append(Path(path))
+                    if len(reads) == 1:
+                        if edit == "stage":
+                            write(Path(path), prefix + b"edit", MIDDLE)
+                        if edit == "destination":
+                            write(target, b"!" + prefix[1:], EARLY)
+                        return self.respond("451 Retry later.")
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("--no-turbo", "--resume", "--retries", str(retries), "upload", self.client, "/")
+        self.assertEqual(offsets, [len(prefix)], result)
+        self.assertEqual(len(stores), 1)
+        self.assertEqual(reads, stores * (1 + retries + int(edit == "destination")), result)
+        self.assertEqual(self.client.read_bytes(), payload)
+        if retries and not edit:
+            self.assertEqual(result.returncode, 0, result)
+            self.assertIn("4 B |", result.stdout)
+            self.assertEqual(probes, [target, target, target])
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertEqual(target.stat().st_mtime, MIDDLE)
+        else:
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("failed=1", result.stdout)
+            self.assertEqual(target.read_bytes(), b"!" + prefix[1:] if edit == "destination" else prefix)
+            self.assertEqual(target.stat().st_mtime, EARLY)
+            if edit != "destination":
+                self.assertIn(stores[0].name, result.stderr)
+                self.assertEqual(stores[0].read_bytes(), prefix + b"edit" if edit else payload)
+                self.assertEqual(stores[0].stat().st_mtime, MIDDLE)
+                stores[0].unlink()
+        self.assertEqual(list(self.remote.iterdir()), [target])
+
+    def test_resume_checks_a_wrong_prefix_before_copying_it(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for checksums in (False, True):
+            for edit in (None, "target", "stage"):
+                with self.subTest(checksums=checksums, edit=edit):
+                    write(target, b"old", EARLY)
+                    commands, probes, changed = [], [], []
+
+                    class Handler(ChecksumHandler):
+                        proto_cmds = {**ChecksumHandler.proto_cmds,
+                                      "SITE CPFR": FTPHandler.proto_cmds["RETR"],
+                                      "SITE CPTO": FTPHandler.proto_cmds["STOR"]}
+
+                        def ftp_FEAT(self, line):
+                            extra = " XSHA256\r\n" if checksums else ""
+                            self.respond("211-Features\r\n REST STREAM\r\n SITE CPTO\r\n SIZE\r\n"
+                                         f" MLST type*;size*;modify*;unique*;\r\n{extra}211 End")
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            if cmd in ("SITE CPTO", "REST", "STOR", "DELE", "RNFR"):
+                                commands.append(cmd)
+                            if cmd in ("RETR", "XSHA256") and Path(args[0]) == target:
+                                probes.append(cmd)
+                            return super().process_command(cmd, *args, **kwargs)
+
+                        def ftp_SITE_CPFR(self, path):
+                            self.respond("350 Ready.")
+
+                        def ftp_SITE_CPTO(self, path):
+                            Path(path).write_bytes(target.read_bytes())
+                            self.respond("250 Copied.")
+
+                        def ftp_STOR(self, path, mode="w"):
+                            if edit == "target":
+                                write(target, b"new", EARLY)
+                            return super().ftp_STOR(path, mode)
+
+                        def on_file_received(self, path):
+                            if edit == "stage":
+                                changed.append(Path(path))
+                                write(Path(path), b"edited", MIDDLE)
+
+                    with server(self.remote, Handler) as run:
+                        result = run("--resume", "--retries", "1", "upload", self.client, "/")
+                    self.assertEqual(result.returncode, int(edit is not None), result)
+                    self.assertEqual(self.client.read_bytes(), b"client")
+                    if edit == "stage":
+                        self.assertEqual(target.read_bytes(), b"old")
+                        self.assertEqual(commands, ["STOR"])
+                        self.assertEqual(changed[0].read_bytes(), b"edited")
+                        self.assertIn(changed[0].name, result.stderr)
+                        changed[0].unlink()
+                    else:
+                        self.assertEqual(target.read_bytes(), b"new" if edit else b"client", result)
+                        self.assertEqual(commands, ["STOR", "DELE" if edit else "RNFR"], result)
+                        self.assertEqual(probes, ["XSHA256" if checksums else "RETR"] * (2 if edit else 3))
+                    self.assertEqual(list(self.remote.iterdir()), [target])
+
+    def test_resume_requires_the_published_bytes_before_reporting_success(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        dates = ("legacy", "missing-modify", "fractional")
+        for prefix in (b"cli", b"old"):
+            for checksums in (False, True):
+                faults = ["stage", "refusal", "destination", None]
+                if prefix == b"cli" and not checksums:
+                    faults += [*dates, "cleanup", "retry-date", "CPFR", "CPTO"]
+                for fault in faults:
+                    with self.subTest(prefix=prefix, checksums=checksums, fault=fault):
+                        write(target, prefix, EARLY)
+                        commands, reads = [], []
+
+                        class Handler(ChecksumHandler):
+                            proto_cmds = {**ChecksumHandler.proto_cmds,
+                                          "SITE CPFR": FTPHandler.proto_cmds["RETR"],
+                                          "SITE CPTO": FTPHandler.proto_cmds["STOR"]}
+
+                            def ftp_FEAT(self, line):
+                                if fault == "legacy":
+                                    return self.respond("211-Features\r\n REST STREAM\r\n SITE CPTO\r\n"
+                                                        " SIZE\r\n MFMT\r\n MDTM\r\n211 End")
+                                self._extra_feats = ["SITE CPTO"] + (["XSHA256"] if checksums else [])
+                                return super().ftp_FEAT(line)
+
+                            def ftp_SITE_CPFR(self, path):
+                                if fault == "CPFR":
+                                    return self.respond("450 Busy.")
+                                self.respond("350 Ready.")
+
+                            def ftp_SITE_CPTO(self, path):
+                                if fault == "CPTO":
+                                    return self.respond("502 Unsupported.")
+                                Path(path).write_bytes(target.read_bytes())
+                                self.respond("250 Copied.")
+
+                            def ftp_MLST(self, path):
+                                previous = self._current_facts
+                                if fault == "missing-modify" and Path(path) != target:
+                                    self._current_facts = [fact for fact in previous if fact != "modify"]
+                                try:
+                                    return super().ftp_MLST(path)
+                                finally:
+                                    self._current_facts = previous
+
+                            def ftp_MDTM(self, path):
+                                # The listing reports whole seconds. A direct
+                                # MDTM can distinguish a half-second difference.
+                                if fault in ("fractional", "cleanup", "retry-date") and Path(path) != target:
+                                    fraction = ".5" if Path(path).stat().st_mtime_ns % 1000000000 else ".0"
+                                    return self.respond("213 20200101000000" + fraction)
+                                return super().ftp_MDTM(path)
+
+                            def process_command(self, cmd, *args, **kwargs):
+                                if cmd in ("STOR", "RNTO", "DELE"):
+                                    commands.append(cmd)
+                                if cmd in ("RETR", "XSHA256"):
+                                    path = Path(args[0])
+                                    reads.append(path)
+                                    # The old destination is checked again after
+                                    # reading the stage. Edit that stage in place.
+                                    if path == target and len(reads) == 3 and fault in ("stage", *dates):
+                                        delay = 0.5 if fault == "fractional" else int(fault in dates)
+                                        write(reads[1], b"edited", MIDDLE + delay)
+                                    # Even unchanged bytes must survive cleanup
+                                    # when only the fractional timestamp changed.
+                                    if len(reads) == 2 and fault in ("cleanup", "retry-date"):
+                                        os.utime(path, (MIDDLE + .5,) * 2)
+                                        if fault == "retry-date":
+                                            return self.respond("451 Retry later.")
+                                    if path != target and fault in ("destination", "cleanup"):
+                                        write(target, b"new", EARLY)
+                                    if path == target and "RNTO" in commands and fault == "refusal":
+                                        return self.respond("451 Retry later.")
+                                return super().process_command(cmd, *args, **kwargs)
+
+                        with server(self.remote, Handler) as run:
+                            result = run("--resume", "--retries", "2", "upload", self.client, "/")
+                        restarted = fault in ("CPFR", "CPTO")
+                        self.assertEqual(result.returncode, int(fault is not None and not restarted), result)
+                        if fault in (*dates, "cleanup", "retry-date"):
+                            self.assertEqual(commands, ["STOR"], result)
+                            self.assertEqual(target.read_bytes(), b"new" if fault == "cleanup" else prefix)
+                            self.assertEqual(reads[1].read_bytes(), b"edited" if fault in dates else b"client")
+                            if fault == "retry-date":
+                                self.assertEqual(len(reads), 2)
+                            reads[1].unlink()
+                            continue
+                        if fault == "destination":
+                            self.assertEqual(target.read_bytes(), b"new", result)
+                            self.assertNotIn("RNTO", commands)
+                            continue
+                        self.assertEqual(commands, ["STOR", "RNTO"], result)
+                        self.assertEqual(target.read_bytes(), b"edited" if fault == "stage" else b"client")
+                        # A refused copy rechecks the original on a fresh
+                        # login and sends the complete file at offset zero.
+                        self.assertEqual(reads.count(target), 3 + int(restarted), result)
+                        self.assertEqual(len(reads), 4 + int(restarted), result)
+                        if fault in ("stage", "refusal"):
+                            self.assertIn("Published", result.stderr)
+                            self.assertIn("failed=1", result.stdout)
+
     def test_resume_checks_the_copied_prefix_without_size(self):
         write(self.client, b"client", MIDDLE)
         for profile in ("list", "mlst"):
@@ -1456,6 +1897,55 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result)
                 self.assertEqual(len(stores), 1)
                 changed[0].unlink()
+
+    def test_verification_mismatch_keeps_an_in_place_edit_with_unchanged_facts(self):
+        for size in (6, 8 * 1024 * 1024 + 1):
+            with self.subTest(size=size):
+                write(self.client, b"A" * size, MIDDLE)
+                edits, changes = [], []
+
+                class Handler(record_stage_changes(changes)):
+                    def ftp_RETR(self, path):
+                        if not edits:
+                            stage = Path(path)
+                            stamp = stage.stat().st_mtime_ns
+                            with stage.open("r+b") as file:
+                                file.write(b"B")
+                            os.utime(stage, ns=(stamp, stamp))
+                            edits.append(stage)
+                        return super().ftp_RETR(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--no-turbo", "--verify", "upload", self.client, "/")
+                self.assertEqual(result.returncode, 1, result)
+                self.assertFalse(self.target.exists())
+                self.assertEqual(changes, [], result)
+                self.assertEqual(self.client.read_bytes(), b"A" * size)
+                self.assertIn("Left unchanged", result.stderr)
+                self.assertIn(edits[0].name, result.stderr)
+                self.assertEqual(edits[0].read_bytes(), b"B" + b"A" * (size - 1))
+                edits[0].unlink()
+
+    def test_verification_mismatch_can_remove_a_confirmed_upload(self):
+        write(self.client, b"client", MIDDLE)
+        reads, changes = [], []
+
+        class Handler(record_stage_changes(changes)):
+            def ftp_RETR(self, path):
+                reads.append(Path(path))
+                if len(reads) == 1:
+                    return self.push_dtp_data(b"broken", isproducer=False, cmd="RETR")
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("--verify", "upload", self.client, "/")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(len(reads), 2, result)
+        self.assertEqual(reads[0], reads[1])
+        self.assertEqual(changes, [("DELE", reads[0])])
+        self.assertEqual(self.client.read_bytes(), b"client")
+        self.assertIn("SHA-256 mismatch", result.stderr)
+        self.assertEqual(list(self.remote.iterdir()), [], result)
 
     def test_failed_verification_keeps_changed_download(self):
         write(self.target, b"server", MIDDLE)
@@ -2008,15 +2498,116 @@ class PublicationTest(unittest.TestCase):
                 self.assertFalse(actual.exists(), result)
                 self.assertEqual(result.returncode, 1, result)
 
+    def test_large_verified_upload_recovers_after_failed_readback(self):
+        payload = b"report01" * (1024 * 1024) + b"tail"
+        write(self.client, payload, MIDDLE)
+        reads = []
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                reads.append(Path(path))
+                if len(reads) == 1:
+                    return self.respond("451 Retry later.")
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("--no-turbo", "--verify", "--retries", "1", "upload", self.client, "/")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(len(reads), 2)
+        self.assertTrue(all(p.name.endswith(".part") for p in reads))
+        self.assertEqual(reads[0], reads[1])
+        self.assertEqual(self.target.read_bytes(), payload)
+        self.assertEqual(list(self.remote.iterdir()), [self.target])
+
+    def test_large_verified_upload_bounds_retries_and_keeps_concurrent_changes(self):
+        payload = b"report01" * (1024 * 1024) + b"tail"
+        write(self.client, payload, MIDDLE)
+        for retries, change in [(0, None), (1, None), (1, "replace"), (1, "edit"), (1, "denied")]:
+            with self.subTest(retries=retries, change=change):
+                stores, reads = [], []
+
+                class Handler(FTPHandler):
+                    def ftp_STOR(self, path, mode="w"):
+                        stores.append(Path(path))
+                        return super().ftp_STOR(path, mode)
+
+                    def ftp_RETR(self, path):
+                        reads.append(Path(path))
+                        if change == "denied":
+                            return self.respond("550 Permission denied.")
+                        if len(reads) == 1:
+                            if change in ("replace", "edit"):
+                                stamp = Path(path).stat().st_mtime
+                                copy = Path(path).with_name("draft") if change == "replace" else Path(path)
+                                write(copy, b"X" + payload[1:], stamp)
+                                if change == "replace":
+                                    copy.replace(path)
+                            return self.respond("451 Retry later.")
+                        if change:
+                            return super().ftp_RETR(path)
+                        return self.respond("450 File busy.")
+
+                with server(self.remote, Handler) as run:
+                    result = run("--no-turbo", "--verify", "--retries", str(retries), "upload", self.client, "/")
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(len(stores), 1)
+                expected = 1 if change in ("replace", "denied") else 1 + retries
+                self.assertEqual(reads, stores * expected, result)
+                self.assertFalse(self.target.exists())
+                self.assertEqual(stores[0].read_bytes(), b"X" + payload[1:] if change in ("replace", "edit") else payload)
+                stores[0].unlink()
+
+    def test_large_upload_requires_unchanged_source_stage_and_destination(self):
+        # Cross several complete 2 MiB blocks and a short final block.
+        size = 8 * 1024 * 1024 + 17
+        for change in ("shrink", "grow", "stage", "destination"):
+            with self.subTest(change=change):
+                source = self.local / change
+                target = self.remote / change
+                write(source, b"A" * size, MIDDLE)
+                write(target, b"original", EARLY)
+                events = []
+
+                class Handler(FTPHandler):
+                    def ftp_STOR(self, path, mode="w"):
+                        events.append("store")
+                        if change in ("shrink", "grow"):
+                            with source.open("r+b") as file:
+                                file.truncate(size - 18 if change == "shrink" else size + 1)
+                        return super().ftp_STOR(path, mode)
+
+                    def ftp_RETR(self, path):
+                        events.append("readback")
+                        if change == "stage":
+                            # Leave the advertised size and timestamp intact.
+                            write(Path(path), b"A" * (size - 1) + b"B", Path(path).stat().st_mtime)
+                        elif change == "destination":
+                            write(target, b"concurrent edit", LATE)
+                        return super().ftp_RETR(path)
+
+                    def ftp_RNFR(self, path):
+                        events.append("rename")
+                        return super().ftp_RNFR(path)
+
+                with server(self.remote, Handler) as run:
+                    options = ["--verify"] if change in ("stage", "destination") else []
+                    result = run("--no-turbo", *options, "upload", source, "/")
+                self.assertIn("store", events)
+                if options:
+                    self.assertIn("readback", events)
+                self.assertNotIn("rename", events)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(target.read_bytes(), b"concurrent edit" if change == "destination" else b"original")
+
     def test_verified_upload_checks_content_after_metadata_changes(self):
         write(self.client, b"client", MIDDLE)
         for change in ("MFMT", "CHMOD", "CHMOD-preserved"):
             with self.subTest(change=change):
                 write(self.target, b"original", EARLY)
                 self.target.chmod(0o600)
-                commands, stages = [], []
+                commands, stages, changes = [], [], []
 
-                class Handler(FTPHandler):
+                class Handler(record_stage_changes(changes)):
                     def on_file_received(self, path):
                         Path(path).chmod(0o644)
 
@@ -2042,12 +2633,15 @@ class PublicationTest(unittest.TestCase):
 
                 with server(self.remote, Handler) as run:
                     result = run("--verify", "upload", self.client, "/")
-                self.assertEqual(commands.count("RETR"), int(change != "CHMOD"), commands)
+                # CHMOD can expose a changed timestamp immediately. For
+                # identical facts, cleanup must check the bytes again.
+                self.assertEqual(commands.count("RETR"), 0 if change == "CHMOD" else 2, commands)
                 self.assertIn(change.split("-")[0], commands)
-                if change == "CHMOD":
-                    self.assertEqual(stages[0].read_bytes(), b"edited", result)
-                    self.assertIn(stages[0].name, result.stderr)
-                    stages[0].unlink()
+                self.assertEqual(stages[0].read_bytes(), b"edited", result)
+                self.assertEqual(changes, [], result)
+                self.assertEqual(self.client.read_bytes(), b"client")
+                self.assertIn(stages[0].name, result.stderr)
+                stages[0].unlink()
                 self.assertEqual(self.target.read_bytes(), b"original", result)
                 self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(self.target.stat().st_mtime, EARLY)
@@ -2571,7 +3165,7 @@ class PublicationTest(unittest.TestCase):
                     self.assertEqual(target.read_bytes(), expected, result)
                 if ok:
                     self.assertEqual(len(lists), 1, result)
-                    self.assertEqual(reads, [target, stages[0], target], result)
+                    self.assertEqual(reads, [target, stages[0], target, stages[0], target], result)
                     self.assertEqual(target.stat().st_mode & 0o777, 0o600)
                 elif case != "target":
                     self.assertTrue(stages[0].exists(), result)
@@ -2632,12 +3226,12 @@ class PublicationTest(unittest.TestCase):
                 if case == "clean":
                     self.assertEqual(result.returncode, 0, result)
                     self.assertEqual(target.read_bytes(), b"client")
-                    self.assertEqual(commands.count("RETR"), 3, commands)
+                    self.assertEqual(commands.count("RETR"), 5, commands)
                     continue
                 self.assertEqual(result.returncode, 1, (result, commands))
                 self.assertNotIn("RNTO", commands)
                 if case == "checksum":
-                    self.assertEqual(commands.count("XSHA256"), 3, commands)
+                    self.assertEqual(commands.count("XSHA256"), 5, commands)
                     self.assertNotIn("RETR", commands)
                 if case == "new":
                     self.assertFalse(target.exists())
@@ -2921,9 +3515,9 @@ class PublicationTest(unittest.TestCase):
                     write(target, b"server", EARLY)
                     initial = {"executable": 0o755, "changed": 0o644}.get(case, 0o600)
                     target.chmod(initial)
-                    commands = []
+                    commands, changes = [], []
 
-                    class Handler(FTPHandler):
+                    class Handler(record_stage_changes(changes)):
                         def ftp_FEAT(self, line):
                             extra = {"list": "", "size": " SIZE\r\n",
                                      "mlst": " MLST type*;size*;modify*;\r\n"}[profile]
@@ -2956,6 +3550,12 @@ class PublicationTest(unittest.TestCase):
                     self.assertEqual(target.read_bytes(), b"client" if ok else b"server", result)
                     self.assertEqual(result.returncode, int(not ok), result)
                     self.assertNotIn(target, commands)
+                    if case == "verified":
+                        self.assertEqual(changes, [], result)
+                        self.assertEqual(self.client.read_bytes(), b"client")
+                        self.assertIn(commands[0].name, result.stderr)
+                        self.assertEqual(commands[0].read_bytes(), b"edited", result)
+                        commands[0].unlink()
                     self.assertEqual(list(self.remote.iterdir()), [target])
 
     def test_interrupted_upload_cleanup_with_limited_metadata(self):
@@ -2966,9 +3566,9 @@ class PublicationTest(unittest.TestCase):
         for turbo in (False, True):
             for change in ("short", "swapped", "corrupt", "timed"):
                 with self.subTest(turbo=turbo, change=change):
-                    reads, ranges = [], []
+                    reads, ranges, changes = [], [], []
 
-                    class Handler(FTPHandler):
+                    class Handler(record_stage_changes(changes)):
                         def ftp_FEAT(self, line):
                             extra = " ALLOC\r\n PSTOR\r\n" if turbo else ""
                             facts = " MLST type*;size*;modify*;unique*;\r\n" if change == "timed" else ""
@@ -3007,12 +3607,16 @@ class PublicationTest(unittest.TestCase):
                     self.assertTrue(reads, result)
                     self.assertEqual(result.returncode, 1, result)
                     self.assertFalse(self.target.exists())
-                    if change == "corrupt":
-                        self.assertFalse(reads[0].exists(), result)
-                    else:
-                        self.assertTrue(reads[0].exists(), result)
-                        self.assertEqual(reads[0].read_bytes(), b"z" * len(data))
-                        reads[0].unlink()
+                    # Even a repeatable mismatching read can belong to
+                    # another writer. Neither STOR nor PSTOR owns it.
+                    self.assertEqual(changes, [], result)
+                    self.assertEqual(self.client.read_bytes(), data)
+                    self.assertIn("Left unchanged", result.stderr)
+                    self.assertIn(reads[0].name, result.stderr)
+                    self.assertTrue(reads[0].exists(), result)
+                    expected = b"x" if change == "corrupt" else b"z"
+                    self.assertEqual(reads[0].read_bytes(), expected * len(data))
+                    reads[0].unlink()
 
     def test_new_upload_restricts_only_known_wider_creation_modes(self):
         write(self.client, b"private", MIDDLE)

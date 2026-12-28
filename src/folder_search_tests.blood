@@ -54,7 +54,7 @@ test "Waiting folder searches follow discovery, removals and child state across 
         insert_text(mut s, "*.bin")
         refresh_matches(mut s)
         assert s.queue_search.scanning && queue_lines(s) == 0
-        assert s.running[1].search.names.len() > 0 && s.running[1].search.names.len() < 65536
+        assert cached_children(s.running[1]) > 0 && cached_children(s.running[1]) < 65536
         edit(mut s, .QueueSearch)
         insert_text(mut s, "*.txt")
         refresh_matches(mut s)
@@ -81,10 +81,10 @@ test "Restored folder searches restart between tabs and after reconnect" {
         edit(mut s, .QueueSearch)
         insert_text(mut s, "*.txt")
         refresh_matches(mut s)
-        assert s.queue_search.scanning && s.offline[0].search.names.len() > 0
+        assert s.queue_search.scanning && cached_children(s.offline[0]) > 0
         activate(mut s, .QueueTab(.Successful), false)
         refresh_matches(mut s)
-        assert s.queue_search.scanning && s.succeeded[0].search.names.len() > 0
+        assert s.queue_search.scanning && cached_children(s.succeeded[0]) > 0
         activate(mut s, .QueueTab(.Waiting), false)
         s.connected = true
         restore_connected_queue(mut s)
@@ -110,7 +110,7 @@ test "Waiting folders share one search budget and never expose old history targe
         insert_text(mut s, "*.txt")
         refresh_matches(mut s)
         assert s.queue_search.scanning && queue_lines(s) == 0
-        assert s.running[0].search.names.len() == 256 && s.running[255].search.names.is_empty()
+        assert cached_children(s.running[0]) == 256 && cached_children(s.running[255]) == 0
         activate(mut s, .QueueTab(.Failed), false)
         assert !s.queue_search.scanning && !s.queue_search.dirty && queue_lines(s) == 0
         activate(mut s, .QueueTab(.Waiting), false)
@@ -120,4 +120,35 @@ test "Waiting folders share one search budget and never expose old history targe
         handle_key(mut s, 27, 0, false)
         assert !s.queue_search.scanning && !filtering(s.queue_search) && queue_lines(s) == 256
     }
+}
+
+test "A growing folder keeps filename matches across page retirement and search edits" {
+    let s = fixture()
+    let job = queue_test_job(s, .Download, "/data/tree", "/tmp", 2)
+    let row = transfer_row(job, 0)
+    for i in 0..32 {
+        row.children.push(ChildFile { name: if i == 31 { "last.txt" } else { "part.bin" }, size: 1 })
+    }
+    let term = queue_pattern("*.txt")
+    let out = QueueSearch {}
+    match_transfer(mut out, term, mut row, 0, false)
+    assert row.extras.is_empty() && out.lines.len() == 2 && out.lines[1].child == .Some(31)
+    row.children.push(ChildFile { name: "next.txt", size: 1 })
+    ensure_page_keys(mut row)
+    row.extras[0].keys[0].page = "page"
+    out = QueueSearch {}
+    match_transfer(mut out, term, mut row, 0, false)
+    assert out.lines.len() == 3 && out.lines[1].child == .Some(31) && out.lines[2].child == .Some(32)
+    assert row.extras[0].keys[0].page == "page"
+    drop_page_keys(mut row)
+    assert cached_children(row) == 33
+    let missing = queue_pattern("*.zip")
+    out = QueueSearch { revision: 2 }
+    let before = std.perf.heap_allocs()
+    match_transfer(mut out, missing, mut row, 0, false)
+    match_transfer(mut out, missing, mut row, 0, false)
+    assert std.perf.heap_allocs() == before && out.lines.is_empty()
+    row.children[3].error = "failed.zip"
+    match_transfer(mut out, missing, mut row, 0, false)
+    assert out.lines.len() == 2 && out.lines[1].child == .Some(3)
 }

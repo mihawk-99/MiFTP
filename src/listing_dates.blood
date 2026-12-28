@@ -38,7 +38,16 @@ priv fn listing_month(word: str) -> u64 {
 }
 
 priv fn listing_clock(word: str) -> bool {
-    if word.len() < 4 || word.len() > 18 || !word.contains(":") { return false }
+    let n = word.len()
+    if n < 4 || n > 18 { return false }
+    // H:MM and HH:MM need no uppercase string or split fields.
+    if n <= 5 {
+        if word.byte(n-3) != ':' { return false }
+        let hh = listing_uint(word[0..n-3]) ?? 99
+        let mm = listing_uint(word[n-2..]) ?? 99
+        return mm <= 59 && (hh < 24 || (hh == 24 && mm == 0))
+    }
+    if !word.contains(":") { return false }
     let t = to_upper_ascii(word)
     let twelve = t.ends_with("AM") || t.ends_with("PM")
     if twelve { t = t[0..(t.len()-2)].clone() }
@@ -58,7 +67,7 @@ priv fn listing_clock(word: str) -> bool {
 // ambiguous either order has the same field boundary and display text.
 priv fn listing_date(word: str) -> bool {
     if word.len() < 6 || word.len() > 20 { return false }
-    let sep = if word.contains("-") { "-" } else if word.contains("/") { "/" } else { "." }
+    let sep = if word.contains("-") { "-" } else if word.contains("/") { "/" } else if word.contains(".") { "." } else { return false }
     let parts = word.split(sep)
     if parts.len() != 3 || parts[1].is_empty() { return false }
     let a = listing_uint(parts[0]) ?? 0
@@ -127,7 +136,7 @@ priv fn listing_zone(word: str) -> bool {
 
 // A second clock, zone or separate AM/PM can hide the real filename.
 // Keep year-like names after a clock (e.g. "2014 Invoices") intact.
-priv fn ambiguous_time_tail(f: Vec<str>, last: u64) -> bool {
+priv fn ambiguous_time_tail(f: [str], last: u64) -> bool {
     if last+2 >= f.len() { return false }
     let word: view str = f[last+1]
     if listing_zone(word) { return true }
@@ -138,10 +147,10 @@ priv fn ambiguous_time_tail(f: Vec<str>, last: u64) -> bool {
 }
 
 // Return the number of fields consumed, never guessing a missing year.
-priv fn unix_date(f: Vec<str>, pos: u64) -> u64 {
+priv fn unix_date(f: [str], pos: u64) -> u64 {
     if pos+1 >= f.len() { return 0 }
-    let a = f[pos].clone()
-    let b = f[pos+1].clone()
+    let a: view str = f[pos]
+    let b: view str = f[pos+1]
     if listing_date(a) {
         if a.contains(".") || (a.byte(2) == '-' && a.byte(3) > '9') { return 1 }
         if listing_clock(b) { return 2 }
@@ -150,7 +159,7 @@ priv fn unix_date(f: Vec<str>, pos: u64) -> u64 {
     if a.len() == 5 && a.byte(2) == '-' && listing_day(0, listing_uint(a[0..2]) ?? 0, listing_uint(a[3..5]) ?? 0) &&
        (listing_clock(b) || (b.len() == 4 && (listing_uint(b) ?? 0) >= 1000)) { return 2 }
     if pos+3 >= f.len() { return 0 }
-    let c = f[pos+2].clone()
+    let c: view str = f[pos+2]
     if (a.ends_with("년") && b.ends_with("월") && c.ends_with("일")) ||
        (a.ends_with("年") && b.ends_with("月") && c.ends_with("日")) {
         return if labeled_date(a,b,c) { 3 } else { 0 }

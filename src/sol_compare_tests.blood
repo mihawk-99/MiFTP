@@ -131,3 +131,58 @@ test "File type sorting keeps directory groups and name ties in both directions"
         }
     }
 }
+
+test "Reversing a file column keeps folders first, selection and focus by name" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 257u64 }
+        let pane = Browser { items: Vec.with_capacity<RemoteEntry>(n) }
+        let suffix = [".Txt", ".jpg", ".tar.gz", ".PNG", ".pdf", ".tXt", ".7z", ".log", ".bin", ".csv", ".Δ", ""]
+        for i in 0..n {
+            let k = (i*131071)%n
+            pane.items.push(RemoteEntry { name: "monthly-backup-report-$k${suffix[k%suffix.len()]}",
+                is_dir: k%20 == 0, is_symlink: k%50 == 1, size: i%30,
+                modify: if i%5 == 0 { "" } else { "20260101000000" }, mode: if i%2 == 0 { "640" } else { "755" } })
+        }
+        sort_items(mut pane.items)
+        select_row(mut pane, 1, 10)
+        choose(mut pane, n-2, 10, true, false)
+        reveal(mut pane, 1, 10)
+        let anchor = pane.items[pane.anchor].name.clone()
+        let focus = pane.items[pane.selected].name.clone()
+        for (column, label) in [(Column.Name, "name"), (.Type, "type"), (.Size, "size"), (.Modified, "date"), (.Mode, "mode")] {
+            if pane.column != column { sort_column(mut pane, column, 10) }
+            for reverse in [true, false] {
+                let before = std.perf.heap_bytes()
+                let start = std.perf.now_ns()
+                sort_column(mut pane, column, 10)
+                let us = (std.perf.now_ns()-start)/1000
+                let bytes = std.perf.heap_bytes()-before
+                if n > 257 { std.sys.Stdio.eprintln("Reverse $label $n $reverse $us us $bytes bytes") }
+                assert pane.reverse == reverse && pane.items.len() == n
+                for i in 1..n { assert entry_order(pane.items[i-1], pane.items[i], column, reverse) is .Less }
+                assert pane.items[pane.anchor].name == anchor && pane.items[pane.selected].name == focus
+                assert pane.marked.len() == 2 && pane.marked.has_row(focus) && pane.marked.has_row(anchor)
+                assert pane.selected >= pane.top && pane.selected < pane.top+10
+            }
+        }
+    }
+}
+
+test "Reversing a file column keeps duplicate rows in stable order" {
+    for dirs in [false, true] {
+        let pane = Browser { items: [
+            RemoteEntry { name: "a", is_dir: dirs },
+            RemoteEntry { name: "b", is_dir: dirs, size: 5 },
+            RemoteEntry { name: "b", is_dir: dirs, size: 9 },
+            RemoteEntry { name: "c", is_dir: dirs },
+        ] }
+        for column in [Column.Name, .Type, .Modified, .Mode] {
+            if pane.column != column { sort_column(mut pane, column, 2) }
+            for reverse in [true, false] {
+                sort_column(mut pane, column, 2)
+                assert pane.items[0].name == (if reverse { "c" } else { "a" })
+                assert pane.items[1].size == 5 && pane.items[2].size == 9
+            }
+        }
+    }
+}

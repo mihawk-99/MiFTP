@@ -39,7 +39,7 @@ priv fn confirm_equal_file(mut cli: FtpClient, item: FileJob, before: Option<std
                            stamp: Option<i64>, mode: Option<u32>, slots: TransferSlots, slot: FileMeter)
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    let evidence = RemoteGuard { size: .Some(item.size), stamp, mode, identity: item.target_identity.clone() }
+    let evidence = RemoteGuard { size: .Some(item.size), stamp, mode, identity: item.remote_identity.clone() }
     check_remote_guard(mut cli, item.remote_path, evidence, .None, slots, slot)?
     check_local_guard(item.local_path, before)?
 }
@@ -49,7 +49,8 @@ priv fn confirm_equal_file(mut cli: FtpClient, item: FileJob, before: Option<std
 // Ordinary completed files can use matching source and destination metadata.
 priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, slot: FileMeter,
                         slots: TransferSlots, mut item: FileJob, file: ChildFile, upload: bool,
-                        saved: bool, opts: EngineOptions) -> u8
+                        saved: bool, opts: EngineOptions, mut matches: Vec<RecoveryMatch>,
+                        selection: Option<view SolJob> = .None) -> u8
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let local_size: Option<u64> = .None
@@ -67,14 +68,12 @@ priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, s
         remote_size = .Some(item.size)
         remote_ns = file.modified
     } else if cached_entry(mut cli, queue, item.remote_path,
-                           if upload && !saved && item.child.is_empty() { item.local_path } else { "" })? is .Some(entry) {
+                           if upload && !saved && item.child.is_empty() { item.local_path } else { "" }, selection)? is .Some(entry) {
         if entry.is_dir || entry.is_symlink || !entry.size_known { fail FtpError { msg: "Unsafe remote file" } }
         remote_size = .Some(entry.size)
         mode = access_bits(entry.mode)
-        if upload {
-            item.target_mode = mode
-            item.target_identity = listing_unique(entry)
-        }
+        if upload { item.target_mode = mode }
+        item.remote_identity = listing_unique(entry)
         remote_ns = download_stamp(mut cli, item.remote_path, .Some(entry.modify.clone()))?
     } else if !upload { fail FtpError { msg: "Missing remote source" } }
     let source_ns = if upload { local_ns } else { remote_ns }
@@ -102,6 +101,21 @@ priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, s
     // A crash can occur after publication but before the worker's result
     // reaches disk. Recognize that case without publishing the file twice.
     if same_size && hash_local(item.local_path, slot)? == hash_remote_size(mut cli, item.remote_path, .Some(item.size), slots, slot)? {
+        // LIST may be the only source of permissions. A fresh paired
+        // listing after all reads can confirm several names together.
+        if !saved && selection is .Some(job) && job.paths.len() > 1 && !job.cut &&
+           !has_exclusions(job.filters) && job.guards.is_empty() && item.child.is_empty() &&
+           cli.sftp == 0 && !cli.feat.turbo && cli.feat.mlsd && !cli.feat.unix_mode &&
+           item.size <= 65536 && !item.remote_identity.is_empty() && remote_ns is .Some(stamp) &&
+           mode is .Some(bits) && before is .Some(local) && item.remote_path.starts_with("/") &&
+           (matches.is_empty() || parent_remote_dir(matches[0].remote) == parent_remote_dir(item.remote_path)) {
+            matches.push(RecoveryMatch {
+                row: item.row, local: item.local_path.clone(), remote: item.remote_path.clone(),
+                identity: item.remote_identity.clone(), size: item.size, mode: bits, stamp,
+                before: local, since: std.perf.now_ns(),
+            })
+            return 0
+        }
         confirm_equal_file(mut cli, item, before, remote_ns, mode, slots, slot)?
         return if finished { file.outcome } else { FILE_SKIPPED }
     }
@@ -122,17 +136,25 @@ priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, s
 // without borrowing a worker slot or delaying unrelated siblings on error.
 priv fn recovery_pending(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
                          slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>, mut item: FileJob,
-                         file: ChildFile, upload: bool, saved: bool, opts: EngineOptions, mut report: ScanReport) -> bool
+                         file: ChildFile, upload: bool, saved: bool, opts: EngineOptions, mut report: ScanReport,
+                         selection: Option<view SolJob> = .None) -> bool
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks }
 {
     let slot = row_meter(meter, item.row)
     let error = ""
-    let outcome = try { revalidate_file(mut cli, queue, slot, slots, mut item, file, upload, saved, opts)? }
+    let previous = report.matches.len()
+    let outcome = try { revalidate_file(mut cli, queue, slot, slots, mut item, file, upload, saved, opts, mut report.matches, selection)? }
                   catch { FtpError { msg } => {
+                      // The completion reply may already be buffered, or
+                      // still in flight. Neither belongs to the next file.
+                      if interrupted_recovery(cli, msg) {
+                          report.interrupted_read = true
+                      }
                       error = "Recovery failed: $msg"
                       report.issues.push("${file.name}: $error")
                       FILE_FAILED
                   } }
+    if report.matches.len() != previous { return false }
     if outcome != file.outcome || outcome == FILE_FAILED {
         post_notice(notices, ChildNotice {
             batch: meter.id, row: item.row, worker: 0, index: item.child_index,
@@ -140,11 +162,140 @@ priv fn recovery_pending(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
         })
     }
     if outcome == 0 { return true }
+    settle_recovery(meter, slot, mut report, item.size, outcome)
+    false
+}
+
+priv fn settle_recovery(meter: TransferMeter, slot: FileMeter, mut report: ScanReport, size: u64, outcome: u8) {
     let ok = outcome != FILE_FAILED
-    if ok { credit_existing(slot, item.size) }
-    let _ = add_meter_bytes(meter.batch.total, item.size)
-    expect_file(slot, item.size)
+    if ok { credit_existing(slot, size) }
+    let _ = add_meter_bytes(meter.batch.total, size)
+    expect_file(slot, size)
     finish_file(slot, ok, outcome == FILE_SKIPPED)
     scan_result(meter, mut report, outcome)
-    false
+}
+
+priv struct RecoveryMatch {
+    row: u64
+    local: str
+    remote: str
+    identity: str
+    size: u64
+    mode: u32
+    stamp: i64
+    before: std.sys.Stat
+    since: u64
+}
+
+priv fn interrupted_recovery(cli: FtpClient, msg: str) -> bool {
+    cli.control_lost || cli.awaiting_completion || cli.rx_pos != cli.rx_buf.len() || transient_connection(msg)
+}
+
+// A broken verification session belongs to the failed file. Open
+// a clean connection only if another file or listing still needs it.
+priv fn resume_recovery(mut cli: FtpClient, retries: u64, mut report: ScanReport)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if !report.interrupted_read { return }
+    if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+    // Release the old login before reconnecting to single-session sites.
+    if cli.cfg.protocol != "sftp" {
+        close_tls(std.mem.replace(mut cli.control_tls, 0))
+        let _ = try std.sys.Net.shutdown_write(cli.ctrl_fd)
+    }
+    let fresh = scan_connection(cli.cfg, cli.feat, retries)?
+    FtpClient.close(std.mem.replace(mut cli, move fresh))
+    report.interrupted_read = false
+}
+
+// Restrict retained rows to the names being checked. Malformed and
+// duplicate records anywhere in either reply still fail the check.
+priv fn recovery_entries(mut cli: FtpClient, items: Vec<RecoveryMatch>, mut check: ListingCheck,
+                         slots: TransferSlots, retries: u64)
+    -> std.Map<str, RemoteEntry>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let folder = parent_remote_dir(items[0].remote)
+    let names = std.Set.new<str>()
+    for item in items {
+        if parent_remote_dir(item.remote) != folder { fail FtpError { msg: "Different recovery folders" } }
+        let _ = names.insert(basename_of(item.remote))
+    }
+    check.wanted = .Some(move names)
+    let entries = scan_with_check(mut cli, .List, folder, retries, slots, mut check)?
+    let result = std.Map.new<str, RemoteEntry>()
+    for entry in move entries { result.insert(entry.name.clone(), move entry) }
+    move result
+}
+
+priv fn confirm_match(mut cli: FtpClient, item: RecoveryMatch, check: ListingCheck,
+                      entries: std.Map<str, RemoteEntry>, slot: FileMeter, retries: u64,
+                      mut report: ScanReport, mut reconnect_failed: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let name = basename_of(item.remote)
+    check_name(check, parent_remote_dir(item.remote), name)?
+    let .Some(entry) = move entries.get_cloned_str(name) else { fail FtpError { msg: "Missing remote file" } }
+    if entry.is_dir || entry.is_symlink || listing_unique(entry) != item.identity ||
+       access_bits(entry.mode) != .Some(item.mode) {
+        fail FtpError { msg: "Remote file changed during recovery" }
+    }
+    let stamp = remote_time_ns(entry.modify)
+    // A fallback SIZE, MDTM or MLST can lose its control connection.
+    // Only a sibling needing another command needs a new session. If a
+    // login exhausts its budget, don't replay that delay for every row.
+    if report.interrupted_read && (!entry.size_known || stamp is .None) {
+        if reconnect_failed { fail FtpError { msg: "Cannot restore the recovery connection" } }
+        reconnect_failed = true
+        resume_recovery(mut cli, retries, mut report)?
+        reconnect_failed = false
+    }
+    require_listing_size(mut cli, item.remote, mut entry)?
+    if !entry.size_known || entry.size != item.size {
+        fail FtpError { msg: "Remote file changed during recovery" }
+    }
+    if stamp is .Some(now) {
+        if now != item.stamp { fail FtpError { msg: "Remote modification time changed during recovery" } }
+    } else {
+        check_guard_time(mut cli, item.remote, RemoteGuard {
+            size: .Some(item.size), stamp: .Some(item.stamp), identity: item.identity.clone(), mode: .Some(item.mode),
+        })?
+    }
+    check_local_guard(item.local, .Some(item.before))?
+    if file_cancelled(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+}
+
+priv fn confirm_matches(mut cli: FtpClient, meter: TransferMeter, notices: std.sync.Mutex<ChildBoard>,
+                        mut report: ScanReport, slots: TransferSlots, retries: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks }
+{
+    let items = std.mem.replace(mut report.matches, [])
+    let check = ListingCheck { by_name: true }
+    let result = try {
+        resume_recovery(mut cli, retries, mut report)?
+        recovery_entries(mut cli, items, mut check, slots, retries)?
+    }
+    if result is .Err(FtpError { msg }) && interrupted_recovery(cli, msg) { report.interrupted_read = true }
+    let reconnect_failed = false
+    for item in items {
+        let slot = row_meter(meter, item.row)
+        let error = ""
+        let outcome = FILE_FAILED
+        match result {
+            .Err(FtpError { msg }) => { error = msg.clone() },
+            .Ok(entries) => {
+                if (try confirm_match(mut cli, item, check, entries, slot, retries, mut report,
+                                      mut reconnect_failed)) is .Err(FtpError { msg }) {
+                    if interrupted_recovery(cli, msg) { report.interrupted_read = true }
+                    error = msg
+                } else { outcome = FILE_SKIPPED }
+            },
+        }
+        if outcome == FILE_FAILED {
+            error = "Recovery failed: $error"
+            report.issues.push("${item.remote}: $error")
+        }
+        post_notice(notices, ChildNotice { batch: meter.id, row: item.row, worker: 0, standalone: true, outcome, error: move error })
+        settle_recovery(meter, slot, mut report, item.size, outcome)
+    }
 }

@@ -23,18 +23,34 @@ priv fn retry_delay(attempt: u64) -> bool needs { std.tasks.Tasks } {
     (try std.tasks.sleep(std.time.millis(delay.to_i64()))).is_ok()
 }
 
+// The path alone cannot tell whether a custom trust file was replaced
+// during discovery. A changed or unreadable file requires a fresh login.
+priv fn ca_version(cfg: ServerConfig) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if is_ftps(cfg.protocol) && !cfg.ca_file.is_empty() &&
+       (try std.sys.Fs.stat(cfg.ca_file)).ok() is .Some(st) && st.kind is .File { return .Some(st) }
+    .None
+}
+
+priv fn current_trust(cli: FtpClient) -> bool needs { std.sys.Fs } {
+    !is_ftps(cli.cfg.protocol) || cli.cfg.ca_file.is_empty() ||
+    (cli.ca_stamp is .Some(_) && cli.ca_stamp == ca_version(cli.cfg))
+}
+
 priv fn scan_connection(cfg: ServerConfig, feat: ServerFeatures, retries: u64) -> FtpClient
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let prompt: Option<SshHostPin> = .None
     move scan_checked(cfg, feat, retries, mut prompt)?
 }
 
 priv fn scan_checked(cfg: ServerConfig, feat: ServerFeatures, retries: u64, mut prompt: Option<SshHostPin>) -> FtpClient
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let n = 0u64
-    move scan_login(cfg, feat, retries, mut n, mut prompt)?
+    let stamp = ca_version(cfg)
+    let cli = scan_login(cfg, feat, retries, mut n, mut prompt)?
+    cli.ca_stamp = stamp
+    move cli
 }
 
 // Reconnecting is part of the interrupted directory operation. A refused
@@ -56,7 +72,43 @@ priv fn scan_login(cfg: ServerConfig, feat: ServerFeatures, retries: u64, mut us
 }
 
 @derive(Copy)
-priv enum ScanRequest { List, Create, CreateChild, NewFolder, ExistingFolder, ConfirmFolder, Inspect, CheckUpload }
+priv struct FolderFacts {
+    unique: bool
+    mode: bool = false
+    modified: bool = false
+}
+
+@derive(Copy)
+priv enum ScanRequest { List, Create, CreateChild, NewFolder, ExistingFolder(FolderFacts), ConfirmFolder, Inspect, CheckUpload }
+
+// A targeted MLST may omit facts that the server included in a full
+// inventory. Fill only the gaps, without losing an observed disagreement.
+priv fn scan_known_folder(mut cli: FtpClient, path: str, facts: FolderFacts, probe: bool) -> RemoteEntry
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let partial: Option<RemoteEntry> = .None
+    if probe && cli.sftp == 0 && cli.feat.mlst {
+        let result = probe_mlst(mut cli, path)?
+        if result is .Missing { fail FtpError { msg: "Destination changed since listing: $path" } }
+        if move result is .Found(item) {
+            if !item.is_dir || item.is_symlink { fail FtpError { msg: "Destination changed since listing: $path" } }
+            if (!facts.unique || item.stamp is .Remote(_)) &&
+               (!facts.mode || access_bits(item.mode) is .Some(_)) &&
+               (!facts.modified || remote_time_ns(item.modify) is .Some(_)) {
+                return move item
+            }
+            partial = .Some(move item)
+        }
+    }
+    let found = if cli.sftp != 0 { remote_child(mut cli, path, false)? }
+                else { listed_child(mut cli, path, false)? }
+    if move found is .Some(item) && item.is_dir && !item.is_symlink {
+        if move partial is .Some(first) {
+            if merge_entry(mut first, item) { return move first }
+        } else { return move item }
+    }
+    fail FtpError { msg: "Destination changed since listing: $path" }
+}
 
 priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
@@ -73,21 +125,12 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
         cli.make_dir(path)?
         return []
     }
-    if kind is .ConfirmFolder && cli.feat.mlst {
-        // A targeted probe can confirm the server's opaque identity.
-        // Some servers return Unique only in directory listings.
-        let result = probe_mlst(mut cli, path)?
-        if result is .Missing { fail FtpError { msg: "Destination changed since listing: $path" } }
-        if move result is .Found(item) {
-            if !item.is_dir || item.is_symlink { fail FtpError { msg: "Destination changed since listing: $path" } }
-            if item.stamp is .Remote(_) { return [move item] }
-        }
+    if kind is .ConfirmFolder {
+        return [move scan_known_folder(mut cli, path, FolderFacts { unique: true }, true)?]
     }
-    if kind is .ExistingFolder | .ConfirmFolder {
-        if move remote_child(mut cli, path, false)? is .Some(item) {
-            if item.is_dir && !item.is_symlink { return [move item] }
-        }
-        fail FtpError { msg: "Destination changed since listing: $path" }
+    if kind is .ExistingFolder(facts) {
+        let probe = cli.feat.turbo && cli.cfg.encoding == "UTF-8"
+        return [move scan_known_folder(mut cli, path, facts, probe)?]
     }
     if kind is .CheckUpload {
         // Prefer a complete view, including any links exposed only by LIST.
@@ -115,30 +158,82 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
     fail FtpError { msg: "Cannot confirm remote source: $path" }
 }
 
+// The directory must be complete for a restored tree. Only a group of
+// files can ignore a disagreement or request SIZE for selected names
+// alone. Classify old paths on demand, inside the scanner's retry budget.
+priv fn restore_view(mut cli: FtpClient, path: str, move rows: Vec<RemoteEntry>, check: ListingCheck,
+                     selection: Option<view SolJob>) -> Vec<RemoteEntry>
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if !check.by_name { return move rows }
+    let .Some(job) = selection else { return move rows }
+    let partial = !check.disputed.is_empty()
+    for e in rows {
+        if !e.size_known && !e.is_dir && !e.is_symlink { partial = true; break }
+    }
+    if !partial || restored_lookups(job, true) { return move rows }
+    if !check.disputed.is_empty() {
+        fail FtpError { msg: "MLSD and LIST disagree about the directory listing for $path" }
+    }
+    sized_listing(mut cli, path, move rows)?
+}
+
 priv fn scan_directory(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64, slots: TransferSlots) -> Vec<RemoteEntry>
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let check = ListingCheck {}
     scan_with_check(mut cli, kind, path, retries, slots, mut check)?
 }
 
 priv fn scan_with_check(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64, slots: TransferSlots,
-                        mut check: ListingCheck) -> Vec<RemoteEntry>
+                        mut check: ListingCheck, selection: Option<view SolJob> = .None) -> Vec<RemoteEntry>
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    scan_notified(mut cli, kind, path, retries, slots, mut check, selection, { => }) { _ => }?
+}
+
+priv fn retry_scanner(mut cli: FtpClient, retries: u64, mut used: u64)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    scan_notified(mut cli, kind, path, retries, slots, mut check, { => }) { _ => }?
+    // A 425 can leave the failed scanner holding the only login.
+    if cli.cfg.protocol == "ftp" { let _ = try std.sys.Net.shutdown_write(cli.ctrl_fd) }
+    used += 1
+    if !retry_delay(used) { fail FtpError { msg: "Cancelled" } }
+    let prompt: Option<SshHostPin> = .None
+    let fresh = scan_login(cli.cfg, cli.feat, retries, mut used, mut prompt)?
+    FtpClient.close(std.mem.replace(mut cli, move fresh))
+}
+
+// Resolve a relative transfer path once before any worker starts.
+// Keep the discovery retry budget when PWD itself is interrupted.
+priv fn transfer_path(mut cli: FtpClient, path: str, retries: u64) -> str
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let used = 0u64
+    loop {
+        match move (try server_path(mut cli, path)) {
+            .Ok(absolute) => return move absolute,
+            .Err(FtpError { msg }) => {
+                if used >= retries || !transient_connection(msg) { fail FtpError { msg } }
+                retry_scanner(mut cli, retries, mut used)?
+            },
+        }
+    }
 }
 
 priv fn scan_notified(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64, slots: TransferSlots,
-                      mut check: ListingCheck, on_retry: () -> (), on_primary: Vec<RemoteEntry> -> ()) -> Vec<RemoteEntry>
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+                      mut check: ListingCheck, selection: Option<view SolJob>,
+                      on_retry: () -> (), on_primary: Vec<RemoteEntry> -> ()) -> Vec<RemoteEntry>
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let n = 0u64
     let since = 0u64
     loop {
         let attempt = try {
-            if kind is .List { scan_rows(mut cli, path, mut check, on_primary)? }
-            else { scan_request(mut cli, kind, path)? }
+            if kind is .List {
+                let rows = scan_rows(mut cli, path, mut check, on_primary)?
+                restore_view(mut cli, path, move rows, check, selection)?
+            } else { scan_request(mut cli, kind, path)? }
         }
         match move attempt {
             .Ok(entries) => return move entries,
@@ -151,14 +246,7 @@ priv fn scan_notified(mut cli: FtpClient, kind: ScanRequest, path: str, retries:
                 }
                 if n >= retries || !transient_connection(msg) { fail FtpError { msg } }
                 on_retry()
-                // A 425 can leave the failed scanner holding the only
-                // FTP login, even when no workers have started.
-                if cli.cfg.protocol == "ftp" { let _ = try std.sys.Net.shutdown_write(cli.ctrl_fd) }
-                n += 1
-                if !retry_delay(n) { fail FtpError { msg: "Cancelled" } }
-                let prompt: Option<SshHostPin> = .None
-                let fresh = scan_login(cli.cfg, cli.feat, retries, mut n, mut prompt)?
-                FtpClient.close(std.mem.replace(mut cli, move fresh))
+                retry_scanner(mut cli, retries, mut n)?
             },
         }
     }

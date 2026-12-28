@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
 import threading
@@ -38,6 +39,13 @@ class DesktopQueue(unittest.TestCase):
             auth.add_anonymous(str(self.remote), perm="elradfmwMT")
         self.interrupt = False
         self.logins = 0
+        self.quota_reply = None
+        self.interrupt_avbl = False
+        self.interrupt_quota = 0
+        self.quota_count = 0
+        self.after_quota = []
+        self.login_probe = None
+        self.probes = 0
         self.reads = []
         self.replace_source = None
         self.on_first_read = None
@@ -45,14 +53,31 @@ class DesktopQueue(unittest.TestCase):
         self.on_file_command = None
         self.after_open = None
         self.after_retr_started = None
+        self.before_transfer_reply = None
+        self.mlsd_mode = False
+        self.overrun_read = 0
+        self.interrupt_read = 0
+        self.outage_after_reads = 0
+        self.refusals = 0
+        self.omit_mlsd_dates = False
+        self.omit_confirm_date = False
+        self.disconnect_confirm = None
+        self.malformed_confirm = False
+        self.reject_recovery = False
+        self.mdtm_confirm = False
+        self.relogin_count = 0
         self.legacy_modes = False
         self.no_list = False
         self.no_mlst = False
+        self.legacy_mdtm = False
         self.turbo = False
         self.folder_list_only = False
         self.omit_sizes = False
+        self.omit_mlsd_unique = False
         self.omit_folder_id = False
+        self.folder_mode = False
         self.before_list = None
+        self.rejected_list_overlap = None
         self.before_mlsd = None
         self.late_mode = False
         self.workers = 2
@@ -62,9 +87,53 @@ class DesktopQueue(unittest.TestCase):
         class Handler(FTPHandler):
             authorizer = auth
 
+            def respond(self, response, *args, **kwargs):
+                if fixture.before_transfer_reply and response.startswith("226 "):
+                    fixture.before_transfer_reply()
+                return super().respond(response, *args, **kwargs)
+
             def pre_process_command(self, line, cmd, arg):
                 if cmd == "USER":
                     fixture.logins += 1
+                    if fixture.reads and fixture.reject_recovery:
+                        fixture.relogin_count += 1
+                        self.respond("421 Server unavailable.")
+                        self.close_when_done()
+                        return
+                if cmd == fixture.disconnect_confirm and fixture.reads and Path(arg).name == "flat0":
+                    fixture.disconnect_confirm = None
+                    if fixture.malformed_confirm:
+                        # Leave this login open until the client releases it.
+                        return self.respond("Malformed MLST reply")
+                    self.respond("421 Closing connection.")
+                    self.close_when_done()
+                    return
+                if fixture.outage_after_reads and len(fixture.reads) >= fixture.outage_after_reads:
+                    if cmd == "EPSV":
+                        return self.close()
+                    if cmd == "USER":
+                        fixture.refusals += 1
+                        self.respond("421 No session available.")
+                        self.close_when_done()
+                        return
+                if getattr(self, "unfinished_quota", False) and cmd != "QUIT":
+                    fixture.after_quota.append(cmd)
+                if cmd == "XQUOTA":
+                    fixture.quota_count += 1
+                if (cmd == "AVBL" and fixture.interrupt_avbl) or (
+                        cmd == "XQUOTA" and fixture.quota_count == fixture.interrupt_quota):
+                    self.unfinished_quota = True
+                    return self.respond("350 Waiting for more information.")
+                if cmd == "XQUOTA" and fixture.quota_reply:
+                    return self.respond(fixture.quota_reply)
+                if cmd == "TYPE" and arg == "I":
+                    if getattr(self, "binary_set", False):
+                        fixture.probes += 1
+                        if fixture.login_probe:
+                            self.respond(fixture.login_probe)
+                            self.close_when_done()
+                            return
+                    self.binary_set = True
                 if self.authenticated and fixture.on_range:
                     if cmd == "ALLOC":
                         size, path = arg.split(" ", 1)
@@ -92,13 +161,20 @@ class DesktopQueue(unittest.TestCase):
                 return super().process_command(cmd, *args, **kwargs)
 
             def ftp_FEAT(self, line):
-                if fixture.turbo:
-                    return self.respond("211-Features\r\n TURBO\r\n MLST type*;size*;modify*;unique*;\r\n"
+                if fixture.interrupt_avbl:
+                    return self.respond("211-Features\r\n AVBL\r\n MLST type*;size*;modify*;unique*;\r\n"
                                         " SIZE\r\n MDTM\r\n EPSV\r\n211 End")
+                if fixture.turbo:
+                    ranges = " ALLOC\r\n PSTOR\r\n" if fixture.on_range else ""
+                    return self.respond("211-Features\r\n TURBO\r\n MLST type*;size*;modify*;unique*;\r\n"
+                                        f"{ranges} SIZE\r\n MDTM\r\n EPSV\r\n211 End")
+                if fixture.legacy_mdtm:
+                    return self.respond("211-Features\r\n SIZE\r\n MDTM\r\n REST STREAM\r\n211 End")
                 if fixture.no_mlst:
                     return self.respond("211-Features\r\n SIZE\r\n REST STREAM\r\n211 End")
                 if fixture.legacy_modes:
-                    return self.respond("211-Features\r\n MLST type*;size*;modify*;\r\n SIZE\r\n211 End")
+                    date = " MDTM\r\n" if fixture.mdtm_confirm else ""
+                    return self.respond(f"211-Features\r\n MLST type*;size*;modify*;\r\n SIZE\r\n{date}211 End")
                 return super().ftp_FEAT(line)
 
             def on_file_received(self, path):
@@ -106,11 +182,12 @@ class DesktopQueue(unittest.TestCase):
                     Path(path).chmod(0o644)
 
             def ftp_MLST(self, path):
-                if not fixture.omit_folder_id or not Path(path).is_dir():
+                if not (fixture.omit_folder_id or fixture.folder_mode) or not Path(path).is_dir():
                     return super().ftp_MLST(path)
                 facts = self._current_facts
                 try:
-                    self._current_facts = [item for item in facts if item != "unique"]
+                    self._current_facts = ([item for item in facts if item != "unique"]
+                                           if fixture.omit_folder_id else [*facts, "unix.mode"])
                     return super().ftp_MLST(path)
                 finally:
                     self._current_facts = facts
@@ -118,16 +195,35 @@ class DesktopQueue(unittest.TestCase):
             def ftp_MLSD(self, path):
                 if fixture.before_mlsd and fixture.before_mlsd(Path(path)) is True:
                     return self.respond("502 MLSD unavailable.")
-                if not fixture.omit_sizes:
+                if fixture.mlsd_mode or fixture.omit_mlsd_dates or (fixture.omit_confirm_date and fixture.reads):
+                    facts = self._current_facts
+                    try:
+                        if fixture.mlsd_mode:
+                            self._current_facts = [*facts, "unix.mode"]
+                        else:
+                            self._current_facts = [key for key in facts if key != "modify"]
+                        return super().ftp_MLSD(path)
+                    finally:
+                        self._current_facts = facts
+                if not (fixture.omit_sizes or fixture.omit_mlsd_unique):
                     return super().ftp_MLSD(path)
                 facts = self._current_facts
                 try:
-                    self._current_facts = [item for item in facts if item != "size"]
+                    self._current_facts = [item for item in facts
+                                           if not (fixture.omit_sizes and item == "size")
+                                           and not (fixture.omit_mlsd_unique and item == "unique")]
                     return super().ftp_MLSD(path)
                 finally:
                     self._current_facts = facts
 
             def ftp_LIST(self, path):
+                if (fixture.rejected_list_overlap is not None and Path(path).name.startswith(".miftp-")
+                        and not Path(path).exists()):
+                    # Hold the rejected data connection open a little longer than
+                    # the reply. A new command here would overtake that close.
+                    self.respond("550 No such file or directory.")
+                    fixture.rejected_list_overlap.append(bool(select.select([self.socket], [], [], .004)[0]))
+                    return
                 if fixture.before_list:
                     reply = fixture.before_list(Path(path))
                     if reply is not None:
@@ -142,6 +238,12 @@ class DesktopQueue(unittest.TestCase):
 
             def ftp_RETR(self, path):
                 fixture.reads.append(Path(path))
+                if len(fixture.reads) == fixture.overrun_read:
+                    return self.push_dtp_data(b"more!", cmd="RETR")
+                if len(fixture.reads) == fixture.interrupt_read:
+                    self.respond("421 Closing connection.")
+                    self.close_when_done()
+                    return
                 if len(fixture.reads) == 1 and fixture.on_first_read:
                     if fixture.on_first_read(Path(path).name) is True:
                         return self.respond('451 Retry later.')
@@ -164,6 +266,8 @@ class DesktopQueue(unittest.TestCase):
                 return result
 
         server = FTPServer(("127.0.0.1", 0), Handler)
+        self.server = server
+        self.ca_file = None
         self.port = server.socket.getsockname()[1]
         thread = threading.Thread(target=server.serve_forever, args=(.05,), daemon=True)
         thread.start()
@@ -175,7 +279,8 @@ class DesktopQueue(unittest.TestCase):
                         MIFTP_REDUCED_MOTION="1", DBUS_SESSION_BUS_ADDRESS="disabled:")
 
     def item(self, name, **kwargs):
-        row = dict(host="127.0.0.1", port=self.port, user="anonymous", protocol="ftp",
+        row = dict(host="127.0.0.1", port=self.port, user="anonymous",
+                   protocol="ftps" if self.ca_file else "ftp",
                    upload=False, local=str(self.local / name), remote="/" + name, size=0,
                    priority=2, paused=False, started=False, outcome=0, verify=True, policy="resume")
         row.update(kwargs)
@@ -189,8 +294,10 @@ class DesktopQueue(unittest.TestCase):
 
     def start(self):
         retries = [] if self.retry_limit is None else ["--retries", str(self.retry_limit)]
-        self.child = subprocess.Popen([BINARY, "-H", "127.0.0.1", "-P", str(self.port),
-                                       "-j", str(self.workers), "--no-turbo", *retries, "gui", "/"], env=self.env)
+        turbo = [] if self.turbo and self.on_range else ["--no-turbo"]
+        tls = ["--ftps", "--ca-file", self.ca_file] if self.ca_file else []
+        self.child = subprocess.Popen([BINARY, *tls, "-H", "127.0.0.1", "-P", str(self.port),
+                                       "-j", str(self.workers), *turbo, *retries, "gui", "/"], env=self.env)
         self.addCleanup(stop, self.child)
 
     def finish(self):
@@ -418,16 +525,210 @@ class DesktopQueue(unittest.TestCase):
         self.save(*(self.item(name, upload=True, policy="overwrite", size=len(name), origin=dict(dir=False))
                     for name in names))
         self.finish()
-        self.assertEqual(self.logins, 2)  # Browser and scanning worker.
+        self.assertEqual(self.logins, 1)  # Browser, scanner and only worker.
+        self.assertEqual(self.probes, 1)
         for name in names:
             self.assertEqual(self.saved()[name]["outcome"], 1)
             self.assertEqual((self.remote / name).read_bytes(), name.encode())
+
+    def check_nested_login(self, upload):
+        self.workers = 1
+        self.retry_limit = 0
+        source, target = (self.local, self.remote) if upload else (self.remote, self.local)
+        folder = "export/2026/invoices"
+        (source / folder).mkdir(parents=True)
+        names = ("alpha", "beta", "gamma")
+        for name in names:
+            self.put(source / folder / name, name.encode())
+        self.save(self.item("export", upload=upload, policy="overwrite"))
+        self.finish()
+        self.assertEqual(self.saved()["export"]["outcome"], 1)
+        for name in names:
+            self.assertEqual((target / folder / name).read_bytes(), name.encode())
+        self.assertEqual(self.logins, 1)
+
+    def test_nested_upload_reuses_scanner(self):
+        self.check_nested_login(True)
+
+    def test_nested_download_reuses_scanner(self):
+        self.check_nested_login(False)
+
+    def test_download_reuses_login_but_reads_a_fresh_inventory(self):
+        self.workers = 1
+        self.put(self.remote / "notes", b"data")
+        lists = []
+        self.before_list = lambda path: lists.append(path)
+        self.save(self.item("notes", size=4, policy="overwrite"))
+        self.finish()
+        self.assertEqual(self.logins, 1)
+        self.assertEqual(self.probes, 1)
+        self.assertEqual(lists, [self.remote, self.remote])
+        self.assertEqual((self.local / "notes").read_bytes(), b"data")
+        self.assertEqual(self.saved()["notes"]["outcome"], 1)
+
+    def check_binary_before_inventory(self, folder, expired=False):
+        # Refresh metadata after checking the idle login. Otherwise an
+        # extra round trip separates the final inspection from the read.
+        self.retry_limit = 0
+        selected = self.remote / "export"
+        if folder:
+            selected.mkdir()
+            self.put(selected / "guide", b"guide")
+        source = selected / "notes" if folder else selected
+        self.put(source, b"notes")
+        if expired:
+            self.login_probe = "421 Idle timeout."
+        checks = []
+        self.before_list = lambda path: checks.append((path, self.probes))
+        self.save(self.item("export", verify=False, policy="overwrite"))
+        self.finish()
+        expected = [(self.remote, 0), (self.remote, 1)]
+        if folder:
+            expected.append((selected, 1))
+            self.assertEqual((self.local / "export" / "guide").read_bytes(), b"guide")
+        self.assertEqual(checks, expected)
+        self.assertEqual((self.local / source.relative_to(self.remote)).read_bytes(), b"notes")
+        self.assertEqual(self.saved()["export"]["outcome"], 1)
+
+    def test_download_binary_before_inventory_file(self):
+        self.check_binary_before_inventory(False)
+
+    def test_download_binary_before_inventory_folder(self):
+        self.check_binary_before_inventory(True)
+
+    def test_download_binary_before_inventory_after_expiry(self):
+        self.check_binary_before_inventory(True, expired=True)
+
+    def test_incomplete_browser_space_reply_prevents_login_reuse(self):
+        self.workers = 1
+        self.quota_reply = "350 Waiting for more information."
+        self.put(self.remote / "notes", b"data")
+        self.save(self.item("notes", size=4, policy="overwrite"))
+        self.finish()
+        self.assertEqual(self.logins, 2)
+        self.assertEqual(self.probes, 0)
+        self.assertEqual((self.local / "notes").read_bytes(), b"data")
+
+    def test_incomplete_avbl_prevents_quota_fallback(self):
+        self.workers = 1
+        self.interrupt_avbl = True
+        self.put(self.remote / "notes", b"data")
+        self.save(self.item("notes", size=4, policy="overwrite"))
+        self.finish()
+        self.assertEqual(self.logins, 2)
+        self.assertEqual(self.after_quota, [])
+        self.assertEqual((self.local / "notes").read_bytes(), b"data")
+
+    def test_incomplete_upload_quota_stops_before_transfer(self):
+        self.workers = 1
+        self.retry_limit = 0
+        self.interrupt_quota = 2  # Browser succeeds, scanner receives the intermediate reply.
+        self.put(self.local / "notes", b"data")
+        self.save(self.item("notes", upload=True, size=4, policy="overwrite", origin=dict(dir=False)))
+        self.finish()
+        self.assertGreaterEqual(self.quota_count, 2)
+        self.assertEqual(self.after_quota, [])
+        self.assertEqual(self.saved()["notes"]["outcome"], 4)
+        self.assertFalse(any(self.remote.iterdir()))
+
+    def test_expired_browser_login_falls_back_before_upload(self):
+        self.workers = 1
+        self.retry_limit = 0
+        self.login_probe = "421 Idle timeout."
+        self.put(self.local / "notes", b"data")
+        self.save(self.item("notes", upload=True, size=4, policy="overwrite"))
+        self.finish()
+        self.assertEqual(self.logins, 2)
+        self.assertEqual(self.probes, 1)
+        self.assertEqual((self.remote / "notes").read_bytes(), b"data")
+        self.assertEqual(self.saved()["notes"]["outcome"], 1)
 
     def test_upload_refresh_rechecks_one_concurrent_change(self):
         self.upload_refresh(3, False)
 
     def test_upload_refresh_bounds_repeated_changes(self):
         self.upload_refresh(3, True)
+
+    def check_service_outage(self, folder, count=7):
+        self.workers = self.retry_limit = 1
+        self.outage_after_reads = 2  # First file and its verification finish.
+        names = [f"file-{i}" for i in range(count)]
+        source = self.remote / "folder" if folder else self.remote
+        source.mkdir(exist_ok=True)
+        for name in names:
+            self.put(source / name, name.encode())
+        if folder:
+            self.save(self.item("folder", policy="overwrite", origin=dict(dir=True)))
+        else:
+            self.save(*(self.item(name, policy="overwrite", size=len(name), origin=dict(dir=False))
+                        for name in names))
+        self.start()
+
+        def stopped():
+            if self.refusals > 5:
+                return True
+            try:
+                return all(row["outcome"] for row in read_queue(self.queue))
+            except FileNotFoundError:
+                return False  # A new manifest replaced this page while reading.
+
+        wait_for(self.child, stopped, "outage report")
+        stop(self.child)
+        saved = {row["remote"][1:]: row for row in read_queue(self.queue, children=True)}
+        self.assertGreater(self.refusals, 0)
+        self.assertLessEqual(self.refusals, 5)
+        if folder:
+            self.assertEqual(saved["folder"]["outcome"], 4)
+            self.assertEqual(saved["folder"]["reason"], "FTP service unavailable after repeated 421 replies")
+            results = {child["name"]: child["outcome"] for child in saved["folder"]["children"]}
+            self.assertIn(0, results.values())
+        else:
+            self.assertTrue(any(row["reason"] == "FTP service unavailable after repeated 421 replies"
+                                for row in saved.values()))
+            results = {name: row["outcome"] for name, row in saved.items()}
+            self.assertNotIn(0, results.values())
+        self.assertCountEqual(results, names)
+        self.assertEqual([name for name in names if results[name] == 1], [self.reads[0].name])
+        self.assertEqual(len(self.reads), 2)
+        self.assertTrue(all(code in (0, 1, 4) for code in results.values()))
+
+    def test_service_outage_keeps_unfinished_files(self):
+        self.check_service_outage(False)
+
+    def test_service_outage_keeps_unfinished_children(self):
+        self.check_service_outage(True)
+
+    @unittest.skipUnless(os.environ.get("MIFTP_LARGE_TESTS") == "1", "large queue test")
+    def test_service_outage_during_folder_discovery(self):
+        # Missing MLSD dates keep the scanner reserved for MDTM until
+        # worker zero takes over the connection at the ready queue limit.
+        self.omit_mlsd_dates = True
+        self.check_service_outage(True, 4100)
+
+    def test_download_selection_reuses_its_single_session(self):
+        self.workers = 1
+        names = ("alpha", "beta", "gamma")
+        for name in names:
+            self.put(self.remote / name, name.encode())
+        self.save(*(self.item(name, policy="overwrite", size=len(name), origin=dict(dir=False))
+                    for name in names))
+        self.finish()
+        self.assertEqual(self.logins, 1)
+        for name in names:
+            self.assertEqual(self.saved()[name]["outcome"], 1)
+            self.assertEqual((self.local / name).read_bytes(), name.encode())
+
+    def test_download_selection_does_not_expand_changed_files(self):
+        self.put(self.remote / "alpha", b"data")
+        (self.remote / "beta").mkdir()
+        self.put(self.remote / "beta/child", b"late")
+        self.save(*(self.item(name, policy="overwrite", size=4, origin=dict(dir=False))
+                    for name in ("alpha", "beta")))
+        self.finish()
+        self.assertEqual(self.saved()["alpha"]["outcome"], 1)
+        self.assertEqual(self.saved()["beta"]["outcome"], 4)
+        self.assertEqual((self.local / "alpha").read_bytes(), b"data")
+        self.assertFalse((self.local / "beta").exists())
 
     def test_upload_refresh_respects_zero_retries(self):
         self.upload_refresh(0, False)
@@ -557,6 +858,146 @@ class DesktopQueue(unittest.TestCase):
     def test_recovery_keeps_identity_through_publication(self):
         self.check_live_upload_identity(True)
 
+    def recovered_download_identity(self, *names):
+        # A successful RETR can still refer to a file that has since been
+        # replaced. Preserve every visible fact except the server's Unique.
+        for name in names:
+            self.put(self.local / name, b"same")
+            self.put(self.remote / name, b"same")
+
+        def replace(path):
+            swap = path.with_name("replacement")
+            self.put(swap, b"edit")
+            swap.replace(path)
+
+        self.after_open = (1, replace)
+        self.save(*(self.item(name, started=True, size=4, origin=dict(dir=False)) for name in names))
+        self.finish()
+        self.assertCountEqual(self.reads, [self.remote / name for name in names])
+        for name in names:
+            changed = self.remote / name == self.reads[0]
+            self.assertEqual((self.local / name).read_bytes(), b"same")
+            self.assertEqual((self.remote / name).read_bytes(), b"edit" if changed else b"same")
+            self.assertEqual(self.saved()[name]["outcome"], 4 if changed else 2)
+
+    def test_recovered_download_checks_unique_after_direct_read(self):
+        self.recovered_download_identity("one")
+
+    def test_recovered_download_checks_unique_after_indexed_read(self):
+        self.legacy_modes = True
+        self.recovered_download_identity("one", "two")
+
+    def check_recovered_matches(self, upload, malformed=False):
+        self.legacy_modes = True
+        names = [f"flat{i}" for i in range(24)]
+        for name in names:
+            self.put(self.remote / name, b"same")
+            self.put(self.local / name, b"same")
+        checks = []
+
+        def listing(path):
+            if self.reads:
+                checks.append(len(self.reads))
+                if malformed:
+                    return b"-rw-r--r-- 1 ftp ftp 4 Jan 01 2020 flat0\r\nbad line\r\n"
+                # Only one of the paired views sees the new size.
+                (self.remote / names[0]).write_bytes(b"replaced")
+
+        self.before_list = listing
+        self.save(*(self.item(name, started=True, upload=upload, size=4, origin=dict(dir=False)) for name in names))
+        self.finish()
+        self.assertCountEqual(self.reads, [self.remote / name for name in names])
+        self.assertEqual(checks[0], len(names))
+        self.assertLessEqual(len(checks), 2)  # One additional pane refresh on upload.
+        results = self.saved()
+        for name in names:
+            self.assertEqual((self.local / name).read_bytes(), b"same")
+            self.assertEqual(results[name]["outcome"], 4 if malformed or name == names[0] else 2)
+
+    def test_recovered_upload_confirms_matches_after_reads(self):
+        self.check_recovered_matches(True)
+
+    def test_recovered_download_confirms_matches_after_reads(self):
+        self.check_recovered_matches(False)
+
+    def test_recovered_download_rejects_malformed_confirmation(self):
+        self.check_recovered_matches(False, malformed=True)
+
+    def check_recovered_confirmation(self, scenario):
+        self.legacy_modes = True
+        self.no_list = self.mlsd_mode = scenario == "mlsd"
+        if scenario.startswith("disconnect"):
+            self.interrupt_read = 1 if scenario.endswith("first") else 4
+        if scenario.startswith("overrun"):
+            self.overrun_read = 1 if scenario.endswith("first") else 4
+        self.retry_limit = 1
+        self.omit_confirm_date = scenario.startswith("date")
+        self.mdtm_confirm = scenario == "date_mdtm"
+        self.reject_recovery = scenario == "date_offline"
+        if self.omit_confirm_date and scenario != "date":
+            self.disconnect_confirm = "MDTM" if self.mdtm_confirm else "MLST"
+        names = [f"flat{i}" for i in range(6)]
+        for name in names:
+            self.put(self.remote / name, b"same")
+            self.put(self.local / name, b"same")
+        self.save(*(self.item(name, started=True, size=4, origin=dict(dir=False)) for name in names))
+        self.finish()
+        results = self.saved()
+        self.assertIsNone(self.disconnect_confirm, "The server never received the fallback probe")
+        if self.reject_recovery:
+            self.assertGreater(self.relogin_count, 0)
+            self.assertLessEqual(self.relogin_count, 2)
+        for i, name in enumerate(names):
+            self.assertEqual((self.local / name).read_bytes(), b"same")
+            self.assertEqual((self.remote / name).read_bytes(), b"same")
+            interrupted = 1 if scenario.startswith("date_") else self.interrupt_read or self.overrun_read
+            failed = self.reject_recovery or i + 1 == interrupted
+            self.assertEqual(results[name]["outcome"], 4 if failed else 2, results[name])
+        self.assertCountEqual(self.reads, [self.remote / name for name in names])
+
+    def test_recovered_confirmation_without_list(self):
+        self.check_recovered_confirmation("mlsd")
+
+    def test_recovered_confirmation_falls_back_to_mlst_timestamp(self):
+        self.check_recovered_confirmation("date")
+
+    def test_recovered_confirmation_after_mlst_disconnect(self):
+        self.check_recovered_confirmation("date_disconnect")
+
+    def test_recovered_confirmation_releases_failed_ftps_login(self):
+        from pyftpdlib.handlers import TLS_FTPHandler
+        from secure_test import tls_pair
+
+        self.malformed_confirm = True
+        self.ca_file, key = tls_pair(self.local.parent, "loopback")
+
+        class SecureHandler(self.server.handler, TLS_FTPHandler):
+            certfile = str(self.ca_file)
+            keyfile = str(key)
+            tls_control_required = tls_data_required = True
+
+        self.server.handler = SecureHandler
+        self.server.max_cons_per_ip = 1
+        self.check_recovered_confirmation("date_disconnect")
+
+    def test_recovered_confirmation_after_mdtm_disconnect(self):
+        self.check_recovered_confirmation("date_mdtm")
+
+    def test_recovered_confirmation_bounds_connection_attempts(self):
+        self.check_recovered_confirmation("date_offline")
+
+    def test_recovered_confirmation_after_lost_session(self):
+        self.check_recovered_confirmation("disconnected")
+
+    def test_recovered_confirmation_after_first_disconnect(self):
+        self.check_recovered_confirmation("disconnect_first")
+
+    def test_recovered_confirmation_after_first_overrun(self):
+        self.check_recovered_confirmation("overrun_first")
+
+    def test_recovered_confirmation_after_midway_overrun(self):
+        self.check_recovered_confirmation("overrun")
+
     def rejected_inventory(self, joined):
         # Discarding a failed snapshot and retrying it on the second
         # path would approve an older substitute as the new target.
@@ -620,8 +1061,257 @@ class DesktopQueue(unittest.TestCase):
             self.assertEqual(rows[name]["outcome"], expected, rows)
             if expected == 1:
                 self.assertEqual((self.remote / name).read_bytes(), b"new version")
-                self.assertEqual(self.reads.count(self.remote / name), 2)
+                self.assertEqual(self.reads.count(self.remote / name), 3)
         return rows
+
+    def check_recovered_stage_edit(self, moment, present, same_size=False, changed_date=False, inplace=False):
+        skipping = moment == "skip"
+        row = self.item("notes", upload=True, policy="newer" if skipping else "resume",
+                        started=not skipping, size=6, stage_id="123-456")
+        self.put(self.local / "notes", b"source")
+        target = self.remote / "notes"
+        if skipping:
+            self.put(target, b"recent", 1_700_000_000)
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        if present:
+            self.put(stage, b"sou")
+        scans, commands = [], []
+        draft = b"new" if same_size else b"draft++"
+
+        def edit():
+            if inplace:
+                self.put(stage, draft)
+                return
+            replacement = self.remote / "draft"
+            # On a LIST-only site the replacement has the same byte count,
+            # but its date differs even at the resolution shown by LIST.
+            self.put(replacement, draft, 1_650_000_000 if changed_date else 1_600_000_000)
+            replacement.replace(stage)
+
+        def on_list(path):
+            scans.append(path)
+            # The first view belongs to the pane, the second to preflight.
+            if moment == "cache" and len(scans) == 3:
+                edit()
+                self.omit_mlsd_unique = False
+
+        def on_command(cmd, path):
+            if moment == "probe" and (cmd, path) == ("MLST", stage) and (cmd, path) not in commands:
+                edit()
+            if moment == "skip" and (cmd, path) == ("MDTM", target):
+                edit()
+            commands.append((cmd, path))
+
+        self.before_mlsd = on_list
+        self.on_file_command = on_command
+        self.before_list = lambda path: commands.append(("LIST", path))
+        self.save(row)
+        self.finish()
+        self.assertNotIn(("STOR", stage), commands)
+        self.assertNotIn(("DELE", stage), commands)
+        self.assertEqual(stage.read_bytes(), draft)
+        if skipping:
+            self.assertEqual(target.read_bytes(), b"recent")
+        else:
+            self.assertFalse(target.exists())
+        if skipping and not present:
+            self.assertFalse(any(path == stage for _, path in commands), commands)
+            self.assertEqual(self.saved()["notes"]["outcome"], 2)
+        else:
+            self.assertEqual(self.saved()["notes"]["outcome"], 4)
+
+    def test_recovered_upload_checks_partial_between_inventories(self):
+        self.check_recovered_stage_edit("cache", True)
+
+    def test_recovered_upload_rejects_appearing_partial_between_inventories(self):
+        self.check_recovered_stage_edit("cache", False)
+
+    def test_recovered_upload_checks_partial_before_first_probe(self):
+        self.check_recovered_stage_edit("probe", True)
+
+    def test_recovered_upload_rejects_appearing_partial_before_first_probe(self):
+        self.check_recovered_stage_edit("probe", False)
+
+    def test_recovered_upload_checks_partial_identity_before_first_probe(self):
+        self.check_recovered_stage_edit("probe", True, same_size=True)
+
+    def test_recovered_upload_checks_a_prefix_before_unique_appears_on_mlst(self):
+        self.omit_mlsd_unique = True
+        self.check_recovered_stage_edit("probe", True, same_size=True)
+
+    def test_recovered_upload_checks_a_prefix_before_unique_appears_in_cache(self):
+        self.omit_mlsd_unique = True
+        self.check_recovered_stage_edit("cache", True, same_size=True)
+
+    def test_newer_skip_keeps_a_draft_when_only_mlst_reports_unique(self):
+        self.omit_mlsd_unique = True
+        self.check_recovered_stage_edit("skip", True, same_size=True)
+
+    def test_newer_skip_keeps_same_size_legacy_draft(self):
+        self.legacy_mdtm = True
+        self.check_recovered_stage_edit("skip", True, same_size=True, changed_date=True)
+
+    def test_newer_skip_keeps_legacy_draft_with_identical_list_fields(self):
+        self.legacy_mdtm = True
+        self.check_recovered_stage_edit("skip", True, same_size=True)
+
+    def test_newer_skip_preserves_in_place_edit_with_unchanged_facts(self):
+        self.check_recovered_stage_edit("skip", True, same_size=True, inplace=True)
+
+    def test_recovered_upload_preserves_in_place_edit_with_unchanged_facts(self):
+        self.check_recovered_stage_edit("probe", True, same_size=True, inplace=True)
+
+    def test_newer_skip_preserves_replaced_stage(self):
+        self.check_recovered_stage_edit("skip", True)
+
+    def test_newer_skip_avoids_probing_absent_stage(self):
+        self.check_recovered_stage_edit("skip", False)
+
+    def check_reused_prefix_after_change(self, moment, empty_stage=False, folder_only=False):
+        self.workers = 1
+        self.retry_limit = 0
+        self.no_mlst = moment == "read"
+        row = self.item("notes", upload=True, policy="resume", size=6, stage_id="123-456")
+        self.put(self.local / "notes", b"source")
+        target = self.remote / "notes"
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        if moment == "size":
+            self.put(target, b"old", 1_500_000_000)
+            if empty_stage:
+                # This checkpoint must be discarded before restarting.
+                self.put(stage, b"")
+            if folder_only:
+                # The server accepts LIST on directories only and omits
+                # dotfiles. MLST can still identify the newly arrived file.
+                self.folder_list_only = True
+                visible = b"-rw-r--r-- 1 ftp ftp 3 Jul 14 2017 notes\r\n"
+                self.before_list = lambda path: visible if path == self.remote and stage.exists() else None
+        else:
+            self.put(stage, b"sou")
+        commands, replacements = [], []
+
+        def replace(path):
+            replacement = self.remote / "draft"
+            self.put(replacement, b"new")
+            replacement.replace(path)
+            replacements.append(path)
+
+        def on_file(cmd, path):
+            commands.append((cmd, path))
+            # The private name was absent when the worker inspected it.
+            # A later SIZE checks whether the original can supply a prefix.
+            if moment == "size" and (cmd, path) == ("SIZE", target) and not replacements:
+                replace(stage)
+            # MLSD reported Unique, but the per-file reply omits it.
+            if moment == "identity" and (cmd, path) == ("MLST", stage):
+                if not replacements:
+                    replace(stage)
+                return f"250-Listing\r\n type=file;size=3;modify=20200913122640; /{stage.name}\r\n250 End"
+
+        if moment == "read":
+            # LIST omits dotfiles in the directory. RETR still reads
+            # the original bytes after the name moves to a new file.
+            self.before_list = lambda path: b"" if path == self.remote and stage.exists() else None
+            self.after_open = (1, replace)
+        self.on_file_command = on_file
+        self.save(row)
+        self.finish()
+        self.assertEqual(replacements, [stage])
+        self.assertNotIn(("STOR", stage), commands)
+        self.assertEqual(commands.count(("DELE", stage)), int(empty_stage))
+        if empty_stage:
+            self.assertLess(commands.index(("DELE", stage)), commands.index(("SIZE", target)))
+        self.assertEqual(stage.read_bytes(), b"new")
+        if moment == "size":
+            self.assertEqual(target.read_bytes(), b"old")
+        else:
+            self.assertFalse(target.exists())
+        self.assertEqual(self.saved()["notes"]["outcome"], 4)
+
+    def test_hidden_partial_replaced_during_read(self):
+        self.check_reused_prefix_after_change("read")
+
+    def test_recovered_partial_loses_identity_on_stat(self):
+        self.check_reused_prefix_after_change("identity")
+
+    def test_recovered_partial_arrives_during_original_size_check(self):
+        self.check_reused_prefix_after_change("size")
+
+    def test_recovered_partial_reappears_after_empty_checkpoint_cleanup(self):
+        self.check_reused_prefix_after_change("size", empty_stage=True)
+
+    def test_recovered_partial_appears_on_folder_only_server(self):
+        self.check_reused_prefix_after_change("size", folder_only=True)
+
+    def check_hidden_partial(self, data):
+        # This server has MLST but its LIST of a directory omits dotfiles.
+        self.before_mlsd = lambda _: True
+        row = self.item("notes", upload=True, size=6, started=True, stage_id="123-456")
+        self.put(self.local / "notes", b"source")
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        self.put(stage, data)
+        target = self.remote / "notes"
+        commands = []
+        self.on_file_command = lambda cmd, path: commands.append((cmd, path))
+        self.before_list = lambda path: b"" if path == self.remote and stage.exists() else None
+        self.save(row)
+        self.finish()
+        self.assertIn(("RETR", stage), commands)
+        if data == b"sou":
+            self.assertEqual(self.saved()["notes"]["outcome"], 1)
+            self.assertLess(commands.index(("RETR", stage)), commands.index(("STOR", stage)))
+            self.assertEqual(target.read_bytes(), b"source")
+            self.assertFalse(stage.exists())
+        else:
+            self.assertEqual(self.saved()["notes"]["outcome"], 4)
+            self.assertNotIn(("STOR", stage), commands)
+            self.assertNotIn(("DELE", stage), commands)
+            self.assertEqual(stage.read_bytes(), data)
+            self.assertFalse(target.exists())
+
+    def test_hidden_partial_resumes_after_matching_prefix(self):
+        self.check_hidden_partial(b"sou")
+
+    def test_resume_preserves_hard_linked_backup(self):
+        row = self.item("report", upload=True, size=6, started=True, stage_id="123-456")
+        self.put(self.local / "report", b"source")
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        backup = self.remote / "backup"
+        self.put(backup, b"sou")
+        stage.hardlink_to(backup)
+        commands = []
+        self.on_file_command = lambda cmd, path: commands.append((cmd, path))
+        self.save(row)
+        self.finish()
+        self.assertEqual(backup.read_bytes(), b"sou")
+        self.assertTrue(stage.samefile(backup))
+        self.assertFalse((self.remote / "report").exists())
+        self.assertEqual(self.saved()["report"]["outcome"], 4)
+        self.assertNotIn(("STOR", stage), commands)
+        self.assertNotIn(("DELE", stage), commands)
+
+    def test_oversized_checkpoint_is_left_intact(self):
+        row = self.item("report", upload=True, size=6, started=True, stage_id="123-456")
+        self.put(self.local / "report", b"source")
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        self.put(stage, b"unrelated material")
+        commands = []
+        self.on_file_command = lambda cmd, path: commands.append((cmd, path))
+        self.save(row)
+        self.finish()
+        self.assertNotIn(("STOR", stage), commands)
+        self.assertNotIn(("DELE", stage), commands)
+        self.assertEqual(stage.read_bytes(), b"unrelated material")
+        self.assertFalse((self.remote / "report").exists())
+        self.assertEqual(self.saved()["report"]["outcome"], 4)
+
+    def test_hidden_partial_keeps_an_unrelated_draft(self):
+        self.check_hidden_partial(b"new")
 
     def check_recovered_joined_size(self, pair, directory=False, policy="resume"):
         row = self.item("report", upload=True, size=0 if directory else 6,
@@ -668,6 +1358,46 @@ class DesktopQueue(unittest.TestCase):
     def test_recovered_directory_confirms_complete_inventory_at_preflight(self):
         self.check_recovered_joined_size(2, directory=True)
 
+    def check_turbo_recovery(self, changed):
+        self.turbo = True
+        content = b"x" * (9 * 1024 * 1024)
+        row = self.item("notes", upload=True, policy="overwrite", size=len(content), stage_id="123-456")
+        self.put(self.local / "notes", content)
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        self.put(stage, b"xx")
+        target = self.remote / "notes"
+        ranges = []
+        touched = []
+        self.on_range = lambda start, length, path: ranges.append((start, length))
+
+        def check(cmd, path):
+            if changed and not touched and cmd == "MLST" and path == target:
+                self.put(stage, b"new draft")
+                touched.append(path)
+
+        self.on_file_command = check
+        self.save(row)
+        self.finish()
+        if changed:
+            self.assertEqual(touched, [target])
+            self.assertEqual(self.saved()["notes"]["outcome"], 4)
+            self.assertEqual(stage.read_bytes(), b"new draft")
+            self.assertFalse(target.exists())
+            self.assertFalse(ranges)
+        else:
+            self.assertEqual(self.saved()["notes"]["outcome"], 1)
+            self.assertEqual(target.read_bytes(), content)
+            self.assertFalse(stage.exists())
+            self.assertEqual(len(ranges), 2)
+            self.assertEqual(sum(length for _, length in ranges), len(content))
+
+    def test_reused_turbo_upload_preserves_changed_partial_before_allocation(self):
+        self.check_turbo_recovery(True)
+
+    def test_reused_turbo_upload_restarts_unchanged_partial_with_ranges(self):
+        self.check_turbo_recovery(False)
+
     def check_reused_turbo_timestamp(self, changed):
         self.turbo = True
         self.retry_limit = 0
@@ -706,6 +1436,43 @@ class DesktopQueue(unittest.TestCase):
 
     def test_reused_turbo_upload_rejects_direct_time_change(self):
         self.check_reused_turbo_timestamp(True)
+
+    def test_restored_mixed_upload_retries_incomplete_preflight_size(self):
+        self.retry_limit = 1
+        self.workers = 1
+        self.omit_sizes = True
+        self.put(self.local / "alpha", b"source")
+        (self.local / "reports").mkdir()
+        self.put(self.local / "reports/january", b"child")
+        peer = self.remote / "unfinished"
+        self.put(peer, b"private")
+        listings, probes = [], []
+
+        def before_list(path):
+            if path == self.remote:
+                listings.append(path)
+                # The pane sees a regular LIST. Preflight and its retry
+                # must confirm the joined size even for an unrelated file.
+                if len(listings) in (2, 3):
+                    return b"-rw-r--r-- user group7 Jun 6 12:34 unfinished\r\n"
+
+        def interrupt_size(cmd, path):
+            if cmd == "SIZE" and path == peer:
+                probes.append(len(listings))
+                if len(probes) == 1:
+                    return "421 Service temporarily unavailable."
+
+        self.before_list = before_list
+        self.on_file_command = interrupt_size
+        self.save(*(self.item(name, upload=True, size=size, stage_id="123-456",
+                              policy="newer", verify=False) for name, size in (("alpha", 6), ("reports", 0))))
+        self.finish()
+        self.assertEqual(probes[:2], [2, 3])
+        for row in self.saved().values():
+            self.assertEqual(row["outcome"], 1, row)
+        self.assertEqual((self.remote / "alpha").read_bytes(), b"source")
+        self.assertEqual((self.remote / "reports/january").read_bytes(), b"child")
+        self.assertEqual(peer.read_bytes(), b"private")
 
     def test_unstarted_overwrite_confirms_joined_stage_size_at_preflight(self):
         self.check_recovered_joined_size(2, policy="overwrite")
@@ -755,6 +1522,44 @@ class DesktopQueue(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"earlier")
         else:
             self.assertEqual(target.read_bytes(), b"source")
+
+    def test_restored_mixed_upload_rechecks_full_listing_after_conflict(self):
+        self.workers = 1
+        self.retry_limit = 0
+        for name in ("a", "b"):
+            self.put(self.local / name, b"source")
+        (self.local / "folder").mkdir()
+        self.put(self.local / "folder/c", b"child")
+        peer = self.remote / "unfinished"
+        self.put(peer, b"other")
+        targets = []
+
+        def on_command(cmd, path):
+            if cmd == "MLST" and path in (self.remote / "a", self.remote / "b") and path not in targets:
+                targets.append(path)
+                if len(targets) == 1:
+                    self.put(path, b"appeared")
+                else:
+                    return "550 Cannot determine file status."
+
+        def before_list(path):
+            # The first conflict forces a probe for the next file.
+            # The old queue contains an untyped folder too, so an
+            # inconsistent fallback listing is still a scan error.
+            if path == self.remote and len(targets) == 2 and peer.exists():
+                peer.rename(self.remote / "finished")
+
+        self.on_file_command = on_command
+        self.before_list = before_list
+        self.save(*(self.item(name, upload=True, size=size, stage_id="123-456", policy="newer", verify=False)
+                    for name, size in (("a", 6), ("b", 6), ("folder", 0))))
+        self.finish()
+        self.assertEqual(len(targets), 2)
+        self.assertEqual(targets[0].read_bytes(), b"appeared")
+        self.assertEqual((self.remote / "finished").read_bytes(), b"other")
+        self.assertEqual(self.saved()[targets[1].name]["outcome"], 4)
+        self.assertFalse(targets[1].exists())
+        self.assertEqual((self.remote / "folder/c").read_bytes(), b"child")
 
     def test_late_upload_probe_rejects_new_journaled_sibling(self):
         # A conflict on the first child forces its worker to probe the
@@ -916,9 +1721,150 @@ class DesktopQueue(unittest.TestCase):
             path = self.remote / name
             self.assertEqual(rows[name]["outcome"], 1, rows)
             self.assertEqual(path.read_bytes(), b"new version")
-            self.assertEqual(self.reads.count(path), 2 if name == "strict" else 0)
+            self.assertEqual(self.reads.count(path), 3 if name == "strict" else 0)
             self.assertEqual(rows[name].get("verify_existing", False), name == "strict")
-        self.assertEqual(len(self.reads), 5, self.reads)
+        self.assertEqual(len(self.reads), 7, self.reads)
+
+    def test_preflight_of_untyped_files(self):
+        for i in range(1024):
+            self.put(self.local / f"doc-{i}", b"example")
+        env = dict(os.environ, MIFTP_PREFLIGHT_PORT=str(self.port), MIFTP_PREFLIGHT_ROOT=str(self.local),
+                   BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run(["blood", "test", "--show-output", "-k", "Complete inventories do not stat"], check=True,
+                       env=env, cwd=Path(__file__).resolve().parents[1], timeout=120)
+
+    def test_pausing_while_retrying_verification_preserves_the_staged_upload(self):
+        self.check_paused_readback()
+
+    def test_paused_readback_rejects_source_edit(self):
+        self.check_paused_readback("source")
+
+    def test_paused_readback_preserves_a_new_draft(self):
+        self.check_paused_readback("replace")
+
+    def test_paused_readback_preserves_same_size_stage_edit(self):
+        self.check_paused_readback("stage")
+
+    def test_paused_readback_rejects_matching_edits_to_both_files(self):
+        self.check_paused_readback("both")
+
+    def test_pausing_twice_during_verification_reuses_the_staged_upload(self):
+        self.check_paused_readback(twice=True)
+
+    def test_pausing_twice_during_verification_preserves_a_replacement(self):
+        self.check_paused_readback("replace", twice=True)
+
+    def test_pausing_twice_during_verification_rechecks_bytes(self):
+        self.check_paused_readback("stage", twice=True)
+
+    def test_pause_during_first_verification_keeps_the_staged_upload(self):
+        self.check_paused_readback(phase="first")
+
+    def test_pause_during_first_verification_preserves_matching_edits(self):
+        self.check_paused_readback("both", phase="first")
+
+    def test_pause_after_readback_before_rename_keeps_the_staged_upload(self):
+        self.check_paused_readback(phase="publication")
+
+    def test_pause_during_first_small_verification_keeps_the_staged_upload(self):
+        self.check_paused_readback(phase="first", small=True)
+
+    def test_cancel_paused_upload_preserves_edit_before_completion_reply(self):
+        self.check_paused_readback("stage", phase="cancel", small=True)
+
+    def test_resume_live_partial_after_edit(self):
+        self.check_paused_readback("stage", phase="partial", small=True)
+
+    def test_newer_skip_live_partial_after_edit(self):
+        self.check_paused_readback("stage", phase="partial", small=True, newer=True)
+
+    def test_newer_skip_live_readback_after_edit(self):
+        self.check_paused_readback("stage", phase="first", small=True, newer=True)
+
+    def check_paused_readback(self, change=None, twice=False, phase="retry", small=False, newer=False):
+        data = b"report01" * (1024 if small else 1024 * 1024) + b"tail"
+        self.put(self.local / "report", data, 1_577_836_800)
+        if twice:
+            (self.local / "twice").touch()
+        stores, deletes = [], []
+        edited = data[:1024] + b"!" + data[1025:]
+
+        if newer:
+            (self.local / "newer").touch()
+            self.put(self.remote / "report", b"old", 1_500_000_000)
+        if phase == "partial":
+            edited = edited[:4096]
+
+        def change_while_paused():
+            if newer:
+                self.put(self.remote / "report", b"now", 1_700_000_000)
+            if change:
+                (self.local / "changed").touch()
+                if change in ("source", "both"):
+                    self.put(self.local / "report", edited, 1_577_836_800)
+                if change in ("stage", "replace", "both"):
+                    stage = stores[0]
+                    stamp = stage.stat().st_mtime_ns
+                    if change == "replace":
+                        stage.rename(self.local / "previous")
+                    stage.write_bytes(edited)
+                    os.utime(stage, ns=(stamp, stamp))
+
+        def record(cmd, path):
+            if cmd == "STOR":
+                stores.append(path)
+            if cmd == "DELE":
+                deletes.append(path)
+            ready = cmd in ("MLST", "RETR") and len(self.reads) == 1
+            if phase == "first":
+                ready = cmd == "RETR" and not self.reads
+            if phase in ("cancel", "partial"):
+                ready = cmd == "226" and bool(stores)
+                if phase == "partial" and self.logins > 2 and cmd == "MLST" and path in stores and not (self.local / "changed").exists():
+                    change_while_paused()
+            if ready and not (self.local / "retry").exists():
+                (self.local / "retry").touch()
+                deadline = time.monotonic() + 3
+                while not (self.local / "paused").exists() and time.monotonic() < deadline:
+                    time.sleep(.002)
+                if phase == "partial":
+                    stores[0].write_bytes(data[:4096])
+                elif not twice:
+                    change_while_paused()
+                (self.local / "observed").touch()
+            elif (twice and self.logins > 1 and cmd == "RETR" and (self.local / "observed").exists()
+                  and not (self.local / "retry-again").exists()):
+                (self.local / "retry-again").touch()
+                deadline = time.monotonic() + 3
+                while not (self.local / "paused-again").exists() and time.monotonic() < deadline:
+                    time.sleep(.002)
+                change_while_paused()
+                (self.local / "observed-again").touch()
+
+        if phase == "cancel":
+            (self.local / "cancel").touch()
+        if phase in ("cancel", "partial"):
+            self.before_transfer_reply = lambda: record("226", None)
+        self.on_file_command = record
+        self.on_first_read = lambda _: phase not in ("publication", "partial")
+        env = dict(os.environ, MIFTP_VERIFY_PORT=str(self.port), MIFTP_VERIFY_ROOT=str(self.local),
+                   BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run(["blood", "test", "-k", "Pause while retrying verification"], check=True,
+                       env=env, cwd=Path(__file__).resolve().parents[1], timeout=120)
+        self.assertEqual(len(stores), 1)
+        self.assertEqual(deletes, [])
+        if twice:
+            self.assertTrue((self.local / "observed-again").exists())
+        if change:
+            if newer:
+                self.assertEqual((self.remote / "report").read_bytes(), b"now")
+            else:
+                self.assertFalse((self.remote / "report").exists())
+            self.assertEqual(stores[0].read_bytes(), data if change == "source" else edited)
+            return
+        self.assertEqual(len(self.reads), 3 if twice else 2)
+        self.assertEqual(list(self.remote.iterdir()), [self.remote / "report"])
+        self.assertEqual((self.remote / "report").read_bytes(), data)
 
     def test_turbo_streams_release_before_final_checks(self):
         mib = 1024 * 1024
@@ -1099,6 +2045,16 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual((self.remote / "report").read_bytes(), b"source")
         self.assertFalse(stage.exists())
 
+    @unittest.skipIf(os.name == "nt", "POSIX passive data socket cleanup")
+    def test_restored_upload_releases_rejected_data_socket_before_next_command(self):
+        self.rejected_list_overlap = []
+        self.workers = 1
+        self.put(self.local / "report", b"source")
+        self.save(self.item("report", upload=True, size=6, started=True, stage_id="123-456"))
+        self.finish()
+        self.assertEqual((self.remote / "report").read_bytes(), b"source")
+        self.assertEqual(self.rejected_list_overlap, [False])
+
     def test_recovered_folder_checks_each_missing_partial_name(self):
         self.check_missing_siblings()
 
@@ -1173,7 +2129,7 @@ class DesktopQueue(unittest.TestCase):
         key = f"123-456/true\0{row['local']}\0{row['remote']}"
         stage = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
         if trigger == "DELE":
-            self.put(stage, b"obsolete material")
+            self.put(stage, b"")
         attempts = []
 
         def track(cmd, path):
@@ -1378,6 +2334,33 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual((self.local / "tree/ready").read_bytes(), b"item")
         self.assertEqual((self.local / "other").read_bytes(), b"done")
 
+    def check_recovered_folder_after_interrupted_read(self, upload):
+        self.retry_limit = 1
+        names = ("sub/first", "sub/pending", "sub/done")
+        for base in (self.local, self.remote):
+            (base / "tree/sub").mkdir(parents=True)
+            for name in names:
+                self.put(base / "tree" / name, b"same")
+        children = [dict(name=name, size=4, outcome=int(name == "sub/done")) for name in names]
+        self.save(self.item("tree", upload=upload, started=True, scanned=True, children=children))
+        self.finish()
+        row = self.saved()["tree"]
+        self.assertEqual(row["outcome"], 4)
+        self.assertEqual({child["name"]: child["outcome"] for child in row["children"]},
+                         {"sub/first": 4, "sub/pending": 2, "sub/done": 1}, row)
+        self.assertEqual(self.reads, [self.remote / "tree" / name for name in names])
+        for base in (self.local, self.remote):
+            for name in names:
+                self.assertEqual((base / "tree" / name).read_bytes(), b"same")
+
+    def test_recovered_folder_after_disconnected_read(self):
+        self.interrupt_read = 1
+        self.check_recovered_folder_after_interrupted_read(False)
+
+    def test_recovered_folder_after_oversized_read(self):
+        self.overrun_read = 1
+        self.check_recovered_folder_after_interrupted_read(True)
+
     def test_verified_recovery_rechecks_both_files_after_comparison(self):
         # Replace one endpoint while RETR still serves the old, matching
         # version. Both pending and previously completed children need proof.
@@ -1554,6 +2537,64 @@ class DesktopQueue(unittest.TestCase):
             # Confirm each directory once for the whole page of children.
             self.assertEqual(commands.count(("MLST", target)), 1)
             self.assertEqual(commands.count(("MLST", target / "sub")), 1)
+
+    def check_turbo_folder(self, *, replace=False, tighten=False, mode=False):
+        # Some Turbo servers report UNIX.mode only through LIST and
+        # Unique only in MLSD. The second lookup still needs both facts.
+        self.turbo = True
+        self.retry_limit = 0
+        self.folder_mode = mode
+        root = self.remote / "reports"
+        child = root / "January"
+        child.mkdir(parents=True)
+        root.chmod(0o755)
+        local = self.local / "reports/January"
+        local.mkdir(parents=True)
+        for i in range(8):
+            self.put(local / f"report-{i}", bytes([i]))
+        lists, probes = [], []
+        old = self.remote / "previous"
+        def during_probe(cmd, path):
+            probes.append((cmd, path))
+            if tighten and cmd == "MLST" and path == root:
+                root.chmod(0o700)
+        def during_scan(path):
+            if ("MLST", root) in probes and not any(cmd == "STOR" for cmd, _ in probes):
+                lists.append(path)
+            if replace and path == child and not old.exists():
+                root.rename(old)
+                child.mkdir(parents=True)
+        self.before_mlsd = during_scan
+        self.on_file_command = during_probe
+        self.save(self.item("reports", upload=True, policy="newer", verify=False))
+        self.finish()
+        if replace or tighten:
+            self.assertEqual(self.saved()["reports"]["outcome"], 4)
+            self.assertFalse(any(cmd == "STOR" for cmd, _ in probes))
+            self.assertTrue(old.exists() if replace else root.stat().st_mode & 0o777 == 0o700)
+            return
+        self.assertEqual(self.saved()["reports"]["outcome"], 1)
+        for entry in local.iterdir():
+            self.assertEqual((child / entry.name).read_bytes(), entry.read_bytes())
+        self.assertEqual(lists.count(child), 1)
+        self.assertEqual(lists.count(self.remote), 0 if mode else 1 + int(self.omit_folder_id))
+
+    def test_turbo_folder_uses_listing_for_missing_mode(self):
+        self.check_turbo_folder()
+
+    def test_turbo_folder_uses_complete_probe_without_listing_again(self):
+        self.check_turbo_folder(mode=True)
+
+    def test_turbo_folder_uses_listing_for_missing_identity(self):
+        self.omit_folder_id = True
+        self.check_turbo_folder()
+
+    def test_turbo_folder_rejects_replacement_if_probe_omits_identity(self):
+        self.omit_folder_id = True
+        self.check_turbo_folder(replace=True)
+
+    def test_turbo_folder_rejects_changed_mode_when_probe_omits_it(self):
+        self.check_turbo_folder(tighten=True)
 
     def test_upload_rechecks_folder_via_listing_if_probe_omits_unique(self):
         self.omit_folder_id = True

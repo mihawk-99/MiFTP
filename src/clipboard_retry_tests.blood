@@ -1,0 +1,173 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn paste_retry_fixture(side: ActivePane, cut: bool, n: u64 = 1301) -> SolState needs { Sol } {
+    let s = SolState { connected: true, paused: true, active: side,
+                       local: Browser { path: "/desk" }, remote: Browser { path: "/archive" } }
+    let pane = Browser { path: "/source", items: Vec.with_capacity<RemoteEntry>(n) }
+    for i in 0..n {
+        let id = 1000000+i
+        pane.items.push(RemoteEntry { name: "💾-$id.job", size: i, is_dir: i < n/10,
+                        size_known: i%11 != 1, stamp: .Local(LocalStamp { inode: id }) })
+    }
+    count_items(mut pane)
+    if side is .Local { s.local = move pane } else { s.remote = move pane }
+    activate(mut s, .SelectAll, false)
+    activate(mut s, if cut { Action.CutItems } else { .CopyItems }, false)
+    refresh_file_pane(mut s, side, Browser { path: "/destination" })
+    s
+}
+
+priv fn check_retry_clipboard(s: SolState, expected: FileClipboard) needs { std.test.Asserts } {
+    let .Some(clip) = s.clipboard else { assert false; return }
+    assert clip.text == expected.text && clip.paths == expected.paths && clip.source == expected.source
+    assert clip.side == expected.side && clip.cut == expected.cut && clip.sizes == expected.sizes
+    assert clip.stamps == expected.stamps && clip.origins == expected.origins
+    assert clip.host == expected.host && clip.user == expected.user && clip.port == expected.port
+    assert clip.protocol == expected.protocol && clip.encoding == expected.encoding
+    for name in clip.paths { assert clip.folders.contains_str(name) == expected.folders.contains_str(name) }
+}
+
+test "Rejected pastes keep the original selection for a retry after reconnecting or releasing busy paths" {
+    provide { Sol, SolTest, std.sys.Host } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        for cut in [true, false] {
+            for side in [ActivePane.Local, .Remote] {
+                for reason in ["host", "user", "port", "protocol", "encoding", "disconnected", "source", "dest"] {
+                    let busy = reason == "source" || reason == "dest"
+                    if !busy && side is .Local && reason != "disconnected" { continue }
+                    let s = paste_retry_fixture(side, cut)
+                    let .Some(saved) = s.clipboard.clone() else { assert false; return }
+                    assert saved.paths.len() == 1301 && saved.text.len() > 8192
+                    if reason == "host" { s.cfg.host = "other.invalid" }
+                    if reason == "user" { s.cfg.user = "other" }
+                    if reason == "port" { s.cfg.port = 99 }
+                    if reason == "protocol" { s.cfg.protocol = "sftp" }
+                    if reason == "encoding" { s.cfg.encoding = "ISO-8859-1" }
+                    if reason == "disconnected" {
+                        s.connected = false
+                        s.active = if side is .Local { .Remote } else { .Local }
+                    }
+                    if busy {
+                        let queued = new_job(s, if side is .Local { Operation.Upload } else { .Download })
+                        queued.destination = "/backup"
+                        queued.paths = if reason == "source" { [saved.paths[1300].clone()] }
+                                       else { ["/destination/${basename_of(saved.paths[1300])}"] }
+                        s.queue.push_back(move queued)
+                    }
+                    activate(mut s, .PasteItems, false)
+                    assert s.pending is .None && s.error && s.queue.len() == (if busy { 1u64 } else { 0u64 })
+                    check_retry_clipboard(s, saved)
+                    if busy { let _ = s.queue.pop_front() }
+                    s.cfg = ServerConfig {}
+                    s.connected = true
+                    s.error = false
+                    let cross = reason == "disconnected"
+                    for i in 0..(if cut { 1u64 } else { 2u64 }) {
+                        activate(mut s, .PasteItems, false)
+                        let pending = if cross { s.queue.pop_front() } else { std.mem.replace(mut s.pending, .None) }
+                        let .Some(job) = move pending else { assert false; return }
+                        assert job.paths == saved.paths && job.origins == saved.origins && job.sizes == saved.sizes
+                        assert job.source_parent == saved.source && job.side == side && job.cut == (cross && cut)
+                        if !cross || cut { assert job.change.stamps == saved.stamps }
+                        else { assert job.change.stamps.is_empty() }
+                        for name in job.paths { assert job.change.folders.contains_str(name) == saved.folders.contains_str(name) }
+                        if cross { assert job.op == (if side is .Local { Operation.Upload } else { .Download }) }
+                        else { assert job.op == (if cut { Operation.Move } else { .CopyItems }) }
+                        if cut { assert s.clipboard is .None }
+                        else { check_retry_clipboard(s, saved) }
+                        s.busy = .Idle
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Replacing the clipboard retires a previous cut even when the original text returns" {
+    provide { Sol, SolTest, std.sys.Host } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        for cut in [true, false] {
+            for variant in ["empty", "last byte", "text", "uris"] {
+                let s = paste_retry_fixture(.Local, cut)
+                let .Some(saved) = s.clipboard.clone() else { assert false; return }
+                let text = if variant == "empty" { "" }
+                           else if variant == "last byte" { "${saved.text[0..saved.text.len()-1]}x" }
+                           else if variant == "uris" { "file:///external/item" } else { "plain text" }
+                assert Sol.set_clipboard(terminated(text))
+                activate(mut s, .PasteItems, false)
+                assert s.clipboard is .None
+                if variant == "uris" {
+                    let .Some(job) = std.mem.replace(mut s.pending, .None) else { assert false; return }
+                    assert job.op is .CopyItems && job.paths == ["/external/item"] && !job.cut
+                    s.busy = .Idle
+                }
+                assert s.pending is .None
+                assert Sol.set_clipboard(terminated(saved.text))
+                activate(mut s, .PasteItems, false)
+                assert s.pending is .None && s.queue.is_empty() && s.clipboard is .None
+            }
+        }
+    }
+}
+
+test "Large clipboard selections retain every original identity after a rejected paste" {
+    provide { Sol, SolTest, std.sys.Host } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1301u64 }
+        for cut in [true, false] {
+            let s = SolState { paused: true, connected: true, active: .Local,
+                               local: Browser { path: "/source", items: Vec.with_capacity<RemoteEntry>(n) } }
+            for i in 0..n {
+                let id = 1000000+i
+                s.local.items.push(RemoteEntry { name: "💾-$id.job", size: i, is_dir: i < n/10,
+                        size_known: i%11 != 1, stamp: .Local(LocalStamp { inode: id }) })
+            }
+            count_items(mut s.local)
+            activate(mut s, .SelectAll, false)
+            let m1 = std.perf.heap_bytes()
+            let t1 = std.perf.now_ns()
+            activate(mut s, if cut { Action.CutItems } else { .CopyItems }, false)
+            let t2 = std.perf.now_ns()
+            let m2 = std.perf.heap_bytes()
+            assert s.clipboard is .Some(clip) && clip.paths.len() == n && clip.text.len() > 8192
+            refresh_file_pane(mut s, .Local, Browser { path: "/destination" })
+            s.active = .Remote
+            s.connected = false
+            let m3 = std.perf.heap_bytes()
+            let t3 = std.perf.now_ns()
+            activate(mut s, .PasteItems, false)
+            let t4 = std.perf.now_ns()
+            let m4 = std.perf.heap_bytes()
+            assert s.queue.is_empty() && s.pending is .None && s.error && s.clipboard is .Some(c) && c.paths.len() == n
+            s.active = .Local
+            s.connected = true
+            s.error = false
+            let m5 = std.perf.heap_bytes()
+            let t5 = std.perf.now_ns()
+            activate(mut s, .PasteItems, false)
+            let t6 = std.perf.now_ns()
+            let m6 = std.perf.heap_bytes()
+            let .Some(job) = move s.pending else { assert false; return }
+            assert job.paths.len() == n && job.sizes.len() == n && job.change.stamps.len() == n
+            assert job.source_parent == "/source" && job.destination == "/destination"
+            assert job.op == (if cut { Operation.Move } else { .CopyItems })
+            assert cut == (s.clipboard is .None)
+            for i in 0..n {
+                assert job.paths[i] == "/source/💾-${1000000+i}.job" && job.sizes[i] == i
+                assert job.change.stamps[i].inode == 1000000+i
+                assert job.origins[i] == .Some(QueueOrigin { dir: i < n/10, size_known: i%11 != 1 })
+                assert job.change.folders.contains_str(job.paths[i]) == (i < n/10)
+            }
+            std.sys.Stdio.eprintln("$n cut=$cut capture_us=${(t2-t1)/1000} allocated=${m2-m1} rollback_us=${(t4-t3)/1000} allocated=${m4-m3} submit_us=${(t6-t5)/1000} allocated=${m6-m5}")
+        }
+    }
+}

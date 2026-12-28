@@ -3,13 +3,13 @@
 
 # MiFTP release checklist
 
-The local starting point is `9567b9c`. A checked item has supporting tests or a documented manual check. External distribution and publication require separate approval.
+The first checkpoint is `9567b9c`. A checked item has supporting tests or a documented manual check. Publishing a release requires separate approval.
 
-Evidence and reproduction steps are in [compatibility checks](compatibility.md), [desktop measurements](benchmarks.md), [scale testing](scale.md) and [Linux packages](packaging.md). GitHub's [hosted Linux job](https://github.com/mihawk-99/MiFTP/actions/runs/52054442179) passed on `36c9d9b`. Production signing and native Windows and macOS links remain unverified.
+Evidence and reproduction steps are in [compatibility checks](compatibility.md), [desktop measurements](benchmarks.md), [scale testing](scale.md) and [Linux packages](packaging.md). GitHub's [hosted Linux job](https://github.com/mihawk-99/MiFTP/actions/runs/52054442179) passed on `36c9d9b`. Production signing, a native Windows run and a macOS link remain unverified.
 
 ## Current desktop and transfer milestones
 
-The checkpoint for the resumed work is `ca63909`. The [desktop guide](desktop.md) covers the new controls. All listed changes are local until approved for publication.
+The [desktop guide](desktop.md) covers the controls and recovery choices. Run the test matrix locally while GitHub Actions is disabled.
 
 - [x] **Visual design** — Distinguish uploads, downloads, file types and links in both themes. Keep per-file percentages readable when space is tight.
 - [x] **Desktop controls** — Add range selection by dragging in the details columns, help for clipped names and toolbar buttons, and equal pane widths. Exercise double-click and persistence on a virtual display.
@@ -18,7 +18,17 @@ The checkpoint for the resumed work is `ca63909`. The [desktop guide](desktop.md
 - [x] **Simultaneous transfers** — Test connection limits during recursive discovery, including stalled greetings and refused logins.
 - [x] **Massive transfers** — Load saved history two validated pages at a time and test a million-file interrupted folder in both directions.
 - [x] **Transfer queue** — Keep selections on the correct files through conflicts and background work. Scroll to expanded folders without walking every preceding row. Reject damaged inventories before retry.
-- [ ] Repeat the final build, independent review, complete local test matrix and paired desktop measurements after integration.
+- [x] Repeat the final build, independent review, complete local test matrix and paired desktop measurements after integration.
+
+### December 28 verification
+
+The Linux executable with SHA-256 prefix `92484f0ea069` was built at `--opt 3` with Blood 0.0.23. A clean offline build reproduced the same bytes. The checks used disposable homes, local servers and virtual displays.
+
+- The debug, release and expanded release test runs each passed 744 checks. The 39 conditional tests used separate server and desktop fixtures. The [Linux test instructions](linux.md) and [workflow](../.github/workflows/linux.yml) describe the local suites. GitHub Actions is disabled for this repository.
+- The [listing suite](filezilla-review.md) replayed all 88 FileZilla examples. The client accepted 59 directly in UTF-8, verified another 18 with SIZE, handled one with Shift JIS and rejected the ten unsupported cases.
+- The [transfer comparison](benchmarks.md#december-28-desktop-results) covered 220 GUI launches. The client also passed 106 publication tests, 174 queue lifecycle tests and five end-to-end scenarios. The [scale tests](scale.md#additional-recovery-runs-on-december-28) include forced interruptions in both directions.
+- The browser fixture uses the test server's actual per-IP limit. All 21 browser checks passed, including a real second connection that must be rejected. A separate 16-run test delayed the disconnect callback by 50 ms and confirmed a rapid tab change still succeeded without a rejected login.
+- Two builds produced identical [Linux packages](packaging.md). The test AppImage requires glibc 2.43 on this host. The Windows client ran under Wine. The macOS check compiled objects only. Older Linux targets, native Windows and macOS execution, production signing and live-server performance remain unverified for this build.
 
 ## 1. File integrity
 
@@ -48,6 +58,14 @@ The checkpoint for the resumed work is `ca63909`. The [desktop guide](desktop.md
 - [x] Move large history saves off the UI thread and time selection, progress and completion with a million rows.
 - [x] Recheck million-file transfers end to end and measure upload overhead on delayed connections.
 - [x] Test connection reuse during discovery with a failed server login and repeat the desktop comparison.
+- [x] Recheck the memory cost of restoring one million individual transfers and report both CPU and frame times.
+- [x] Exercise missing UTC timestamps, interrupted verification and servers with a single available login.
+- [x] Check every row of million-entry listings in original and reverse order.
+- [x] Verify that a dropped browsing session can reconnect and malformed replies remain visible.
+- [x] Reopen a million-row history in paired trials and cross-check both queue readers on 131,074 records.
+- [x] Share timestamp probes beyond 4,096 files and exercise backpressure with one admitted login.
+- [x] Pause and resume an SFTP verification retry without uploading a second copy.
+- [x] Detect same-time edits during strict replacement comparisons on FTP and SFTP. [Check originals](desktop.md) explains the extra reads and the remaining race.
 
 ## 3. Connections
 
@@ -73,9 +91,9 @@ The checkpoint for the resumed work is `ca63909`. The [desktop guide](desktop.md
 - [x] Exercise the optimized CLI and terminal, large-queue startup and desktop services in the Linux workflow.
 - [x] Review the English and French introductions and desktop documentation.
 - [x] Check Win64 SSH and socket layouts, exclude Linux-only imports from other builds and exercise a Windows Blood settings program under Wine.
-- [ ] Record release and reproduction steps, including platform limits.
+- [x] Record [release and reproduction steps](packaging.md#repeat-a-build), including platform limits.
 
 ## 6. Verification
 
-- [ ] Independently review critical changes and resolve confirmed high-impact findings.
-- [ ] Run the full available test matrix, build the optimized client and document results and remaining risks.
+- [x] Independently review critical changes and resolve confirmed high-impact findings.
+- [x] Run the full available test matrix, build the optimized client and document results and remaining risks.

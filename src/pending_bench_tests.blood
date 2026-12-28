@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Measure pending row updates across completion patterns" {
+    provide { std.sys.Host } {
+        let wide = std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1")
+        let n = if wide { 1000000u64 } else { 4096u64 }
+        let batch = if wide { 1536u64 } else { 32u64 }
+        let repeats = if wide { 10u64 } else { 1u64 }
+        let s = SolState {}
+        let slots = Vec.with_capacity<u64>(n)
+        s.running.reserve(n)
+        for i in 0..n {
+            slots.push(i)
+            s.running.push(TransferRow { op: .Upload, host: "", port: 21, local: "", remote: "", size: i })
+        }
+        for (tag, count, offset, stride, reverse, reordered) in [
+            ("single-front", 1u64, 0u64, 1u64, false, false),
+            ("single-end", 1, n-1, 1, false, false),
+            ("pair", 2, 1, 1, false, false),
+            ("prefix", batch, 0, 1, false, false),
+            ("gap", batch, 16, 1, false, false),
+            ("early-out-of-order", batch, 0, 2, true, false),
+            ("middle", batch, n/2, 1, false, false),
+            ("scattered", batch, 21, n/batch, true, false),
+            ("outlier", batch, 0, 1, true, false),
+            ("reordered", batch, 16, 1, true, true),
+        ] {
+            let order = slots.clone()
+            if reordered { order[0] = n-1; order[n-1] = 0 }
+            s.queue_sorted = reordered
+            let chosen: Vec<u64> = []
+            for i in 0..count {
+                let k = if reverse { count-1-i } else { i }
+                chosen.push(if tag == "outlier" && k == count-1 { n-10 } else { offset+stride*k })
+            }
+            // Compare the optimized update against a stable full scan.
+            let expected = order.clone()
+            for i in chosen { s.running[i].archived = true }
+            expected.retain { i => !s.running[i].archived }
+            let samples: Vec<u64> = []
+            let allocated = 0u64
+            for iteration in 0..repeats {
+                for i in chosen {
+                    s.running[i].archived = false
+                    s.running[i].outcome = FILE_OK
+                    s.running[i].size = i
+                }
+                s.pending_rows = order.clone()
+                s.succeeded.clear()
+                let changes = RowChanges { finished: chosen.clone() }
+                let bytes = std.perf.heap_bytes()
+                let start = std.perf.now_ns()
+                update_pending_rows(mut s, move changes)
+                let ns = std.perf.now_ns() - start
+                let heap = std.perf.heap_bytes() - bytes
+                assert s.pending_rows == expected && s.succeeded.len() == count
+                for j in 1..count { assert s.succeeded[j-1].size < s.succeeded[j].size }
+                if iteration >= 2 { samples.push(ns); allocated += heap }
+            }
+            // The first two updates warm the history and slot buffers.
+            if wide {
+                samples.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                let median = (samples[3]+samples[4])/2
+                std.sys.Stdio.eprintln("Pending $tag rows=$n finished=$count median_ns=$median total_bytes=$allocated")
+            }
+            for i in chosen { s.running[i].archived = false; s.running[i].outcome = 0 }
+        }
+    }
+}

@@ -3,21 +3,43 @@
 
 namespace miftp
 
+// An explicit child cancellation survives a failed folder. If only
+// cancelled files remain, leave its history entry in place. Falling back
+// to a fresh folder scan would silently include those files again.
+priv fn only_cancelled_left(row: TransferRow) -> bool {
+    if row.incomplete_scan { return false }
+    let cancelled = false
+    for child in row.children {
+        if child.cancelled { cancelled = true }
+        else if child.outcome == FILE_FAILED || child.outcome == 0 { return false }
+    }
+    cancelled
+}
+
+priv fn nothing_to_retry(mut s: SolState) {
+    s.status = tr(s, "No files to retry. Cancelled files stay cancelled.")
+    s.last_result = s.status.clone()
+    log_line(mut s, false, s.status.clone())
+}
+
 // Build a single set of pending rows, then group adjacent retries just
 // like recovered work. No per-row launches or repeated vector removals.
 priv fn retry_targets(mut pending: Vec<TransferRow>, move row: TransferRow) {
     let first = pending.len()
+    // An interrupted scan has its own failure category on disk.
+    let outage = row.status == FTP_UNAVAILABLE
+    let held = row.paused && (outage || row.incomplete_scan)
     if !row.incomplete_scan {
         for child in row.children {
             // A failed reconnect or interrupted batch can leave pending
             // siblings beside a terminal failure. Recheck those files as
             // recovered work and keep any independent child pause.
-            if child.outcome != FILE_FAILED && child.outcome != 0 { continue }
+            if child.cancelled || (child.outcome != FILE_FAILED && child.outcome != 0) { continue }
             let leaf = child_row(row, child)
             leaf.status = ""
-            leaf.paused = child.paused
-            leaf.cancelled = false
+            leaf.paused = held || child.paused
             leaf.recovering = child.outcome == 0
+            if outage && leaf.recovering { leaf.stage_id = row.stage_id.clone() }
             leaf.started = false
             leaf.outcome = 0
             leaf.progress = 0.0
@@ -29,26 +51,39 @@ priv fn retry_targets(mut pending: Vec<TransferRow>, move row: TransferRow) {
     // Only a checkpointed scan has the inventory needed to retain child
     // commands and continue discovery. Older history needs a fresh scan.
     let resume = row.incomplete_scan && row.scanned
+    let partial = outage && !row.stage_id.is_empty() && (row.started || row.recovering)
     row.start_utc = 0
     row.cancelled = false
     row.selected = false
-    row.paused = false
+    row.paused = held
     row.started = false
-    row.recovering = resume
+    row.recovering = resume || partial
     row.scanned = resume
     row.incomplete_scan = false
     row.status = ""
-    row.speed = ""
+    row.speed_bps = .None
     row.progress = 0.0
     row.transferred = 0
     row.outcome = 0
-    row.search = PathMatches {}
-    if !resume {
-        row.stage_id = ""
+    row.search = RowMatch {}
+    if !row.extras.is_empty() { row.extras[0].names = [] }
+    if resume {
+        // An explicit retry of an interrupted scan keeps the inventory.
+        // Recheck published files like other pending children, unless cancelled.
+        for file in mut row.children {
+            if !file.cancelled && file.outcome == FILE_FAILED && published_warning(file.error) is .Some(_) {
+                file.outcome = 0
+                file.transferred = 0
+                file.error = ""
+            }
+        }
+    } else {
+        if !partial { row.stage_id = "" }
         row.children.clear()
-        row.remaining_dirs.clear()
+        set_remaining_dirs(mut row, [])
     }
-    row.checkpoint = RowCheckpoint {}
+    row.checkpoint = RowTag {}
+    drop_page_keys(mut row)
     pending.push(move row)
 }
 
@@ -78,6 +113,7 @@ priv fn submit_retries(mut s: SolState, first: u64) {
 
 priv fn retry_row(mut s: SolState, i: u64) {
     if i >= s.failed.len() { return }
+    if only_cancelled_left(s.failed[i]) { return nothing_to_retry(mut s) }
     let .Ok(row) = try s.failed.remove(i) else { return }
     remove_parent(mut s.queue_folders.failed, i)
     let first = s.offline.len()
@@ -86,15 +122,22 @@ priv fn retry_row(mut s: SolState, i: u64) {
 }
 
 priv fn retry_failed(mut s: SolState, selected_only: bool) {
+    if selected_only && s.chosen_tab is .Failed && single_history(s) is .Some(i) {
+        retry_row(mut s, i)
+        return
+    }
     let first = s.offline.len()
+    let skipped = false
     let failed = std.mem.replace(mut s.failed, [])
     s.queue_folders.failed.clear()
     for row in move failed {
-        if !selected_only || row.selected { retry_targets(mut s.offline, move row) }
-        else {
-            append_folder(mut s.queue_folders.failed, s.failed.len(), row)
-            s.failed.push(move row)
+        if !selected_only || row.selected {
+            if !only_cancelled_left(row) { retry_targets(mut s.offline, move row); continue }
+            skipped = true
         }
+        append_folder(mut s.queue_folders.failed, s.failed.len(), row)
+        s.failed.push(move row)
     }
+    if skipped && first == s.offline.len() { return nothing_to_retry(mut s) }
     submit_retries(mut s, first)
 }

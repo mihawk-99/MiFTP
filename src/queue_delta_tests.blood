@@ -91,7 +91,7 @@ test "Running page reuse honors commands, missing files and a failed publication
             let s = delta_state(dir, 1600)
             let path = s.queue_path.clone()
             periodic_save(mut s)
-            let key = s.running[1024].checkpoint.keys[0].page.clone()
+            let key = s.running[1024].extras[0].keys[0].page.clone()
             assert !key.is_empty() && s.running_index.pages.len() == 4
             assert (try std.sys.Fs.remove("$path.parts/$key")).is_ok()
             s.running[85].outcome = FILE_OK
@@ -151,6 +151,37 @@ test "Running page reuse skips fully finished ranges without hiding a late file"
             assert restored.succeeded.len() == 1023 && restored.failed.len() == 1
             assert restored.offline.len() == 6 && restored.offline[0].remote == "/data/601.bin"
             assert restored.failed[0].remote == "/data/1028.bin"
+        }).is_ok()
+    }
+}
+
+test "Pausing or prioritizing live files keeps unaffected checkpoint pages" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-live-edits") { dir =>
+            let s = delta_state(dir, 1600)
+            periodic_save(mut s)
+            adjust_waiting(mut s, 79, .Pause)
+            assert s.running_index.pages.len() == 4
+            assert s.running_index.pages[0] is .Inspect && s.running_index.pages[1] is .Saved(_)
+            periodic_save(mut s)
+            select_queue(mut s, 1023, false, false)
+            select_queue(mut s, 1024, false, true)
+            adjust_selected(mut s, .High, false)
+            assert s.running_index.pages.len() == 4
+            assert s.running_index.pages[0] is .Saved(_) && s.running_index.pages[3] is .Saved(_)
+            assert s.running_index.pages[1] is .Inspect && s.running_index.pages[2] is .Inspect
+            periodic_save(mut s)
+            select_queue(mut s, 1547, false, false)
+            adjust_selected(mut s, .Cancel, false)
+            assert s.running_index.pages[2] is .Saved(_) && s.running_index.pages[3] is .Inspect
+            periodic_save(mut s)
+            let restored = SolState {}
+            load_queue(mut restored, s.queue_path)
+            assert restored.offline.len() == 1599 && restored.offline[79].paused
+            assert restored.offline[1023].priority == 3 && restored.offline[1024].priority == 3
+            assert restored.offline[1022].priority == 2 && restored.offline[1025].priority == 2
+            assert restored.offline[1547].remote == "/data/1548.bin"
         }).is_ok()
     }
 }

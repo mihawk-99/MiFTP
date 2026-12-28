@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "SFTP read window respects the tail, available space and rate limit" {
+    let lane = RateLane {}
+    let space = DATA_CHUNK_BYTES
+    assert sftp_chunk(lane, space, 0) == 1
+    assert sftp_chunk(lane, space, 8192) == 8192
+    assert sftp_chunk(lane, space, 512 * 1024) == 128 * 1024
+    assert sftp_chunk(lane, space, 1024 * 1024) == 256 * 1024
+    assert sftp_chunk(lane, space, 64 * space) == 448 * 1024
+    assert sftp_chunk(lane, 1007, 64 * space) == 1007
+    set_rate(lane, 1280)
+    assert sftp_chunk(lane, space, 64 * space) == 65536
+    assert sftp_chunk(lane, space, 0) == 1
+}
+
+test "Verified queued SFTP uploads retry a refused rename without resending" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_RENAME_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_RENAME_PORT") ?? "")).ok() ?? 0).to_u16()
+            let hosts = std.sys.Env.var("MIFTP_RENAME_HOSTS") ?? ""
+            assert port > 0 && root.starts_with("/tmp/miftp-secure-") && !hosts.is_empty()
+            assert SecureIO.ssh_init(0) == 0
+            defer { SecureIO.ssh_exit() }
+            let cfg = ServerConfig { host: "127.0.0.1", port, user: "test", pass: "loopback-only",
+                                     protocol: "sftp", known_hosts: hosts, timeout: 5 }
+            let feat = ServerFeatures { probed: true, size: true, rest_stream: true }
+            for name in ["once", "twice", "zero", "permanent", "source", "published"] {
+                let job = new_job(fixture(), .Upload)
+                job.paths = ["$root/$name"]
+                let meter = TransferMeter { stage_id: "11-55" }
+                watch_rows(mut meter, transfer_rows(job), 0)
+                let files: Vec<FileJob> = [FileJob {
+                    local_path: "$root/$name", remote_path: "/queued/$name/report", size: 196613,
+                    target_size: .Some(8), target_ns: .Some(1577836800000000000),
+                }]
+                let retries = if name == "zero" { 0u64 } else if name == "twice" { 2u64 } else { 1u64 }
+                let opts = EngineOptions { max_workers: 1, max_retries: retries, verify_sha256: true, show_progress: false }
+                let sum = run_file_pool(transfer_slots(1), meter, cfg, feat, opts, move files, true, std.perf.now_ns())
+                if name == "once" || name == "twice" { assert sum.failed_files == 0 && sum.completed_files == 1 }
+                else { assert sum.failed_files == 1 && sum.completed_files == 0 }
+                if name == "published" { assert sum.errors[0].contains(RENAME_UNCONFIRMED) }
+            }
+        } else {
+            assert std.sys.Env.var("MIFTP_RENAME_PORT") is .None && std.sys.Env.var("MIFTP_RENAME_HOSTS") is .None
+            std.test.skip("Requires tests/secure_test.py")
+        }
+    }
+}

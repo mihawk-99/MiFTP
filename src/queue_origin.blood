@@ -13,6 +13,34 @@ priv struct QueueOrigin {
     modified: Option<i64> = .None
 }
 
+// The queue file and job use two independent optionals. Keep the flags
+// together in memory so a million desktop rows don't pay twice for
+// padding. All signed timestamps, including zero, remain representable.
+@derive(Copy, Eq)
+priv struct RowOrigin {
+    present: bool = false
+    dir: bool = false
+    size_known: bool = false
+    has_time: bool = false
+    modified: i64 = 0
+}
+
+priv fn row_origin(value: Option<QueueOrigin>) -> RowOrigin {
+    let .Some(item) = value else { return RowOrigin {} }
+    RowOrigin {
+        present: true, dir: item.dir, size_known: item.size_known,
+        has_time: item.modified is .Some(_), modified: item.modified ?? 0,
+    }
+}
+
+priv fn saved_origin(value: RowOrigin) -> Option<QueueOrigin> {
+    if !value.present { return .None }
+    .Some(QueueOrigin {
+        dir: value.dir, size_known: value.size_known,
+        modified: if value.has_time { .Some(value.modified) } else { .None },
+    })
+}
+
 priv fn record_origin(mut job: SolJob, entry: RemoteEntry) {
     job.sizes.push(entry.size)
     job.origins.push(.Some(QueueOrigin {

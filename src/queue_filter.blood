@@ -43,9 +43,21 @@ priv struct QueueHit {
     revealed: bool = false
 }
 
+priv const INLINE_CHILD_MATCHES: u64 = 32
+
 // Names stay with their transfer even as rows move between tabs. Reuse
 // their matches on progress updates, but always check the current state
 // and error text. These results never enter the queue file.
+priv struct RowMatch {
+    // Keep tiny folders in the padding beside the parent result.
+    bits: u32 = 0
+    cached: u8 = 0
+    revision: u64 = 0
+    parent: bool = false
+}
+
+// A job may own many independent paths. An individual row only needs a
+// name vector when searching a folder, so keep it with the folder data.
 priv struct PathMatches {
     revision: u64 = 0
     parent: bool = false
@@ -151,6 +163,7 @@ priv struct QueuePattern {
     ascii: bool
     glob: bool
     has_star: bool
+    question: bool
     suffix: bool
     required: str
     may_fold: bool
@@ -186,7 +199,7 @@ priv fn queue_pattern(text: str) -> QueuePattern {
     }
     let may_fold = text.contains("i") || text.contains("k")
     QueuePattern { may_fold, text: text.clone(), all: text.is_empty() || text == "*", ascii,
-                   glob: has_star || question, has_star, suffix, required: move required, slash: text.contains("/") }
+                   glob: has_star || question, has_star, question, suffix, required: move required, slash: text.contains("/") }
 }
 
 // Only dotted capital I and the Kelvin sign lowercase to ASCII
@@ -197,7 +210,12 @@ priv fn possible_ascii_fold(name: str) -> bool {
 
 priv fn queue_match(term: QueuePattern, name: str) -> bool {
     if term.all { return true }
-    if !term.ascii { return matches_pattern(term.text, name) }
+    if !term.ascii {
+        // Folding an ASCII name cannot produce a non-ASCII literal. A
+        // '?' can consume a whole pattern grapheme including accents.
+        if !term.question && std.text.is_ascii(name) { return false }
+        return matches_pattern(term.text, name)
+    }
     if !term.glob {
         if term.may_fold && !std.text.is_ascii(name) && possible_ascii_fold(name) {
             return matches_pattern(term.text, name)
@@ -269,7 +287,8 @@ priv fn match_parent(mut row: TransferRow, term: QueuePattern, revision: u64) ->
     if term.all { return true }
     if row.search.revision != revision {
         let parent = queue_sources(term, row)
-        row.search = PathMatches { revision, parent }
+        row.search = RowMatch { revision, parent }
+        if !row.children.is_empty() && !row.extras.is_empty() { row.extras[0].names.clear() }
     }
     if row.search.parent || row.status.is_empty() { return row.search.parent }
     if term.common is .Some(first) && first.status == row.status { return first.status_hit }
@@ -288,28 +307,57 @@ priv fn yield_search(start: u64, count: u64) -> bool {
     count != 0 && count%256 == 0 && (count >= 32768 || std.perf.now_ns()-start >= 4000000)
 }
 
-priv fn cache_names(mut cache: PathMatches, term: QueuePattern, files: Vec<ChildFile>, end: u64) {
-    for i in cache.names.len()..end { cache.names.push(queue_path_match(term, files[i].name)) }
+priv fn cache_names(mut names: Vec<bool>, term: QueuePattern, files: Vec<ChildFile>, end: u64) {
+    if names.is_empty() { names.reserve(end) }
+    for i in names.len()..end { names.push(queue_path_match(term, files[i].name)) }
 }
 
-priv fn scan_names(mut slice: NameSlice, mut cache: PathMatches, term: QueuePattern, files: Vec<ChildFile>) -> bool {
-    while cache.names.len() < files.len() {
+priv fn scan_names(mut slice: NameSlice, mut names: Vec<bool>, term: QueuePattern, files: Vec<ChildFile>) -> bool {
+    while names.len() < files.len() {
         if yield_search(slice.start, slice.examined) { return false }
-        let count = std.num.min(256 - slice.examined%256, files.len() - cache.names.len())
-        let end = cache.names.len() + count
-        cache_names(mut cache, term, files, end)
+        let count = std.num.min(256 - slice.examined%256, files.len() - names.len())
+        let end = names.len() + count
+        cache_names(mut names, term, files, end)
         slice.examined += count
     }
     true
 }
 
+priv fn cached_children(row: TransferRow) -> u64 {
+    if row.children.len() <= INLINE_CHILD_MATCHES { row.search.cached.to_u64() }
+    else if row.extras.is_empty() { 0 } else { row.extras[0].names.len() }
+}
+
+priv fn child_hit(row: TransferRow, i: u64) -> bool {
+    if row.children.len() <= INLINE_CHILD_MATCHES { (row.search.bits & (1u32 << i.to_u32())) != 0 }
+    else { row.extras[0].names[i] }
+}
+
+priv fn cache_folder(mut row: TransferRow, term: QueuePattern, mut slice: NameSlice) -> bool {
+    if row.children.len() <= INLINE_CHILD_MATCHES {
+        for i in row.search.cached.to_u64()..row.children.len() {
+            if slice.start != 0 && yield_search(slice.start, slice.examined) { return false }
+            if queue_path_match(term, row.children[i].name) { row.search.bits = row.search.bits | (1u32 << i.to_u32()) }
+            row.search.cached += 1
+            slice.examined += 1
+        }
+        return true
+    }
+    // A growing inventory can cross the inline limit. Start its vector
+    // from the first name so child indices remain stable.
+    if row.extras.is_empty() { row.extras = row_slot(RowExtras {}) }
+    if slice.start != 0 { return scan_names(mut slice, mut row.extras[0].names, term, row.children) }
+    cache_names(mut row.extras[0].names, term, row.children, row.children.len())
+    true
+}
+
 priv fn ready_folder(mut row: TransferRow, term: QueuePattern, revision: u64, mode: QueueScope, mut slice: NameSlice, offline: bool) -> bool {
     if row.children.is_empty() || term.all ||
-       (row.search.revision == revision && row.search.names.len() == row.children.len()) { return true }
+       (row.search.revision == revision && cached_children(row) == row.children.len()) { return true }
     if !(mode is .Active | .Queued | .Paused | .Errors | .Skipped) &&
        !scoped(mode, row.op, false, false, row.priority, offline, row.start_utc) { return true }
     if match_parent(mut row, term, revision) { return true }
-    scan_names(mut slice, mut row.search, term, row.children)
+    cache_folder(mut row, term, mut slice)
 }
 
 priv fn match_transfer(mut out: QueueSearch, term: QueuePattern, mut row: TransferRow, index: u64, paused: bool) {
@@ -329,8 +377,9 @@ priv fn match_transfer(mut out: QueueSearch, term: QueuePattern, mut row: Transf
     if parent { append_hit(mut out, QueueHit { index, revealed: result }); added = true }
     if !result && !row.expanded && (parent || (term.all && !state)) { return }
     // A live scan only appends children. Their ordinals remain stable.
-    if !matched && !term.all {
-        cache_names(mut row.search, term, row.children, row.children.len())
+    if !matched && !term.all && !row.children.is_empty() {
+        let slice = NameSlice { start: 0 }
+        let _ = cache_folder(mut row, term, mut slice)
     }
     for i in 0..row.children.len() {
         let file: view ChildFile = row.children[i]
@@ -338,7 +387,7 @@ priv fn match_transfer(mut out: QueueSearch, term: QueuePattern, mut row: Transf
         if result {
             if file.outcome != (if out.mode is .Errors { FILE_FAILED } else { FILE_SKIPPED }) { continue }
         } else if !scoped(out.mode, row.op, file.active, paused || row.paused || file.paused, row.priority, false, row.start_utc) { continue }
-        if !matched && !term.all && !row.search.names[i] &&
+        if !matched && !term.all && !child_hit(row, i) &&
            (file.error.is_empty() || !queue_match(term, file.error)) { continue }
         if !added { append_hit(mut out, QueueHit { index, revealed: true }); added = true }
         append_hit(mut out, QueueHit { index, child: .Some(i) })
@@ -348,19 +397,20 @@ priv fn match_transfer(mut out: QueueSearch, term: QueuePattern, mut row: Transf
 // A recovered folder owns one selectable parent and a fixed list of
 // children. Search that same inventory before and after reconnect. Ignore
 // stale activity and raw error text from the previous session.
-priv fn match_inventory(mut out: QueueSearch, term: QueuePattern, hit: QueueHit, in_scope: bool, matched: bool,
-                        expanded: bool, files: Vec<ChildFile>, mut cache: PathMatches) {
+priv fn match_inventory(mut out: QueueSearch, hit: QueueHit, in_scope: bool, matched: bool,
+                        expanded: bool, files: Vec<ChildFile>, names: Vec<bool>, bits: u32 = 0) {
     let added = in_scope && matched
     if added {
         append_hit(mut out, hit)
         if !expanded { return }
     }
-    if !matched {
-        cache_names(mut cache, term, files, files.len())
-    }
     let state = out.mode is .Paused | .Queued
     for i in 0..files.len() {
-        if !matched && !cache.names[i] { continue }
+        if !matched {
+            if names.is_empty() {
+                if (bits & (1u32 << i.to_u32())) == 0 { continue }
+            } else if !names[i] { continue }
+        }
         let file: view ChildFile = files[i]
         if state && (file.outcome != 0 || file.cancelled) { continue }
         if !in_scope && !file.paused { continue }
@@ -383,7 +433,7 @@ priv fn inventory_parent(mut job: SolJob, term: QueuePattern, revision: u64) -> 
     if !term.all && job.search.revision != revision {
         let row = transfer_header(job, 0)
         let _ = match_parent(mut row, term, revision)
-        job.search = move row.search
+        job.search = PathMatches { revision, parent: row.search.parent }
     }
     term.all || job.search.parent
 }
@@ -437,7 +487,7 @@ priv fn warm_waiting_job(mut job: SolJob, term: QueuePattern, revision: u64, mod
     if mode is .Paused || in_scope {
         if job.resume_tree is .Some(tree) && !tree.files.is_empty() {
             if !inventory_parent(mut job, term, revision) &&
-               !scan_names(mut slice, mut job.search, term, tree.files) { return false }
+               !scan_names(mut slice, mut job.search.names, term, tree.files) { return false }
         } else if in_scope && !cache_waiting_paths(mut job, term, revision, mut slice) { return false }
     }
     if before == slice.examined { slice.examined += 1 }
@@ -479,8 +529,9 @@ priv fn match_waiting(mut out: QueueSearch, term: QueuePattern, mut job: SolJob,
     if !in_scope && !(out.mode is .Paused) { return }
     if job.resume_tree is .Some(tree) && !tree.files.is_empty() {
         let matched = inventory_parent(mut job, term, out.revision)
-        match_inventory(mut out, term, QueueHit { index: base, job: .Some(j) }, in_scope, matched,
-                        job.expanded, tree.files, mut job.search)
+        if !matched { cache_names(mut job.search.names, term, tree.files, tree.files.len()) }
+        match_inventory(mut out, QueueHit { index: base, job: .Some(j) }, in_scope, matched,
+                        job.expanded, tree.files, job.search.names)
         return
     }
     if !in_scope { return }
@@ -590,9 +641,16 @@ priv fn queue_projection(mut s: SolState) -> QueueSearch {
             if matched { append_hit(mut out, hit) }
             continue
         }
-        let cache = std.mem.replace(mut s.offline[i].search, PathMatches {})
-        match_inventory(mut out, term, hit, in_scope, matched, s.offline[i].expanded, s.offline[i].children, mut cache)
-        s.offline[i].search = move cache
+        if !matched {
+            let slice = NameSlice { start: 0 }
+            let _ = cache_folder(mut s.offline[i], term, mut slice)
+        }
+        let row: view TransferRow = s.offline[i]
+        if matched || row.children.len() <= INLINE_CHILD_MATCHES {
+            match_inventory(mut out, hit, in_scope, matched, row.expanded, row.children, [], row.search.bits)
+        } else {
+            match_inventory(mut out, hit, in_scope, matched, row.expanded, row.children, row.extras[0].names)
+        }
     }
     move out
 }
@@ -703,7 +761,7 @@ priv fn queue_search_bar(c: Canvas, s: SolState, mut hits: Vec<Target>, y: f64, 
 
 priv fn queue_changed(mut s: SolState, rematch: bool = true, moved: bool = true) {
     // An arbitrary command can alter any slot, shift a whole batch, or
-    // change its recovery policy. Only meter updates know the exact range.
+    // change its recovery policy. Meter updates and targeted edits can invalidate individual pages.
     s.running_index = RunningIndex {}
     queue_progress(mut s, rematch, moved)
 }

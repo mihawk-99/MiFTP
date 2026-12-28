@@ -50,15 +50,27 @@ priv struct ScreenRate {
     recent: RateWindow = RateWindow {}
 }
 
-priv fn add_rate(mut out: Vec<ScreenRate>, prior: Vec<ScreenRate>, batch: LiveBatch,
+priv fn add_rate(mut out: Vec<ScreenRate>, prior: Vec<ScreenRate>, mut cursor: u64, batch: LiveBatch,
                  row: u64, child: Option<u64>, now: u64, start: u64, done: u64, left: u64) {
     if now <= start || start == 0 { return }
     let window = RateWindow {}
-    for item in prior {
-        if item.batch == batch.id && item.row == row && item.child == child && item.started == start {
-            window = item.recent
-            break
+    while cursor < prior.len() {
+        let item: view ScreenRate = prior[cursor]
+        if item.batch == batch.id {
+            if item.row == row && item.child == child && item.started == start {
+                window = item.recent
+                break
+            }
+            // Flat rows are sampled in increasing index order, before
+            // children. Preserve the next candidate when a row is new.
+            if child is .None && (item.child is .Some(_) || item.row > row) { break }
         }
+        cursor += 1
+    }
+    // Estimate sustained activity from the previous tick. Cap the
+    // reservation at this batch's remaining rows and worker slots.
+    if out.is_empty() && prior.len() >= 16 {
+        out.reserve(std.num.min(prior.len(), batch.samples.pending.len()+batch.children.len()))
     }
     out.push(ScreenRate {
         batch: batch.id, row, index: batch.first+row, child,
@@ -81,13 +93,16 @@ priv fn rate_start(slot: FileMeter) -> u64 { slot.started.load(.Acquire) }
 priv fn sample_rates(mut out: Vec<ScreenRate>, prior: Vec<ScreenRate>, rows: Vec<TransferRow>,
                      batch: LiveBatch, now: u64) {
     batch.meter.with { meter =>
+        // A batch can move when a peer finishes. Start each batch at
+        // the beginning, then walk its previous flat rates only once.
+        let cursor = 0u64
         let scanning = meter.scanning.load(.Acquire)
         for i in batch.samples.pending {
             let row: view TransferRow = rows[batch.first+i]
             if !row.started || row.paused || row.cancelled || row.archived || row.outcome != 0 { continue }
             let left = if scanning && row.scanned { 0u64 }
                        else { ((1.0-row.progress)*row.size.to_f64()).to_u64() }
-            add_rate(mut out, prior, batch, i, .None, now, rate_start(meter.rows[i]), row.transferred, left)
+            add_rate(mut out, prior, mut cursor, batch, i, .None, now, rate_start(meter.rows[i]), row.transferred, left)
         }
         for i in 0..batch.children.len() {
             let child = batch.children[i]
@@ -98,7 +113,9 @@ priv fn sample_rates(mut out: Vec<ScreenRate>, prior: Vec<ScreenRate>, rows: Vec
             if file.paused || file.cancelled || !file.active { continue }
             let .Some(part) = sample_worker(meter.controls[i], child) else { continue }
             let left = file.size - std.num.min(file.size, add_size(part.done, part.existing))
-            add_rate(mut out, prior, batch, child.row, .Some(child.index), now, part.started, part.done, left)
+            // A child can move to another worker between samples.
+            let search = cursor
+            add_rate(mut out, prior, mut search, batch, child.row, .Some(child.index), now, part.started, part.done, left)
         }
     }
 }
@@ -130,5 +147,5 @@ priv fn detailed_status(s: SolState, row: TransferRow, position: u64, child: Opt
         let seconds = eta_seconds(item.left, bytes, elapsed)
         return StatusDetail { text, speed: rate_text(bytes, elapsed), eta: eta_label(seconds, s.prefs.french), seconds }
     }
-    StatusDetail { text, speed: row.speed.clone() }
+    StatusDetail { text, speed: if row.speed_bps is .Some(rate) { mib_rate(rate) } else { "" } }
 }

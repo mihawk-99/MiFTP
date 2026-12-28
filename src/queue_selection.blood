@@ -27,17 +27,22 @@ priv struct HistoryMarks {
     last: u64 = 0
 }
 
-// Remember an empty or single selection only until the next queue change.
-// The selected flag remains authoritative if a reorder moved the row.
+// Cache small selections only until the next queue change. Keep one
+// common click allocation-free. A Ctrl toggle can move the cursor to
+// an unselected row, whose endpoint flags still need clearing.
 priv struct WaitingMark {
     revision: u64
     rows: u64
     row: Option<u64> = .None
+    more: Vec<u64> = []
+    unmarked: Option<u64> = .None
 }
 
 priv fn current_mark(s: SolState, mark: WaitingMark, rows: u64) -> bool {
     if mark.revision != s.queue_revision || mark.rows != rows { return false }
-    if mark.row is .Some(i) { return queue_selected(s, i) }
+    if mark.row is .Some(i) && !queue_selected(s, i) { return false }
+    if mark.unmarked is .Some(i) && queue_selected(s, i) { return false }
+    for i in mark.more { if !queue_selected(s, i) { return false } }
     true
 }
 
@@ -45,7 +50,9 @@ priv fn queue_marked(s: SolState) -> u64 {
     if !(s.chosen_tab is .Waiting) && s.history_marks.tab == s.chosen_tab { return s.history_marks.count }
     let count = 0u64
     if s.chosen_tab is .Waiting {
-        if s.waiting_mark is .Some(mark) && current_mark(s, mark, waiting_count(s)) { return if mark.row is .Some(_) { 1 } else { 0 } }
+        if s.waiting_mark is .Some(mark) && current_mark(s, mark, waiting_count(s)) {
+            return if mark.row is .Some(_) { 1+mark.more.len() } else { 0 }
+        }
         for index in s.pending_rows { if s.running[index].selected { count += 1 } }
         for i in 0..s.queue.len() {
             if s.queue.get(i) is .Some(job) { count += job.picks.len() }
@@ -185,20 +192,48 @@ priv fn set_waiting_mark(mut s: SolState, i: u64, selected: bool, cursor: Option
     }
 }
 
-// Only the old and new slots change on an ordinary click or arrow key.
-// Full ranges, toggles and reordered jobs still use the complete walk.
+priv fn remember_mark(mut mark: WaitingMark, i: u64) {
+    if mark.row is .None { mark.row = .Some(i) }
+    else { mark.more.push(i) }
+}
+
+// Slots inside the new range are visited later, with their old flags
+// intact so Ctrl can toggle them. Retire both endpoints on older slots.
+priv fn revisit_mark(mut s: SolState, mut next: WaitingMark, i: u64, range: QueueRange, cursor: Option<QueueEndpoints>) {
+    if i >= range.start && i < range.end { return }
+    let keep = in_selection(s.queue_search, range, true, i)
+    set_waiting_mark(mut s, i, keep, cursor)
+    if keep { remember_mark(mut next, i) }
+}
+
+// Bound the work for short ranges and Ctrl clicks. Larger selections,
+// filter refreshes and changes to the queue use the complete walk.
 priv fn replace_waiting_mark(mut s: SolState, range: QueueRange, cursor: Option<QueueEndpoints>) -> bool {
     let previous = std.mem.replace(mut s.waiting_mark, .None)
-    if range.keep || range.toggle || range.end > range.start+1 { return false }
+    let .Some(ends) = cursor else { return false }
     let rows = waiting_count(s)
-    if range.end > rows { return false }
+    if range.end > rows || range.end < range.start { return false }
+    let length = range.end-range.start
+    let limit = 128u64
+    if length > limit { return false }
+    if filtering(s.queue_search) {
+        if ends.anchor is .Some(i) && !includes_parent(s.queue_search, i) { return false }
+        if ends.caret is .Some(i) && !includes_parent(s.queue_search, i) { return false }
+    }
     let next = WaitingMark { revision: s.queue_revision, rows }
-    if in_selection(s.queue_search, range, false, range.start) { next.row = .Some(range.start) }
     let done = false
     if previous is .Some(old) && current_mark(s, old, rows) {
-        if old.row is .Some(i) { set_waiting_mark(mut s, i, false, cursor) }
-        if next.row is .Some(i) { set_waiting_mark(mut s, i, true, cursor) }
+        if range.keep && old.more.len()+1+length > limit { return false }
+        if old.unmarked is .Some(i) { set_waiting_mark(mut s, i, false, cursor) }
+        if old.row is .Some(i) { revisit_mark(mut s, mut next, i, range, cursor) }
+        for i in old.more { revisit_mark(mut s, mut next, i, range, cursor) }
         done = true
+    } else if range.keep || range.toggle { return false }
+    for i in range.start..range.end {
+        let selected = in_selection(s.queue_search, range, range.toggle && queue_selected(s, i), i)
+        if selected { remember_mark(mut next, i) }
+        else if range.toggle { next.unmarked = .Some(i) }
+        if done { set_waiting_mark(mut s, i, selected, cursor) }
     }
     s.waiting_mark = .Some(move next)
     done
@@ -333,7 +368,21 @@ priv fn select_queue(mut s: SolState, index: u64, ctrl: bool, shift: bool) {
     }, .Some(cursor))
 }
 
-priv fn remove_history(mut rows: Vec<TransferRow>, mut spans: Vec<FolderSpan>) {
+// A single mark can use the same in-place removal as a row menu action.
+// Appending results never moves a history mark. Recheck the row flag
+// before using the cached position, as in mark_history.
+priv fn single_history(s: SolState) -> Option<u64> {
+    let i = s.history_marks.last
+    if s.history_marks.tab == s.chosen_tab && s.history_marks.count == 1 && queue_selected(s, i) { return .Some(i) }
+    .None
+}
+
+priv fn remove_history(mut rows: Vec<TransferRow>, mut spans: Vec<FolderSpan>, single: Option<u64>) {
+    if single is .Some(i) {
+        assert (try rows.remove(i)).is_ok()
+        remove_parent(mut spans, i)
+        return
+    }
     let old = std.mem.replace(mut rows, [])
     spans.clear()
     for row in move old {
@@ -347,8 +396,9 @@ priv fn remove_selected(mut s: SolState) {
     if s.chosen_tab is .Waiting { adjust_selected(mut s, .Cancel, false) }
     else {
         invalidate_history(mut s.queue_search)
-        if s.chosen_tab is .Failed { remove_history(mut s.failed, mut s.queue_folders.failed) }
-        else { remove_history(mut s.succeeded, mut s.queue_folders.succeeded) }
+        let single = single_history(s)
+        if s.chosen_tab is .Failed { remove_history(mut s.failed, mut s.queue_folders.failed, single) }
+        else { remove_history(mut s.succeeded, mut s.queue_folders.succeeded, single) }
     }
     clear_queue_cursor(mut s)
     queue_changed(mut s)

@@ -51,7 +51,7 @@ test "Sol progress draws French queue sizes for both files and children" {
             defer { drop_canvas(c); drop_canvas(expected) }
             Sol.translate(c.cr, -x, 0.0)
             for child in [false, true] {
-                for frame in [c, expected] { tint(frame.cr, palette(s).body, 1.0); Sol.paint(frame.cr) }
+                for cr in [c.cr, expected.cr] { tint(cr, palette(s).body, 1.0); Sol.paint(cr) }
                 Sol.save(c.cr)
                 Sol.rect(c.cr, x, 0.0, cols.size, LINE_H)
                 Sol.clip(c.cr)
@@ -87,13 +87,12 @@ test "Sol progress keeps the remaining time visible at compact widths" {
         let cols = queue_columns(v.w, ColumnStops {})
         let strip = box(0.0, 0.0, cols.status - 14.0 - 66.0, LINE_H)
         for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
-            let c = canvas(a, art, scale)
-            let d = canvas(b, art, scale)
-            defer { drop_canvas(c); drop_canvas(d) }
             for fr in [false, true] {
                 s.prefs.french = fr
                 for (footer, first, last) in [(false, 11u64, 14u64), (false, 3511, 3514), (false, 3611, 3671), (true, 11, 14)] {
-                    for (frame, seconds) in [(c, first), (d, last)] {
+                    for (surface, seconds) in [(a, first), (b, last)] {
+                        let frame = canvas(surface, art, scale)
+                        defer drop_canvas(frame)
                         tint(frame.cr, palette(s).body, 1.0)
                         Sol.paint(frame.cr)
                         let eta = transfer_eta(seconds, 1, 1000000000, fr)
@@ -112,5 +111,31 @@ test "Sol progress keeps the remaining time visible at compact widths" {
                 }
             }
         }
+    }
+}
+
+test "Sampling transfer rates leaves text formatting to visible rows" {
+    provide { std.sys.Host } {
+        let row = TransferRow { op: .Upload, host: "test", port: 21, local: "/a", remote: "/b" }
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 512u64 }
+        let bytes = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        for i in 0..count {
+            apply_reading(mut row, FileReading {
+                started: 1, done: (i+1)*1073741824, total: count*2147483648, existing: 0, outcome: 0,
+            }, 1+(i+1)*500000000, false)
+        }
+        let elapsed = std.perf.now_ns()-start
+        let allocated = std.perf.heap_bytes()-bytes
+        if count > 10000 {
+            std.sys.Stdio.eprintln("Rates $count: ${elapsed/1000} us, $allocated bytes, row ${std.mem.size_of<TransferRow>()} bytes")
+        }
+        assert row_status(row) == "50%    2048.00 MiB/s"
+        for done in [1u64, 1048576, 123456789, std.u64.MAX] {
+            for ns in [1u64, 999999, 1000000, 1234567890, 9999999999999] {
+                assert fmt_speed(done, ns).starts_with("${short_speed(done, ns)} (")
+            }
+        }
+        assert allocated < 4096
     }
 }

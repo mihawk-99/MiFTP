@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Measure what the desktop has to do before handing a single changed
+// page to the writer. Run the writer inline so the total excludes thread
+// scheduling. Each group toggles a different row in eight separate pages.
+test "One-row edits survive incremental foreground and background queue saves" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        let count = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                    else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 8*PAGE_ROWS }
+        assert (try std.test.with_temp_dir_in(root, "miftp-queue-edit") { dir =>
+            let s = delta_state(dir, count)
+            periodic_save(mut s)
+            for background in [false, true] {
+                let rounds = if count > 10000 { 5u64 } else { 1u64 }
+                for k in 0..rounds {
+                    let total = 0u64
+                    let captured = 0u64
+                    for i in 0..8 {
+                        adjust_waiting(mut s, PAGE_ROWS*i+1, .Pause)
+                        let start = std.perf.now_ns()
+                        let .Some(job) = move start_checkpoint(mut s, true, background) else { assert false; return }
+                        captured += std.perf.now_ns()-start
+                        save_snapshot(mut job)
+                        finish_checkpoint(mut s, move job)
+                        total += std.perf.now_ns()-start
+                        assert !s.queue_dirty && !s.queue_save_error
+                    }
+                    if count > 10000 {
+                        std.sys.Stdio.eprintln("count=$count background=$background run=$k capture_us=${captured/8000} total_us=${total/8000}")
+                    }
+                }
+                let t = SolState {}
+                load_queue(mut t, s.queue_path)
+                assert t.offline.len() == count && t.failed.is_empty() && t.succeeded.is_empty()
+                for i in 0..count {
+                    assert t.offline[i].paused == (!background && i < 8*PAGE_ROWS && i%PAGE_ROWS == 1)
+                }
+            }
+        }).is_ok()
+    }
+}

@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// 1024 seven-byte paths plus 1023 newlines. Replacing the first name
+// changes the byte length without changing the number of rows or letters.
+priv fn clipboard_fixture(first: str) -> SolState {
+    let s = SolState { active: .Local, local: Browser { path: "/q" } }
+    for i in 0..1024 {
+        let name = if i == 0 { first.clone() } else { "${1000+i}" }
+        s.local.items.push(RemoteEntry { name, size: i, stamp: .Local(LocalStamp { inode: i+1 }) })
+    }
+    sort_items(mut s.local.items)
+    count_items(mut s.local)
+    select_all(mut s.local)
+    s
+}
+
+test "File clipboard round trips 8191, 8192 and longer UTF-8 selections after navigation" {
+    provide { Sol, SolTest, std.sys.Host } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        for first in ["1000", "é000", "éé00", "💾é00"] {
+            for cut in [false, true] {
+                let s = clipboard_fixture(first)
+                let expected = selected_paths(s.local)
+                capture_clipboard(mut s, cut)
+                assert s.clipboard is .Some(clip) && clip.text.len() == 8191 + first.len()-4 && clip.paths == expected
+                refresh_file_pane(mut s, .Local, Browser { path: "/dest" })
+                paste_items(mut s)
+                let .Some(job) = move s.pending else {
+                    std.sys.Stdio.eprintln("Paste of ${8191 + first.len()-4} bytes failed. ${s.status}")
+                    assert false
+                    return
+                }
+                assert job.op == (if cut { Operation.Move } else { .CopyItems })
+                assert job.source_parent == "/q" && job.destination == "/dest" && job.paths == expected
+                assert job.change.stamps.len() == 1024 && job.sizes.len() == 1024
+                for i in 0..1024 { assert job.change.stamps[i].inode == job.sizes[i]+1 }
+                assert cut == (s.clipboard is .None)
+            }
+        }
+    }
+}
+
+test "File clipboard refuses stale large cuts after clearing or replacing the clipboard" {
+    provide { Sol, SolTest, std.sys.Host } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        for replacement in ["", "unrelated", "same length", "longer", "file:///other/ok.txt"] {
+            let s = clipboard_fixture("💾é00")
+            capture_clipboard(mut s, true)
+            let .Some(clip) = s.clipboard else { assert false; return }
+            assert clip.text.len() > 8192 && clip.cut
+            // The last path is the one whose basename starts with a non-ASCII character.
+            let text = if replacement == "same length" { clip.text.replace("💾é00", "💾é01") }
+                       else if replacement == "longer" { "${clip.text}x" } else { replacement.clone() }
+            assert text != clip.text
+            assert Sol.set_clipboard(terminated(text))
+            refresh_file_pane(mut s, .Local, Browser { path: "/dest" })
+            paste_items(mut s)
+            assert s.clipboard is .None
+            if replacement.starts_with("file:") {
+                let .Some(job) = move s.pending else { assert false; return }
+                assert job.op is .CopyItems && job.paths == ["/other/ok.txt"] && job.change.stamps.is_empty()
+            } else { assert s.pending is .None && s.queue.is_empty() }
+        }
+    }
+}
+
+test "File clipboard accepts a long external URI list only when every item is valid" {
+    provide { Sol, SolTest, std.sys.Host } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let text = "copy\r\n"
+        for i in 0..2048 { text.push("file:///src/%C3%A9%20$i.txt\r\n") }
+        let s = SolState { active: .Local, local: Browser { path: "/dest" } }
+        assert Sol.set_clipboard(terminated("${text}file:///elsewhere/changed.txt"))
+        paste_items(mut s)
+        assert s.pending is .None && s.queue.is_empty()
+        assert Sol.set_clipboard(terminated(text))
+        paste_items(mut s)
+        let .Some(job) = move s.pending else { assert false; return }
+        assert job.op is .CopyItems && job.source_parent == "/src" && job.destination == "/dest"
+        assert job.paths.len() == 2048
+        for i in 0..2048 { assert job.paths[i] == "/src/é $i.txt" }
+    }
+}

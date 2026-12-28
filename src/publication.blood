@@ -87,15 +87,17 @@ priv fn remote_guard(job: FileJob) -> RemoteGuard {
     // LIST may be the only source of permissions for the replacement.
     let mode = job.target_mode
     if !job.comparison.is_empty() && job.comparison[0].remote is .Some(target) { mode = target.mode }
-    RemoteGuard { missing: job.must_create, size: job.target_size, stamp: job.target_ns, mode, identity: job.target_identity.clone() }
+    RemoteGuard { missing: job.must_create, size: job.target_size, stamp: job.target_ns, mode, identity: job.remote_identity.clone() }
 }
 
 // must_create concerns the local destination on a download. Never
 // apply that absence check to its remote source. Use the original scan
 // date when replacing a local file or resuming recovered work.
 priv fn download_guard(job: FileJob, replacing: bool, policy: ConflictPolicy) -> RemoteGuard {
-    if job.source_ns is .Some(_) && (replacing || job.revalidate || policy is .Newer) {
-        return RemoteGuard { size: .Some(job.size), stamp: job.source_ns, confirm_mdtm: policy is .Newer }
+    if (job.source_ns is .Some(_) || !job.remote_identity.is_empty()) &&
+       (replacing || job.revalidate || policy is .Newer) {
+        return RemoteGuard { size: .Some(job.size), stamp: job.source_ns, identity: job.remote_identity.clone(),
+                             confirm_mdtm: policy is .Newer }
     }
     RemoteGuard {}
 }
@@ -113,7 +115,7 @@ priv fn remote_modified(mut cli: FtpClient, path: str) -> Option<i64>
     } else if cli.feat.mdtm {
         let r = cli.send_command("MDTM $path")?
         if r.code == 213 {
-            if r.text.len() > 4 && remote_time_ns(r.text[4..]) is .Some(ns) { return .Some(ns) }
+            if mdtm_time_ns(r.text) is .Some(ns) { return .Some(ns) }
             fail FtpError { msg: "Invalid modification time for $path. Destination left unchanged." }
         }
         if r.code == 500 || r.code == 502 || r.code == 504 { cli.feat.mdtm = false }
@@ -279,17 +281,38 @@ priv fn check_remote_facts(mut cli: FtpClient, path: str, guard: RemoteGuard, pr
                 // another MDTM even when MLST reports a matching date.
                 if !guard.confirm_mdtm || !cli.feat.mdtm { return }
             }
+            // MLST can be the first reply to supply a file identifier.
+            // Carry it into any fallback that obtains the missing date.
+            if guard.stamp is .Some(_) && guard.identity.is_empty() && entry.stamp is .Remote(id) {
+                check_guard_time(mut cli, path, RemoteGuard { identity: id.clone(), ..guard.clone() })?
+                return
+            }
         } else if cli.file_size(path)? != expected {
             fail FtpError { msg: "Remote file changed during transfer: $path" }
         }
     }
+    check_guard_time(mut cli, path, guard)?
+}
+
+priv fn check_guard_time(mut cli: FtpClient, path: str, guard: RemoteGuard)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
     if guard.stamp is .Some(expected) {
         // Perform this check after any slow readback. Touching a file
         // changes the overwrite decision even if its bytes still match.
         let current = remote_modified(mut cli, path)?
-        if current is .None && sync_remote_entry(mut cli, path)? is .Some(entry) &&
-           !entry.is_dir && !entry.is_symlink {
-            current = remote_time_ns(entry.modify)
+        if current is .None {
+            // The fallback can observe a different file from the first
+            // probe. Never borrow that object's timestamp as confirmation.
+            let ignored = ""
+            let owned = false
+            if probe_remote_entry(mut cli, path, mut ignored, .Ready, mut owned, guard)? is .Some(entry) {
+                check_partial_target(path, entry, guard)?
+                if !guard.identity.is_empty() && listing_unique(entry) != guard.identity {
+                    fail FtpError { msg: "Remote file changed during transfer: $path" }
+                }
+                current = remote_time_ns(entry.modify)
+            }
         }
         if current != .Some(expected) {
             fail FtpError { msg: "Remote modification time changed during transfer: $path" }

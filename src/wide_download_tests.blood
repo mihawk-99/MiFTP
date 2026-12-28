@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv layer Net.StoppedDownload(closed: std.sync.WaitFlag): std.sys.Net needs { std.sys.Net, std.sys.Fs } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        assert false
+        fail std.sys.IoError { kind: .WouldBlock, path: "" }
+    }
+    fn send_from(fd: std.os.Fd, bytes: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        assert false
+        fail std.sys.IoError { kind: .WouldBlock, path: "" }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close_quiet(move fd)
+        closed.notify_all()
+    }
+    ..
+}
+
+// The producer cannot complete a full page until a worker drains it.
+// Use the inert control layer so no test connection can leave the process.
+priv fn stop_full_download(pause: bool, closed: std.sync.WaitFlag)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, SecureIO, std.tasks.Tasks }
+{
+    provide { Net.StoppedDownload(closed) } {
+        let .Ok(peer) = try std.sys.SocketAddr.parse_ip("127.0.0.1", 21) else { assert false; return }
+        let .Ok(fd) = try std.sys.Fs.open("package.blood", .Read) else { assert false; return }
+        let cfg = ServerConfig {}
+        let feat = ServerFeatures { probed: true, mlsd: true, mlst: true }
+        let slots = transfer_slots(1)
+        let meter = TransferMeter {}
+        meter.scanning.store(true, .Release)
+        prepare_scan(meter, slots, false, 1)
+        let startup = UploadStart {}
+        defer close_startup(move startup)
+        let queue = std.sync.Mutex.new(ReadyFiles {})
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        let errors = std.sync.Mutex.new<Vec<str>>([])
+        let pool = FilePool { upload: false }
+        let refresh = UploadRefresh {}
+        defer close_refresh(move refresh)
+        for i in 0..READY_LIMIT {
+            let job = FileJob { local_path: "/item-$i", remote_path: "/item-$i", size: 1 }
+            assert queue_file(queue, meter, move job, false) == (i+1 == READY_LIMIT)
+        }
+        let cli = FtpClient { cfg: cfg.clone(), feat, peer, ctrl_fd: move fd,
+                              rx_buf: std.bytes.Bytes.new(), rx_pos: 0, io_buf: std.bytes.Bytes.new() }
+        save_scanner(startup, .Some(move cli), SCAN_IDLE)
+        startup.ready.notify_all()
+        startup.peers.notify_all()
+        meter.batch.paused.store(pause, .Release)
+        meter.batch.cancelled.store(!pause, .Release)
+        scope {
+            let token = std.tasks.scope_token()
+            let worker = fork {
+                start_file_worker(token, slots, pool, meter, cfg, feat,
+                                  EngineOptions {}, queue, errors, notices, 0, refresh, startup)
+            }
+            let start = std.perf.now_ns()
+            // A cancelled row returns its slot before the next one takes
+            // it. Wait for the entire page to settle while the producer
+            // is still active, not a transient zero between two claims.
+            let released = false
+            loop {
+                let drained = if pause {
+                    queue.with { mut ready => ready.files.is_empty() && ready.paused.len() == READY_LIMIT }
+                } else { pool.failed.load(.Acquire) == READY_LIMIT }
+                if drained && meter.preparing.load(.Acquire) == 0 && slots.active.load(.Acquire) == 0 {
+                    released = true
+                    break
+                }
+                if (try await_socket(start, 3)).is_err() { break }
+            }
+            meter.scanning.store(false, .Release)
+            if meter.preparing.swap(0, .AcqRel) > 0 { release_transfer(slots, meter.quota, false) }
+            meter.batch.cancelled.store(true, .Release)
+            let _ = meter.reorder.fetch_add(1, .Release)
+            std.tasks.Task.join_ok(move worker)
+            assert released
+        }
+        assert closed.is_set() && slots.active.load(.Acquire) == 0 && slots.streams.load(.Acquire) == 0
+        assert pool.failed.load(.Acquire) == READY_LIMIT && pool.completed.load(.Acquire) == 0
+        let _ = std.sync.Mutex.into_inner(move queue)
+        let _ = std.sync.Mutex.into_inner(move notices)
+        let _ = std.sync.Mutex.into_inner(move errors)
+    }
+}
+
+test "Pause and cancel drain a full download page before the producer finishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        for pause in [true, false] {
+            let closed = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move closed)
+            stop_full_download(pause, closed)
+        }
+    }
+}

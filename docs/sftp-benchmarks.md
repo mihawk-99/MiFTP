@@ -57,3 +57,34 @@ python3 tests/sftp_performance_test.py build/before build/after --direction uplo
 python3 tests/sftp_performance_test.py build/before build/after --direction upload --runs 6 --files 16 --delay 10
 python3 tests/sftp_performance_test.py build/before build/after --direction upload --runs 6 --private
 ```
+
+## SFTP read window and network latency
+
+A 32 MiB download with 40 ms of simulated round-trip delay finished in 2.128 seconds, down from 4.072 seconds. The larger read window kept more requests in flight while the server responded. Verified uploads also benefited during readback.
+
+The table gives median seconds from CLI launch to exit. The two optimized Linux binaries used libssh2 1.11.1 and the same AsyncSSH 2.20.0 server fixture. Their SHA-256 prefixes were `5c1af7fd753f` and `b46e46f06cb2`. Each pair ran against fresh destinations in alternating order. The client, relay and server shared three logical CPUs. Each large file had 11 extra bytes to exercise a partial final block.
+
+| Workload | Added round trip | Pairs | Before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Download 32 MiB | 40 ms | 3 | 4.072 | 2.128 |
+| Download and verify 16 MiB | 30 ms | 3 | 3.165 | 1.763 |
+| Upload and verify 16 MiB | 30 ms | 3 | 2.816 | 2.086 |
+| Download 4 MiB at 2 MiB/s | 20 ms | 2 | 2.624 | 2.611 |
+| Download 32 MiB | None | 11 | 0.364 | 0.367 |
+| Download 100 small files | None | 4 | 0.209 | 0.207 |
+| Upload 100 small files | None | 4 | 0.275 | 0.278 |
+
+For the 40 ms trials, the server recorded up to 62 READ requests per session in one round trip, up from 18. Both builds issued about 1,130 requests per file. Each buffer starts at 128 KiB. After a successful read, the cap rises to 448 KiB and shrinks near EOF. A separate server fixture rejected requests larger than 8 KiB. Both builds needed one retry to transfer 3 MiB plus 11 bytes and both issued 18 refused requests before retrying. The rate-limited trials made 148 READ requests each. The small files were 8 KiB each, spread over four folders with eight workers. Their timings differed by at most 1.1%. The 11 local download pairs combine two runs of three and eight pairs.
+
+A December 28 repeat compared `48b0d29` (binary `c2a69e0f8919`) with an integrated build (`649c4a8b6646`). The same delayed workloads and pair counts gave 3.915 → 1.961 s for the 32 MiB download, 3.095 → 1.698 s for the verified download and 2.727 → 2.024 s for the verified upload. The capped download took 2.582 and 2.580 s. Two pairs of 100 small files took 127 and 124 ms to download and 181 ms to upload in both builds.
+
+The `--rtt` relay delays both directions of the SSH stream by half the requested interval. It lets multiple messages travel concurrently, including during authentication. The results describe this loopback simulation. Real links can also have packet loss, jitter and bandwidth limits.
+
+```sh
+python3 tests/sftp_performance_test.py build/before build/after --direction download --files 1 --size 33554443 --workers 1 --runs 3 --rtt 40
+python3 tests/sftp_performance_test.py build/before build/after --files 1 --size 16777227 --workers 1 --runs 3 --rtt 30 --verify
+python3 tests/sftp_performance_test.py build/before build/after --direction download --files 1 --size 4194315 --workers 1 --runs 2 --rtt 20 --download-limit 2048
+python3 tests/sftp_performance_test.py build/before build/after --direction download --files 1 --size 33554443 --workers 1 --runs 3
+python3 tests/sftp_performance_test.py build/before build/after --direction download --files 1 --size 33554443 --workers 1 --runs 8
+python3 tests/sftp_performance_test.py build/before build/after --files 100 --folders 4 --workers 8 --runs 4
+```

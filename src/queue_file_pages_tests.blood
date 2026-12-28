@@ -27,7 +27,7 @@ priv fn check_file_pages(root: str) needs { std.sys.Fs } {
         row.verify_existing = strict
         row.verify = strict
         row.preserve_time = !strict
-        row.encoding = if strict { "WINDOWS-1252" } else { "UTF-8" }
+        row.encoding = encoding_id(if strict { "WINDOWS-1252" } else { "UTF-8" })
         row.policy = if strict { .SkipSameSize } else { .Overwrite }
         row.stage_id = if strict { "123-456" } else { "" }
         let page: Vec<SavedTransfer> = [saved_row(row, 0), saved_row(row, 0), saved_row(row, 0)]
@@ -46,6 +46,9 @@ priv fn check_file_pages(root: str) needs { std.sys.Fs } {
     }
     let mixed: Vec<SavedTransfer> = [saved_row(row, 0), saved_row(row, 0)]
     mixed[1].filters = .Some(TransferFilters { files: "*.log" })
+    compare_file_page(mut writer, mixed, false)
+    mixed[0].filters = mixed[1].filters.clone()
+    compare_file_page(mut writer, mixed, true)
     mixed[1].schedule = .Some(SavedSchedule { start_utc: 123, paused: false })
     mixed[1].paused = true
     compare_file_page(mut writer, mixed, false)
@@ -57,5 +60,144 @@ priv fn check_file_pages(root: str) needs { std.sys.Fs } {
 test "Flat file pages preserve escaping, verification modes and all mixed recovery metadata" {
     provide { std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => check_file_pages(root) }).is_ok()
+    }
+}
+
+test "A flat dispatch checkpoint writes identical file pages without per-file copies" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-live-pages") { dir =>
+            let n = 4097u64
+            let s = delta_state(dir, n)
+            for i in 0..n {
+                s.running[i].local = "/incoming/folder with a long path/quoted-\"-$i.txt"
+                s.running[i].remote = "/data/a différent long path/quoted-\"-$i.txt"
+                s.running[i].stage_id = "12345-1749279649000000000"
+                s.running[i].policy = if i < PAGE_ROWS { .Overwrite } else { .Resume }
+                s.running[i].size = i
+                s.running[i].paused = i%5 == 0
+                s.running[i].priority = (1+i%3).to_u8()
+                s.running[i].started = i%7 == 0
+                s.running[i].recovering = i%11 == 0
+                s.running[i].origin = row_origin(.Some(QueueOrigin { dir: false, modified: .Some(i.to_i64()) }))
+            }
+            let allocations = std.perf.heap_allocs()
+            periodic_save(mut s)
+            let used = std.perf.heap_allocs()-allocations
+            let reference = QueueWriter { path: s.queue_path.clone(), paged: true, available: s.queue_parts.clone(),
+                                          manifest: SavedQueue { rows: [], paused: false } }
+            let page: Vec<SavedTransfer> = []
+            for i in 0..n {
+                page.push(saved_row(s.running[i], 0))
+                if page.len() == PAGE_ROWS || i+1 == n {
+                    let .Ok(id) = try write_file_page(mut reference, page) else { assert false; return }
+                    assert s.running_index.pages[i/PAGE_ROWS] is .Saved(key) && key == id
+                    page.clear()
+                }
+            }
+            assert used < 2*n
+        }).is_ok()
+    }
+}
+
+test "Matching exclusions share a header without losing queue state on any page" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-headers") { dir =>
+            let s = delta_state(dir, 2051)
+            let times: Vec<Option<i64>> = [.None, .Some(std.i64.MIN), .Some(0), .Some(std.i64.MAX), .Some(-50)]
+            let filters = TransferFilters { files: "*.bak;*.tmp", folders: "dossier spécial", sensitive: true }
+            for i in 0..s.running.len() {
+                s.running[i].extras = row_extras(row_slot(filters.clone()), [], [])
+                s.running[i].stage_id = "12345-1749279649000000000"
+                s.running[i].policy = .Resume
+                s.running[i].priority = (i%3+1).to_u8()
+                s.running[i].paused = i%7 == 0
+                s.running[i].started = i%5 == 0
+                s.running[i].size = i*64117
+                if i%9 != 0 {
+                    s.running[i].origin = row_origin(.Some(QueueOrigin {
+                        dir: i%11 == 0, modified: times[i%times.len()], size_known: i%3 != 0,
+                    }))
+                }
+            }
+            assert flat_file_page(s.running, 0, PAGE_ROWS, 1)
+            let expected = queue_text(s)
+            let before = std.perf.heap_allocs()
+            periodic_save(mut s)
+            assert std.perf.heap_allocs()-before < s.running.len()
+            let idle = SolState {}
+            load_queue(mut idle, s.queue_path)
+            assert idle.offline.len() == 2051 && queue_text(idle) == expected
+            idle.offline[PAGE_ROWS+4].priority = 3
+            idle.offline[PAGE_ROWS+4].paused = true
+            queue_changed(mut idle)
+            periodic_save(mut idle)
+            let after = SolState {}
+            load_queue(mut after, s.queue_path)
+            assert queue_text(after) == queue_text(idle)
+            // Continue with the most recent manifest and its page inventory.
+            s = move after
+            s.running = std.mem.replace(mut s.offline, [])
+            for i in 0..s.running.len() {
+                s.running[i].outcome = if i%3 == 0 { FILE_SKIPPED } else { FILE_OK }
+            }
+            archive_transfer(mut s, false, "")
+            assert flat_file_page(s.succeeded, 0, PAGE_ROWS, 4)
+            let first = std.perf.heap_allocs()
+            periodic_save(mut s)
+            assert std.perf.heap_allocs()-first < s.succeeded.len()
+            let done = SolState {}
+            load_queue(mut done, s.queue_path)
+            assert done.succeeded.len() == 2051 && queue_text(done) == queue_text(s)
+        }).is_ok()
+    }
+}
+
+test "Page shifts keep every row's filters without retaining stale checkpoint keys" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-filtered-pages") { dir =>
+            let n = 2*PAGE_ROWS + 1
+            let s = delta_state(dir, n)
+            for i in 0..n {
+                let filters = TransferFilters { files: "file-$i.*", folders: ".cache" }
+                s.running[i].extras = row_extras(row_slot(move filters), [], [])
+            }
+            assert !flat_file_page(s.running, 0, PAGE_ROWS, 1)
+            periodic_save(mut s)
+            assert s.running[PAGE_ROWS].extras[0].keys.len() == 1
+            let _ = try s.running.remove(0)
+            sync_queue_rows(mut s)
+            queue_changed(mut s)
+            periodic_save(mut s)
+            let restored = SolState {}
+            load_queue(mut restored, s.queue_path)
+            assert restored.offline.len() == n-1
+            for i in 0..n-1 {
+                let row: view TransferRow = s.running[i]
+                assert row.extras[0].keys.is_empty() == (i%PAGE_ROWS != 0)
+                assert row_filters(restored.offline[i]) is .Some(f) && f.files == "file-${i+1}.*" && f.folders == ".cache"
+            }
+        }).is_ok()
+    }
+}
+
+test "A single different live file preserves its account, timing and recovery fields" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-mixed-pages") { dir =>
+            let s = delta_state(dir, 4*PAGE_ROWS)
+            s.running[123].host = "second.example"
+            s.running[PAGE_ROWS+87].start_utc = 1800000000
+            s.running[2*PAGE_ROWS+23].extras = row_extras(row_slot(TransferFilters { files: "*.tmp" }), [], [])
+            s.running[3*PAGE_ROWS+42].verify_existing = true
+            s.running[3*PAGE_ROWS+42].verify = true
+            let expected = queue_text(s)
+            periodic_save(mut s)
+            let restored = SolState {}
+            load_queue(mut restored, s.queue_path)
+            assert queue_text(restored) == expected
+        }).is_ok()
     }
 }

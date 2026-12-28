@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn wide_remote_listing(n: u64) -> Browser {
+    let pane = Browser { path: "/big/long" }
+    pane.items.reserve(n)
+    for i in 0..n {
+        let j = 1000000 + i
+        pane.items.push(RemoteEntry {
+            name: "project-snapshot-${j}-export-final.bin", size: 2048, mode: "0644",
+            modify: "20261227023143", stamp: .Remote("d1-i${j}"),
+        })
+    }
+    move pane
+}
+
+test "Both file panes share one retired listing across rapid folder changes" {
+    let s = SolState { connected: true }
+    let n = BACKGROUND_ROWS+1
+    s.local = wide_remote_listing(n)
+    s.remote = wide_remote_listing(n+1)
+    refresh_file_pane(mut s, .Local, Browser { path: "/elsewhere" })
+    assert s.local.items.is_empty() && s.retired_listing.len() == n
+    refresh_file_pane(mut s, .Remote, Browser { path: "/other" })
+    assert s.remote.items.is_empty() && s.retired_listing.len() == n
+    assert s.remote.path == "/other" && s.local.path == "/elsewhere"
+}
+
+test "Partial refresh preserves both selections while releasing an earlier listing" {
+    let s = SolState { connected: true, busy: .Refresh, remote_rows: 10, local_rows: 10 }
+    s.retired_listing = [RemoteEntry { name: "leftover" }]
+    s.local = Browser { path: "/keep", items: [RemoteEntry { name: "local" }] }
+    s.remote = Browser { path: "/server", items: [RemoteEntry { name: "work" }] }
+    select_row(mut s.local, 0, 10)
+    select_row(mut s.remote, 0, 10)
+    let newer = Browser { path: "/server", items: [RemoteEntry { name: "added" }, RemoteEntry { name: "work" }] }
+    finish_job(mut s, SolReply { remote: .Some(move newer) })
+    assert s.local.path == "/keep" && s.local.items.len() == 1 && s.local.marked.has_row("local")
+    assert s.remote.path == "/server" && s.remote.items.len() == 2
+    assert s.remote.items[s.remote.selected].name == "work" && s.remote.marked.has_row("work")
+    assert !s.remote.marked.has_row("added")
+    assert s.retired_listing.len() == 1 && s.retired_listing[0].name == "leftover"
+}
+
+test "Remote navigation paints the parent while retiring the previous listing in bounded steps" {
+    provide { Sol, SolTest, DesktopEvents, std.sys.Host, std.tasks.PoolTasks } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"Remote listing", 960, 640, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        let (art, sky_path) = startup_art()
+        let d = Desktop { window: win, renderer, art, sky_path, hand: 0, beam: 0, start: std.perf.now_ns() }
+        defer drop_art(d.art)
+        defer destroy_layers(d)
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 } else { 2*BACKGROUND_ROWS+1 }
+        let s = SolState { connected: true }
+        s.prefs.light = true
+        assert resize(mut d, mut s)
+        let next = scope {
+            let listing = fork { wide_remote_listing(n) }
+            std.tasks.Task.join_ok(move listing)
+        }
+        refresh_file_pane(mut s, .Remote, move next)
+        d.dirty = true
+        assert present(mut d, s)
+        let old_target = Action.Row { pane: .Remote, index: 1 }
+        assert fit_target(d.hits, old_target).w > 0.0
+        assert s.remote.file_count == n && s.remote.total_bytes == n*2048
+        assert s.remote_tree.nodes.len() == 3 && s.remote_tree.nodes[2].leaf
+        let start = std.perf.now_ns()
+        refresh_file_pane(mut s, .Remote, Browser { path: "/big", items: [RemoteEntry { name: "long", is_dir: true }] })
+        d.dirty = true
+        assert s.retired_listing.len() == n && s.remote.dir_count == 1
+        assert s.remote.marked.has_row("long") && s.remote_tree.nodes[1].open
+        pump(mut d, mut s)
+        let painted = std.perf.now_ns()
+        assert !s.quit && s.retired_listing.len() == n-BACKGROUND_ROWS
+        assert fit_target(d.hits, .Row { pane: .Remote, index: 0 }).w > 0.0
+        for target in d.hits { assert target.action != old_target }
+        let worst = painted-start
+        let last = painted
+        while !s.retired_listing.is_empty() {
+            let before = s.retired_listing.len()
+            pump(mut d, mut s)
+            let now = std.perf.now_ns()
+            worst = std.num.max(worst, now-last)
+            last = now
+            assert !s.quit && s.retired_listing.len() == before-std.num.min(before, BACKGROUND_ROWS)
+        }
+        assert s.remote.items.len() == 1 && s.remote.marked.has_row("long")
+        if n > 100000 {
+            std.sys.Stdio.eprintln("Rows $n, first poll ${(painted-start)/1000} us, worst ${worst/1000} us, total ${(last-start)/1000} us")
+        }
+    }
+}

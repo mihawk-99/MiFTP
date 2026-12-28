@@ -158,3 +158,60 @@ test "Clearing many waiting jobs releases their storage outside the desktop even
         }
     }
 }
+
+test "Closing before the last sample keeps published warnings out of automatic recovery" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.paths = ["/work/a", "/work/b", "/work/interrupted", "/work/cancelled"]
+    job.destination = "/data"
+    begin_job(mut s, move job)
+    s.pending = .None
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    for i in 0..4 {
+        expect_file(meter.rows[i], 1)
+        let reason = if i == 0 { PUBLISHED_MISMATCH } else if i == 1 { PUBLISHED_UNVERIFIED } else { "Cancelled" }
+        post_notice(notices, ChildNotice { batch: 0, row: i, worker: 0, standalone: true, outcome: FILE_FAILED, error: reason })
+        finish_file(meter.rows[i], false, false)
+        if i%2 == 1 { adjust_waiting(mut s, i, .Cancel) }
+    }
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count: 4, children: [ChildSlot {}], meter: std.sync.Shared.new(move meter) })
+    collect_notices(mut s, mut live, notices)
+    for batch in move live {
+        let _ = refresh_batch(mut s.running, batch, 2, false)
+        release_monitor(move batch)
+    }
+    assert s.running[0].status == PUBLISHED_MISMATCH && s.running[1].status == PUBLISHED_UNVERIFIED
+    prepare_quit_rows(mut s)
+    let restored = fixture()
+    assert restore_queue(mut restored, queue_text(s))
+    assert restored.failed.len() == 3 && restored.offline.len() == 1
+    assert restored.failed[0].status == PUBLISHED_MISMATCH && restored.failed[1].status == PUBLISHED_UNVERIFIED
+    assert restored.failed[2].status == "Cancelled"
+    assert restored.offline[0].local == "/work/interrupted"
+}
+
+test "Closing after cancelling a folder retains published child warnings in failed history" {
+    let s = fixture()
+    let job = queue_test_job(s, .Upload, "/work/tree", "/data", 2)
+    s.running = transfer_rows(job)
+    s.running[0].scanned = true
+    s.running[0].started = true
+    s.running[0].children = [
+        ChildFile { name: "warning", size: 5, outcome: FILE_FAILED, error: PUBLISHED_MISMATCH },
+        ChildFile { name: "cancelled", size: 2, outcome: FILE_FAILED, cancelled: true, error: PUBLISHED_UNVERIFIED },
+        ChildFile { name: "pending", size: 3 },
+    ]
+    sync_queue_rows(mut s)
+    adjust_waiting(mut s, 0, .Cancel)
+    s.running[0].outcome = FILE_FAILED
+    prepare_quit_rows(mut s)
+    let t = fixture()
+    assert restore_queue(mut t, queue_text(s))
+    assert t.offline.is_empty() && t.failed.len() == 1
+    assert t.failed[0].children[0].error == PUBLISHED_MISMATCH
+    assert t.failed[0].children[1].error == PUBLISHED_UNVERIFIED && t.failed[0].children[1].cancelled
+}

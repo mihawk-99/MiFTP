@@ -32,6 +32,15 @@ priv fn queue_heading(c: Canvas, s: SolState, x: f64, y: f64, width: f64, captio
     segment(c.cr, x + width - 0.5, y, x + width - 0.5, y + 32.0, p.border, 1.0)
 }
 
+// A restored entry carries a fixed reason. A live failure may carry
+// additional detail, so only translate known labels and warnings.
+priv fn failure_label(s: SolState, message: str) -> str {
+    let hint = failure_hint(message)
+    if hint == message || published_warning(message) is .Some(_) ||
+       message.starts_with("Partial upload may have another name.") { return tr(s, hint) }
+    message.clone()
+}
+
 // Never use the batch totals for a file's text or progress bar.
 priv fn row_status(row: TransferRow) -> str {
     if row.cancelled { return "Cancelling…" }
@@ -43,7 +52,7 @@ priv fn row_status(row: TransferRow) -> str {
     if row.progress >= 1.0 { return "Finishing…" }
     if row.transferred == 0 && row.progress == 0.0 { return "Starting…" }
     let amount = if row.size == 0 { fmt_bytes(row.transferred) } else { "${(row.progress*100.0).to_u64()}%" }
-    if row.speed.is_empty() { amount } else { "$amount    ${row.speed}" }
+    if row.speed_bps is .Some(rate) { "$amount    ${mib_rate(rate)}" } else { amount }
 }
 
 // Vector controls keep the hit areas and glyphs consistent across fonts and scales.
@@ -228,9 +237,9 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
           } else if waiting {
               if !row.status.is_empty() { row.status.clone() }
               else if s.paused || row.paused { tr(s, "Paused") } else { tr(s, "Queued") }
-          } else if row.cancelled { tr(s, "Cancelled") }
+          } else if row.cancelled { tr(s, cancelled_reason(row.status)) }
           else if s.chosen_tab is .Successful { if row.outcome == FILE_SKIPPED { tr(s, "Skipped") } else { tr(s, "Successful") } }
-          else { row.status.clone() }
+          else { failure_label(s, row.status) }
         cell(c, status, text, fg, if row.start_utc > 0 { .MiddleEllipsis } else { .Left })
     }
     if can_pause {
@@ -368,7 +377,7 @@ priv fn status_bar(c: Canvas, v: Layout, s: SolState) needs { Sol } {
     }
     if s.hover is .Row { pane, index } && !s.queue_save_error && !note.is_empty() {
         let list = if pane is .Local { s.local } else { s.remote }
-        let marked = index < list.items.len() && list.marked.contains_str(list.items[index].name)
+        let marked = index < list.items.len() && list.marked.has_row(list.items[index].name)
         let hint = if marked { tr(s, "Drag to a folder or .. to move. Ctrl toggles, Shift extends.") }
                    else { tr(s, "Drag in Filesize to select. Double-click to open or transfer.") }
         let offset = ui_width(c, note) + 18.0
@@ -410,7 +419,7 @@ priv fn queue_lines(s: SolState) -> u64 {
 // A saved result describes the previous run. Recovery must still confirm
 // the file before the queue can claim success. Never echo a saved error.
 priv fn inventory_status(s: SolState, parent: TransferRow, file: ChildFile, offline: bool) -> str {
-    if file.cancelled { return tr(s, if file.outcome == 0 { "Cancellation pending" } else { "Cancelled" }) }
+    if file.cancelled { return tr(s, if file.outcome == 0 { "Cancellation pending" } else { cancelled_reason(file.error) }) }
     if file.outcome == FILE_FAILED { return tr_value(s, "Last error · %1", tr(s, failure_hint(file.error))) }
     if file.outcome == FILE_OK { return tr(s, "Copied · awaiting verification") }
     if file.outcome == FILE_SKIPPED { return tr(s, "Skipped · awaiting verification") }
@@ -453,9 +462,10 @@ priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: Transf
         // Translate known results only. A server message may happen to match
         // an unrelated menu label, and a pending cancellation is still live.
         let text = if saved { inventory_status(s, parent, file, hit.offline) }
-                   else if file.cancelled && (file.outcome != 0 || !(s.chosen_tab is .Waiting)) { tr(s, "Cancelled") }
+                   else if file.cancelled && (file.outcome != 0 || !(s.chosen_tab is .Waiting)) { tr(s, cancelled_reason(file.error)) }
+                   else if s.chosen_tab is .Failed && file.outcome == 0 && !row.paused { tr(s, "Awaiting retry") }
                    else if file.outcome == FILE_FAILED && !file.error.is_empty() {
-                       if file.error == failure_hint(file.error) { tr(s, file.error) } else { file.error.clone() }
+                       failure_label(s, file.error)
                    } else { tr(s, row_status(row)) }
         cell(c, status, text, fg, .Left)
     }

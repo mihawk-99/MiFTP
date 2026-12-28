@@ -144,25 +144,53 @@ def check_pages(journal, rows):
     return len(active), journal.stat().st_size + sum((folder / key).stat().st_size for key in active)
 
 
-def check_history(journal, count, flat, recovery=False):
-    rows = read_queue(journal)
-    assert len(rows) == (count if flat else 1)
-    if flat:
-        groups = [rows]
-    else:
-        folder = rows[0]
+def history_entries(journal, inline, keys):
+    # The desktop accepts either inline entries or nonempty bounded pages.
+    # Stream the latter without retaining a million dictionaries at once.
+    assert isinstance(inline, list) and isinstance(keys, list) and not (inline and keys)
+    yield from inline
+    for key in keys:
+        batch = page(journal, key)
+        assert isinstance(batch, list) and 1 <= len(batch) <= PAGE_ROWS, key
+        yield from batch
+        del batch
+
+
+def check_history(journal, count, flat, recovery=False, *, fixture=None):
+    def check_endpoints(row, suffix):
+        if fixture is not None:
+            for field in ("host", "port", "user", "protocol", "upload"):
+                assert row[field] == fixture[field], (field, row[field], fixture[field])
+            for field in ("local", "remote"):
+                assert row[field] == fixture[field] + suffix, (field, row[field], fixture[field] + suffix)
+
+    manifest = json.loads(journal.read_bytes())
+    keys = manifest.get("pages", [])
+    files = history_entries(journal, manifest["rows"], keys)
+    folders, parts = [], []
+    if not flat:
+        folders = list(islice(files, 2))
+        assert len(folders) == 1
+        folder = folders[0]
         assert folder["outcome"] == 1 and not folder.get("incomplete_scan"), folder.get("reason")
-        groups = (page(journal, key) for key in folder.get("parts", [])) if folder.get("parts") else [folder["children"]]
+        assert not folder.get("remaining_dirs")
+        check_endpoints(folder, "")
+        parts = folder.get("parts", [])
+        files = history_entries(journal, folder.get("children", []), parts)
+    assert manifest["version"] == (2 if keys or parts else 1)
     seen = bytearray(count)
-    for group in groups:
-        for file in group:
-            leaf = Path(file["remote"]).name if flat else file["name"]
-            assert file["outcome"] == 1 or (recovery and file["outcome"] == 2), (leaf, file.get("reason") or file.get("error"))
-            i = int(Path(leaf).stem)
-            assert 0 <= i < count and leaf == name(i, flat) and not seen[i], leaf
-            seen[i] = 1
+    for file in files:
+        leaf = file["remote"].rsplit("/", 1)[-1] if flat else file["name"]
+        assert file["outcome"] == 1 or (recovery and file["outcome"] == 2), (leaf, file.get("reason") or file.get("error"))
+        i = int(leaf.rsplit("/", 1)[-1].split(".", 1)[0])
+        assert 0 <= i < count and leaf == name(i, flat) and not seen[i], leaf
+        assert file["size"] == len(content(i)), (leaf, file["size"])
+        if flat:
+            assert not file.get("parts") and not file.get("children") and not file.get("remaining_dirs"), leaf
+            check_endpoints(file, "/" + leaf)
+        seen[i] = 1
     assert all(seen), seen.count(0)
-    return check_pages(journal, rows)
+    return check_pages(journal, folders)
 
 
 def ui_metrics(path, launch_ns):
@@ -219,24 +247,30 @@ def partial_checkpoint(journal, metadata, flat):
     # Avoid another full history scan on every progress update. The desktop
     # normally puts live rows first and finished rows last. Small queues may
     # span just one page or still use inline rows.
-    rows = metadata["rows"]
+    completed = "Transfer completed before a partial checkpoint was observed. Try a larger workload."
+    sample, keys = metadata["rows"], metadata.get("pages", [])
+    undiscovered = False
+    if not flat:
+        folder, = history_entries(journal, sample, keys)
+        if folder["outcome"]:
+            raise AssertionError(completed)
+        sample, keys = folder.get("children", []), folder.get("parts", [])
+        undiscovered = bool(folder.get("remaining_dirs"))
+    if keys:
+        sample = sample + page(journal, keys[0])
+    if len(keys) > 1:
+        sample.extend(page(journal, keys[-1]))
+    success = any(item["outcome"] == 1 for item in sample)
+    if undiscovered or any(item["outcome"] == 0 for item in sample):
+        return success
+    for key in keys[1:-1]:
+        batch = page(journal, key)
+        success = success or any(item["outcome"] == 1 for item in batch)
+        if any(item["outcome"] == 0 for item in batch):
+            return success
     if flat:
-        keys = metadata.get("pages", [])
-        sample = rows + page(journal, keys[0]) if keys else rows
-        if len(keys) > 1:
-            sample.extend(page(journal, keys[-1]))
-        if not any(item["outcome"] for item in sample):
-            return False
-        if not all(item["outcome"] for item in sample):
-            return True
-        for key in keys[1:-1]:
-            if any(not item["outcome"] for item in page(journal, key)):
-                return True
-    elif not rows[0]["outcome"]:
-        keys = rows[0].get("parts", [])
-        sample = page(journal, keys[0]) if keys else rows[0].get("children", [])
-        return any(item["outcome"] for item in sample)
-    raise AssertionError("Transfer completed before a partial checkpoint was observed. Try a larger workload.")
+        raise AssertionError(completed)
+    return False
 
 
 def interrupt_transfer(command, env, journal, flat, timeout):
@@ -261,7 +295,9 @@ def interrupt_transfer(command, env, journal, flat, timeout):
                     continue
             except FileNotFoundError:
                 continue
-            keys = metadata.get("pages", []) if flat else metadata["rows"][0].get("parts", [])
+            keys = metadata.get("pages", [])
+            if not flat and metadata["rows"]:
+                keys = metadata["rows"][0].get("parts", [])
             child.kill()
             assert child.wait(10) == -signal.SIGKILL
             print(f"Interrupted transfer after {len(keys):,} checkpoint pages")
@@ -287,6 +323,7 @@ def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=60
                MIFTP_REDUCED_MOTION="1", DBUS_SESSION_BUS_ADDRESS="disabled:",
                XDG_RUNTIME_DIR=str(root))
     if ui:
+        env["MIFTP_SCALE_INTERVAL_MS"] = str(ui)
         helper = Path(__file__).with_name("scale_ui.c")
         library = root / "scale-ui.so"
         subprocess.run(["cc", "-O2", "-fPIC", "-shared", helper, "-o", library, "-ldl", "-lSDL3"], check=True)
@@ -366,7 +403,7 @@ def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=60
         finally:
             stop(child)
         try:
-            pages, storage = check_history(journal, count, flat, crash)
+            pages, storage = check_history(journal, count, flat, crash, fixture=row)
         except AssertionError:
             if verbose:
                 with trace.open() as log:
@@ -398,7 +435,7 @@ def isolated(options):
             "python3", "-u", "/tests/scale_test.py", "--binary", "/clients/miftp",
             "--files", str(options.files), "--workers", str(options.workers), "--direction", options.direction,
             "--timeout", str(options.timeout), "--scratch", "/bench",
-            *(["--flat"] if options.flat else []), *(["--ui"] if options.ui else []),
+            *(["--flat"] if options.flat else []), *(["--ui", str(options.ui)] if options.ui else []),
             *(["--crash"] if options.crash else []),
         ]
         subprocess.run(command, check=True)
@@ -415,7 +452,8 @@ if __name__ == "__main__":
     args.add_argument("--isolated", action="store_true", help="Run in a private bubblewrap network and filesystem")
     args.add_argument("--binary", type=Path, default=MIFTP_BIN)
     args.add_argument("--scratch", type=Path, help="Parent of the private temporary tree")
-    args.add_argument("--ui", action="store_true", help="Measure SDL redraw latency every 200 ms (Linux with cc and SDL3 headers)")
+    args.add_argument("--ui", nargs="?", const=200, type=int, choices=(50, 200),
+                      help="Measure SDL redraw latency every 200 ms, or 50 ms for stress tests (Linux with cc and SDL3 headers)")
     args.add_argument("--timeout", type=int, default=600, help="Timeout per direction in seconds")
     options = args.parse_args()
     assert 1 <= options.files <= 1000000 and 1 <= options.workers <= 128 and options.timeout > 0

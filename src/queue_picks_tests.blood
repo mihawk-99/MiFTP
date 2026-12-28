@@ -95,7 +95,7 @@ test "Whole queue selections split duplicate sources with their sizes and origin
     refresh_matches(mut s)
     assert queue_marked(s) == 3 && !queue_selected(s, 3)
     for row in s.running {
-        assert row.selected && row.origin is .Some(origin) && origin.modified == .Some(89+row.size.to_i64())
+        assert row.selected && saved_origin(row.origin) is .Some(origin) && origin.modified == .Some(89+row.size.to_i64())
     }
     s.running[0].outcome = FILE_OK
     update_pending_rows(mut s, RowChanges { finished: [0u64] })
@@ -161,6 +161,48 @@ test "Whole queue selections detach across bitmap boundaries in either selection
                 if expected[i] { count += 1 }
             }
             assert marks.len() == count
+        }
+    }
+}
+
+test "Split selections retain metadata prefixes, search results and endpoints on either side" {
+    let s = fixture()
+    for majority in [false, true] {
+        let job = new_job(s, .Upload)
+        job.destination = "/dest"
+        job.cut = true
+        job.search.revision = 7
+        job.endpoints = QueueEndpoints { anchor: .Some(64), caret: .Some(125) }
+        for i in 0..137 {
+            job.paths.push("/src/$i.txt")
+            if i < 79 { job.sizes.push(i+10) }
+            if i < 96 { job.origins.push(.Some(QueueOrigin { dir: false, modified: .Some(i.to_i64()) })) }
+            job.picks.set(i, (i%3 == 1) != majority)
+            job.search.names.push(i%2 == 0)
+        }
+        let selected = split_picked(mut job)
+        assert job.picks.is_empty() && selected.picks.len() == selected.paths.len()
+        for picked in [false, true] {
+            let part: view SolJob = if picked { selected } else { job }
+            assert !part.cut && part.opts.verify_sha256 && part.search.revision == 7
+            let at = 0u64
+            let sizes = 0u64
+            let origins = 0u64
+            for i in 0..137 {
+                if ((i%3 == 1) != majority) != picked { continue }
+                assert part.paths[at] == "/src/$i.txt" && part.picks.contains(at) == picked
+                if i < 79 { assert part.sizes[at] == i+10; sizes += 1 }
+                if i < 96 {
+                    assert part.origins[at] is .Some(origin) && origin.modified == .Some(i.to_i64())
+                    origins += 1
+                }
+                assert part.search.names[at] == (i%2 == 0)
+                assert (part.endpoints.anchor == .Some(at)) == (i == 64)
+                assert (part.endpoints.caret == .Some(at)) == (i == 125)
+                at += 1
+            }
+            assert part.paths.len() == at && part.search.names.len() == at
+            assert part.sizes.len() == sizes && part.origins.len() == origins
         }
     }
 }

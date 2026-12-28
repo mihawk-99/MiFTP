@@ -41,20 +41,28 @@ def run(host, port, *args, failure=None, env=None):
 @contextmanager
 def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=None,
         incomplete=None, sessions=None, refresh_error=None, login_limit=None, features=False,
-        wait_for_logins=0, slow_nested=False, lose_peer=False, staggered=False):
+        wait_for_logins=0, slow_nested=False, lose_peer=False, staggered=False, late_file=None,
+        missing_dates=None, localized=False):
     events = []
     refused = threading.Event()
     lost = threading.Event()
     scanned = threading.Event()
     downloaded = threading.Event()
+    peer_gone = threading.Event()
 
     class Handler(FTPHandler):
         authorizer = DummyAuthorizer()
+
+        def on_disconnect(self):
+            if getattr(self, "warm_peer", False):
+                peer_gone.set()
 
         def on_file_sent(self, file):
             downloaded.set()
 
         def on_connect(self):
+            if localized:
+                self._extra_feats = [*self._extra_feats, "UTF8"]
             if delay:
                 time.sleep(delay)
             if allo_code or incomplete == "ALLO":
@@ -62,6 +70,30 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
 
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
+            # The scanner already speaks UTF-8. Other sessions may
+            # require an explicit request even if the scanner refuses it.
+            if localized == "mixed" and cmd == "USER" and events.count(cmd) == 1:
+                self.encoding = "utf-8"
+            if cmd == "MDTM" and missing_dates and missing_dates(self, arg):
+                return
+            if late_file:
+                # A selected file was absent from both inventories. Drop
+                # its direct check and shrink the account to one login.
+                if cmd == "USER":
+                    self.warm_peer = events.count("USER") == 2
+                    if events.count("USER") > 2 and not peer_gone.is_set():
+                        self.respond("421 No free login")
+                        self.close_when_done()
+                        return
+                if cmd == "MLSD" and events.count(cmd) == 3:
+                    if not refused.wait(3):
+                        return self.respond("451 Expected overlapping login")
+                    late_file.write_bytes(late_file.name.encode())
+                    self.respond("421 Try again")
+                    self.close_when_done()
+                    return
+            if cmd == "USER" and wait_for_logins and not login_limit and events.count("USER") >= wait_for_logins:
+                refused.set()
             if cmd == "USER" and login_limit and events.count("USER") > login_limit[0] and not scanned.is_set():
                 if staggered:
                     # Force the scanner to be between files while its
@@ -95,7 +127,10 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
             if incomplete and (line == incomplete or line.startswith(incomplete + " ")):
                 return self.respond("350 Waiting for more information.")
             if sessions is not None:
-                sessions.setdefault(self.remote_port, []).append(cmd)
+                label = "OPTS MLST" if line.startswith("OPTS MLST ") else cmd
+                if line.startswith("OPTS UTF8 "):
+                    label = "OPTS UTF8"
+                sessions.setdefault(self.remote_port, []).append(label)
                 if refresh_error and cmd == "PASV" and "RNTO" in sessions[self.remote_port]:
                     self.respond(f"{refresh_error} Cannot refresh.")
                     if refresh_error == 421:
@@ -112,6 +147,24 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
             if cmd == "RETR" and delay_download:
                 time.sleep(delay_download)
             super().pre_process_command(line, cmd, arg)
+
+        def ftp_OPTS(self, line):
+            if localized and line == "UTF8 ON":
+                if self.encoding == "utf-8":
+                    return self.respond("501 Enabled by default.")
+                self.encoding = "utf-8"
+                return self.respond("200 UTF-8 enabled.")
+            return super().ftp_OPTS(line)
+
+        def respond(self, text, *args, **kwargs):
+            if localized and text.startswith(("125 ", "150 ")):
+                text = text[:4] + "Transfert démarré."
+            return super().respond(text, *args, **kwargs)
+
+        def ftp_MLSD(self, path):
+            if missing_dates:
+                self._current_facts = [fact for fact in self._current_facts if fact != "modify"]
+            return super().ftp_MLSD(path)
 
         def ftp_FEAT(self, line):
             if features or epsv_error or allo_code or incomplete:
@@ -130,9 +183,12 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
                 return self.respond(f"{allo_code} Allocation reply")
             return super().ftp_ALLO(line)
 
+    if localized:
+        # Even ASCII filenames can elicit a localized preliminary reply.
+        Handler.encoding = "latin-1"
     Handler.authorizer.add_user("client", "loopback-test", str(root), perm="elradfmwMT")
     loop = IOLoop()
-    server_class = ThreadedFTPServer if wait_for_logins else FTPServer
+    server_class = ThreadedFTPServer if wait_for_logins or missing_dates else FTPServer
     server = server_class((address, 0), Handler, ioloop=loop)
     thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
     thread.start()
@@ -158,6 +214,101 @@ def transfer(tmp, host, port, events, command, *options):
     assert (download / "sample").read_bytes() == data
     assert set(events) & {"EPSV", "PASV", "PORT", "EPRT"} == {command}, events
     print(f"PASS {host} with {command} for upload, download, verification and directory listing")
+
+
+def shared_dates(tmp, policy):
+    """All missing UTC dates must settle before a file can be submitted."""
+    host = "127.0.0.1"
+    source = tmp / "dates-server"
+    folder = source / "batch"
+    folder.mkdir(parents=True)
+    for i in range(12):
+        path = folder / str(i)
+        path.write_bytes(path.name.encode() * 4096 if policy == "resume" else path.name.encode())
+        os.utime(path, (1600000000 + i, 1600000000 + i))
+    for workers, fault in ((1, 350), (1, 421), (2, 350), (2, 421), (2, None)):
+        target = tmp / f"dates-{workers}-{fault}"
+        shutil.copytree(folder, target / "batch")
+        changed = target / "batch/0"
+        original = changed.read_bytes()[:512] if policy == "resume" else b"old"
+        changed.write_bytes(original)
+        os.utime(changed, (1500000000, 1500000000))
+        readings = []
+        sessions = set()
+        lock = threading.Lock()
+        concurrent = threading.Event()
+
+        def probe(handler, path):
+            with lock:
+                readings.append(path)
+                count = len(readings)
+                if count <= 12:
+                    sessions.add(handler.remote_port)
+                if len(sessions) > 1:
+                    concurrent.set()
+            # Force two probes in flight. Each file has a different
+            # timestamp, so assigning replies by completion order fails.
+            if count == 1 and workers > 1:
+                concurrent.wait(2)
+            if fault and count == 12:
+                handler.respond(f"{fault} Incomplete metadata.")
+                return True
+            return False
+
+        with ftp(source, host, features=True, missing_dates=probe) as (port, events):
+            failure = "Incomplete FTP reply" if fault == 350 else ("421" if fault else None)
+            options = [] if policy == "overwrite" else [f"--{policy}"]
+            run(host, port, "-j", str(workers), "--fixed-workers", *options,
+                "download", "/batch", target, failure=failure)
+        assert len(sessions) == workers, (workers, sessions)
+        assert sorted(readings[:12]) == sorted(f"/batch/{i}" for i in range(12)), readings
+        if fault:
+            assert "RETR" not in events and changed.read_bytes() == original, events
+        else:
+            if policy == "resume":
+                assert events.count("REST") == 1 and events.count("RETR") == 13, events
+            else:
+                assert events.count("RETR") == (12 if policy == "overwrite" else 1), events
+            assert events[:events.index("RETR")].count("MDTM") == 12, events
+            for item in folder.iterdir():
+                got = target / "batch" / item.name
+                assert got.read_bytes() == item.read_bytes() and got.stat().st_mtime == item.stat().st_mtime
+    print("PASS", policy, "shares missing dates without accepting incomplete inventories")
+
+    if policy == "newer" and "--date-controls" in sys.argv:
+        stalled_date_controls(source)
+
+
+def stalled_date_controls(source):
+    # Stall the only scanner on the first run. Next, stall a peer
+    # while the scanner handles the remaining requests independently.
+    sessions, held, closed = {}, [], []
+    markers = ("solo", "first", "second")
+
+    def stall(handler, path):
+        if held and "MLSD" in sessions.get(handler.remote_port, ()):
+            time.sleep(.015)
+            return False
+        index = len(held)
+        if index >= len(markers):
+            return False
+        held.append(handler.remote_port)
+        (target / markers[index]).touch()
+        if select.select([handler.socket], [], [], 5)[0] and not handler.socket.recv(1):
+            closed.append(handler.remote_port)
+        handler.close()
+        return True
+
+    with tempfile.TemporaryDirectory(prefix="miftp-date-controls-") as scratch:
+        target = Path(scratch)
+        shutil.copytree(source / "batch", target / "batch")
+        with ftp(source, "127.0.0.1", features=True, sessions=sessions, missing_dates=stall) as (port, events):
+            env = dict(os.environ, MIFTP_DATES_PORT=str(port), MIFTP_DATES_ROOT=str(target), BLOOD_NO_VERDICT_CACHE="1")
+            result = subprocess.run(["blood", "test", "--release", "-k", "Pause and cancel interrupt outstanding"],
+                                    cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True, timeout=100)
+            assert result.returncode == 0, (result.stdout[-800:], result.stderr[-800:])
+            assert len(held) == len(markers) and set(held) == set(closed) and "RETR" not in events, events
+    print("PASS pause and cancel release pending date probes")
 
 
 def passive_fallback(root):
@@ -251,6 +402,48 @@ def download_start(tmp, root):
             copy = target / item.name if len(files) == 1 else target / "album" / item.name
             assert copy.read_bytes() == item.read_bytes() and copy.stat().st_mtime == item.stat().st_mtime
     print("PASS normal FTP downloads reuse their scanner after a complete listing")
+
+
+def download_facts(tmp, root):
+    # Fresh files on a second session only need RETR. Verification also
+    # reads the source facts, which must still use the negotiated options.
+    folder = root / "batch"
+    folder.mkdir(parents=True)
+    for i in range(12):
+        (folder / str(i)).write_bytes(bytes([i]) * 1024)
+    for verify, localized in ((False, True), (True, True), (False, "mixed")):
+        target = tmp / f"get-facts-{verify}-{localized}"
+        target.mkdir()
+        sessions = {}
+        flags = ["--verify"] if verify else []
+        with ftp(root, "127.0.0.1", features=True, sessions=sessions, delay_download=.01,
+                 wait_for_logins=2, localized=localized) as (port, _):
+            run("127.0.0.1", port, "-j", "2", "--fixed-workers", *flags, "download", "/batch", target)
+        scan, peer = sessions.values()
+        assert "RETR" in peer and "MLSD" not in peer, sessions
+        assert "OPTS UTF8" in scan, sessions
+        assert "OPTS UTF8" in peer[:peer.index("RETR")], sessions
+        if "OPTS MLST" in scan:  # UNIX.mode is optional on this server.
+            assert scan.index("OPTS MLST") < scan.index("MLSD")
+            assert peer.count("OPTS MLST") == int(verify), sessions
+            if verify:
+                assert peer.index("RETR") < peer.index("OPTS MLST") < peer.index("MLST"), peer
+        for item in folder.iterdir():
+            assert (target / "batch" / item.name).read_bytes() == item.read_bytes()
+    # A name outside ASCII must enable UTF-8 on every connection
+    # before opening passive data sockets, including on a reused peer.
+    for item in folder.iterdir():
+        item.rename(folder / f"été-{item.name}.txt")
+    target = tmp / "get-facts-unicode"
+    target.mkdir()
+    sessions = {}
+    with ftp(root, "127.0.0.1", features=True, sessions=sessions, delay_download=.01, wait_for_logins=2) as (port, _):
+        run("127.0.0.1", port, "-j", "2", "--fixed-workers", "download", "/batch", target)
+    scan, peer = sessions.values()
+    assert peer.count("OPTS UTF8") == 1 and peer.index("OPTS UTF8") < peer.index("EPSV") < peer.index("RETR"), sessions
+    for item in folder.iterdir():
+        assert (target / "batch" / item.name).read_bytes() == item.read_bytes()
+    print("PASS download peers negotiate filename encoding and listing facts before first use")
 
 
 def interrupted_download_start(tmp):
@@ -670,9 +863,12 @@ def busy_download_start(tmp, staggered=False, fixed=False, retries=1):
         (source / str(i)).write_bytes(bytes([i]) * 1024)
     # Keep the fixed scanner busy past the first retry delay. Without
     # retries, only the seven files on the refused logins should fail.
+    # Keep adaptive transfers active through the first capacity increase.
+    # Probing another login would spend an untouched file's only attempt.
+    delay = .25 if not retries and not fixed else (.1 if fixed else 0)
     mode = ["--fixed-workers"] if fixed else []
     with ftp(root, "127.0.0.1", login_limit=(1, "421 No session available"),
-             delay_download=.1 if fixed else 0, features=True,
+             delay_download=delay, features=True,
              wait_for_logins=8, staggered=staggered) as (port, events):
         run("127.0.0.1", port, *mode, "--retries", str(retries), "-j", "8", "download", "/batch", base,
             failure=None if retries else "421 No session available")
@@ -741,6 +937,69 @@ def busy_lost_peer(tmp):
     print("PASS a second handed-off file cannot block the scanner after the first fails")
 
 
+def wide_dates(tmp):
+    # A flat tree larger than the ready queue still has to finish
+    # every timestamp check before handing the scanner to a worker.
+    root = tmp / "server"
+    source = root / "batch"
+    source.mkdir(parents=True)
+    count = 4210
+    for i in range(count):
+        item = source / str(i)
+        item.write_bytes(str(i).encode())
+        os.utime(item, (1600000000 + i,) * 2)
+    for case in ("incomplete", "shared", "single", "changed"):
+        dest = tmp / case
+        dest.mkdir()
+        lock, sessions, probes = threading.Lock(), {}, []
+        if case == "changed":
+            (dest / "batch").mkdir()
+            for item in source.iterdir():
+                (dest / "batch" / item.name).write_bytes(b"original")
+        concurrent = threading.Event()
+
+        def probe(handler, path):
+            with lock:
+                probes.append((handler.remote_port, path))
+                n = len(probes)
+                if n > 1 and handler.remote_port != probes[0][0]:
+                    concurrent.set()
+            if case != "single" and n == 1:
+                concurrent.wait(2)
+            if n == count and case == "changed":
+                # The first request finished in the preceding batch.
+                # The replacement must recheck its source date.
+                changed = root / probes[0][1].lstrip("/")
+                os.utime(changed, (1700000000,) * 2)
+            if n == count and case == "incomplete":
+                handler.respond("350 Not done")
+                return True
+            return False
+
+        limit = (1, "421 No session available") if case == "single" else None
+        with ftp(root, "127.0.0.1", features=True, sessions=sessions, missing_dates=probe,
+                 login_limit=limit) as (port, events):
+            error = {"incomplete": "Incomplete FTP reply", "changed": "Remote modification time changed"}.get(case)
+            run("127.0.0.1", port, "--retries", "1" if case == "single" else "0", "-j", "4",
+                "download", "/batch", dest, failure=error)
+        assert len({path for _, path in probes[:count]}) == count
+        assert concurrent.is_set() == (case != "single"), case
+        expected = {"single": 1, "changed": 5}.get(case, 4)
+        assert len(sessions) <= expected, (case, len(sessions))
+        if case == "incomplete":
+            assert "RETR" not in events and not list(dest.rglob("[0-9]*"))
+            continue
+        assert events[:events.index("RETR")].count("MDTM") == count
+        assert events.count("RETR") == count and "RETR" in next(iter(sessions.values()))
+        for item in source.iterdir():
+            copy = dest / "batch" / item.name
+            if case == "changed" and item.name == Path(probes[0][1]).name:
+                assert copy.read_bytes() == b"original"
+                continue
+            assert copy.read_bytes() == item.read_bytes() and copy.stat().st_mtime == item.stat().st_mtime
+    print("PASS wide downloads finish all date checks and hand off the scanner under backpressure")
+
+
 def busy_large_tree(tmp, upload=False):
     # Fill the queue twice, then make the scanner list another directory.
     # Only the original session can authenticate for this entire run.
@@ -764,8 +1023,8 @@ def busy_large_tree(tmp, upload=False):
     print("PASS a full queue borrows and returns the only session before the next listing for", start)
 
 
-def busy_desktop_selection(home, upload, folder):
-    # Keep one login available for the browser and one for discovery.
+def busy_desktop_selection(home, upload, folder, count=4100, retry=False):
+    # The browser login becomes the scanner. Restrict additional logins.
     # Exercise the boundary both between rows and within a mixed drag.
     from restart_test import stop, wait_for
     from scale_test import finished, read_queue
@@ -777,7 +1036,7 @@ def busy_desktop_selection(home, upload, folder):
     source, dest = (local, root) if upload else (root, local)
     if folder:
         (source / "tree").mkdir()
-    names = [f"data-{i}" for i in range(4100)]
+    names = [f"data-{i}" for i in range(count)]
     paths = [Path("tree") / name for name in names] + [Path("tail")] if folder else [Path(name) for name in names]
     for path in paths:
         (source / path).write_bytes(path.name.encode())
@@ -785,7 +1044,12 @@ def busy_desktop_selection(home, upload, folder):
                XDG_CACHE_HOME=str(home / "cache"), XDG_DATA_HOME=str(home / "data"),
                SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software", DBUS_SESSION_BUS_ADDRESS="disabled:")
     host = "127.0.0.1"
-    with ftp(root, host, features=True, login_limit=(2, "421 No session available")) as (port, events):
+    limits = dict(login_limit=(1, "421 No session available"))
+    if retry:
+        later = root / paths[0]
+        later.unlink()
+        limits = dict(late_file=later, wait_for_logins=2)
+    with ftp(root, host, features=True, **limits) as (port, events):
         rows = [dict(host=host, port=port, protocol="ftp", user="client", upload=upload,
                      local=str(local / name), remote="/" + name, size=0 if name == "tree" else len(name),
                      origin=dict(dir=name == "tree"), priority=2, started=False, outcome=0, paused=False,
@@ -796,7 +1060,7 @@ def busy_desktop_selection(home, upload, folder):
         try:
             def complete():
                 assert events.count("USER") <= 5, events[-10:]
-                if events.count("RNTO" if upload else "RETR") != len(paths):
+                if not retry and events.count("RNTO" if upload else "RETR") != len(paths):
                     return False
                 try:
                     return finished(journal, len(rows))
@@ -806,6 +1070,8 @@ def busy_desktop_selection(home, upload, folder):
             wait_for(child, complete, "large selection with one transfer login", timeout=45)
         finally:
             stop(child)
+    if retry:
+        assert events.count("USER") >= 3 and events.count("RETR") == len(paths), events
     saved = read_queue(journal)
     assert len(saved) == len(rows) and all(row["outcome"] == 1 for row in saved)
     assert all((dest / path).read_bytes() == path.name.encode() for path in paths)
@@ -816,13 +1082,24 @@ def main():
     config_logging(level=logging.ERROR)
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
+        # Each wide trial leaves thousands of short-lived data
+        # connections. Run this group in a separate private network so
+        # TIME_WAIT sockets cannot starve the admission tests of ports.
+        if sys.argv[1:] == ["--wide-dates"]:
+            wide_dates(tmp / "wide-dates")
+            return
+        if "--wide-dates" in sys.argv:
+            raise SystemExit("Run --wide-dates separately in a fresh network namespace")
         root = tmp / "server"
         root.mkdir()
         passive_fallback(root)
+        for policy in ("newer", "overwrite", "skip", "resume"):
+            shared_dates(tmp / policy, policy)
         allocation(tmp, root)
         incomplete_commands(tmp, root)
         reuse_login(tmp, root)
         download_start(tmp, root)
+        download_facts(tmp, tmp / "peer")
         interrupted_download_start(tmp / "retry-start")
         single_upload(tmp / "one-file")
         upload_start(tmp / "single", 1)
@@ -831,6 +1108,8 @@ def main():
         for case in (None, "login", "listing"):
             upload_start(tmp / ("start-" + (case or "ok")), 2, case)
         desktop_login(tmp / "desktop", root)
+        busy_desktop_selection(tmp / "selected", upload=False, folder=False, count=8)
+        busy_desktop_selection(tmp / "retry-selected", upload=False, folder=False, count=3, retry=True)
         for code in (421, 550):
             server = tmp / f"server-{code}"
             server.mkdir()
@@ -847,6 +1126,7 @@ def main():
         busy_download_start(tmp / "late-busy", staggered=True)
         busy_download_start(tmp / "late-fixed", staggered=True, fixed=True)
         busy_download_start(tmp / "none-fixed", fixed=True, retries=0)
+        busy_download_start(tmp / "none-adaptive", retries=0)
         busy_nested_download(tmp / "nested-busy")
         busy_nested_download(tmp / "nested-fixed", fixed=True)
         for workers in (1, 2, 8):

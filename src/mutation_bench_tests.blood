@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Measure desktop queue edits across one large batch, live rows and many small batches" {
+    provide { std.sys.Host } {
+        let wide = std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1")
+        let n = if wide { 1000000u64 } else { 256u64 }
+        for mode in ["live", "batch", "tiny"] {
+            let s = fixture()
+            let count = if mode == "tiny" { n/10 } else { n }
+            if mode == "tiny" {
+                s.queue.slots.reserve(count)
+                for i in 0..count {
+                    s.queue.push_back(queue_test_job(s, .Upload, "/src/$i.txt", "/dest", 2))
+                }
+            } else {
+                let job = new_job(s, .Upload)
+                job.destination = "/dest"
+                job.paths.reserve(count)
+                for i in 0..count { job.paths.push("/src/$i.txt") }
+                if mode == "live" { s.running = transfer_rows(job); sync_queue_rows(mut s) }
+                else { s.queue.push_back(move job) }
+            }
+            refresh_matches(mut s)
+            let mid = count/2
+            select_queue(mut s, mid, false, false)
+            let before = std.perf.heap_bytes()
+            let t0 = std.perf.now_ns()
+            for i in 0..6 { select_queue(mut s, mid+2+i, true, false) }
+            let t1 = std.perf.now_ns()
+            assert queue_marked(s) == 7
+            let t2 = std.perf.now_ns()
+            for i in 0..4 { select_queue(mut s, mid+8+i, false, true) }
+            let t3 = std.perf.now_ns()
+            assert queue_marked(s) == 5 && s.queue_anchor == .Some(mid+7) && s.queue_caret == .Some(mid+11)
+            let t4 = std.perf.now_ns()
+            queue_key(mut s, '1', true, false, false)
+            let t5 = std.perf.now_ns()
+            assert queue_marked(s) == 5
+            let t6 = std.perf.now_ns()
+            queue_key(mut s, 127, false, false, false)
+            refresh_matches(mut s)
+            let t7 = std.perf.now_ns()
+            assert waiting_count(s) == if mode == "live" { count } else { count-5 }
+            if mode == "live" {
+                assert s.running[mid+7].cancelled && s.running[mid+11].cancelled && !s.running[mid].cancelled
+            }
+            if wide {
+                let edits = "ctrl6=${t1-t0} count=${t2-t1} shift4=${t3-t2} priority=${t5-t4} remove=${t7-t6}"
+                std.sys.Stdio.eprintln("Edit $mode $count ns $edits bytes=${std.perf.heap_bytes()-before}")
+            }
+        }
+    }
+}

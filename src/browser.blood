@@ -12,35 +12,93 @@ priv fn sort_items(mut items: Vec<RemoteEntry>) {
     }
 }
 
+priv fn fill_local_items(path: str, mut items: [RemoteEntry]) needs { std.sys.Fs } {
+    let last_mode = std.u32.MAX
+    let mode = ""
+    let last_second = std.i64.MIN
+    let modify = ""
+    // Fs.list returns leaf names. Keep the joined path buffer across rows.
+    let prefix = path.clone()
+    if !prefix.is_empty() && !prefix.ends_with("/") { prefix.push("/") }
+    let child = ""
+    for i in 0..items.len {
+        child.clear()
+        child.push(prefix)
+        child.push(items[i].name)
+        if (try std.sys.Fs.lstat(child)).ok() is .Some(st) {
+            items[i].stamp = .Local(local_stamp(st))
+            if !items[i].is_dir { items[i].size = st.len }
+            // Reuse only display strings. Every row keeps its own full
+            // nanosecond stamp, inode and size from a fresh lstat.
+            let bits = st.mode.to_u32() & 0o7777
+            if bits != last_mode {
+                mode = mode_text(bits)
+                last_mode = bits
+            }
+            items[i].mode = mode.clone()
+            let second = whole_seconds(st.modified.ns)
+            if second != last_second {
+                modify = epoch_to_mfmt_utc(second)
+                last_second = second
+            }
+            items[i].modify = modify.clone()
+        } else { items[i].size_known = false }
+    }
+}
+
 priv fn read_local_items(path: str, hidden: bool) -> Vec<RemoteEntry>
-    needs { std.sys.Fs } fails { FtpError }
+    needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     let entries = try {
         std.sys.Fs.list(path)?
     } catch {
         e => fail FtpError { msg: "Cannot open $path ($e)" }
     }
-    let items: Vec<RemoteEntry> = []
-    for e in entries {
-        if !hidden && e.name.starts_with(".") { continue }
-        let dir = e.kind is .Dir
-        let item = RemoteEntry { name: e.name.clone(), is_dir: dir, is_symlink: e.kind is .Symlink }
-        if (try std.sys.Fs.lstat(std.path.join(path, e.name))).ok() is .Some(st) {
-            item.stamp = .Local(local_stamp(st))
-            if !dir { item.size = st.len }
-            item.mode = mode_text(st.mode.to_u32())
-            // Use the same UTC sort key as MLSD. A disappearing entry has
-            // no timestamp, so a failed stat never looks like Jan 1, 1970.
-            item.modify = epoch_to_mfmt_utc(whole_seconds(st.modified.ns))
-        } else { item.size_known = false }
-        items.push(move item)
+    if !hidden { entries.retain { e => !e.name.starts_with(".") } }
+    if entries.is_empty() { return [] }
+    // Group the smaller directory entries before expanding them into rows.
+    entries.sort_by { a, b =>
+        let dir = a.kind is .Dir
+        if dir == (b.kind is .Dir) { std.text.cmp(a.name, b.name) }
+        else if dir { .Less } else { .Greater }
     }
-    sort_items(mut items)
+    let items = Vec.with_capacity<RemoteEntry>(entries.len())
+    for e in move entries {
+        items.push(RemoteEntry { name: move e.name, is_dir: e.kind is .Dir, is_symlink: e.kind is .Symlink })
+    }
+    let n = items.len()
+    // At most three disjoint runs, even on machines with many cores.
+    let workers = if n < 4096 { 1u64 } else { std.num.min(3u64, std.tasks.Tasks.width()) }
+    if workers <= 1 {
+        fill_local_items(path, mut items.view_of_mut())
+    } else {
+        std.tasks.par_for_chunks_mut(mut items.view_of_mut(), (n-1)/workers+1) { _, mut chunk =>
+            fill_local_items(path, mut chunk)
+        }
+    }
     items
 }
 
 @derive(Copy, Eq)
 priv enum Column { Name, Size, Type, Modified, Mode }
+
+// For a dense selection on a verified unique listing, store only the
+// excluded names. Row membership is relative to this listing. Never test
+// a name from a different listing without checking that it exists here.
+pub struct FileMarks {
+    priv names: std.Set<str> = std.Set.new<str>()
+    priv all: u64 = 0
+}
+
+pub fn FileMarks.len(set: FileMarks) -> u64 {
+    if set.all == 0 { set.names.len() } else { set.all - set.names.len() }
+}
+
+pub fn FileMarks.is_empty(set: FileMarks) -> bool { set.len() == 0 }
+
+pub fn FileMarks.has_row(set: FileMarks, name: str) -> bool {
+    (set.all != 0) != set.names.contains_str(name)
+}
 
 priv struct Browser {
     path: str = "/"
@@ -50,7 +108,10 @@ priv struct Browser {
     // Keep focus and the Shift anchor separate from the set of selected names.
     selected: u64 = 0
     anchor: u64 = 0
-    marked: std.Set<str> = std.Set.new<str>()
+    marked: FileMarks = FileMarks {}
+    // A verified listing keeps its names across reorders and focus changes.
+    // A replacement starts unverified, even on the same path.
+    unique_names: bool = false
     // Present only when every name in this half-open range is unique
     // and the range accounts for the entire selection.
     marked_range: Option<(u64, u64)> = .None
@@ -86,37 +147,80 @@ priv fn clear_marks(mut pane: Browser, reserve: u64 = 0) {
     pane.marked_range = .None
     // Set.clear retains and sweeps the slot table on every arrow key.
     // Release a large selection when returning to a much smaller one.
-    let slots = pane.marked.capacity()
-    if slots > 1024 && reserve < slots/8 { pane.marked = std.Set.new<str>() }
-    else { pane.marked.clear() }
-    pane.marked.reserve(reserve)
+    pane.marked.all = 0
+    let slots = pane.marked.names.capacity()
+    if slots > 1024 && reserve < slots/8 { pane.marked.names = std.Set.new<str>() }
+    else { pane.marked.names.clear() }
+    pane.marked.names.reserve(reserve)
     pane.bytes = 0
     pane.marked_carry = ByteCarry {}
     pane.marked_unknown = 0
 }
 
+priv fn count_mark(mut pane: Browser, i: u64, add: bool) {
+    let item = pane.items[i]
+    if !item.is_dir && !item.size_known {
+        if add { pane.marked_unknown += 1 } else { pane.marked_unknown -= 1 }
+    } else { pane.bytes = tally_bytes(pane.bytes, mut pane.marked_carry, item.size, add) }
+}
+
 priv fn mark(mut pane: Browser, i: u64) {
     pane.marked_range = .None
-    if pane.marked.insert_str_view(pane.items[i].name) {
-        let item = pane.items[i]
-        if !item.is_dir && !item.size_known { pane.marked_unknown += 1 }
-        else { pane.bytes = tally_bytes(pane.bytes, mut pane.marked_carry, item.size, true) }
-    }
+    let added = if pane.marked.all == 0 { pane.marked.names.insert_str_view(pane.items[i].name) }
+                else { pane.marked.names.remove(pane.items[i].name) }
+    if added { count_mark(mut pane, i, true) }
 }
 
 priv fn toggle_mark(mut pane: Browser, i: u64) {
     pane.marked_range = .None
-    if pane.marked.remove(pane.items[i].name) {
-        let item = pane.items[i]
-        if !item.is_dir && !item.size_known { pane.marked_unknown -= 1 }
-        else { pane.bytes = tally_bytes(pane.bytes, mut pane.marked_carry, item.size, false) }
+    let removed = if pane.marked.all == 0 { pane.marked.names.remove(pane.items[i].name) }
+                  else { pane.marked.names.insert_str_view(pane.items[i].name) }
+    if removed {
+        count_mark(mut pane, i, false)
+        if pane.marked.all != 0 && pane.marked.is_empty() { clear_marks(mut pane) }
     } else { mark(mut pane, i) }
+}
+
+// A listing sorted by name has two sorted groups. Verify strict ordering
+// within each and merge them to also catch a file matching a directory.
+priv fn distinct_names(pane: Browser) -> bool {
+    if !(pane.column is .Name) { return false }
+    let n = pane.items.len()
+    let dirs = 0u64
+    let j = 0u64
+    let order: std.Ordering = if pane.reverse { std.Ordering.Greater } else { .Less }
+    for i in 0..n {
+        if pane.items[i].is_dir {
+            if i != dirs { return false }
+            dirs += 1
+        } else {
+            while j < dirs && std.text.cmp(pane.items[j].name, pane.items[i].name) == order { j += 1 }
+            if j < dirs && pane.items[j].name == pane.items[i].name { return false }
+        }
+        if i > 0 && i != dirs && std.text.cmp(pane.items[i-1].name, pane.items[i].name) != order { return false }
+    }
+    true
+}
+
+priv fn dense_marks(mut pane: Browser, first: u64, end: u64) -> bool {
+    let n = pane.items.len()
+    let outside = n - (end-first)
+    if n < 1024 || outside > n/8 || (!pane.unique_names && !distinct_names(pane)) { return false }
+    pane.unique_names = true
+    clear_marks(mut pane, outside)
+    pane.marked.all = n
+    for i in 0..first { let _ = pane.marked.names.insert_str_view(pane.items[i].name) }
+    for i in end..n { let _ = pane.marked.names.insert_str_view(pane.items[i].name) }
+    for i in first..end { count_mark(mut pane, i, true) }
+    pane.marked_range = .Some((first, end))
+    true
 }
 
 priv fn select_all(mut pane: Browser) {
     let n = pane.items.len()
     if pane.marked_range == .Some((0, n)) { return }
-    if n > pane.marked.len() { pane.marked.reserve(n - pane.marked.len()) }
+    if dense_marks(mut pane, 0, n) { return }
+    if n > pane.marked.len() { pane.marked.names.reserve(n - pane.marked.len()) }
     for i in 0..n { mark(mut pane, i) }
     if pane.marked.len() == n { pane.marked_range = .Some((0, n)) }
 }
@@ -130,7 +234,7 @@ priv fn resize_marks(mut pane: Browser, first: u64, end: u64) -> bool {
     if start >= stop || stop-start <= (right-left)/2 { return false }
     for i in left..start { toggle_mark(mut pane, i) }
     for i in stop..right { toggle_mark(mut pane, i) }
-    pane.marked.reserve((start-first) + (end-stop))
+    if pane.marked.all == 0 { pane.marked.names.reserve((start-first) + (end-stop)) }
     for i in first..start { mark(mut pane, i) }
     for i in stop..end { mark(mut pane, i) }
     // A duplicate name can change which row supplies its size. Rebuild
@@ -149,6 +253,7 @@ priv fn choose(mut pane: Browser, index: u64, rows: u64, ctrl: bool, shift: bool
         let first = std.num.min(pane.anchor, i)
         let end = std.num.max(pane.anchor, i) + 1
         if ctrl || !resize_marks(mut pane, first, end) {
+            if !ctrl && dense_marks(mut pane, first, end) { return }
             if !ctrl { clear_marks(mut pane, end-first) }
             for j in first..end { mark(mut pane, j) }
         }
@@ -236,7 +341,7 @@ priv fn jump_to_name(mut pane: Browser, mut find: TypeAhead, key: u32, rows: u64
 }
 
 priv fn selected_link(pane: Browser) -> bool {
-    for e in pane.items { if e.is_symlink && pane.marked.contains_str(e.name) { return true } }
+    for e in pane.items { if e.is_symlink && pane.marked.has_row(e.name) { return true } }
     false
 }
 
@@ -245,9 +350,9 @@ priv fn selected_link(pane: Browser) -> bool {
 priv fn sole_selection(pane: Browser) -> Option<u64> {
     if pane.marked.len() != 1 { return .None }
     let focus = pane.selected
-    if focus < pane.items.len() && pane.marked.contains_str(pane.items[focus].name) { return .Some(focus) }
+    if focus < pane.items.len() && pane.marked.has_row(pane.items[focus].name) { return .Some(focus) }
     for i in 0..pane.items.len() {
-        if pane.marked.contains_str(pane.items[i].name) { return .Some(i) }
+        if pane.marked.has_row(pane.items[i].name) { return .Some(i) }
     }
     .None
 }
@@ -255,7 +360,7 @@ priv fn sole_selection(pane: Browser) -> Option<u64> {
 priv fn selected_paths(pane: Browser) -> Vec<str> {
     let paths: Vec<str> = []
     for e in pane.items {
-        if pane.marked.contains_str(e.name) { paths.push(std.path.join(pane.path, e.name)) }
+        if pane.marked.has_row(e.name) { paths.push(std.path.join(pane.path, e.name)) }
     }
     paths
 }
@@ -301,19 +406,77 @@ priv fn order_items(mut pane: Browser) {
     }
 }
 
+priv fn ordered_position(pane: Browser, item: RemoteEntry) -> Option<u64> {
+    let lo = 0u64
+    let hi = pane.items.len()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        match entry_order(pane.items[mid], item, pane.column, pane.reverse) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+// Check an external drag target, which may come from a stale tree node.
+// A row from the pane itself already has a known position.
+priv fn marked_name(pane: Browser, name: str, row: Option<u64>) -> bool {
+    if !pane.marked.has_row(name) { return false }
+    if pane.marked.all == 0 { return true }
+    if row is .Some(i) && i < pane.items.len() && pane.items[i].name == name { return true }
+    if !(pane.column is .Name) {
+        for e in pane.items { if e.name == name { return true } }
+        return false
+    }
+    let probe = RemoteEntry { name: name.clone(), is_dir: true }
+    if ordered_position(pane, probe) is .Some(_) { return true }
+    probe.is_dir = false
+    ordered_position(pane, probe) is .Some(_)
+}
+
 priv fn locate(pane: Browser, name: str, fallback: u64) -> u64 {
     for i in 0..pane.items.len() { if pane.items[i].name == name { return i } }
     if pane.items.is_empty() { 0 } else { std.num.min(fallback, pane.items.len() - 1) }
 }
 
+// The active column already orders each group, with the name as the
+// last key. Equal keys must stay in their original order. They can only
+// occur at adjacent identical names, so defer those listings to the sort.
+priv fn reverse_groups(mut items: Vec<RemoteEntry>) -> Option<u64> {
+    let n = items.len()
+    let dirs = 0u64
+    for i in 0..n {
+        if items[i].is_dir { dirs += 1 }
+        if i > 0 && items[i-1].name == items[i].name { return .None }
+    }
+    for i in 0..dirs/2 { items.swap(i, dirs-1-i) }
+    for i in 0..(n-dirs)/2 { items.swap(dirs+i, n-1-i) }
+    .Some(dirs)
+}
+
 priv fn sort_column(mut pane: Browser, column: Column, rows: u64) {
-    pane.marked_range = .None
-    pane.reverse = pane.column == column && !pane.reverse
+    let n = pane.items.len()
+    let same = pane.column == column
+    if !same && n >= 1024 && pane.column is .Name && !pane.unique_names {
+        pane.unique_names = distinct_names(pane)
+    }
+    pane.reverse = same && !pane.reverse
     pane.column = column
     if pane.items.is_empty() { return }
     let focused = pane.items[pane.selected].name.clone()
     let anchor = pane.items[pane.anchor].name.clone()
-    order_items(mut pane)
+    // A complete selection survives any reorder. A shorter interval can
+    // be reflected only when it stays in one of the two reversed groups.
+    let range = pane.marked_range
+    if range != .Some((0, n)) { pane.marked_range = .None }
+    if same && reverse_groups(mut pane.items) is .Some(dirs) {
+        if range is .Some((first, end)) {
+            if end <= dirs { pane.marked_range = .Some((dirs-end, dirs-first)) }
+            else if first >= dirs { pane.marked_range = .Some((dirs+(n-end), dirs+(n-first))) }
+        }
+    } else { order_items(mut pane) }
     pane.anchor = locate(pane, anchor, 0)
     let i = locate(pane, focused, 0)
     reveal(mut pane, i, rows)
@@ -328,9 +491,52 @@ priv fn browser_parent(path: str) -> str {
     parent_remote_dir(path)
 }
 
+// Match by name, even when the same path now contains unrelated files.
+// On unique listings an unchanged prefix and suffix need no second index.
+// Ambiguous listings use the full index so duplicate rows still agree.
+priv fn restore_marks(pane: Browser, mut next: Browser) {
+    let n = pane.items.len()
+    let m = next.items.len()
+    if pane.marked.all == 0 || (pane.column is .Name && m < n/8) {
+        for j in 0..m {
+            if marked_name(pane, next.items[j].name, .None) { mark(mut next, j) }
+        }
+        return
+    }
+    let first = 0u64
+    let tail = 0u64
+    if next.unique_names {
+        let common = std.num.min(n, m)
+        while first < common && pane.items[first].name == next.items[first].name { first += 1 }
+        while tail < common-first && pane.items[n-1-tail].name == next.items[m-1-tail].name { tail += 1 }
+        // A refresh may expose many more files than the old listing held.
+        if pane.marked.len() > m/2 { next.marked.all = m }
+    }
+    let changed = std.Set.with_capacity<str>(n-first-tail)
+    for i in first..n-tail {
+        if pane.marked.has_row(pane.items[i].name) { let _ = changed.insert_str_view(pane.items[i].name) }
+    }
+    for j in 0..m {
+        let name = next.items[j].name
+        let keep = if j < first || j >= m-tail { pane.marked.has_row(name) } else { changed.contains_str(name) }
+        if next.marked.all != 0 {
+            if keep { count_mark(mut next, j, true) }
+            else { let _ = next.marked.names.insert_str_view(name) }
+        } else if keep { mark(mut next, j) }
+    }
+    if next.marked.is_empty() { clear_marks(mut next) }
+    else if next.marked.len() == m { next.marked_range = .Some((0, m)) }
+}
+
 // Keep the selection by name on refresh, including after sorting. When moving
 // up, take the user back to the folder they just left.
 priv fn replace_listing(mut pane: Browser, move next: Browser, rows: u64) {
+    let _ = swap_listing(mut pane, move next, rows)
+}
+
+// Return the old rows to the caller so desktop navigation can release
+// large listings in batches between input polls.
+priv fn swap_listing(mut pane: Browser, move next: Browser, rows: u64) -> Vec<RemoteEntry> {
     count_items(mut next)
     if next.folder_mode.is_empty() && browser_parent(next.path) == pane.path && next.path != pane.path {
         let leaf = basename_of(next.path)
@@ -338,6 +544,8 @@ priv fn replace_listing(mut pane: Browser, move next: Browser, rows: u64) {
             if e.is_dir && e.name == leaf { next.folder_mode = e.mode.clone(); break }
         }
     }
+    // Non-name sorts cannot establish uniqueness once rows are reordered.
+    next.unique_names = pane.marked.all != 0 && next.path == pane.path && distinct_names(next)
     next.column = pane.column
     next.reverse = pane.reverse
     if next.reverse || !(next.column is .Name) { order_items(mut next) }
@@ -345,19 +553,19 @@ priv fn replace_listing(mut pane: Browser, move next: Browser, rows: u64) {
         next.top = pane.top
         let i = locate(next, pane.items[pane.selected].name, pane.selected)
         next.anchor = locate(next, pane.items[pane.anchor].name, i)
-        for j in 0..next.items.len() {
-            if pane.marked.contains_str(next.items[j].name) { mark(mut next, j) }
-        }
+        if !pane.marked.is_empty() { restore_marks(pane, mut next) }
         // Do not silently select an unrelated row when a marked file disappears.
         reveal(mut next, i, rows)
-    } else {
-        let name = if next.path == browser_parent(pane.path) { basename_of(pane.path) } else { "" }
-        let i = locate(next, name, 0)
-        if !name.is_empty() && i < next.items.len() && next.items[i].name == name {
-            select_row(mut next, i, rows)
+    } else if next.path == browser_parent(pane.path) {
+        let name = basename_of(pane.path)
+        if !name.is_empty() {
+            let i = locate(next, name, 0)
+            if i < next.items.len() && next.items[i].name == name { select_row(mut next, i, rows) }
         }
     }
+    let old = std.mem.replace(mut pane.items, [])
     pane = move next
+    move old
 }
 
 @derive(Copy, Eq)
@@ -445,18 +653,87 @@ priv struct SolReply {
     conflicts: Vec<str> = []
     replacements: std.Map<str, Replacement> = std.Map.new<str, Replacement>()
     alternatives: std.Map<str, str> = std.Map.new<str, str>()
+    stages: Option<StageInventory> = .None
     error: str = ""
 }
 
-priv fn fetch_remote(job: SolJob, mut reply: SolReply)
-    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
-{
-    let cli = scan_checked(job.cfg, job.feat, job.opts.max_retries, mut reply.ssh_prompt)?
-    defer FtpClient.close(move cli)
-    read_remote(mut cli, job, mut reply)?
+// One checked control connection may follow navigation in the same tab.
+// Reuse never shares a listing or skips a transfer's live preflight.
+priv struct BrowserLogin {
+    session: std.sync.Mutex<Option<FtpClient>> = std.sync.Mutex.new<Option<FtpClient>>(.None)
 }
 
-priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply)
+priv fn discard_login(login: BrowserLogin) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
+    let held = login.session.with { mut saved => std.mem.replace(mut saved, .None) }
+    if move held is .Some(cli) { FtpClient.close(move cli) }
+}
+
+priv fn close_login(move login: BrowserLogin) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
+    let BrowserLogin { session } = move login
+    if move std.sync.Mutex.into_inner(move session) is .Some(cli) { FtpClient.close(move cli) }
+}
+
+priv fn transfer_login(job: SolJob, login: Option<view BrowserLogin>, browsing: bool = false) -> Option<FtpClient>
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+{
+    let .Some(source) = login else { return .None }
+    let held = source.session.with { mut saved => std.mem.replace(mut saved, .None) }
+    let .Some(cli) = move held else { return .None }
+    if cli.cfg == job.cfg && cli.feat == job.feat && current_trust(cli) && !std.tasks.scope_cancelled() {
+        // Navigation can check the idle connection with its first actual
+        // command. File transfers must still reassert binary mode first.
+        if browsing && cli.cfg.protocol == "ftp" {
+            cli.idle_browser = true
+            return .Some(move cli)
+        }
+        if (try cli.send_command("TYPE I")).ok() is .Some(reply) &&
+           reply.code == 200 && cli.rx_pos == cli.rx_buf.len() {
+            return .Some(move cli)
+        }
+    }
+    FtpClient.close(move cli)
+    .None
+}
+
+priv fn fetch_remote(job: SolJob, mut reply: SolReply, login: Option<view BrowserLogin> = .None)
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+{
+    if job.op is .Remote | .ExpandRemote | .Refresh && move transfer_login(job, login, true) is .Some(held) {
+        if fetch_listing(move held, job, mut reply, login)? { return }
+        // A one-session server may still be retiring the old connection.
+        if (try std.tasks.sleep(std.time.millis(30))).is_err() { fail FtpError { msg: "Cancelled" } }
+    }
+    if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+    let cli = scan_checked(job.cfg, job.feat, job.opts.max_retries, mut reply.ssh_prompt)?
+    let _ = fetch_listing(move cli, job, mut reply, login)?
+}
+
+// Return false only when the idle login expired or its first command lost contact.
+// Close it before logging in again, including on one-session servers.
+priv fn fetch_listing(move cli: FtpClient, job: SolJob, mut reply: SolReply, login: Option<view BrowserLogin>) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    errdefer FtpClient.close(move cli)
+    let complete = try { read_remote(mut cli, job, mut reply)? } catch {
+        FtpError { msg } => {
+            if cli.idle_browser && !std.tasks.scope_cancelled() &&
+               (msg == "FTP session expired" || msg == "Timed out waiting for the server" ||
+                msg == "Server closed control connection" || msg == "Socket closed while sending" ||
+                msg.starts_with("Socket receive failed: ") || msg.starts_with("Socket send failed: ")) {
+                FtpClient.close(move cli)
+                return false
+            }
+            fail FtpError { msg }
+        }
+    }
+    if complete && login is .Some(target) && reusable_control(cli) && cli.rx_pos == cli.rx_buf.len() {
+        let old = target.session.with { mut saved => std.mem.replace(mut saved, .Some(move cli)) }
+        if move old is .Some(previous) { FtpClient.close(move previous) }
+    } else { FtpClient.close(move cli) }
+    true
+}
+
+priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply) -> bool
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let folder_mode = ""
@@ -475,24 +752,31 @@ priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply)
         }
     }
     sort_items(mut items)
-    let disk = storage(mut cli, folder)
+    // A pane can show a listing without space information.
+    let disk = (try storage(mut cli, folder)).ok() ?? .None
     let space = disk ?? Capacity { available: 0 }
     if job.op is .Connect { reply.certificate = certificate_summary(cli.control_tls) }
     reply.feat = cli.feat
     reply.remote = .Some(Browser { path: folder, items, free: space.available, total: space.total, space_known: disk is .Some(_), folder_mode })
+    !cli.incomplete_space
 }
 
 // Use a fresh listing at execution time. A queued batch or an upload into
 // a subfolder may have a different destination than either visible pane.
-priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply, reuse_stage: bool = false) -> Option<FtpClient>
+priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply, reuse_stage: bool = false,
+                  login: Option<view BrowserLogin> = .None) -> Option<FtpClient>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio } fails { FtpError }
 {
     if job.op is .Upload {
-        let cli = scan_connection(job.cfg, job.feat, job.opts.max_retries)?
+        let cli = match move transfer_login(job, login) {
+            .Some(session) => move session,
+            .None => move scan_connection(job.cfg, job.feat, job.opts.max_retries)?,
+        }
         errdefer FtpClient.close(move cli)
-        let restored = restored_lookups(job, reuse_stage)
+        let restored = restored_selection(job, reuse_stage)
         let check = ListingCheck { by_name: named_destinations(job, reuse_stage) || restored }
-        let listing = scan_with_check(mut cli, .List, job.destination, job.opts.max_retries, slots, mut check)?
+        let listing = scan_with_check(mut cli, .List, job.destination, job.opts.max_retries, slots, mut check,
+                                      if restored { .Some(job) } else { .None })?
         if restored && !check.disputed.is_empty() {
             // A peer may publish between MLSD and LIST. A recovery must
             // check its own journaled sibling as well as its final name.
@@ -506,12 +790,25 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply, reuse_
         }
         preflight_sizes(mut cli, job, mut listing, check, restored)?
         inspect_checked_destinations(job, listing, check, mut reply)?
-        // Reuse only the authenticated connection. The producer still
-        // checks each destination against a fresh directory snapshot.
+        // Mixed selections use a full inventory, but their top-level
+        // files have the same checkpoint names as a flat selection.
+        if reuse_stage && cli.sftp == 0 && job.resume_tree is .None && reply.conflicts.is_empty() {
+            let stages = std.Map.new<str, RemoteEntry>()
+            for entry in move listing {
+                if entry.name.starts_with(".miftp-") && entry.name.ends_with(".part") {
+                    let key = entry.name.clone()
+                    stages.insert(move key, move entry)
+                }
+            }
+            reply.stages = .Some(StageInventory { machine: cli.feat.mlsd, entries: move stages })
+        }
         return .Some(move cli)
     }
+    // Local conflicts or errors must release the offer before any prompt.
+    defer { if login is .Some(source) { discard_login(source) } }
     inspect_destinations(job, [], mut reply)?
-    .None
+    if !reply.conflicts.is_empty() { return .None }
+    move transfer_login(job, login)
 }
 
 priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: SolReply)
@@ -524,18 +821,23 @@ priv fn named_destinations(job: SolJob, reuse_stage: bool = false) -> bool {
     job.op is .Upload && !job.cut && !job.recovering && !reuse_stage && job.guards.is_empty()
 }
 
-// A journaled stage can predate the first progress sample. Only regular
-// files have a single known sibling. Keep full inventories for trees.
-priv fn restored_lookups(job: SolJob, reuse_stage: bool) -> bool needs { std.sys.Fs } {
+// Unknown types are common in older queues and external drops. A complete,
+// undisputed listing needs no local metadata to interpret it. The producer
+// always checks each live source before it can enqueue a file or enter a tree.
+priv fn restored_selection(job: SolJob, reuse_stage: bool) -> bool {
     if !(job.op is .Upload) || !(job.recovering || reuse_stage) || job.cut || !job.guards.is_empty() ||
        job.resume_tree is .Some(_) || job.stage_id.is_empty() { return false }
-    // scan_source checks each live type before it can enqueue files or
-    // enter a directory. Only older queues and external drops may have
-    // no recorded type and need an extra filesystem check here.
+    for origin in job.origins { if origin is .Some(saved) && saved.dir { return false } }
+    true
+}
+
+// Ignoring an unrelated discrepancy or missing size is allowed only
+// for a selection of known files, never for a folder inventory.
+priv fn restored_lookups(job: SolJob, reuse_stage: bool) -> bool needs { std.sys.Fs } {
+    if !restored_selection(job, reuse_stage) { return false }
     for i in 0..job.paths.len() {
-        if selection_origin(job, i) is .Some(origin) {
-            if origin.dir { return false }
-        } else if !((try std.sys.Fs.lstat(job.paths[i])).ok() is .Some(st) && st.kind is .File) { return false }
+        if selection_origin(job, i) is .None &&
+           !((try std.sys.Fs.lstat(job.paths[i])).ok() is .Some(st) && st.kind is .File) { return false }
     }
     true
 }
@@ -735,7 +1037,8 @@ priv fn change_name(job: SolJob) needs { LocalFiles, std.sys.Net, std.tasks.Task
     }
 }
 
-priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>) -> SolReply
+priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>,
+                    login: Option<view BrowserLogin> = .None) -> SolReply
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles }
 {
     let reply = SolReply {}
@@ -765,31 +1068,38 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
         if job.op is .FindTree | .CompareTree { reply.report = tree_report(job)?; return reply }
         if !job.guards.is_empty() { check_sync_plan(job)? }
         if copying(job.op) {
-            let initial: Option<FtpClient> = if job.guards.is_empty() { move preflight(job, slots, mut reply, meter.reuse_stage)? } else { .None }
+            let initial: Option<FtpClient> = if job.guards.is_empty() { move preflight(job, slots, mut reply, meter.reuse_stage, login)? } else { .None }
             if !reply.conflicts.is_empty() {
                 if move initial is .Some(cli) { FtpClient.close(move cli) }
                 return reply
             }
-            let refresh = UploadRefresh { requested: job.op is .Upload && job.cfg.protocol == "ftp" &&
+            let secure_refresh = is_ftps(job.cfg.protocol) && !job.cfg.active && job.cfg.proxy.kind == "direct" &&
+                                 !job.cut && !job.recovering && !meter.reuse_stage && job.guards.is_empty()
+            let refresh = UploadRefresh { requested: job.op is .Upload && (job.cfg.protocol == "ftp" || secure_refresh) &&
                 job.remote.starts_with("/") && job.feat.probed }
             // Keep the completed preflight separate from any earlier
             // confirmation. An empty map proves absence at that time.
             let observed: Option<std.Map<str, Replacement>> = if !job.recovering && job.guards.is_empty() {
                 .Some(std.mem.replace(mut reply.replacements, std.Map.new<str, Replacement>()))
             } else { .None }
-            reply.summary = .Some(stream_batch(job, slots, meter, notices, move initial, refresh, move observed))
+            let stages = std.mem.replace(mut reply.stages, .None)
+            reply.summary = .Some(stream_batch(job, slots, meter, notices, move initial, refresh, move observed, move stages))
             if move take_refresh(move refresh) is .Some(cli) {
                 defer FtpClient.close(move cli)
                 // The listing must be fresh. A closed worker session
                 // can retry the read on a new connection, never the upload.
                 if !std.tasks.scope_cancelled() && reply.summary is .Some(sum) && sum.failed_files == 0 &&
-                   cli.feat == job.feat && !cli.list_unsupported && cli.rx_pos == cli.rx_buf.len() {
+                   cli.feat == job.feat && !cli.list_unsupported && cli.rx_pos == cli.rx_buf.len() &&
+                   (!secure_refresh || (cli.cfg == job.cfg && reusable_control(cli) && current_trust(cli))) {
                     match try read_remote(mut cli, job, mut reply) {
                         .Ok(_) => return reply,
                         .Err(FtpError { msg }) => if !transient_connection(msg) { fail FtpError { msg } },
                     }
                 }
             }
+            // A fallback refresh would repeat the refused login before
+            // the desktop can report the outage and save unfinished rows.
+            if job.op is .Upload && reply.summary is .Some(sum) && service_unavailable(sum) { return reply }
             if job.op is .Upload && std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
         }
         let change = changing || job.op is .Create | .Rename | .Move | .CopyItems
@@ -809,7 +1119,10 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
             reply.local = .Some(move folder)
         }
         if job.op is .Connect | .Remote | .ExpandRemote | .Refresh | .Upload || (change && job.side is .Remote) {
-            fetch_remote(job, mut reply)?
+            // A fallback refresh after uploading must never reserve a
+            // connection while other jobs are trying to acquire a slot.
+            if job.op is .Remote | .ExpandRemote | .Refresh { fetch_remote(job, mut reply, login)? }
+            else { fetch_remote(job, mut reply)? }
         }
         ""
     } catch {

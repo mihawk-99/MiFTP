@@ -29,12 +29,15 @@ priv struct BatchResult {
     reply: SolReply
 }
 
-priv fn run_batch(inbox: std.sync.Channel<BatchWork>, replies: std.sync.Channel<BatchResult>, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>)
+priv fn run_batch(inbox: std.sync.Channel<BatchWork>, replies: std.sync.Channel<BatchResult>, slots: TransferSlots,
+                  notices: std.sync.Mutex<ChildBoard>, login: Option<view BrowserLogin> = .None)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
     let .Ok(work) = move (try inbox.recv()) else { return }
     let BatchWork { id, job, meter } = move work
-    let reply = meter.with { counter => execute_job(job, counter, slots, notices) }
+    let reply = meter.with { counter =>
+        execute_job(job, counter, slots, notices, if id == 0 { login } else { .None })
+    }
     std.sync.Shared.release(move meter)
     let _ = replies.try_send(BatchResult { id, job: move job, reply: move reply })
     wake_desktop()
@@ -75,12 +78,22 @@ priv fn prepare_batch(mut s: SolState, move job: SolJob, id: u64) -> Option<Prep
     }
     let first = if id == 0 { 0u64 } else { s.running.len() }
     if id != 0 {
-        for row in move transfer_rows(job) { s.running.push(move row) }
+        // Build a concurrent drop directly in its final slots. The first
+        // batch already owns its rows from begin_job.
+        s.running.reserve(job.paths.len())
+        append_transfer_rows(mut s.running, job)
         sync_queue_rows(mut s)
     }
     apply_profile(s.profiles, mut job)
-    if id == 0 {
-        for row in 0..s.running.len() { s.running[row].stage_id = job.stage_id.clone() }
+    // begin_job already copied a restored stage to every first-batch
+    // row. Only a newly assigned identifier needs propagation.
+    if id == 0 && !reuse {
+        for row in 0..s.running.len() {
+            s.running[row].stage_id = job.stage_id.clone()
+            // Desktop drops can be saved before dispatch. The stage is
+            // absent from RowTag, so invalidate each cached page head.
+            if row % PAGE_ROWS == 0 { s.running[row].checkpoint = RowTag {} }
+        }
     }
     queue_changed(mut s)
     checkpoint_queue(mut s, true)
@@ -352,6 +365,8 @@ priv fn complete_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: 
     let others: Vec<TransferRow> = []
     if !live.is_empty() {
         let rows = std.mem.replace(mut s.running, [])
+        s.running.reserve(count)
+        others.reserve(rows.len()-count)
         let i = 0u64
         for row in move rows {
             if i >= first && i < first + count { s.running.push(move row) }
@@ -457,7 +472,7 @@ priv fn browse_while_copying(mut d: Desktop, mut s: SolState)
 
 priv fn needs_batch_slot(row: TransferRow) -> bool {
     if row.archived || row.paused || row.start_utc != 0 { return false }
-    if !row.scanned || !row.remaining_dirs.is_empty() || row.children.is_empty() { return true }
+    if !row.scanned || (!row.extras.is_empty() && !row.extras[0].dirs.is_empty()) || row.children.is_empty() { return true }
     // Pausing the last unfinished child should free the batch slot too.
     for file in row.children {
         if file.outcome == 0 && !file.paused { return true }
@@ -483,7 +498,35 @@ priv fn room_for_batch(s: SolState, live: Vec<LiveBatch>) -> bool {
     true
 }
 
-priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
+priv fn has_published_warning(row: TransferRow) -> bool {
+    for child in row.children {
+        if child.outcome == FILE_FAILED && published_warning(child.error) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn prepare_quit_rows(mut s: SolState) {
+    // Cancellation can be observed as a worker/scan failure while we
+    // join tasks. Keep these interrupted rows pending on normal exit.
+    for i in 0..s.running.len() {
+        if s.running[i].archived { continue }
+        if s.running[i].cancelled {
+            // A cancelled folder is omitted from the pending checkpoint.
+            // Keep its child warnings in history without restarting siblings.
+            if has_published_warning(s.running[i]) { archive_finished(mut s, i) }
+            continue
+        }
+        // A completed rename needs explicit review, even when the last
+        // readback finished during shutdown. Let sync_queue_rows archive it.
+        if s.running[i].outcome == FILE_FAILED && published_warning(s.running[i].status) is .None {
+            s.running[i].outcome = 0
+        }
+    }
+    sync_queue_rows(mut s)
+    queue_changed(mut s)
+}
+
+priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob, login: Option<view BrowserLogin>)
     needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
     s.recent_rate = RateWindow {}
@@ -508,7 +551,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         if !s.quit && !live.is_empty() {
-            let first = fork { run_batch(inbox, replies, slots, notices) }
+            let first = fork { run_batch(inbox, replies, slots, notices, login) }
             tasks.push_linear(move first)
         }
         while !live.is_empty() && !s.quit && !s.cancel {
@@ -535,7 +578,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
                     submit_desktop_batch(mut d, mut s, mut live, inbox, move job, tasks.len(), slots)
                     if s.quit { break }
                     if live.len() > previous {
-                        let task = fork { run_batch(inbox, replies, slots, notices) }
+                        let task = fork { run_batch(inbox, replies, slots, notices, login) }
                         tasks.push_linear(move task)
                         // Offer remaining slots without a frame of idle time
                         // per drop. Each turn still polls input and replies.
@@ -582,14 +625,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob)
     std.sync.Channel.release(move replies)
     let cancelled = s.cancel
     if s.quit && !s.running.is_empty() {
-        // Cancellation can be observed as a worker/scan failure while we
-        // join tasks. Keep these interrupted rows pending on normal exit.
-        for i in 0..s.running.len() {
-            if s.running[i].archived || s.running[i].cancelled { continue }
-            if s.running[i].outcome == FILE_FAILED { s.running[i].outcome = 0 }
-        }
-        sync_queue_rows(mut s)
-        queue_changed(mut s)
+        prepare_quit_rows(mut s)
     } else if s.cancel {
         s.busy = .Idle
         archive_transfer(mut s, true, "Cancelled")

@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Manifest decoding preserves inventory order across small pages, large pages and the tail" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-manifest") { dir =>
+            let path = "$dir/queue.json"
+            let writer = QueueWriter {
+                path: path.clone(), paged: true, available: std.Map.new<str, std.sys.Stat>(),
+                manifest: SavedQueue { version: 2, rows: [] },
+            }
+            let children: Vec<ChildFile> = [ChildFile { name: "one", size: 12 }]
+            let .Ok(child) = try write_part(mut writer, std.json.encode(children)) else { assert false; return }
+            for i in 0..130 {
+                let file = TransferRow {
+                    op: .Upload, host: "test", user: "anonymous", port: 21, local: "/a/$i", remote: "/b/$i",
+                    start_utc: if i == 128 { 100 } else { 200 },
+                }
+                let row = saved_row(file, 0)
+                if i == 2 { row.started = true; row.scanned = true; row.parts.push(child.clone()) }
+                let pad = if i == 4 || i == 11 { std.text.repeat(" ", 1048576) } else { "" }
+                let entry: Vec<SavedTransfer> = [
+                    move row, saved_row(file, FILE_SKIPPED), saved_row(file, FILE_FAILED), saved_row(file, FILE_OK),
+                ]
+                let page = std.json.encode(entry)
+                let .Ok(id) = try write_part(mut writer, "$pad$page") else { assert false; return }
+                writer.manifest.pages.push(move id)
+            }
+            let s = SolState {}
+            assert restore_disk_queue(mut s, path, std.json.encode(writer.manifest))
+            assert s.offline.len() == 130 && s.queue_parts.len() == 131
+            assert s.failed.len() == 130 && s.succeeded.len() == 260 && s.next_start == 100
+            for i in 0..130 {
+                assert s.offline[i].local == "/a/$i" && s.failed[i].local == "/a/$i"
+                assert s.succeeded[2*i].local == "/a/$i" && s.succeeded[2*i].outcome == FILE_SKIPPED
+                assert s.succeeded[2*i+1].local == "/a/$i" && s.succeeded[2*i+1].outcome == FILE_OK
+            }
+            assert s.offline[2].children.len() == 1 && s.offline[2].children[0].name == "one"
+
+            let .Ok(broken) = try write_part(mut writer, "[]") else { assert false; return }
+            for i in [2u64, 4, 8, 129] {
+                let saved = std.mem.replace(mut writer.manifest.pages[i], broken.clone())
+                let pending = SolState {}
+                assert !restore_disk_queue(mut pending, path, std.json.encode(writer.manifest))
+                assert pending.offline.is_empty() && pending.queue_parts.is_empty()
+                assert pending.failed.is_empty() && pending.succeeded.is_empty() && pending.next_start == 0
+                writer.manifest.pages[i] = move saved
+            }
+            let key = writer.manifest.pages[2].clone()
+            let pending = SolState {}
+            replace_page_during_restore(mut pending, path, key, std.json.encode(writer.manifest))
+            assert read_part(path, key) is .None
+            assert pending.queue_parts.is_empty() && pending.offline.is_empty() && pending.succeeded.is_empty()
+        }).is_ok()
+    }
+}

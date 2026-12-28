@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Measure desktop paints as the status and visible rows change" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let large = std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1")
+        let frames = if large { 24u64 } else { 2u64 }
+        let pairs = if large { 6u64 } else { 1u64 }
+        let art = load_art()
+        defer drop_art(art)
+        for (width,height) in [(1280i32,900i32), (2560,970)] {
+            let s = fixture()
+            s.connected = true
+            s.remote.path = "/sample"
+            s.local.path = "/tmp/local"
+            for j in 0..80 {
+                let p = RemoteEntry { name: "Brouillon numéro $j (2026-03-24) – 文書.bin", size: j*10495+1134, modify: epoch_to_mfmt_utc(1797594720 + j.to_i64()*64181) }
+                s.local.items.push(p.clone())
+                s.remote.items.push(move p)
+            }
+            count_items(mut s.local)
+            count_items(mut s.remote)
+            let paths: Vec<str> = []
+            for i in 0..80 { paths.push("/tmp/local/report-$i.txt") }
+            enqueue(mut s, .Upload, move paths, "/sample")
+            sync_queue_rows(mut s)
+            assert s.pending_rows.len() == 80
+            let v = layout_custom(width, height, s.prefs)
+            sync_rows(mut s, v)
+            let plain = Sol.surface(0, width, height)
+            defer Sol.drop_surface(plain)
+            let d = Desktop {
+                window: 0, renderer: 0, hand: 0, beam: 0, start: 0,
+                pixels_w: width, pixels_h: height, layout: v.clone(), art, base: Sol.surface(0, width, height),
+            }
+            defer destroy_layers(d)
+            prepare_sky(mut d.sky, v, d.art.sky, d.base, v.scale, s.prefs.light)
+            for scroll in [false, true] {
+                for trial in 0..pairs {
+                    for cached in [trial%2 == 0, trial%2 != 0] {
+                        let surface = if cached { d.base } else { plain }
+                        let started = std.perf.now_ns()
+                        for k in 0..frames {
+                            if scroll {
+                                s.local.top = (k + trial)%15
+                                s.remote.top = (k + trial)%15
+                                s.queue_top = (k + trial)%10
+                            }
+                            s.status = "Uploading $k of $frames"
+                            let c = canvas(surface, d.art, v.scale)
+                            defer drop_canvas(c)
+                            c.sky = d.sky
+                            if cached { begin_labels(mut c, mut d) }
+                            draw_dashboard(c, v, s, mut d.hits)
+                            if cached { finish_labels(mut c, mut d) }
+                            Sol.flush(surface)
+                        }
+                        if large {
+                            let micros = (std.perf.now_ns() - started)/frames/1000
+                            std.sys.Stdio.eprintln("Dashboard $width scroll=$scroll cached=$cached pair=$trial us=$micros")
+                        }
+                    }
+                    assert equal_focus_frames(plain, d.base)
+                }
+            }
+        }
+    }
+}

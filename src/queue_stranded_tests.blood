@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn stranded_pages(root: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let s = delta_state(root, PAGE_ROWS+1)
+    checkpoint_queue(mut s, true)
+    let path = s.queue_path.clone()
+    let folder = "$path.parts"
+    let .Some(first) = (try std.sys.Fs.read_text(path)).ok() else { assert false; return }
+    let .Ok(saved) = move (try std.json.decode<SavedQueue>(first)) else { assert false; return }
+    assert saved.pages.len() == 2
+    let old = saved.pages[0]
+    let .Some(data) = read_part(path, old) else { assert false; return }
+    s.running[1].size = 454
+    touch_running(mut s.running_index, 1)
+    queue_changed(mut s)
+    checkpoint_queue(mut s, true)
+    assert !s.queue_dirty && read_part(path, old) is .None
+
+    // Kill after publishing the new manifest and before unlinking its
+    // predecessor's page. A staged child page can also precede publication.
+    assert (try std.sys.Fs.write_atomic("$folder/$old", data)).is_ok()
+    let child_rows: Vec<ChildFile> = [ChildFile { name: "future", size: 8 }]
+    let child = std.json.encode(child_rows)
+    let pending = page_hash(child)
+    assert (try std.sys.Fs.write_atomic("$folder/$pending", child)).is_ok()
+    let unknown = "[{\"name\":\"private\",\"size\":8,\"note\":\"preserve\"}]"
+    let stray = page_hash(unknown)
+    assert (try std.sys.Fs.write_atomic("$folder/$stray", unknown)).is_ok()
+    // Byte-for-byte JSON round trips alone do not prove the writer could
+    // have produced a record. Leave incompatible records in place.
+    let invalid: Vec<ChildFile> = [ChildFile { name: "foreign", size: 12, active: true, outcome: 255, error: "not a saved error" }]
+    let foreign = std.json.encode(invalid)
+    let key = page_hash(foreign)
+    assert (try std.sys.Fs.write_atomic("$folder/$key", foreign)).is_ok()
+    let link = page_hash("link")
+    assert (try std.sys.Fs.symlink(old, "$folder/$link")).is_ok()
+    let changed = page_hash("not this page")
+    assert (try std.sys.Fs.write_atomic("$folder/$changed", data)).is_ok()
+    let copy_rows: Vec<ChildFile> = [ChildFile { name: "shared", size: 31 }]
+    let copy = std.json.encode(copy_rows)
+    let shared = page_hash(copy)
+    assert (try std.sys.Fs.write_atomic("$root/copy", copy)).is_ok()
+    assert (try std.sys.Fs.link_os(std.path.OsPath.from_str("$root/copy"), std.path.OsPath.from_str("$folder/$shared"))).is_ok()
+
+    // Preserve the entire directory when a live page fails validation.
+    let last = saved.pages[1]
+    let .Some(tail) = read_part(path, last) else { assert false; return }
+    assert (try std.sys.Fs.write_atomic("$folder/$last", "[]")).is_ok()
+    let broken = fixture()
+    load_queue(mut broken, path)
+    assert broken.offline.is_empty() && broken.queue_path == "$path.new"
+    assert read_part(path, old) is .Some(_) && read_part(path, pending) is .Some(_)
+    assert (try std.sys.Fs.write_atomic("$folder/$last", tail)).is_ok()
+
+    let ok = fixture()
+    load_queue(mut ok, path)
+    assert ok.offline.len() == PAGE_ROWS+1 && ok.offline[1].size == 454 && ok.queue_parts.len() == 2
+    assert (try std.sys.Fs.read_text("$folder/$stray")).ok() == .Some(unknown)
+    assert read_part(path, key) == .Some(foreign)
+    assert (try std.sys.Fs.lstat("$folder/$link")).ok() is .Some(st) && st.kind is .Symlink
+    assert (try std.sys.Fs.read_text("$folder/$changed")).ok() == .Some(data)
+    assert (try std.sys.Fs.read_text("$folder/$shared")).ok() == .Some(copy)
+    assert (try std.sys.Fs.exists("$folder/$old")).ok() == .Some(false)
+    assert (try std.sys.Fs.exists("$folder/$pending")).ok() == .Some(false)
+}
+
+test "Recovery removes stranded queue pages only after validating every live page" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-stranded") { root => stranded_pages(root) }).is_ok()
+    }
+}
+
+test "Stranded page candidates match queue invariants and saved fields" {
+    let files: Vec<ChildFile> = [ChildFile { name: "nested/file", size: 10 }]
+    assert known_queue_page(std.json.encode(files))
+    files[0].active = true
+    assert !known_queue_page(std.json.encode(files))
+    files[0].active = false
+    files[0].outcome = 255
+    assert !known_queue_page(std.json.encode(files))
+    files[0].outcome = FILE_OK
+    files[0].error = "Unexpected note"
+    assert !known_queue_page(std.json.encode(files))
+    files[0].outcome = FILE_FAILED
+    assert !known_queue_page(std.json.encode(files))
+    files[0].error = failure_hint("Socket closed")
+    assert known_queue_page(std.json.encode(files))
+    let s = delta_state("/unused", 1)
+    let rows: Vec<SavedTransfer> = [saved_row(s.running[0], FILE_FAILED)]
+    rows[0].children = files.clone()
+    assert known_queue_page(std.json.encode(rows))
+    rows[0].children[0].active = true
+    assert !known_queue_page(std.json.encode(rows))
+    rows[0].children.clear()
+    // A previous cleanup may already have removed a folder's children.
+    rows[0].parts = [page_hash(std.json.encode(files))]
+    assert known_queue_page(std.json.encode(rows))
+    rows[0].parts = ["invalid"]
+    assert !known_queue_page(std.json.encode(rows))
+    rows[0].parts.clear()
+    rows[0].priority = 0
+    assert !known_queue_page(std.json.encode(rows))
+    rows[0].reason = ""
+    rows[0].outcome = 0
+    let .Some(bytes) = move compact_files(rows) else { assert false; return }
+    let .Ok(text) = move (try std.bytes.Bytes.into_str(move bytes)) else { assert false; return }
+    assert !known_queue_page(text)
+    rows[0].priority = 2
+    let .Some(valid) = move compact_files(rows) else { assert false; return }
+    let .Ok(flat) = move (try std.bytes.Bytes.into_str(move valid)) else { assert false; return }
+    assert known_queue_page(flat)
+}

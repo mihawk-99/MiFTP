@@ -356,3 +356,162 @@ test "Filtered parent membership follows removals across word boundaries" {
     shift_matches(mut search, [62, 63, 125, 187])
     assert search.order.is_empty() && search.lines.is_empty() && !includes_parent(search, 0)
 }
+
+test "Waiting matches drop started marks without shifting live slots" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/src/a.txt", "/src/b.bin", "/src/c.txt", "/src/d.txt", "/src/e.txt"], "/dest")
+    enqueue(mut s, .Upload, ["/src/next.txt"], "/dest")
+    s.offline = [TransferRow { op: .Upload, host: "other", port: 21, local: "/src/later.txt", remote: "/later.txt" }]
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    for i in 0..5 { expect_file(meter.rows[i], 10) }
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count: 5, meter: std.sync.Shared.new(move meter) })
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let slots = transfer_slots(3)
+    adjust_waiting(mut s, 4, .First)
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
+    assert s.pending_rows == [4u64, 0, 1, 2, 3]
+    apply_query(mut s, "*.txt", .Queued)
+    select_queue(mut s, 0, false, false)
+    select_queue(mut s, 3, false, true)
+    assert queue_marked(s) == 3
+    live[0].meter.with { m => start_file(m.rows[4], 1) }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 2000000000, notices)
+    assert !s.queue_search.dirty && s.queue_search.order == [1u64, 3, 4, 5, 6]
+    assert !s.running[4].selected && s.queue_anchor is .None && s.queue_caret == .Some(3)
+    live[0].meter.with { m =>
+        start_file(m.rows[0], 2)
+        finish_file(m.rows[1], true, true)
+        start_file(m.rows[3], 2)
+        finish_file(m.rows[4], true, false)
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 3000000000, notices)
+    assert !s.queue_search.dirty && s.pending_rows == [0u64, 2, 3]
+    assert s.queue_search.order == [1u64, 3, 4] && queue_marked(s) == 1
+    assert s.queue_caret == .Some(1) && queue_selected(s, 1)
+    assert !includes_parent(s.queue_search, 0) && !includes_parent(s.queue_search, 2)
+    assert s.queue_search.lines[1].job == .Some(0) && s.queue_search.lines[2].offline
+    for batch in move live { release_monitor(move batch) }
+}
+
+test "Waiting matches expose idle children after a folder starts and retire settled folders" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/src/tree", "/src/file", "/src/next"], "/dest")
+    s.running[0].children = [ChildFile { name: "idle", size: 10 }]
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    for i in 0..3 { expect_file(meter.rows[i], 10) }
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count: 3, meter: std.sync.Shared.new(move meter) })
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let slots = transfer_slots(2)
+    apply_query(mut s, "", .Queued)
+    assert queue_lines(s) == 3
+    live[0].meter.with { m => start_file(m.rows[0], 1) }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 4 && s.queue_search.lines[1].child == .Some(0)
+    select_queue(mut s, 0, false, false)
+    live[0].meter.with { m =>
+        finish_file(m.rows[0], true, false)
+        finish_file(m.rows[1], true, false)
+    }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 2000000000, notices)
+    refresh_matches(mut s)
+    assert s.pending_rows == [0u64, 2] && s.queue_search.order == [1u64]
+    assert queue_lines(s) == 1 && queue_marked(s) == 0 && s.queue_caret is .None
+    for batch in move live { release_monitor(move batch) }
+}
+
+test "Single completions shift only later folders and preserve filtered child positions" {
+    let s = fixture()
+    let flat = TransferRow { op: .Download, host: "", port: 21, local: "/a", remote: "/b" }
+    s.running = [flat.clone(), recovered_inventory(s), flat.clone(), recovered_inventory(s), flat.clone()]
+    sync_queue_rows(mut s)
+    expand_transfer(mut s, 1)
+    expand_transfer(mut s, 3)
+    apply_query(mut s, "*", .All)
+    for index in [2u64, 4, 0] {
+        s.running[index].outcome = FILE_OK
+        update_pending_rows(mut s, RowChanges { finished: [index] })
+        assert !s.queue_search.dirty && s.queue_folders.live.len() == 2
+        let reference = queue_projection(mut s)
+        assert s.queue_search.order == reference.order && queue_lines(s) == reference.lines.len()
+        for i in 0..reference.lines.len() {
+            assert s.queue_search.lines[i].index == reference.lines[i].index
+            assert s.queue_search.lines[i].child == reference.lines[i].child
+        }
+        for i in 0..2 {
+            let span = s.queue_folders.live[i]
+            assert s.pending_rows[span.parent] == 2*i+1 && span.through == 3*(i+1)
+        }
+    }
+    assert s.pending_rows == [1u64, 3] && s.succeeded.len() == 3
+}
+
+test "Idle samples still reconcile changed counters, scan errors and existing bytes" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.paths = ["/idle", "/reset", "/scan", "/existing", "/progress"]
+    job.destination = "/dest"
+    s.running = transfer_rows(job)
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    for i in 0..5 {
+        expect_file(meter.rows[i], 10)
+        s.running[i].size = 10
+    }
+    s.running[1].transferred = 5
+    s.running[2].incomplete_scan = true
+    credit_existing(meter.rows[3], 4)
+    s.running[4].progress = 0.5
+    let batch = LiveBatch { id: 0, first: 0, count: 5, meter: std.sync.Shared.new(move meter) }
+    for i in 0..2 {
+        let changes = RowChanges {}
+        let sample = sample_batch(mut s.running, mut batch, mut changes, i+1)
+        assert sample.done == 0 && sample.existing == 4 && batch.samples.pending.len() == 5
+        assert s.running[1].transferred == 0 && !s.running[2].incomplete_scan
+        assert s.running[3].progress == 0.4 && s.running[4].progress == 0.0
+    }
+    batch.meter.with { m =>
+        start_file(m.rows[0], 2)
+        test_bytes(m.rows[0], 3)
+    }
+    let changes = RowChanges {}
+    let sample = sample_batch(mut s.running, mut batch, mut changes, 3)
+    assert sample.done == 3 && sample.existing == 4 && s.running[0].started && s.running[0].transferred == 3
+    release_monitor(move batch)
+}
+
+test "Pending slot compaction skips previous holes and keeps collapsed folders and range endpoints" {
+    let s = fixture()
+    let flat = TransferRow { op: .Download, host: "", port: 21, local: "/a", remote: "/b" }
+    for _ in 0..16 { s.running.push(flat.clone()) }
+    s.running[3] = recovered_inventory(s)
+    s.running[3].paused = true
+    s.running[12] = recovered_inventory(s)
+    sync_queue_rows(mut s)
+    select_queue(mut s, 3, false, false)
+    select_queue(mut s, 9, false, true)
+    for i in [0u64, 1, 5, 8, 10] { s.running[i].outcome = FILE_OK }
+    update_pending_rows(mut s, RowChanges { finished: [10u64, 8, 1, 0, 5] })
+    refresh_matches(mut s)
+    assert s.pending_rows == [2u64, 3, 4, 6, 7, 9, 11, 12, 13, 14, 15]
+    assert s.queue_anchor == .Some(1) && s.queue_caret == .Some(5)
+    // A settled folder stays visible, but the other finishes move into history.
+    for i in [2u64, 7, 11, 12, 14, 15] { s.running[i].outcome = FILE_OK }
+    update_pending_rows(mut s, RowChanges { finished: [15u64, 7, 12, 11, 2, 14] })
+    refresh_matches(mut s)
+    assert s.pending_rows == [3u64, 4, 6, 9, 12, 13] && s.succeeded.len() == 10
+    assert s.queue_anchor == .Some(0) && s.queue_caret == .Some(3)
+    assert s.running[3].paused && s.running[3].children[0].paused && queue_marked(s) == 4
+    queue_key(mut s, KEY_UP, false, true, false)
+    assert s.queue_caret == .Some(2) && queue_marked(s) == 3 && !s.running[9].selected
+    expand_transfer(mut s, 4)
+    assert s.queue_folders.live[0].parent == 4 && queue_lines(s) == 9
+}

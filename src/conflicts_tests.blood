@@ -162,3 +162,45 @@ test "A restored file selection uses the saved type before checking each live so
         }).is_ok()
     }
 }
+
+priv layer Fs.CountPreflight(stats: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let _ = stats.fetch_add(1, .Relaxed)
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+priv fn preflight_stat_probe(root: str, port: u16, stats: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, std.sys.Stdio, std.sys.Dns, SecureIO }
+{
+    let job = new_job(fixture(), .Upload)
+    job.cfg = ServerConfig { port }
+    job.opts = EngineOptions { prefer_turbo: false, max_retries: 0, show_progress: false, conflict: .Newer }
+    for i in 0..1024 { job.paths.push("$root/doc-$i") }
+    job.stage_id = "123-456"
+    job.destination = "/"
+    job.remote = "/"
+    let reply = SolReply {}
+    provide { Fs.CountPreflight(stats) } {
+        let start = std.perf.now_ns()
+        let .Ok(client) = move (try preflight(job, transfer_slots(1), mut reply, true)) else { assert false; return }
+        if move client is .Some(c) { FtpClient.close(move c) }
+        std.sys.Stdio.eprintln("Preflight ${(std.perf.now_ns()-start)/1000}us ${stats.load(.Relaxed)} stats")
+    }
+}
+
+test "Complete inventories do not stat an entire untyped selection before inspection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_PREFLIGHT_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_PREFLIGHT_PORT") ?? "")).ok() ?? 0).to_u16()
+            assert port > 0 && root.starts_with("/tmp/miftp-lifecycle-")
+            let stats = std.sync.Atomic.new<u64>(0)
+            preflight_stat_probe(root, port, stats)
+            assert stats.load(.Relaxed) == 0
+        } else {
+            assert std.sys.Env.var("MIFTP_PREFLIGHT_PORT") is .None
+            std.test.skip("Requires tests/queue_lifecycle_test.py")
+        }
+    }
+}

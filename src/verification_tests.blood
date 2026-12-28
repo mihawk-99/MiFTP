@@ -56,10 +56,45 @@ test "Original checks have distinct bilingual controls and accessible switch sta
                 let original = fit_target(hits, .VerifyExisting)
                 assert files.x + files.w < original.x && ui_width(c, tr(s, "Verify SHA-256")) <= 158.0
                 assert ui_width(c, tr(s, "Check originals")) <= 158.0
-                assert ui_width(c, tr(s, "May read originals twice. Limits in KiB/s, 0 = unlimited.")) <= 526.0
+                assert ui_width(c, tr(s, "May read originals 3 times. KiB/s, 0 = unlimited.")) <= 526.0
                 assert dialog_order(hits).contains(.VerifyExisting)
                 assert button_label(s, .VerifyExisting, tr(s, "Off")) ==
                        (if fr { "Vérifier l’original, Non" } else { "Check originals, Off" })
+            }
+        }
+    }
+}
+
+// The bytes are ready even on cancellation. A stalled socket would
+// check cancellation in the wait path and mask a missed read check.
+priv layer Net.Readback: std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut buf: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        if buf.len() != 0 { return 0 }
+        buf.push_str("data")
+        4
+    }
+    ..
+}
+
+test "Verification checks scope cancellation on a ready socket and charges normal reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let .Ok(fd) = try std.sys.Fs.open("package.blood", .Read) else { assert false; return }
+        defer std.sys.Fs.close_quiet(move fd)
+        for cancel in [false, true] {
+            let slots = transfer_slots(1)
+            if !cancel { set_rate(slots.receive, 128) }
+            let buf = std.bytes.Bytes.new()
+            let size = 0u64
+            scope {
+                if cancel { std.tasks.scope_token().cancel() }
+                provide { Net.Readback } {
+                    let result = try verification_block(fd, mut buf, slots, FileMeter {}, 1, "/report", 4, mut size)
+                    if cancel {
+                        assert result is .Err(FtpError { msg }) && msg == "Cancelled"
+                    } else {
+                        assert result is .Ok(false) && size == 4 && slots.receive.next_ns.load(.Acquire) != 0
+                    }
+                }
             }
         }
     }

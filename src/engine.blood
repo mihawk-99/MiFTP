@@ -45,7 +45,8 @@ pub struct FileJob {
     target_size: Option<u64> = .None
     target_ns: Option<i64> = .None
     target_mode: Option<u32> = .None
-    target_identity: str = ""
+    // The remote name is the target on upload and the source on download.
+    remote_identity: str = ""
     target_changed: Option<i64> = .None
     target_local_id: Option<std.sys.FileId> = .None
     revalidate: bool = false
@@ -369,6 +370,7 @@ pub fn scan_remote_download(
         jobs.push(FileJob {
             local_path: lpath,
             remote_path: remote_path.clone(),
+            remote_identity: listing_unique(probe[0]),
             source_ns: download_stamp(mut ctrl, remote_path, .Some(probe[0].modify.clone()))?,
             size: probe[0].size,
         })
@@ -398,6 +400,7 @@ pub fn scan_remote_download(
             } else {
                 jobs.push(FileJob {
                     local_path: lchild,
+                    remote_identity: listing_unique(ent),
                     source_ns: download_stamp(mut ctrl, rchild, .Some(ent.modify.clone()))?,
                     remote_path: rchild,
                     size: ent.size,
@@ -440,34 +443,44 @@ priv fn print_progress(meter: TransferMeter, started_ns: u64, active: u64, done_
     let _ = try std.sys.Stdio.write_err_bytes(line)
 }
 
-/// Hash locally in parallel with the remote check on the publishing session.
+// Keep the source digest even when a temporary server refusal means
+// only the readback must be repeated. Both tasks settle before returning.
+priv fn parallel_hashes(mut cli: FtpClient, fd: std.os.Fd, remote_path: str, size: u64,
+                        slots: TransferSlots, slot: FileMeter, mut local_sha: str) -> str
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    scope {
+        let worker = fork { try hash_open_file(fd, slot, .None) }
+        let remote = try hash_remote_size(mut cli, remote_path, .Some(size), slots, slot)
+        local_sha = match std.tasks.Task.join_ok(move worker) {
+            .Ok(digest) => move digest,
+            .Err(FtpError { msg }) => fail FtpError { msg },
+        }
+        match move remote {
+            .Ok(digest) => move digest,
+            .Err(FtpError { msg }) => fail FtpError { msg },
+        }
+    }
+}
+
 priv fn verify_sha256_parallel(
     mut cli: FtpClient,
     fd: std.os.Fd,
     remote_path: str,
     size: u64,
     expected: str,
-    slots: TransferSlots, slot: FileMeter, mut observed: str,
+    slots: TransferSlots, slot: FileMeter, mut source_sha: str,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
-    scope {
-        let worker = fork { try hash_open_file(fd, slot, .None) }
-        let remote = try hash_remote_size(mut cli, remote_path, .Some(size), slots, slot)
-        let local_sha = match std.tasks.Task.join_ok(move worker) {
-            .Ok(digest) => move digest,
-            .Err(FtpError { msg }) => fail FtpError { msg },
-        }
-        observed = match remote {
-            .Ok(digest) => move digest,
-            .Err(FtpError { msg }) => fail FtpError { msg },
-        }
-        if !expected.is_empty() && local_sha != expected {
-            fail FtpError { msg: "SHA-256 differs from the approved source: $remote_path" }
-        }
-        if local_sha != observed {
-            fail FtpError { msg: "SHA-256 mismatch for $remote_path: local=$local_sha remote=$observed" }
-        }
+    let local_sha = ""
+    let observed = parallel_hashes(mut cli, fd, remote_path, size, slots, slot, mut local_sha)?
+    source_sha = if expected.is_empty() { local_sha.clone() } else { expected.clone() }
+    if !expected.is_empty() && local_sha != expected {
+        fail FtpError { msg: "SHA-256 differs from the approved source: $remote_path" }
+    }
+    if local_sha != observed {
+        fail FtpError { msg: "SHA-256 mismatch for $remote_path: local=$local_sha remote=$observed" }
     }
 }
 
@@ -478,6 +491,7 @@ priv fn upload_single_turbo(
     opts: EngineOptions,
     job: FileJob, before: Option<std.sys.Stat>,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool, mut allocation: str,
+    mut first: AttemptGuard,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
@@ -488,6 +502,12 @@ priv fn upload_single_turbo(
     {
         let prep = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move prep)
+        // ALLOC may truncate a previous checkpoint. A parallel upload
+        // restarts from zero, but must first confirm the same name.
+        if job.reuse_stage {
+            let size = previous_stage(mut prep, job, true, mut first, slots, slot)?
+            if size > 0 { claim_prefix(mut prep, job, true, size, mut first, slots, slot)? }
+        }
         prep.preallocate(job.remote_path, job.size)?
         created = true
         if prep.feat.mlst && (try upload_snapshot(mut prep, job.remote_path)) is .Ok(.Some(saved)) {

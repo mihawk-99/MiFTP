@@ -8,24 +8,19 @@ namespace miftp
 priv const PAGE_ROWS: u64 = 512
 priv const PAGE_LIMIT: u64 = 67108864
 
+// Section zero is never written. An uninitialized tag must miss every
+// comparison, including an empty file at position zero in the first page.
 @derive(Copy, Eq)
 priv struct RowTag {
-    start_utc: i64
-    index: u64
-    section: u8
-    size: u64
-    outcome: u8
-    priority: u8
-    paused: bool
-    started: bool
-    omitted: bool
-}
-
-priv struct RowCheckpoint {
-    tag: Option<RowTag> = .None
-    // At most one entry. Only a page's first row and a folder with
-    // child pages need keys. Keep the tag inline for fast comparisons.
-    keys: Vec<PageKeys> = []
+    start_utc: i64 = 0
+    index: u64 = 0
+    size: u64 = 0
+    section: u8 = 0
+    outcome: u8 = 0
+    priority: u8 = 0
+    paused: bool = false
+    started: bool = false
+    omitted: bool = false
 }
 
 priv struct PageKeys {
@@ -45,6 +40,9 @@ priv enum RunningPage {
 
 priv struct RunningIndex {
     count: u64 = 0
+    // Live meter updates leave disconnected files untouched. Queue
+    // commands clear this index or invalidate the offline count.
+    offline_count: u64 = 0
     pages: Vec<RunningPage> = []
 }
 
@@ -87,11 +85,29 @@ priv struct QueueWriter {
     manifest: SavedQueue
 }
 
+// Only a page head or a folder with child pages needs keys. Use the
+// same optional storage as the row's filters and inventory. A shift can
+// retire a page head without invalidating its transfer options.
+priv fn has_transfer_options(r: TransferRow) -> bool {
+    !r.extras.is_empty() && (!r.extras[0].filters.is_empty() || !r.extras[0].plan.is_empty() || !r.extras[0].dirs.is_empty())
+}
+
+priv fn ensure_page_keys(mut r: TransferRow) {
+    if r.extras.is_empty() { r.extras = row_slot(RowExtras {}) }
+    if r.extras[0].keys.is_empty() { r.extras[0].keys = row_slot(PageKeys {}) }
+}
+
+priv fn drop_page_keys(mut r: TransferRow) {
+    if r.extras.is_empty() { return }
+    if has_transfer_options(r) || !r.extras[0].names.is_empty() { r.extras[0].keys = [] }
+    else { r.extras = [] }
+}
+
 priv fn dirty_children(mut row: TransferRow, index: u64) {
-    row.checkpoint.tag = .None
-    if row.checkpoint.keys.is_empty() { return }
+    row.checkpoint = RowTag {}
+    if row.extras.is_empty() || row.extras[0].keys.is_empty() { return }
     let n = index/PAGE_ROWS
-    if n < row.checkpoint.keys[0].children.len() { row.checkpoint.keys[0].children[n] = "" }
+    if n < row.extras[0].keys[0].children.len() { row.extras[0].keys[0].children[n] = "" }
 }
 
 priv fn page_hash(data: [u8]) -> str {
@@ -125,19 +141,22 @@ priv fn install_part(mut out: QueueWriter, key: str, data: [u8]) needs { std.sys
     // A previous crash can leave an unreferenced page here. Reuse a
     // matching page and keep it outside this attempt's rollback list.
     let path = "$folder/$key"
-    match try std.sys.Fs.lstat(path) {
-        .Ok(_) => {
-            if read_part(out.path, key) is .None { fail FtpError { msg: "Invalid existing queue page" } }
-        },
-        .Err(e) => {
-            if !(e.kind is .NotFound) || (try std.sys.Fs.write_atomic(path, data)).is_err() {
-                fail FtpError { msg: "Cannot write a queue page" }
-            }
-            out.created.push(key.clone())
-        },
+    if (try std.sys.Fs.lstat(path)) is .Err(e) {
+        if !(e.kind is .NotFound) || (try std.sys.Fs.write_atomic(path, data)).is_err() {
+            fail FtpError { msg: "Cannot write a queue page" }
+        }
+        out.created.push(key.clone())
     }
+    // The name can be replaced before our first stat, even after a
+    // successful write. Verify the actual bytes against the buffer and
+    // associate them only with the file observed throughout that read.
     let .Ok(st) = try std.sys.Fs.lstat(path) else { fail FtpError { msg: "Missing queue page" } }
     if !(st.kind is .File) || st.len != data.len { fail FtpError { msg: "Unexpected queue page" } }
+    let .Ok(saved) = try std.sys.Fs.read_regular_bounded_nofollow(path, data.len)
+        else { fail FtpError { msg: "Cannot verify queue page" } }
+    if std.bytes.cmp(saved.view_of(), data) != .Equal || (try std.sys.Fs.lstat(path)).ok() != .Some(st) {
+        fail FtpError { msg: "Unexpected change to a queue page" }
+    }
     out.available.insert_str_view(key, st)
 }
 
@@ -163,6 +182,8 @@ priv struct FilePageHeader {
     stage_id: str
     @std.Json(omit_empty)
     policy: Option<str>
+    @std.Json(omit_empty)
+    filters: Option<TransferFilters>
 }
 
 priv fn shares_file_header(row: SavedTransfer, base: SavedTransfer) -> bool {
@@ -170,18 +191,17 @@ priv fn shares_file_header(row: SavedTransfer, base: SavedTransfer) -> bool {
     row.port == base.port && row.user == base.user && row.upload == base.upload &&
     row.verify == base.verify && row.verify_existing == base.verify_existing &&
     row.preserve_time == base.preserve_time && row.stage_id == base.stage_id && row.policy == base.policy &&
-    row.filters is .None && row.schedule is .None && row.plan is .None &&
+    row.filters == base.filters && row.schedule is .None && row.plan is .None &&
     row.reason.is_empty() && !row.incomplete_scan && !row.scanned &&
     row.parts.is_empty() && row.children.is_empty() && row.remaining_dirs.is_empty()
 }
 
-priv fn write_file_page(mut out: QueueWriter, page: Vec<SavedTransfer>) -> str
-    needs { std.sys.Fs } fails { FtpError }
-{
-    let base: view SavedTransfer = page[0]
-    for r in page {
-        if !shares_file_header(r, base) { return write_part(mut out, std.json.encode(page))? }
-    }
+priv struct FilePage {
+    prefix: str
+    bytes: std.bytes.Bytes
+}
+
+priv fn file_page(base: SavedTransfer, count: u64) -> FilePage {
     let header = std.json.encode(FilePageHeader {
         protocol: base.protocol.clone(), host: base.host.clone(),
         encoding: if base.encoding == "UTF-8" { .None } else { .Some(base.encoding.clone()) },
@@ -190,59 +210,130 @@ priv fn write_file_page(mut out: QueueWriter, page: Vec<SavedTransfer>) -> str
         verify_existing: if base.verify_existing { .Some(true) } else { .None },
         preserve_time: if base.preserve_time { .None } else { .Some(false) },
         stage_id: base.stage_id.clone(),
+        filters: base.filters.clone(),
         policy: if base.policy == "overwrite" { .None } else { .Some(base.policy.clone()) },
     })
     // Leave the object open for each file's fields. Only std.json writes
     // string values, including paths that contain quotes or backslashes.
     let prefix: view str = header[..header.len()-1]
-    let origin = std.json.encode(base.origin)
     // Size this growable buffer for typical names and scalar fields.
-    let estimate = prefix.len() + origin.len() + base.local.len() + base.remote.len() + 128
-    let bytes = std.bytes.Bytes.with_capacity(std.num.min(PAGE_LIMIT, page.len() * estimate))
+    let estimate = prefix.len() + base.local.len() + base.remote.len() + 160
+    let bytes = std.bytes.Bytes.with_capacity(std.num.min(PAGE_LIMIT, count * estimate))
     bytes.push_byte('[')
-    for r in page {
-        if bytes.len() > 1 { bytes.push_byte(',') }
-        bytes.push_str(prefix)
-        bytes.push_str(",\"local\":")
-        std.json.push_str(mut bytes, r.local)
-        bytes.push_str(",\"remote\":")
-        std.json.push_str(mut bytes, r.remote)
-        bytes.push_str(",\"size\":")
-        bytes.push_u64(r.size)
-        bytes.push_str(",\"outcome\":")
-        bytes.push_u64(r.outcome.to_u64())
-        bytes.push_str(",\"priority\":")
-        bytes.push_u64(r.priority.to_u64())
-        bytes.push_str(if r.paused { ",\"paused\":true" } else { ",\"paused\":false" })
-        bytes.push_str(if r.started { ",\"started\":true" } else { ",\"started\":false" })
-        if r.origin is .Some(_) {
-            bytes.push_str(",\"origin\":")
-            if r.origin == base.origin { bytes.push_str(origin) } else { bytes.push_str(std.json.encode(r.origin)) }
+    FilePage { prefix: prefix.to_owned(), bytes: move bytes }
+}
+
+priv fn push_file(mut page: FilePage, local: str, remote: str, size: u64, outcome: u8, priority: u8,
+                  paused: bool, started: bool, origin: Option<QueueOrigin>) {
+    if page.bytes.len() > 1 { page.bytes.push_byte(',') }
+    page.bytes.push_str(page.prefix)
+    page.bytes.push_str(",\"local\":")
+    std.json.push_str(mut page.bytes, local)
+    page.bytes.push_str(",\"remote\":")
+    std.json.push_str(mut page.bytes, remote)
+    page.bytes.push_str(",\"size\":")
+    page.bytes.push_u64(size)
+    page.bytes.push_str(",\"outcome\":")
+    page.bytes.push_u64(outcome.to_u64())
+    page.bytes.push_str(",\"priority\":")
+    page.bytes.push_u64(priority.to_u64())
+    page.bytes.push_str(if paused { ",\"paused\":true" } else { ",\"paused\":false" })
+    page.bytes.push_str(if started { ",\"started\":true" } else { ",\"started\":false" })
+    // Each source may have a different timestamp. Append the three
+    // scalar fields directly instead of allocating JSON per timestamp.
+    if origin is .Some(item) {
+        page.bytes.push_str(if item.dir { ",\"origin\":{\"dir\":true" } else { ",\"origin\":{\"dir\":false" })
+        if !item.size_known { page.bytes.push_str(",\"size_known\":false") }
+        if item.modified is .Some(ns) {
+            page.bytes.push_str(",\"modified\":")
+            page.bytes.push_i64(ns)
         }
-        bytes.push_byte('}')
+        page.bytes.push_byte('}')
     }
-    bytes.push_byte(']')
-    write_part(mut out, bytes.view_of())?
+    page.bytes.push_byte('}')
+}
+
+priv fn write_file_page(mut out: QueueWriter, page: Vec<SavedTransfer>) -> str
+    needs { std.sys.Fs } fails { FtpError }
+{
+    if move compact_files(page) is .Some(data) { return write_part(mut out, data.view_of())? }
+    write_part(mut out, std.json.encode(page))?
+}
+
+priv fn compact_files(page: Vec<SavedTransfer>) -> Option<std.bytes.Bytes> {
+    let base: view SavedTransfer = page[0]
+    for r in page {
+        if !shares_file_header(r, base) { return .None }
+    }
+    let data = file_page(base, page.len())
+    for r in page {
+        push_file(mut data, r.local, r.remote, r.size, r.outcome, r.priority, r.paused, r.started, r.origin)
+    }
+    data.bytes.push_byte(']')
+    .Some(move data.bytes)
+}
+
+// Queued and successful files have their paths and file facts in memory.
+// Share the account, policy and exclusions across the page, leaving
+// schedules, failures, mixed batches and folders to the full writer.
+priv fn flat_file_page(rows: Vec<TransferRow>, first: u64, end: u64, section: u8) -> bool {
+    if section == 3 { return false }
+    let base: view TransferRow = rows[first]
+    let filtered = row_filters(base) is .Some(_)
+    for i in first..end {
+        let r: view TransferRow = rows[i]
+        if r.archived || r.cancelled || (section != 4 && r.outcome != 0) || r.scanned || r.incomplete_scan || r.start_utc != 0 ||
+           !r.children.is_empty() || r.op != base.op || r.protocol != base.protocol ||
+           r.encoding != base.encoding || r.host != base.host || r.port != base.port || r.user != base.user ||
+           r.verify != base.verify || r.verify_existing != base.verify_existing || r.preserve_time != base.preserve_time ||
+           (section != 4 && r.stage_id != base.stage_id) || r.policy != base.policy { return false }
+        if !r.extras.is_empty() && (!r.extras[0].plan.is_empty() || !r.extras[0].dirs.is_empty()) { return false }
+        if filtered {
+            if r.extras.is_empty() || r.extras[0].filters != base.extras[0].filters { return false }
+        } else if row_filters(r) is .Some(_) { return false }
+    }
+    true
+}
+
+priv fn write_flat_page(mut out: QueueWriter, mut rows: Vec<TransferRow>, first: u64, end: u64, section: u8)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let data = file_page(saved_header(rows[first], row_tag(rows[first], first, section).outcome), end-first)
+    for i in first..end {
+        let row: view TransferRow = rows[i]
+        let outcome = row_tag(row, i, section).outcome
+        push_file(mut data, row.local, row.remote, row.size, outcome, row.priority, row.paused, saved_start(row, outcome), saved_origin(row.origin))
+    }
+    data.bytes.push_byte(']')
+    let id = write_part(mut out, data.bytes.view_of())?
+    for i in first..end {
+        rows[i].checkpoint = row_tag(rows[i], i, section)
+        if i != first && !rows[i].extras.is_empty() && !rows[i].extras[0].keys.is_empty() { drop_page_keys(mut rows[i]) }
+    }
+    ensure_page_keys(mut rows[first])
+    rows[first].extras[0].keys[0] = PageKeys { page: id.clone(), count: end-first }
+    if section == 1 { out.running.pages[first/PAGE_ROWS] = .Saved(id.clone()) }
+    out.manifest.pages.push(move id)
 }
 
 priv fn save_large_row(mut out: QueueWriter, mut row: TransferRow, outcome: u8) -> SavedTransfer
     needs { std.sys.Fs } fails { FtpError }
 {
     if row.children.len() <= PAGE_ROWS { return saved_row(row, outcome) }
-    if row.checkpoint.keys.is_empty() { row.checkpoint.keys = row_slot(PageKeys {}) }
+    ensure_page_keys(mut row)
     let header = saved_header(row, outcome)
     let first = 0u64
     while first < row.children.len() {
         let n = first/PAGE_ROWS
-        if n >= row.checkpoint.keys[0].children.len() { row.checkpoint.keys[0].children.push("") }
-        let key = row.checkpoint.keys[0].children[n].clone()
+        if n >= row.extras[0].keys[0].children.len() { row.extras[0].keys[0].children.push("") }
+        let key = row.extras[0].keys[0].children[n].clone()
         if key.is_empty() || !out.available.contains_str(key) {
             let files: Vec<ChildFile> = []
             for i in first..std.num.min(first + PAGE_ROWS, row.children.len()) {
                 files.push(save_child(row.children[i]))
             }
             key = write_part(mut out, std.json.encode(files))?
-            row.checkpoint.keys[0].children[n] = key.clone()
+            row.extras[0].keys[0].children[n] = key.clone()
         } else { let _ = out.parts.insert(key.clone()) }
         header.parts.push(move key)
         first += PAGE_ROWS
@@ -262,7 +353,7 @@ priv fn row_tag(row: TransferRow, i: u64, section: u8) -> RowTag {
 priv fn inline_inventory(rows: Vec<TransferRow>) -> u64 {
     let count = 0u64
     for row in rows {
-        count += row.remaining_dirs.len()
+        if !row.extras.is_empty() { count += row.extras[0].dirs.len() }
         if row.children.len() <= PAGE_ROWS { count += row.children.len() }
     }
     count
@@ -292,17 +383,18 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
                 continue
             }
         }
-        let key = if out.paged && rows[first].checkpoint.keys.get_view(0) is .Some(keys) &&
-                     keys.count == end - first { keys.page.clone() } else { "" }
+        let key = if out.paged && rows[first].extras.get_view(0) is .Some(extra) &&
+                     extra.keys.get_view(0) is .Some(keys) && keys.count == end - first { keys.page.clone() } else { "" }
         let same = !key.is_empty() && out.available.contains_str(key)
-        // History only grows at the end. A removal anywhere in this
-        // page shifts its last member or replaces it with a new row.
-        if same && section >= 3 {
-            same = rows[first].checkpoint.tag == .Some(row_tag(rows[first], first, section)) &&
-                   rows[end-1].checkpoint.tag == .Some(row_tag(rows[end-1], end-1, section))
+        // History only grows at the end. Check both ends for a removal.
+        // During live progress flat offline pages also keep their order
+        // and contents. Folder pages still need every child registered.
+        if same && (section >= 3 || (section == 2 && out.running.offline_count == rows.len())) {
+            same = rows[first].checkpoint == row_tag(rows[first], first, section) &&
+                   rows[end-1].checkpoint == row_tag(rows[end-1], end-1, section)
         } else if same {
             for i in first..end {
-                if rows[i].checkpoint.tag != .Some(row_tag(rows[i], i, section)) || rows[i].scanned ||
+                if rows[i].checkpoint != row_tag(rows[i], i, section) || rows[i].scanned ||
                    !rows[i].children.is_empty() { same = false; break }
             }
         }
@@ -310,6 +402,8 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             if tracking { out.running.pages[n] = .Saved(key.clone()) }
             let _ = out.parts.insert(key.clone())
             out.manifest.pages.push(move key)
+        } else if out.paged && flat_file_page(rows, first, end, section) {
+            write_flat_page(mut out, mut rows, first, end, section)?
         } else {
             let page = Vec.with_capacity<SavedTransfer>(if out.paged { end-first } else { 0u64 })
             let base = out.manifest.pages.len()
@@ -319,9 +413,9 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
                 let tag = row_tag(rows[i], i, section)
                 // A shift can move a former page head into the interior.
                 // Large folders still need their own child page keys.
-                if !rows[i].checkpoint.keys.is_empty() {
-                    if i != first && rows[i].children.len() <= PAGE_ROWS { rows[i].checkpoint.keys = [] }
-                    else { rows[i].checkpoint.keys[0].page = "" }
+                if !rows[i].extras.is_empty() && !rows[i].extras[0].keys.is_empty() {
+                    if i != first && rows[i].children.len() <= PAGE_ROWS { drop_page_keys(mut rows[i]) }
+                    else { rows[i].extras[0].keys[0].page = "" }
                 }
                 if rows[i].scanned || !rows[i].children.is_empty() { reusable = false }
                 if !tag.omitted {
@@ -341,16 +435,16 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
                         page.push(move item)
                     } else { out.manifest.rows.push(move item) }
                 }
-                rows[i].checkpoint.tag = .Some(tag)
+                rows[i].checkpoint = tag
             }
             if out.paged && !page.is_empty() {
                 let id = write_file_page(mut out, page)?
-                if rows[first].checkpoint.keys.is_empty() { rows[first].checkpoint.keys = row_slot(PageKeys {}) }
+                ensure_page_keys(mut rows[first])
                 out.manifest.pages.push(move id)
-                rows[first].checkpoint.keys[0].page = out.manifest.pages[base].clone()
+                rows[first].extras[0].keys[0].page = out.manifest.pages[base].clone()
                 // A folder range can span several pages and must also
                 // register all of its child pages on the next save.
-                rows[first].checkpoint.keys[0].count = if reusable { end - first } else { 0u64 }
+                rows[first].extras[0].keys[0].count = if reusable { end - first } else { 0u64 }
                 if tracking && reusable { out.running.pages[n] = .Saved(out.manifest.pages[base].clone()) }
             }
         }
@@ -511,9 +605,9 @@ priv fn store_backlog(mut out: QueueWriter, mut jobs: WaitingJobs)
     }
 }
 
-// A page can disappear while this window owns the workspace. Rebuild
-// missing pages from the live rows. A directory timestamp cannot detect
-// in-place edits, so check each file and hash it again if metadata changed.
+// Inventory names before capture so missing pages can be regenerated
+// from the live rows. A directory timestamp can survive a removal on the
+// same clock tick. Check each page's metadata just before publication.
 priv fn available_pages(s: SolState) -> std.Map<str, std.sys.Stat> needs { std.sys.Fs } fails { FtpError } {
     let pages = std.Map.new<str, std.sys.Stat>()
     if s.queue_parts.is_empty() { return pages }
@@ -525,16 +619,11 @@ priv fn available_pages(s: SolState) -> std.Map<str, std.sys.Stat> needs { std.s
             fail FtpError { msg: "Cannot inspect queue page directory" }
         },
     }
-    for key in s.queue_parts.keys_view() {
-        match try std.sys.Fs.lstat("$folder/$key") {
-            .Ok(st) => {
-                if !(st.kind is .File) || (s.queue_parts.get_cloned_str(key) != .Some(st) && read_part(s.queue_path, key) is .None) {
-                    fail FtpError { msg: "Unexpected change to a queue page" }
-                }
-                pages.insert_str_view(key, st)
-            },
-            .Err(e) => { if !(e.kind is .NotFound) { fail FtpError { msg: "Cannot inspect a queue page" } } },
-        }
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { fail FtpError { msg: "Cannot inspect queue page directory" } }
+    for entry in entries {
+        let .Some(stamp) = s.queue_parts.get_cloned_str(entry.name) else { continue }
+        if !(entry.kind is .File) { fail FtpError { msg: "Unexpected change to a queue page" } }
+        pages.insert_str_view(entry.name, stamp)
     }
     pages
 }
@@ -546,7 +635,7 @@ priv fn discard_new_pages(path: str, prior: std.Map<str, std.sys.Stat>, ids: Vec
     for id in ids {
         // A repaired page is still referenced by the previous manifest.
         if prior.contains_str(id) { continue }
-        if read_part(path, id) is .None || (try std.sys.Fs.remove("$path.parts/$id")).is_err() { clean = false }
+        if stable_part(path, id, PAGE_LIMIT) is .None || (try std.sys.Fs.remove("$path.parts/$id")).is_err() { clean = false }
     }
     clean
 }
@@ -607,6 +696,7 @@ priv fn capture_pages(mut s: SolState, mut writer: QueueWriter) needs { std.sys.
     store_rows(mut writer, mut s.running, 1)?
     store_backlog(mut writer, mut s.queue)?
     store_rows(mut writer, mut s.offline, 2)?
+    if writer.paged { writer.running.offline_count = s.offline.len() }
     store_rows(mut writer, mut s.failed, 3)?
     store_rows(mut writer, mut s.succeeded, 4)?
     if !writer.parts.is_empty() { writer.manifest.version = 2 }
@@ -618,6 +708,25 @@ priv fn publish_snapshot(mut writer: QueueWriter, prior: std.Map<str, std.sys.St
     let buffer = std.mem.replace(mut writer.buffer, [])
     for part in move buffer { install_part(mut writer, part.key, part.bytes.view_of())? }
     let data = std.json.encode(writer.manifest)
+    // A page can disappear or be replaced while we encode the snapshot
+    // or wait for the background writer. Check every referenced page,
+    // including child inventories and new installs, before the commit.
+    if !writer.parts.is_empty() {
+        let folder = "${writer.path}.parts"
+        let .Ok(dir) = try std.sys.Fs.lstat(folder) else { fail FtpError { msg: "Missing queue page directory" } }
+        if !(dir.kind is .Dir) { fail FtpError { msg: "Invalid queue page directory" } }
+        for key in writer.parts.items_view() {
+            let .Ok(st) = try std.sys.Fs.lstat("$folder/$key") else { fail FtpError { msg: "Missing queue page" } }
+            if writer.available.get_cloned_str(key) != .Some(st) {
+                if !(st.kind is .File) || read_part(writer.path, key) is .None ||
+                   (try std.sys.Fs.lstat("$folder/$key")).ok() != .Some(st) {
+                    fail FtpError { msg: "Unexpected change to a queue page" }
+                }
+                writer.available.insert_str_view(key, st)
+            }
+        }
+        if (try std.sys.Fs.lstat(folder)).ok() != .Some(dir) { fail FtpError { msg: "Queue page directory changed" } }
+    }
     if data.len() > 268435456 || (try std.sys.Fs.write_atomic(writer.path, data)).is_err() {
         fail FtpError { msg: "Could not publish queue checkpoint" }
     }
@@ -635,32 +744,51 @@ priv fn save_snapshot(mut job: QueueCommit) needs { std.sys.Fs } {
     if !job.saved { job.cleaned = discard_new_pages(job.writer.path, job.prior, job.writer.created) }
 }
 
-priv fn read_part(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
-    if key.len() != 64 { return .None }
+priv fn valid_part_key(key: str) -> bool {
+    if key.len() != 64 { return false }
     for i in 0..64 {
         let b = key.byte(i)
-        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return .None }
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
     }
-    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow("$path.parts/$key", PAGE_LIMIT) else { return .None }
+    true
+}
+
+priv fn read_part(path: str, key: str, limit: u64 = PAGE_LIMIT) -> Option<str> needs { std.sys.Fs } {
+    if !valid_part_key(key) { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow("$path.parts/$key", limit) else { return .None }
     let .Ok(text) = try std.bytes.Bytes.into_str(move bytes) else { return .None }
     if page_hash(text) != key { return .None }
     .Some(move text)
 }
 
-priv fn restore_part(mut pending: SolState, path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+priv fn checked_part(path: str, key: str, limit: u64) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
     // Check both manifest pages and the child pages of a single folder.
     if std.tasks.scope_cancelled() { return .None }
-    let .Some(data) = read_part(path, key) else { return .None }
-    let .Ok(st) = try std.sys.Fs.lstat("$path.parts/$key") else { return .None }
-    if !(st.kind is .File) || st.len != data.len() { return .None }
+    stable_part(path, key, limit)
+}
+
+// Never cache or remove a different file from the one whose contents
+// matched the page key. Rollback must still run after cancellation.
+priv fn stable_part(path: str, key: str, limit: u64) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    if !valid_part_key(key) { return .None }
+    let file = "$path.parts/$key"
+    let .Ok(st) = try std.sys.Fs.lstat(file) else { return .None }
+    if !(st.kind is .File) || st.len > limit { return .None }
+    let .Some(data) = read_part(path, key, limit) else { return .None }
+    if data.len() != st.len || (try std.sys.Fs.lstat(file)).ok() != .Some(st) { return .None }
+    .Some((move data, st))
+}
+
+priv fn restore_part(mut pending: SolState, path: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some((data, st)) = move checked_part(path, key, PAGE_LIMIT) else { return .None }
     pending.queue_parts.insert_str_view(key, st)
     .Some(move data)
 }
 
 priv fn restore_page(mut pending: SolState, path: str, move rows: Vec<SavedTransfer>) -> bool needs { std.sys.Fs } {
     for i in 0..rows.len() {
+        if rows[i].parts.is_empty() { continue }
         let keys = std.mem.replace(mut rows[i].parts, [])
-        if keys.is_empty() { continue }
         if !rows[i].children.is_empty() { return false }
         // Folders can share a page. Within one inventory, repeated
         // pages duplicate every child. Stop before expanding them again.
@@ -683,35 +811,174 @@ priv fn decode_queue_page(data: str) -> Option<Vec<SavedTransfer>> {
     .Some(move page)
 }
 
-priv fn restore_manifest_pages(mut pending: SolState, path: str, keys: Vec<str>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
-    let parallel = keys.len() >= 128 && std.tasks.Tasks.width() > 1
-    let next = 0u64
-    while next < keys.len() {
-        let .Some(data) = restore_part(mut pending, path, keys[next]) else { return false }
-        next += 1
-        // Decode at most one ordinary page ahead. Read and verify every
-        // page on this worker and always apply rows in manifest order.
-        if parallel && next < keys.len() && data.len() <= 1048576 {
-            scope {
-                let decoded = fork { decode_queue_page(data) }
-                let following: Option<Vec<SavedTransfer>> =
-                    if restore_part(mut pending, path, keys[next]) is .Some(raw) { decode_queue_page(raw) } else { .None }
-                let .Some(first) = move std.tasks.Task.join_ok(move decoded) else { return false }
-                let .Some(second) = move following else { return false }
-                if !restore_page(mut pending, path, move first) || !restore_page(mut pending, path, move second) { return false }
-            }
-            next += 1
-        } else {
-            let .Some(page) = decode_queue_page(data) else { return false }
-            if !restore_page(mut pending, path, move page) { return false }
+// Each peer can hold one input page at a time. Keep the two peers
+// within the existing 1 MiB input budget, even if a file changes size.
+priv const PEER_PAGE_LIMIT: u64 = 524288
+
+priv struct RestoredFiles {
+    stamps: Vec<std.sys.Stat> = []
+    offline: Vec<TransferRow> = []
+    failed: Vec<TransferRow> = []
+    succeeded: Vec<TransferRow> = []
+    next_start: i64 = 0
+}
+
+// Return the contiguous prefix we can restore independently. Large pages
+// and child inventories stay on the main recovery worker so their memory
+// use cannot multiply with the number of tasks.
+priv fn load_file_pages(path: str, keys: Vec<str>, first: u64, end: u64) -> Option<RestoredFiles> needs { std.sys.Fs } {
+    let batch = SolState {}
+    let stamps: Vec<std.sys.Stat> = []
+    for i in first..end {
+        let key: view str = keys[i]
+        let .Some((data, st)) = move checked_part(path, key, PEER_PAGE_LIMIT) else {
+            if !std.tasks.scope_cancelled() && valid_part_key(key) &&
+               (try std.sys.Fs.lstat("$path.parts/$key")) is .Ok(info) &&
+               info.kind is .File && info.len > PEER_PAGE_LIMIT { break }
+            return .None
         }
+        let .Some(rows) = move decode_queue_page(data) else { return .None }
+        let nested = for row in rows {
+            if !row.parts.is_empty() || !row.children.is_empty() { break true }
+        } else { false }
+        if nested { break }
+        if !restore_snapshot(mut batch, SavedQueue { rows: move rows }) { return .None }
+        stamps.push(st)
+    }
+    .Some(RestoredFiles {
+        stamps: move stamps, offline: move batch.offline, failed: move batch.failed,
+        succeeded: move batch.succeeded, next_start: batch.next_start,
+    })
+}
+
+priv fn apply_file_pages(mut pending: SolState, path: str, keys: Vec<str>, first: u64, end: u64,
+                         move result: Option<RestoredFiles>) -> bool needs { std.sys.Fs } {
+    let .Some(batch) = move result else { return false }
+    append_restored(mut pending.offline, move batch.offline)
+    append_restored(mut pending.failed, move batch.failed)
+    append_restored(mut pending.succeeded, move batch.succeeded)
+    remember_start(mut pending, batch.next_start)
+    for i in 0..batch.stamps.len() { pending.queue_parts.insert_str_view(keys[first+i], batch.stamps[i]) }
+    restore_page_range(mut pending, path, keys, first+batch.stamps.len(), end)
+}
+
+priv fn restore_page_range(mut pending: SolState, path: str, keys: Vec<str>, first: u64, end: u64) -> bool needs { std.sys.Fs } {
+    for i in first..end {
+        let .Some(data) = restore_part(mut pending, path, keys[i]) else { return false }
+        let .Some(page) = decode_queue_page(data) else { return false }
+        if !restore_page(mut pending, path, move page) { return false }
     }
     true
+}
+
+priv fn restore_manifest_pages(mut pending: SolState, path: str, keys: Vec<str>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let width = if keys.len() >= 128 { std.tasks.Tasks.width() } else { 1u64 }
+    let next = 0u64
+    // Restore two pages per task to amortize the join. Work directly
+    // in pending for the first pair, then merge peers in manifest order.
+    let stride = 2u64
+    while width > 1 && next+stride < keys.len() {
+        let second = next+stride
+        let third = std.num.min(second+stride, keys.len())
+        let end = if width > 2 { std.num.min(third+stride, keys.len()) } else { third }
+        scope {
+            let peer = fork { load_file_pages(path, keys, second, third) }
+            let extra: Option<RestoredFiles> = .None
+            let ok = false
+            if third < end {
+                scope {
+                    let tail = fork { load_file_pages(path, keys, third, end) }
+                    ok = restore_page_range(mut pending, path, keys, next, second)
+                    extra = move std.tasks.Task.join_ok(move tail)
+                }
+            } else { ok = restore_page_range(mut pending, path, keys, next, second) }
+            let following = move std.tasks.Task.join_ok(move peer)
+            if !ok || !apply_file_pages(mut pending, path, keys, second, third, move following) { return false }
+            if third < end && !apply_file_pages(mut pending, path, keys, third, end, move extra) { return false }
+        }
+        next = end
+    }
+    restore_page_range(mut pending, path, keys, next, keys.len())
 }
 
 priv fn append_restored(mut dest: Vec<TransferRow>, move rows: Vec<TransferRow>) {
     if dest.is_empty() { dest = move rows }
     else { for row in move rows { dest.push(move row) } }
+}
+
+// save_child clears worker state and both writers store only failure
+// categories. The connection category is emitted from a raw socket error.
+priv fn saved_message(outcome: u8, text: str) -> bool {
+    if outcome != FILE_FAILED { return text.is_empty() }
+    text == "Connection lost" || text == failure_hint(text)
+}
+
+priv fn saved_child_fields(children: Vec<ChildFile>) -> bool {
+    for child in children {
+        if child.active || !saved_message(child.outcome, child.error) { return false }
+    }
+    true
+}
+
+// A crash can interrupt either page installation or the cleanup after
+// replacing the manifest. The workspace lock excludes another MiFTP writer.
+// Match both the filename digest and an exact encoding we actually write.
+// Never adopt, overwrite, or remove foreign records on a best-effort sweep.
+priv fn known_queue_page(data: str) -> bool {
+    if decode_queue_page(data) is .Some(rows) {
+        if !valid_saved_rows(rows, std.os.target(), true) { return false }
+        for row in rows {
+            if !saved_child_fields(row.children) { return false }
+            if row.incomplete_scan {
+                if row.reason != "Folder scan incomplete" { return false }
+            } else if !saved_message(row.outcome, row.reason) { return false }
+        }
+        if std.json.encode(rows) == data { return true }
+        if move compact_files(rows) is .Some(bytes) {
+            if move (try std.bytes.Bytes.into_str(move bytes)) is .Ok(encoded) { return encoded == data }
+        }
+        return false
+    }
+    let .Ok(children) = move (try std.json.decode<Vec<ChildFile>>(data)) else { return false }
+    !children.is_empty() && children.len() <= PAGE_ROWS && saved_child_fields(children) &&
+    valid_inventory(children, [], std.os.target()) && std.json.encode(children) == data
+}
+
+priv fn reclaim_queue_pages(s: SolState, path: str, manifest: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let folder = "$path.parts"
+    let .Ok(owner) = try std.sys.Fs.lstat(folder) else { return }
+    if !(owner.kind is .Dir) || std.tasks.scope_cancelled() { return }
+    let .Ok(journal) = try std.sys.Fs.lstat(path) else { return }
+    if !(journal.kind is .File) || journal.len != manifest.len() { return }
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { return }
+    let checked = false
+    for e in entries {
+        if std.tasks.scope_cancelled() { return }
+        if !(e.kind is .File) || e.name.len() != 64 || s.queue_parts.contains_str(e.name) { continue }
+        let part = "$folder/${e.name}"
+        let .Ok(st) = try std.sys.Fs.lstat(part) else { continue }
+        if !(st.kind is .File) || st.nlink != 1 || st.len > PAGE_LIMIT { continue }
+        let .Some(data) = read_part(path, e.name) else { continue }
+        if !known_queue_page(data) { continue }
+        // Re-read only if there is work to do. Never sweep on the strength
+        // of a stale or partially validated manifest.
+        if !checked {
+            let .Ok(bytes) = move (try std.sys.Fs.read_regular_bounded_nofollow(path, journal.len)) else { return }
+            let .Ok(current) = move (try std.bytes.Bytes.into_str(move bytes)) else { return }
+            if current != manifest { return }
+            checked = true
+        }
+        if std.tasks.scope_cancelled() || (try std.sys.Fs.lstat(path)).ok() != .Some(journal) { return }
+        let .Ok(dir) = try std.sys.Fs.lstat(folder) else { return }
+        if !same_node(dir, owner) { return }
+        if (try std.sys.Fs.lstat(part)).ok() == .Some(st) { let _ = try std.sys.Fs.remove(part) }
+    }
+}
+
+priv fn restore_workspace_queue(mut s: SolState, path: str, text: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if !restore_disk_queue(mut s, path, text) { return false }
+    reclaim_queue_pages(s, path, text)
+    true
 }
 
 priv fn restore_disk_queue(mut s: SolState, path: str, text: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {

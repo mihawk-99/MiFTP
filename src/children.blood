@@ -65,9 +65,13 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
         if row >= s.running.len() || s.running[row].archived { continue }
         if state { s.queue_search.dirty = true }
         if move event.page is .Some(page) {
-            let _ = try s.running[row].remaining_dirs.pop()
+            if s.running[row].extras.is_empty() {
+                set_remaining_dirs(mut s.running[row], move page.dirs)
+            } else {
+                let _ = try s.running[row].extras[0].dirs.pop()
+                for dir in move page.dirs { s.running[row].extras[0].dirs.push(move dir) }
+            }
             s.running[row].scanned = true
-            for dir in move page.dirs { s.running[row].remaining_dirs.push(move dir) }
             dirty_children(mut s.running[row], s.running[row].children.len())
             for file in move page.files { s.running[row].children.push(move file) }
             if s.running[row].expanded && !s.running[row].children.is_empty() { grow_folder(mut s, row) }
@@ -146,12 +150,13 @@ priv fn child_row(parent: TransferRow, file: ChildFile) -> TransferRow {
                  else if file.outcome == FILE_SKIPPED { "Skipped" }
                  else if file.outcome == FILE_OK { "Successful" } else { "" }
     TransferRow {
-        origin: .Some(QueueOrigin { dir: false, modified: file.modified }),
+        origin: row_origin(.Some(QueueOrigin { dir: false, modified: file.modified })),
         op: parent.op, local: std.path.join(parent.local, file.name), remote: join_remote_path(parent.remote, file.name),
-        host: parent.host.clone(), user: parent.user.clone(), protocol: parent.protocol.clone(), encoding: parent.encoding.clone(), port: parent.port,
+        host: parent.host.clone(), user: parent.user.clone(), protocol: parent.protocol, encoding: parent.encoding, port: parent.port,
         priority: parent.priority, started: file.active || file.outcome != 0, paused: (parent.paused || file.paused) && file.outcome == 0, cancelled: file.cancelled, size: file.size, status,
         verify: parent.verify, verify_existing: parent.verify_existing, preserve_time: parent.preserve_time,
-        policy: parent.policy, filters: parent.filters.clone(),
+        policy: parent.policy,
+        extras: if row_filters(parent) is .Some(f) { row_extras(row_slot(f.to_owned()), [], []) } else { [] },
         outcome: file.outcome, transferred: file.transferred,
         progress: if file.size > 0 { file.transferred.to_f64()/file.size.to_f64() } else { 0.0 },
     }

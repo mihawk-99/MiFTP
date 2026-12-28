@@ -10,15 +10,21 @@ These commands build and check unsigned x86-64 Linux packages. They leave the de
 Use [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and the [Linux build dependencies](linux.md#libraries). Packaging also uses Python 3.11 or newer, desktop-file-utils and patchelf.
 
 ~~~bash
-export BLOOD_CPU=generic
+export BLOOD_CPU=generic BLOOD_NO_VERDICT_CACHE=1
+git rev-parse HEAD
+blood --version
 blood pkg fetch
 blood check
-git diff --exit-code -- package.lock
+git diff --exit-code HEAD -- package.lock
 blood --frozen build --opt 3 -o miftp
+./miftp --version
+sha256sum miftp package.lock
 blood --frozen test
+MIFTP_LARGE_TESTS=1 blood --frozen test --release --timeout 180
+blood --frozen lint
 ~~~
 
-The initial check creates Blood’s workspace store. The frozen build and tests use the locked dependencies. To package a separately compiled executable, pass `--binary /path/to/miftp` to the build script.
+With the locked dependencies already cached, set `BLOOD_OFFLINE=1` and use `blood pkg fetch --offline`. The initial check creates Blood’s workspace store. The frozen build and tests use the locked dependencies. To package a separately compiled executable, pass `--binary /path/to/miftp` to the build script.
 
 ## AppImage
 
@@ -58,7 +64,7 @@ The builder verifies the archive’s SHA-256 digest before extraction and compil
 
 ### Check the packaged desktop on a second computer
 
-Copy the AppImage to another Linux installation with a matching source checkout. Install Binutils for `readelf`, Xvfb, xauth, xdotool and Python with Pillow. You can run each check separately.
+Copy the AppImage to another Linux installation with a matching source checkout. Install Binutils for `readelf`, `desktop-file-utils` for `desktop-file-validate`, Xvfb, xauth, xdotool and Python 3.11 or later with Pillow. You can run each check separately.
 
 ~~~bash
 python3 packaging/verify.py --glibc --desktop /path/to/MiFTP-1.0.0-x86_64.AppImage
@@ -83,7 +89,7 @@ python3 packaging/ftps_test.py build/packaging/*.AppImage
 The build requires Flatpak, OSTree, faketime and an existing [KDE Platform](https://docs.flatpak.org/en/latest/available-runtimes.html#kde) 6.11 runtime. The verification command uses a temporary home and expects the runtime to be available system-wide. The scripts never add a remote or download a runtime. Check the runtime first.
 
 ~~~bash
-flatpak info org.kde.Platform//6.11
+flatpak info --system --show-commit org.kde.Platform//6.11
 python3 packaging/build.py flatpak
 python3 packaging/verify.py build/packaging/*.flatpak
 ~~~
@@ -98,7 +104,11 @@ The desktop package requests network access, Wayland, fallback X11, shared IPC, 
 
 ## Repeat a build
 
-Use the same executable, source assets, library versions, runtime, packaging tools and timestamps. The default timestamp is 2026-01-01 UTC. A release process can set `SOURCE_DATE_EPOCH` to a fixed Unix timestamp. Flatpak stamps the bundle separately from its contents, so the builder applies faketime only to the bundle writer. Set `MIFTP_LIBFAKETIME` to an absolute path to libfaketime.so.1 when using an unpacked local library.
+First repeat [the compilation](#compile-once) in a clean directory from the same revision. Compare `package.lock` and the executable byte for byte with `cmp`. Record the compiler, Linux version, CPU target, runtime commit and executable SHA-256. A match applies to that toolchain and host.
+
+For the packaging check, use the same executable, source assets, library versions, runtime, packaging tools and timestamps. The default timestamp is 2026-01-01 UTC. A release process can set `SOURCE_DATE_EPOCH` to a fixed Unix timestamp. Flatpak stamps the bundle separately from its contents, so the builder applies faketime only to the bundle writer. Set `MIFTP_LIBFAKETIME` to an absolute path to libfaketime.so.1 when using an unpacked local library.
+
+On Debian 13 and other hosts missing the required Wayland symbols, prepare the [Wayland source archive](#appimage-builds-on-debian-13) first. Pass `--wayland-source "$archive"` to **both** build commands below using the same archive.
 
 ~~~bash
 python3 packaging/build.py both
@@ -108,6 +118,8 @@ do
   cmp "$package" "build/packaging/repeat/$(basename "$package")" || exit 1
 done
 ~~~
+
+Run the [Linux test matrix](linux.md#test) in a disposable profile with loopback servers. Check each package with `packaging/verify.py`, record the AppImage glibc requirement and test the Flatpak keyring helper if included. Try the desktop on the oldest distribution you intend to support. The glibc requirement depends on the build machine.
 
 This comparison checks packaging reproducibility for fixed inputs. Compiler outputs and operating system updates can differ across build hosts.
 
@@ -146,7 +158,7 @@ The release directory contains `update.json`, `update.json.sig` and `MiFTP-<vers
 
 ## Continuous integration and release checks
 
-The [Linux workflow](../.github/workflows/linux.yml) builds on Debian 13 with a checksum-pinned compiler. It checks the lockfile, runs debug and release Blood tests and lint, tests the optimized CLI and terminal, exercises desktop recovery and loopback FTP, FTPS and SFTP servers, and checks the installer and packaged desktop. It builds the AppImage twice and compares the files byte for byte. The FileZilla replay runs only when the optional source archive is present. Run the Flatpak checks on a host with the runtime and user namespaces available.
+GitHub Actions is disabled for this project. The [Linux workflow](../.github/workflows/linux.yml) documents the build on Debian 13 with a checksum-pinned compiler. It checks the lockfile, runs debug and release Blood tests and lint, tests the optimized CLI and terminal, exercises desktop recovery and loopback FTP, FTPS and SFTP servers, and checks the installer and packaged desktop. It builds the AppImage twice and compares the files byte for byte. The FileZilla replay runs only when the optional source archive is present. Run the Flatpak checks on a host with the runtime and user namespaces available.
 
 The workflow publishes nothing. Before distribution, review the bundled library inventory and license notices, provide corresponding sources where required, check desktop interactions and real transfers on clean target systems, sign the release and verify the published checksums. Rebuild bundles when included libraries receive security fixes.
 

@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Offline checkpoints follow interior bulk edits and repair untouched pages during live transfers" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-offline-edits") { dir =>
+            let s = delta_state(dir, 3)
+            for i in 0..1200 {
+                let row = TransferRow {
+                    local: "/files/$i", remote: "/saved/$i", op: .Download,
+                    host: "test", user: "anonymous", port: 21, size: i,
+                }
+                if i == 1100 {
+                    row.scanned = true
+                    for j in 0..513 { row.children.push(ChildFile { name: "item-$j", size: j }) }
+                }
+                s.offline.push(move row)
+            }
+            periodic_save(mut s)
+            let part = s.offline[512].extras[0].keys[0].page.clone()
+            let folder = s.offline[1100].extras[0].keys[0].children[1].clone()
+            select_queue(mut s, 3+231, false, false)
+            adjust_selected(mut s, .Pause, false)
+            adjust_selected(mut s, .High, false)
+            periodic_save(mut s)
+            let first = SolState {}
+            load_queue(mut first, s.queue_path)
+            assert first.offline.len() == 1203
+            assert first.offline[234].paused && first.offline[234].priority == 3
+            assert !first.offline[233].paused && first.offline[235].priority == 2
+
+            assert (try std.sys.Fs.remove("${s.queue_path}.parts/$part")).is_ok()
+            assert (try std.sys.Fs.remove("${s.queue_path}.parts/$folder")).is_ok()
+            s.running[1].size = 501
+            update_pending_rows(mut s, RowChanges { touched: [1] })
+            periodic_save(mut s)
+            let repaired = SolState {}
+            load_queue(mut repaired, s.queue_path)
+            assert repaired.offline.len() == 1203 && repaired.offline[1].size == 501
+            assert repaired.offline[515].size == 512 && repaired.offline[1103].children[512].size == 512
+
+            adjust_selected(mut s, .Cancel, false)
+            periodic_save(mut s)
+            let last = SolState {}
+            load_queue(mut last, s.queue_path)
+            assert last.offline.len() == 1202 && last.offline[234].remote == "/saved/232"
+            assert last.offline[1102].children.len() == 513
+        }).is_ok()
+    }
+}

@@ -97,3 +97,37 @@ test "Ready batch queries over normal and paused queues" {
         assert release_due(mut s, 124) && ready_job(s) == .Some(0)
     }
 }
+
+test "Offline pauses and priorities keep selected paths in place" {
+    provide { std.sys.Host } {
+        let s = fixture()
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 2048u64 }
+        s.offline.reserve(n)
+        for i in 0..n {
+            s.offline.push(TransferRow {
+                op: .Download, host: "127.0.0.1", port: 21, user: "anonymous", paused: i%2 == 0,
+                local: "/local/${i}.txt", remote: "/archive/${i}.txt", size: i,
+            })
+        }
+        select_queue(mut s, n/3, false, false)
+        select_queue(mut s, n*2/3, false, true)
+        let bytes = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        adjust_selected(mut s, .Pause, false)
+        adjust_selected(mut s, .High, false)
+        let elapsed = std.perf.now_ns()-start
+        let allocated = std.perf.heap_bytes()-bytes
+        if n > 10000 {
+            std.sys.Stdio.eprintln("Offline $n pause + priority: ${elapsed/1000} us, $allocated bytes")
+        }
+        for i in 0..n {
+            let selected = i >= n/3 && i <= n*2/3
+            assert s.offline[i].size == i && s.offline[i].selected == selected
+            assert s.offline[i].paused == (selected || i%2 == 0)
+            assert s.offline[i].priority == if selected { 3 } else { 2 }
+        }
+        adjust_selected(mut s, .Pause, true)
+        for i in n/3..n*2/3+1 { assert !s.offline[i].paused }
+        assert allocated < 65536
+    }
+}

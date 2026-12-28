@@ -88,23 +88,26 @@ priv fn eplf_row(line: str) -> Option<RemoteEntry> {
     .Some(move entry)
 }
 
-// Keep byte boundaries for the original, unmodified text. Whitespace in
-// names cannot be reconstructed by joining split fields.
+// Every layout reads at most twelve tokens. Keep these and their byte
+// boundaries inline. The filename still comes from the original line,
+// including any additional words and repeated whitespace.
 priv struct ListingColumns {
-    fields: Vec<str> = []
-    ends: Vec<u64> = []
+    fields: [str; 12] = ["", "", "", "", "", "", "", "", "", "", "", ""]
+    ends: [u64; 12] = [0; 12]
+    count: u64 = 0
 }
 
 priv fn listing_columns(line: str) -> ListingColumns {
     let cols = ListingColumns {}
     let pos = 0u64
-    while pos < line.len() && cols.fields.len() < 12 {
+    while pos < line.len() && cols.count < cols.fields.len() {
         while pos < line.len() && listing_space(line.byte(pos)) { pos += 1 }
         if pos == line.len() { break }
         let start = pos
         while pos < line.len() && !listing_space(line.byte(pos)) { pos += 1 }
-        cols.fields.push(line[start..pos].clone())
-        cols.ends.push(pos)
+        cols.fields[cols.count] = line[start..pos].clone()
+        cols.ends[cols.count] = pos
+        cols.count += 1
     }
     cols
 }
@@ -130,7 +133,7 @@ priv fn unix_account(word: str) -> bool {
     true
 }
 
-priv fn unix_joined_size(f: Vec<str>) -> Option<u64> {
+priv fn unix_joined_size(f: [str]) -> Option<u64> {
     if !unix_account(f[1]) || f[3].len() != 3 || listing_month(f[3]) == 0 ||
        f[4].len() > 2 || listing_uint(f[4]) is .None { return .None }
     let word: view str = f[2]
@@ -142,14 +145,14 @@ priv fn unix_joined_size(f: Vec<str>) -> Option<u64> {
 }
 
 priv fn unix_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
-    let f = cols.fields
+    let f: [str] = cols.fields[0..cols.count]
     if f.len() < 5 { return .None }
-    let flags = f[0].clone()
+    let flags: view str = f[0]
     let netware = flags.len() == 1 && f[1].starts_with("[") && f[1].ends_with("]") && f[1].len() == 10
     if !netware && (flags.len() < 10 || flags.len() > 11 || entry_mode(flags).is_empty()) { return .None }
     if flags.len() == 11 && !flags.ends_with("+") && !flags.ends_with(".") && !flags.ends_with("@") { return .None }
     let entry = RemoteEntry {
-        name: "", mode: if netware { "$flags ${f[1]}" } else { flags.clone() },
+        name: "", mode: if netware { "$flags ${f[1]}" } else { flags.to_owned() },
         is_dir: flags.starts_with("d"), is_symlink: flags.starts_with("l"),
     }
     // Link count, owner and group are optional. Bound the search to
@@ -157,6 +160,11 @@ priv fn unix_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
     let found = false
     for i in 2..std.num.min(6, f.len()-2) {
         if netware && i != 3 { continue }
+        // Account and month names cannot be ordinary sizes. Only the
+        // joined group fallback permits an alphabetic prefix.
+        let c = f[i].byte(0)
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) &&
+           (i != 2 || !unix_account(f[1])) { continue }
         let count = unix_date(f,i+1)
         if count == 0 || i+count+1 >= f.len() { continue }
         if !listing_size(f[i],false,mut entry) {
@@ -177,6 +185,12 @@ priv fn unix_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
         for j in (i+2)..(i+count+1) { entry.modify.push(" "); entry.modify.push(f[j]) }
     }
     if !found { return .None }
+    // A numeric second column can be a link count. Some abbreviated
+    // listings use a numeric owner here. Be conservative only when
+    // deciding whether an existing checkpoint can be written in place.
+    if !netware && f[1] != "1" && flags.starts_with("-") && listing_uint(f[1]) is .Some(n) && n > 1 {
+        entry.multiple_links = true
+    }
     if entry.is_symlink {
         if (try entry.name.find(" -> ")).ok() is .Some(arrow) {
             if arrow+4 == entry.name.len() || entry.name[(arrow+4)..].contains(" -> ") { return .None }
@@ -187,7 +201,7 @@ priv fn unix_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
 }
 
 priv fn dos_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
-    let f = cols.fields
+    let f: [str] = cols.fields[0..cols.count]
     if f.len() < 4 || !listing_date(f[0]) { return .None }
     let marker = to_upper_ascii(f[2])
     let separated = marker == "AM" || marker == "PM"
@@ -214,14 +228,14 @@ priv fn dos_row(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
     .Some(move entry)
 }
 
-priv fn list_row(raw: str) -> Option<RemoteEntry> {
+priv fn list_row(raw: view str) -> Option<RemoteEntry> {
     let line: view str = std.text.trim_start_view(raw)
     if line.is_empty() { return .None }
     if line.starts_with("+") { return eplf_row(line.to_owned()) }
     let cols = listing_columns(line)
-    if cols.fields.is_empty() { return .None }
-    let first = cols.fields[0].clone()
-    if vms_filename(first) { return vms_row(cols.fields) }
+    if cols.count == 0 { return .None }
+    let first: view str = cols.fields[0]
+    if first.contains(";") && vms_filename(first) { return vms_row(cols.fields[0..cols.count]) }
     if first.contains("=") { return mlsd_row(raw) }
     if first.starts_with("-") || first.starts_with("d") || first.starts_with("l") {
         if unix_row(line,cols) is .Some(entry) { return .Some(move entry) }

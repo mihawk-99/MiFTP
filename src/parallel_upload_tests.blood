@@ -1,0 +1,81 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A short native send leaves exactly the tail of a nonzero-offset range.
+// Both the next sendfile call and a positional read must begin there.
+priv layer Net.ShortUpload(mode: str, slot: FileMeter, slots: TransferSlots,
+                           busy: std.sync.Atomic<bool>, enabled: std.sync.Atomic<bool>): std.sys.Net needs { std.sys.Net } {
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        enabled.store(on, .Release)
+    }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64>
+        fails { std.sys.IoError }
+    {
+        assert enabled.load(.Acquire)
+        if offset == 17 {
+            assert len == DATA_CHUNK_BYTES
+            if mode == "pause" { slot.paused.store(true, .Release) }
+            if mode == "cancel" { slot.cancelled.store(true, .Release) }
+            if mode == "limit" { set_rate(slots.send, 1024) }
+            return .Some(DATA_CHUNK_BYTES - 1)
+        }
+        assert offset == DATA_CHUNK_BYTES + 16 && len == 4
+        assert slot.done.load(.Acquire) == DATA_CHUNK_BYTES - 1
+        if mode == "short" { return .Some(len) }
+        if mode == "eof" { return .Some(0) }
+        if mode == "broken" { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+        if mode == "unsupported" { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        if mode == "busy" {
+            if busy.load(.Acquire) { return .Some(len) }
+            busy.store(true, .Release)
+            fail std.sys.IoError { kind: .WouldBlock, path: "" }
+        }
+        assert mode == "declined"
+        .None
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        assert mode == "limit" || mode == "declined" || mode == "unsupported"
+        assert !enabled.load(.Acquire)
+        assert from == 0 && (try std.text.from_utf8_slice(tx.view_of())).ok() == .Some("tail")
+        tx.len()
+    }
+    ..
+}
+
+priv fn check_upload_progress(fd: std.os.Fd, mode: str, slot: FileMeter, slots: TransferSlots,
+                              busy: std.sync.Atomic<bool>, enabled: std.sync.Atomic<bool>)
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks }
+{
+    let current = std.sync.Atomic.new<u64>(0)
+    let progress = 0u64
+    let size = if mode == "empty" { 0u64 } else { DATA_CHUNK_BYTES + 3 }
+    let p = Payload { upload: true, offset: 17, length: size }
+    let buf = std.bytes.Bytes.new()
+    slots.outgoing.active.store(16, .Release)
+    provide { Net.ShortUpload(mode, slot, slots, busy, enabled) } {
+        let result = try pump_payload(mut buf, fd, fd, 0, 0, 0, mut p, slot, slots, current, mut progress, 1)
+        let stopped = mode == "eof" || mode == "broken" || mode == "pause" || mode == "cancel"
+        assert result.is_err() == stopped
+        assert progress == (if stopped { DATA_CHUNK_BYTES - 1 } else { size })
+        assert slot.done.load(.Acquire) == progress && current.load(.Acquire) == progress
+        assert busy.load(.Acquire) == (mode == "busy")
+        if mode == "limit" { assert slots.send.next_ns.load(.Acquire) != 0 }
+    }
+}
+
+test "Parallel Linux FTP upload keeps progress across short sends, stalls and buffered fallback" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-upload") { root =>
+            let .Ok(fd) = try std.sys.Fs.open("$root/input", .ReadWriteCreateNew) else { assert false; return }
+            defer std.sys.Fs.close_quiet(move fd)
+            assert (try std.sys.Fs.write_at(fd, DATA_CHUNK_BYTES + 16, "tailmore")).ok() == .Some(8)
+            for mode in ["short", "declined", "unsupported", "busy", "limit", "eof", "broken", "pause", "cancel", "empty"] {
+                check_upload_progress(fd, mode, FileMeter {}, transfer_slots(16),
+                                      std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false))
+            }
+        }).is_ok()
+    }
+}

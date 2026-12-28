@@ -62,3 +62,46 @@ test "Large history navigation keeps the last match visible through literal and 
         }
     }
 }
+
+test "Sparse history actions keep transfer order without copying the whole table" {
+    provide { std.sys.Host, Sol } {
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 2048u64 }
+        let max_alloc = 65536u64
+        for retry in [false, true] {
+            let s = fixture()
+            s.chosen_tab = .Failed
+            s.failed.reserve(n)
+            for i in 0..n {
+                s.failed.push(TransferRow {
+                    op: .Upload, host: "127.0.0.1", port: 21, user: "anonymous", outcome: FILE_FAILED, status: "Failed",
+                    local: "/local/data/${i}.txt", remote: "/archive/files/${i}.txt", size: i,
+                })
+            }
+            let mid = n/2
+            for i in [0u64, mid, n-1] {
+                s.failed[i].children = [ChildFile { name: "child", size: 1, outcome: FILE_OK }]
+                expand_transfer(mut s, i)
+            }
+            select_queue(mut s, mid, false, false)
+            let bytes = std.perf.heap_bytes()
+            let start = std.perf.now_ns()
+            if retry { retry_failed(mut s, true) } else { remove_selected(mut s) }
+            let elapsed = std.perf.now_ns()-start
+            let allocated = std.perf.heap_bytes()-bytes
+            if n > 10000 {
+                std.sys.Stdio.eprintln("History $n retry=$retry: ${elapsed/1000} us, $allocated bytes")
+            }
+            assert s.failed.len() == n-1 && s.queue_folders.failed.len() == 2
+            assert s.queue_folders.failed[0].parent == 0 && s.queue_folders.failed[0].through == 1
+            assert s.queue_folders.failed[1].parent == n-2 && s.queue_folders.failed[1].through == 2
+            assert queue_marked(s) == 0
+            for i in 0..n-1 {
+                assert !s.failed[i].selected && s.failed[i].size == i + if i < mid { 0 } else { 1 }
+            }
+            if retry {
+                assert s.offline.len() == 1 && s.offline[0].size == mid && !s.offline[0].selected
+            }
+            assert allocated < max_alloc
+        }
+    }
+}

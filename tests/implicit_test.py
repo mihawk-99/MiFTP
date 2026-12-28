@@ -60,6 +60,7 @@ async def test_tls(root):
         details = await client(port, ["--ca-file", cert, "--ftps-implicit", "--active"], "ls")
         digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest().upper()
         assert digest in details and "UTC" in details and "TLSv" in details, details
+        await secure.passive_tls_batch(port, args, root, logins)
         await roundtrip(port, args, root)
         await secure.rotate_tls(root, Implicit, port, args, logins)
         assert logins and not upgrades, upgrades

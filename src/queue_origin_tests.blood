@@ -3,6 +3,20 @@
 
 namespace miftp
 
+test "Compact queue origins retain absent sources, unknown sizes and signed timestamps" {
+    assert saved_origin(RowOrigin {}) is .None
+    assert saved_origin(row_origin(.None)) is .None
+    let dates: Vec<Option<i64>> = [.None, .Some(0), .Some(-1), .Some(std.i64.MIN), .Some(std.i64.MAX)]
+    for dir in [true, false] {
+        for size_known in [true, false] {
+            for date in dates {
+                let source = QueueOrigin { dir, size_known, modified: date }
+                assert saved_origin(row_origin(.Some(source))) == .Some(source)
+            }
+        }
+    }
+}
+
 test "Queue snapshots remember selection types and timestamps even after a partial reschedule" {
     let s = fixture()
     s.connected = true
@@ -26,19 +40,25 @@ test "Queue snapshots remember selection types and timestamps even after a parti
            notes.modified == remote_time_ns(s.local.items[5].modify)
 }
 
-test "Only bounded selections of known files can wait for the entire upload scan" {
+test "Only bounded selections of known files can wait for the whole scan" {
     let job = selection_job(fixture(), .Upload, ["/home/mihawk/notes.txt", "/home/mihawk/readme.md"], "/data")
-    assert flat_upload(job)
+    assert flat_selection(job, job.destination)
+    let download = job.clone()
+    download.op = .Download
+    assert flat_selection(download, "/home/mihawk")
+    assert !flat_selection(download, "/elsewhere")
+    download.paths[0] = "/other/notes.txt"
+    assert !flat_selection(download, "/home/mihawk")
     job.origins[1] = .None
-    assert !flat_upload(job)
+    assert !flat_selection(job, job.destination)
     job.origins[1] = .Some(QueueOrigin { dir: true })
-    assert !flat_upload(job)
+    assert !flat_selection(job, job.destination)
     job.origins[1] = .Some(QueueOrigin { dir: false })
     for i in 2..READY_LIMIT {
         job.paths.push("/home/mihawk/$i")
         job.origins.push(.Some(QueueOrigin { dir: false }))
     }
-    assert !flat_upload(job)
+    assert !flat_selection(job, job.destination)
 }
 
 test "Queue origin metadata follows separate conflicts, cancellation and a retry" {
@@ -60,7 +80,7 @@ test "Queue origin metadata follows separate conflicts, cancellation and a retry
     let failed = transfer_row(second, 0)
     let pending: Vec<TransferRow> = []
     retry_targets(mut pending, move failed)
-    assert pending.len() == 1 && pending[0].origin == selection_origin(second, 0)
+    assert pending.len() == 1 && saved_origin(pending[0].origin) == selection_origin(second, 0)
 }
 
 test "Queue origin metadata never comes from a different folder with the same name" {

@@ -21,6 +21,7 @@ from pyftpdlib.handlers import DTPHandler, TLS_DTPHandler, TLS_FTPHandler
 from pyftpdlib.log import config_logging
 from pyftpdlib.servers import FTPServer
 
+from integrity_test import StrictUploadRace
 from proxy_test import SECRET as PROXY_SECRET, USER as PROXY_USER, proxy
 
 BINARY = Path(__file__).resolve().parents[1] / "miftp"
@@ -45,7 +46,8 @@ async def client(port, args, *command, host=HOST, failure=None, password=True, e
     assert PASSWORD not in result, "Password leaked in verbose log"
     assert p.returncode == (1 if failure else 0), (args, command, p.returncode, result[-2400:])
     if failure:
-        assert failure in result, (failure, result)
+        expected = (failure,) if isinstance(failure, str) else failure
+        assert any(reason in result for reason in expected), (failure, result)
     return result
 
 
@@ -127,6 +129,21 @@ async def desktop(port, args, root, *, sock=None):
     journal = config / "queue.json"
     rows = [row(True, upload_name), row(False, "desktop-down.txt"),
             row(False, "wrong-user", account="other"), row(True, "wrong-protocol", transport="ftp")]
+    checkpoints = {}
+    if protocol == "sftp" and not sock:
+        for policy in ("resume", "newer"):
+            name = f"{policy}-checkpoint"
+            item = row(True, name)
+            item.update(size=6, policy=policy, started=policy == "resume", stage_id="123-456")
+            (local / name).write_bytes(b"source")
+            os.utime(local / name, (1_500_000_000,) * 2)
+            if policy == "newer":
+                (server / name).write_bytes(b"recent")
+            key = f"123-456/true\0{item['local']}\0{item['remote']}"
+            part = server / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+            part.write_bytes(b"new")
+            checkpoints[item["remote"]] = part
+            rows.append(item)
     journal.write_text(json.dumps(dict(version=1, paused=False, rows=rows)))
     # Start in the folder containing the key material. A desktop shortcut
     # can later reopen Quickconnect with a completely different working dir.
@@ -140,7 +157,7 @@ async def desktop(port, args, root, *, sock=None):
         for _ in range(250):
             assert child.returncode is None, child.returncode
             state = json.loads(journal.read_text())["rows"]
-            if sum(r["outcome"] == 1 for r in state) == 2:
+            if sum(bool(r["outcome"]) for r in state) == 2 + len(checkpoints):
                 break
             await asyncio.sleep(.05)
         else:
@@ -155,6 +172,13 @@ async def desktop(port, args, root, *, sock=None):
             await child.wait()
             raise
 
+    assert sum(r["outcome"] == 1 for r in state) == 2, state
+    for path, part in checkpoints.items():
+        assert part.exists() and part.read_bytes() == b"new", (path, part, state)
+        assert next(r["outcome"] for r in state if r["remote"] == path) == 4, state
+    if checkpoints:
+        assert (server / "newer-checkpoint").read_bytes() == b"recent"
+        assert not (server / "resume-checkpoint").exists()
     assert child.returncode == 0, (child.returncode, output)
     assert PASSWORD.encode() not in b"".join(output)
     for file in config.glob("*.json"):
@@ -243,6 +267,50 @@ async def missing_close_notify(root, handler, port, args):
     print("PASS FTPS keeps the original after a missing data close_notify")
 
 
+async def passive_tls_batch(port, args, root, logins):
+    # One authenticated control connection per command. The fixture
+    # also requires TLS on every listing, upload and verification read.
+    source, target = root / "album", root / "copy"
+    source.mkdir()
+    target.mkdir()
+    for number in range(3):
+        (source / str(number)).write_bytes(bytes([number]) * 8192)
+    limit = [*args, "-j", "1", "--verify"]
+    before = len(logins)
+    await client(port, limit, "upload", source, "/")
+    after = len(logins)
+    await client(port, limit, "download", "/album", target)
+    assert (after - before, len(logins) - after) == (1, 1)
+    for item in source.iterdir():
+        assert (target / "album" / item.name).read_bytes() == item.read_bytes()
+    print("PASS direct passive FTPS keeps the scanner through verified transfers")
+
+
+async def changed_scan_trust(port, args, root, handler):
+    # The scanner authenticated with a custom CA. Replace the file at
+    # the same path before the worker can take that connection.
+    trust = root / "changing.pem"
+    trust.write_bytes(args[2].read_bytes())
+    other, _ = tls_pair(root, "other")
+    old = handler.ftp_LIST
+    target = root / "refused-copy"
+    target.mkdir()
+
+    def replace(self, path):
+        if Path(path).name == "album" and other.exists():
+            other.replace(trust)
+        return old(self, path)
+
+    handler.ftp_LIST = replace
+    try:
+        await client(port, [*args[:2], trust, "-j", "1", "--retries", "0"],
+                     "download", "/album", target, failure="certificate verification failed")
+    finally:
+        handler.ftp_LIST = old
+    assert not other.exists() and not any(path.is_file() for path in target.rglob("*"))
+    print("PASS FTPS rechecks a changed trust file before using the scanner")
+
+
 async def explicit_tls(root):
     config_logging(level=logging.ERROR)
     server_root = root / "server"
@@ -284,6 +352,8 @@ async def explicit_tls(root):
             await client(port, [*args, "--proxy", url], "ls", "/")
             assert port in seen and any(p != port for p in seen)
         print("PASS HTTP CONNECT tunnels encrypted FTPS control and directory data")
+        await passive_tls_batch(port, args, root, logins)
+        await changed_scan_trust(port, args, root, Handler)
         await roundtrip(port, args, root)
         await missing_close_notify(root, Handler, port, args)
         await desktop(port, [*args, "--active"], root)
@@ -469,6 +539,136 @@ async def short_sftp_reads(port, args, root):
     print("PASS SFTP recovers short replies within the retry limit and preserves originals on refusal")
 
 
+async def short_sftp_readback(port, args, root, writes, reads):
+    # Larger than the bounded cleanup read. Retry only the readback.
+    local = root / "large"
+    data = os.urandom(2 * 1024 * 1024 + 11)
+    local.write_bytes(data)
+    short = ("SFTP read failed", "Incomplete verification read")
+    for case, retries, failure in (("retry", "1", None), ("stop", "0", short),
+                                   ("edit", "2", "Partial upload changed"),
+                                   ("late-edit", "1", "Partial upload changed"),
+                                   ("close", "1", "SFTP close failed")):
+        folder = root / "server" / ("readback-" + case)
+        folder.mkdir()
+        original = folder / local.name
+        original.write_bytes(b"original")
+        writes.clear()
+        reads.clear()
+        verify = "--verify-existing" if case == "late-edit" else "--verify"
+        await client(port, args, "--retries", retries, verify, "upload", local, "/" + folder.name,
+                     failure=failure)
+        assert sum(writes) == len(data)
+        starts = [i for i, (offset, _) in enumerate(reads) if offset == 0]
+        expected_reads = {"retry": 2, "edit": 2, "late-edit": 3}
+        assert len(starts) == expected_reads.get(case, 1), (case, starts)
+        if len(starts) >= 2:
+            assert max(size for _, size in reads[starts[1]:]) <= 8192
+        if failure:
+            assert original.read_bytes() == b"original"
+            stage, = folder.glob(".miftp-*.part")
+            assert stage.read_bytes() == (b"E" * len(data) if case in ("edit", "late-edit") else data)
+        else:
+            assert original.read_bytes() == data and not list(folder.glob(".miftp-*.part"))
+    print("PASS SFTP retries short verification reads without resending or replacing changed files")
+
+
+async def queued_sftp_rename(port, hosts, root, writes, renames):
+    local = root / "queued"
+    local.mkdir()
+    remote = root / "server" / "queued"
+    data = os.urandom(196613)
+    expected = {"once": 2, "twice": 3, "zero": 1, "permanent": 2, "source": 1, "published": 1}
+    for name in expected:
+        (local / name).write_bytes(data)
+        target = remote / name / "report"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"original")
+        os.utime(target, (1577836800,) * 2)
+    env = dict(os.environ, MIFTP_RENAME_ROOT=str(local), MIFTP_RENAME_PORT=str(port),
+               MIFTP_RENAME_HOSTS=str(hosts), BLOOD_NO_VERDICT_CACHE="1")
+    process = await asyncio.create_subprocess_exec(
+        "blood", "test", "--release", "--show-output", "-k", "Verified queued SFTP uploads",
+        cwd=BINARY.parent, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(process.communicate(), timeout=90)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        raise
+    assert process.returncode == 0, (out, err)
+    assert renames == expected, renames
+    for name in expected:
+        assert writes[name] == len(data), (name, writes)
+        target = remote / name / "report"
+        assert target.read_bytes() == (data if name in ("once", "twice", "published") else b"original")
+        stages = list(target.parent.glob(".miftp-*.part"))
+        if name == "source":
+            assert (local / name).read_bytes() == b"E" * len(data)
+            assert len(stages) == 1 and stages[0].read_bytes() == data
+        else:
+            assert not stages
+    print("PASS SFTP retries verified renames within budget and never resends an uncertain upload")
+
+
+async def paused_sftp_readback(port, hosts, root, writes, reads, edit, before_hash=False, retry_rename=""):
+    name = "pause-local" if before_hash else "pause-edit" if edit else "pause"
+    remote = root / "server" / ("readback-" + name)
+    remote.mkdir()
+    original = remote / "report"
+    original.write_bytes(b"original")
+    data = os.urandom(2 * 1024 * 1024 + 11)
+    writes.clear()
+    reads.clear()
+    local = root / name
+    local.mkdir()
+    if retry_rename == "finished-paused":
+        (local / "twice").touch()
+    if retry_rename:
+        (local / "refuse-rename").write_text(retry_rename)
+    (local / "report").write_bytes(data)
+    os.utime(local / "report", (1577836800,) * 2)
+    env = dict(os.environ, MIFTP_VERIFY_PORT=str(port), MIFTP_VERIFY_ROOT=str(local),
+               MIFTP_VERIFY_SSH_HOSTS=str(hosts), BLOOD_NO_VERDICT_CACHE="1")
+    process = await asyncio.create_subprocess_exec(
+        "blood", "test", "--release", "--show-output", "-k", "Pause while retrying verification",
+        cwd=BINARY.parent, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(process.communicate(), timeout=90)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        raise
+    assert (local / "paused").exists() and (local / "observed").exists(), (out, err)
+    if retry_rename:
+        assert (local / "refused").exists(), (out, err)
+    assert sum(writes) == len(data)
+    assert process.returncode == 0, (out, err)
+    if retry_rename == "finished-paused":
+        assert (local / "observed-again").exists(), (out, err)
+    if retry_rename in ("finished", "finished-paused"):
+        assert b"Rename not confirmed. Check the destination before retrying." in out + err, (out, err)
+    if edit or retry_rename == "edit":
+        assert (local / "changed").exists()
+        stage, = remote.glob(".miftp-*.part")
+        assert stage.read_bytes() == b"E" * len(data) and original.read_bytes() == b"original"
+    else:
+        assert original.read_bytes() == data and not list(remote.glob(".miftp-*.part"))
+    if before_hash:
+        assert reads and reads[0][0] == 0 and reads[0][1] > 8192
+        if retry_rename:
+            print(f"PASS SFTP checks publication after resumed verification ({retry_rename})")
+            return
+        print("PASS SFTP resumes after a pause at the first local verification read without resending")
+        return
+    # The original handle hits the short-read cap. Both the retry and
+    # resumed handle must use small requests from their first packet.
+    starts = [i for i, (offset, _) in enumerate(reads) if offset == 0]
+    assert len(starts) >= 3, starts
+    assert max(size for _, size in reads[starts[1]:]) <= 8192
+    print(f"PASS SFTP paused verification checks the stage on resume (edit={edit}, retry rename={retry_rename})")
+
+
 async def changed_sftp_downloads(port, args, root):
     folder = root / "server" / "retry-edits"
     folder.mkdir()
@@ -596,6 +796,19 @@ async def sftp_upload_times(port, args, root):
     print("PASS SFTP checks reported upload times and accepts whole and two-second resolution")
 
 
+async def strict_sftp_edits(port, args, root, races):
+    source = root / "strict-upload"
+    for edit_stage in (True, False):
+        folder = root / "server" / ("strict-stage" if edit_stage else "strict-original")
+        folder.mkdir()
+        race = StrictUploadRace(source, folder, edit_stage)
+        races[folder] = race
+        await client(port, args, "--verify-existing", "--retries", "1", "upload", source, "/" + folder.name,
+                     failure="Partial upload changed" if edit_stage else "Remote contents changed")
+        race.check()
+    print("PASS SFTP keeps same-time edits to either file during strict upload comparison")
+
+
 async def same_time_sftp_uploads(port, args, root, reads):
     local = root / "same-time"
     remote = root / "server" / local.name
@@ -640,8 +853,54 @@ async def ssh(root):
     mode_requests = []
     same_time_reads = []
     tiny_reads = []
+    races = {}
+    readback_writes = []
+    readback_reads = []
+    queued_writes, renames = {}, {}
 
     class Files(asyncssh.SFTPServer):
+        async def posix_rename(self, oldpath, newpath):
+            target = server_root / os.fsdecode(newpath).lstrip("/")
+            if newpath.startswith(b"/queued/"):
+                name = target.parent.name
+                renames[name] = renames.get(name, 0) + 1
+                assert target.read_bytes() == b"original"
+                if name == "published":
+                    super().posix_rename(oldpath, newpath)
+                elif name == "source":
+                    source = root / "queued" / name
+                    stamp = source.stat()
+                    source.write_bytes(b"E" * stamp.st_size)
+                    os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                if name == "permanent" or renames[name] <= (2 if name == "twice" else 1):
+                    raise asyncssh.SFTPFailure("Temporary rename refusal")
+            local = root / target.parent.name.removeprefix("readback-")
+            if newpath in (b"/readback-pause-local/report", b"/readback-pause/report") and (local / "refuse-rename").exists():
+                assert (local / "observed").exists()
+                assert target.read_bytes() == b"original"
+                mode = (local / "refuse-rename").rename(local / "refused").read_text()
+                if mode == "edit":
+                    stage = server_root / os.fsdecode(oldpath).lstrip("/")
+                    stamp = stage.stat()
+                    stage.write_bytes(b"E" * stamp.st_size)
+                    os.utime(stage, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    assert stage.stat().st_mtime_ns == stamp.st_mtime_ns
+                    (local / "changed").touch()
+                elif mode in ("finished", "finished-paused"):
+                    # The operation succeeded but the reply did not.
+                    super().posix_rename(oldpath, newpath)
+                    (local / "changed").touch()
+                    if mode == "finished-paused":
+                        # Pause after publication, before the negative reply.
+                        (local / "retry-again").touch()
+                        for _ in range(500):
+                            if (local / "paused-again").exists():
+                                (local / "observed-again").touch()
+                                break
+                            await asyncio.sleep(.005)
+                raise asyncssh.SFTPFailure("Temporary rename refusal")
+            return super().posix_rename(oldpath, newpath)
+
         async def scandir(self, path):
             if path == b"/closing":
                 # End the session after READDIR returns EOF, before CLOSE.
@@ -655,9 +914,21 @@ async def ssh(root):
                         item.attrs.size = None
                 yield item
 
-        def lstat(self, path):
+        async def lstat(self, path):
             lookups.append(path)
             attrs = super().lstat(path)
+            if path.startswith(b"/readback-pause-local/") and path.endswith(b".part"):
+                # Hold the completed stage's metadata reply so the pause
+                # lands before hash_local and before any stage readback.
+                local = root / "pause-local"
+                if not (local / "retry").exists():
+                    assert not readback_reads and sum(readback_writes) == (local / "report").stat().st_size
+                    (local / "retry").touch()
+                    for _ in range(500):
+                        if (local / "paused").exists():
+                            (local / "observed").touch()
+                            break
+                        await asyncio.sleep(.005)
             if path == b"/retry-edits/no-time" or (path.startswith(b"/untimed/") and not path.endswith(b".part")):
                 attrs = asyncssh.SFTPAttrs.from_local(attrs)
                 attrs.atime = attrs.mtime = None
@@ -665,6 +936,10 @@ async def ssh(root):
 
         def open(self, path, pflags, attrs):
             f = super().open(path, pflags, attrs)
+            if races and pflags & asyncssh.FXF_WRITE:
+                name = Path(os.fsdecode(f.name))
+                if name.parent in races:
+                    races[name.parent].stores.append(name)
             if path.startswith(b"/mode-") and pflags & asyncssh.FXF_EXCL:
                 mode_requests.append(attrs.permissions & 0o777)
                 if path.startswith(b"/mode-masked-"):
@@ -689,6 +964,11 @@ async def ssh(root):
 
         def write(self, file_obj, offset, data):
             path = Path(os.fsdecode(file_obj.name))
+            if path.parent.name.startswith("readback-"):
+                readback_writes.append(len(data))
+            if path.parent.parent == server_root / "queued":
+                name = path.parent.name
+                queued_writes[name] = queued_writes.get(name, 0) + len(data)
             if path.parent.name == "same-time" and path.suffix == ".part" and offset == 0:
                 target = path.parent / "report"
                 if target.read_bytes() == b"server":
@@ -698,6 +978,41 @@ async def ssh(root):
 
         async def read(self, file_obj, offset, size):
             path = Path(os.fsdecode(file_obj.name))
+            if offset == 0 and path.parent in races:
+                races[path.parent].reading(path)
+            if path.parent.name.startswith("readback-") and path.suffix == ".part":
+                readback_reads.append((offset, size))
+            if path.parent.name == "readback-late-edit" and path.name == "large" and offset == 0:
+                # The second destination read follows the successful
+                # verification retry. Change the sibling during that read.
+                attempts[path] = attempts.get(path, 0) + 1
+                if attempts[path] == 2:
+                    assert sum(off == 0 for off, _ in readback_reads) == 2
+                    stage, = path.parent.glob(".miftp-*.part")
+                    stamp = stage.stat()
+                    stage.write_bytes(b"E" * stamp.st_size)
+                    os.utime(stage, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    assert stage.stat().st_mtime_ns == stamp.st_mtime_ns
+            if path.parent.name in ("readback-pause", "readback-pause-edit") and path.suffix == ".part":
+                if offset == 0:
+                    attempts[path] = attempts.get(path, 0) + 1
+                    if attempts[path] == 2:
+                        local = root / path.parent.name.removeprefix("readback-")
+                        (local / "retry").touch()
+                        for _ in range(500):
+                            if (local / "paused").exists():
+                                if local.name == "pause-edit":
+                                    stamp = path.stat()
+                                    path.write_bytes(b"E" * stamp.st_size)
+                                    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                                    assert path.stat().st_mtime_ns == stamp.st_mtime_ns
+                                    (local / "changed").touch()
+                                (local / "observed").touch()
+                                break
+                            await asyncio.sleep(.005)
+            if (path.parent.name.startswith("readback-") and path.parent.name != "readback-pause-local"
+                    and path.suffix == ".part" and offset >= 750000):
+                size = min(size, 8192)
             if path == server_root / "target" and offset == 0:
                 (root / "cancel" / "reading").touch()
                 await asyncio.sleep(3.5)
@@ -740,6 +1055,16 @@ async def ssh(root):
             interrupt = sending and b"/interrupted/" in os.fsencode(file_obj.name)
             path = Path(os.fsdecode(file_obj.name))
             super().close(file_obj)
+            if sending and path.parent in races:
+                races[path.parent].sent(path)
+            if sending and path.suffix == ".part":
+                if path.parent.name == "readback-close":
+                    raise asyncssh.SFTPFailure("Read close interrupted")
+                if path.parent.name == "readback-edit" and path not in attempts:
+                    attempts[path] = 1
+                    stamp = path.stat()
+                    path.write_bytes(b"E" * stamp.st_size)
+                    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
             if sending and path.parent.name == "replaced-stage" and path.suffix == ".part":
                 replacement = path.with_name("new-file")
                 replacement.write_bytes(b"another writer")
@@ -828,12 +1153,30 @@ async def ssh(root):
         await cancelled_sftp_read(port, hosts, root)
         await bounded_sftp_reads(port, args, root, tiny_reads)
         await short_sftp_reads(port, args, root)
+        await short_sftp_readback(port, args, root, readback_writes, readback_reads)
+        await paused_sftp_readback(port, hosts, root, readback_writes, readback_reads, False, before_hash=True)
+        for edit in (False, True):
+            await paused_sftp_readback(port, hosts, root, readback_writes, readback_reads, edit)
+        # Repeat both pauses with one temporary rename refusal after resume.
+        for name, mode in (("pause-local", "retry"), ("pause", "retry"),
+                           ("pause-local", "edit"), ("pause-local", "finished"),
+                           ("pause-local", "finished-paused")):
+            (root / name).rename(root / f"{name}-before-{mode}")
+            remote = server_root / ("readback-" + name)
+            remote.rename(remote.with_name(f"{remote.name}-before-{mode}"))
+            for path in list(attempts):
+                if path.parent == remote:
+                    del attempts[path]
+            await paused_sftp_readback(port, hosts, root, readback_writes, readback_reads, False,
+                                       before_hash=name == "pause-local", retry_rename=mode)
+        await queued_sftp_rename(port, hosts, root, queued_writes, renames)
         await changed_sftp_downloads(port, args, root)
         await untimed_sftp_uploads(port, args, root)
         await sftp_upload_modes(port, args, root, mode_requests)
         await sftp_upload_times(port, args, root)
         await sftp_stage_change(port, args, root)
         await same_time_sftp_uploads(port, args, root, same_time_reads)
+        await strict_sftp_edits(port, args, root, races)
 
 
 async def main():

@@ -69,7 +69,7 @@ test "File pane range gestures toggle with Ctrl and extend from the Shift anchor
     update_drag(mut s, v, x, y + 3.0*LINE_H)
     finish_drag(mut s)
     assert s.local.selected == 3 && s.local.anchor == 4 && s.local.marked.len() == 4
-    assert s.local.marked.contains_str("Pictures") && s.local.marked.contains_str("readme.md")
+    assert s.local.marked.has_row("Pictures") && s.local.marked.has_row("readme.md")
     begin_drag(mut s, .Local, 5, x, y + 5.0*LINE_H, 1, true)
     update_drag(mut s, v, x, y + 2.0*LINE_H)
     finish_drag(mut s)
@@ -258,8 +258,8 @@ test "Shift navigation in a large pane preserves exact file counts and sizes" {
             move_focus(mut pane, key, 30, true, false)
             let count = pane.selected + 1
             assert pane.marked.len() == count && pane.bytes == count*(count+1)/2
-            assert pane.anchor == 0 && pane.marked.contains_str(pane.items[count-1].name)
-            if count < n { assert !pane.marked.contains_str(pane.items[count].name) }
+            assert pane.anchor == 0 && pane.marked.has_row(pane.items[count-1].name)
+            if count < n { assert !pane.marked.has_row(pane.items[count].name) }
         }
         let elapsed = (std.perf.now_ns()-start)/1000
         let bytes = std.perf.heap_bytes()-allocated
@@ -279,7 +279,7 @@ test "Shift navigation in a large pane preserves exact file counts and sizes" {
         }
         // Only 31 long names are re-added across these four keystrokes.
         assert bytes < 65536
-        assert pane.marked.capacity() < n
+        assert pane.marked.names.capacity() < n
     }
 }
 
@@ -329,4 +329,35 @@ test "Shift ranges follow the anchor after Ctrl, sorting and name collisions" {
     assert duplicate.bytes == 9 && duplicate.marked.len() == 3
     choose(mut duplicate, 1, 4, false, true)
     assert duplicate.bytes == 14 && duplicate.marked.len() == 3
+}
+
+test "Shift after a column reversal keeps only contiguous ranges" {
+    let items: Vec<RemoteEntry> = [
+        RemoteEntry { name: "a", is_dir: true },
+        RemoteEntry { name: "b", is_dir: true },
+        RemoteEntry { name: "c", is_dir: true },
+        RemoteEntry { name: "d", size: std.u64.MAX },
+        RemoteEntry { name: "e", size_known: false },
+        RemoteEntry { name: "f", size: 6 },
+        RemoteEntry { name: "g", size: 7 },
+    ]
+    let n = items.len()
+    for a in 0..n {
+        for b in 0..n {
+            let pane = Browser { items: items.clone() }
+            select_row(mut pane, a, 3)
+            choose(mut pane, b, 3, false, true)
+            sort_column(mut pane, .Name, 3)
+            let whole = pane.marked.len() == n
+            let separate = (a < 3) != (b < 3)
+            assert (pane.marked_range is .Some(_)) == (whole || !separate)
+            let next = if pane.selected == 0 { 1u64 } else { pane.selected-1 }
+            let fresh = Browser { items: pane.items.clone(), anchor: pane.anchor }
+            choose(mut pane, next, 3, false, true)
+            choose(mut fresh, next, 3, false, true)
+            assert selected_paths(pane) == selected_paths(fresh)
+            assert pane.bytes == fresh.bytes && pane.marked_unknown == fresh.marked_unknown
+            assert pane.marked_carry.high == fresh.marked_carry.high
+        }
+    }
 }

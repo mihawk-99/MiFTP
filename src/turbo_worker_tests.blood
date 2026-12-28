@@ -60,6 +60,9 @@ priv fn observe_turbo_streams(root: str, port: u16, meter: TransferMeter, slots:
                 }
                 value = cleanup.load(.Acquire)
                 let _ = try std.tasks.sleep(std.time.millis(100))
+                if (try std.sys.Fs.lstat("$root/cancel")).is_ok() {
+                    control_turbo_test(row_meter(meter, 0), "cancel")
+                }
                 control_turbo_test(row_meter(meter, 0), "resume")
                 let _ = meter.reorder.fetch_add(1, .Release)
             }
@@ -80,6 +83,86 @@ priv fn observe_turbo_streams(root: str, port: u16, meter: TransferMeter, slots:
                 if mode == "verify" || upload { assert reserved == 2 }
                 assert held == 1
             }
+        }
+    }
+}
+
+// Hold a command before the first local hash or during a readback
+// retry. Release it only after the worker has been paused.
+priv fn pause_verification(root: str, port: u16, hosts: str)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let job = new_job(fixture(), .Upload)
+    job.paths = ["$root/report"]
+    let meter = TransferMeter { stage_id: "11-55" }
+    watch_rows(mut meter, transfer_rows(job), 0)
+    let slots = transfer_slots(1)
+    let sftp = !hosts.is_empty()
+    if sftp { assert SecureIO.ssh_init(0) == 0 }
+    defer { if sftp { SecureIO.ssh_exit() } }
+    let cfg = if sftp {
+        ServerConfig { host: "127.0.0.1", port, user: "test", pass: "loopback-only",
+                       protocol: "sftp", known_hosts: hosts.clone(), timeout: 5 }
+    } else { ServerConfig { host: "127.0.0.1", port, user: "anonymous", pass: "loopback", timeout: 3 } }
+    let feat = ServerFeatures { probed: true, size: true, mlst: true, mdtm: true, mlsd: true, rest_stream: true }
+    let newer = (try std.sys.Fs.lstat("$root/newer")).is_ok()
+    let .Ok(st) = try std.sys.Fs.lstat("$root/report") else { assert false; return }
+    let target = if !sftp { "/report" }
+                 else if root.ends_with("/pause-local") { "/readback-pause-local/report" }
+                 else if root.ends_with("/pause-edit") { "/readback-pause-edit/report" }
+                 else { "/readback-pause/report" }
+    let files: Vec<FileJob> = [FileJob { local_path: "$root/report", remote_path: target, size: st.len,
+                           must_create: !newer && !sftp, target_size: if sftp { .Some(8) } else { .None },
+                           source_ns: .Some(1577836800000000000) }]
+    let opts = EngineOptions { max_workers: 1, max_retries: 1, verify_sha256: true, show_progress: false,
+                               conflict: if newer { .Newer } else { .Overwrite } }
+    scope {
+        let control = fork {
+            let released = false
+            for suffix in ["", "-again"] {
+                if !suffix.is_empty() && (try std.sys.Fs.lstat("$root/twice")).is_err() { break }
+                let start = std.perf.now_ns()
+                while (try std.sys.Fs.lstat("$root/retry$suffix")).is_err() && std.perf.now_ns() - start < 5000000000 {
+                    let _ = try std.tasks.sleep(std.time.millis(4))
+                }
+                let signaled = (try std.sys.Fs.lstat("$root/retry$suffix")).is_ok()
+                control_turbo_test(row_meter(meter, 0), "pause")
+                let _ = try std.sys.Fs.write_atomic("$root/paused$suffix", "true")
+                while slots.active.load(.Acquire) != 0 && std.perf.now_ns() - start < 8000000000 {
+                    let _ = try std.tasks.sleep(std.time.millis(5))
+                }
+                while (try std.sys.Fs.lstat("$root/observed$suffix")).is_err() && std.perf.now_ns() - start < 8000000000 {
+                    let _ = try std.tasks.sleep(std.time.millis(5))
+                }
+                released = signaled && slots.active.load(.Acquire) == 0 && (try std.sys.Fs.lstat("$root/observed$suffix")).is_ok()
+                if (try std.sys.Fs.lstat("$root/cancel")).is_ok() {
+                    control_turbo_test(row_meter(meter, 0), "cancel")
+                }
+                control_turbo_test(row_meter(meter, 0), "resume")
+                let _ = meter.reorder.fetch_add(1, .Release)
+                if !released { break }
+            }
+            released
+        }
+        let sum = run_file_pool(slots, meter, cfg, feat, opts, move files, true, std.perf.now_ns())
+        let released = std.tasks.Task.join_ok(move control)
+        if !sum.errors.is_empty() { std.sys.Stdio.eprintln(sum.errors[0]) }
+        if (try std.sys.Fs.lstat("$root/changed")).is_ok() {
+            assert released && sum.failed_files == 1 && sum.completed_files == 0
+        } else { assert released && sum.failed_files == 0 && sum.completed_files == 1 }
+    }
+}
+
+test "Pause while retrying verification keeps the upload for resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_VERIFY_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_VERIFY_PORT") ?? "")).ok() ?? 0).to_u16()
+            let hosts = std.sys.Env.var("MIFTP_VERIFY_SSH_HOSTS") ?? ""
+            assert port > 0 && root.starts_with(if hosts.is_empty() { "/tmp/miftp-lifecycle-" } else { "/tmp/miftp-secure-" })
+            pause_verification(root, port, hosts)
+        } else {
+            assert std.sys.Env.var("MIFTP_VERIFY_PORT") is .None
+            std.test.skip("Requires tests/queue_lifecycle_test.py or tests/secure_test.py")
         }
     }
 }

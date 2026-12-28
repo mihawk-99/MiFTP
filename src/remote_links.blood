@@ -9,6 +9,9 @@ namespace miftp
 // Reserve it for Keep both even if only LIST returned it.
 priv struct ListingCheck {
     by_name: bool = false
+    // Limit retained entries for recovery. Both replies are still parsed
+    // in full, including malformed rows and duplicate names.
+    wanted: Option<std.Set<str>> = .None
     disputed: std.Set<str> = std.Set.new<str>()
     // A refused LIST cannot erase evidence supplied by MLSD. Retain
     // only the two publication names, only for the failed lookup.
@@ -31,6 +34,7 @@ priv fn reconcile_listing(path: str, mut entries: Vec<RemoteEntry>, legacy: Vec<
 // Some servers report a link target in one view. A link in either
 // wins, independently of listing order, reported type or target size.
 priv fn merge_entry(mut entry: RemoteEntry, listed: RemoteEntry) -> bool {
+    if listed.multiple_links { entry.multiple_links = true }
     if listed.is_symlink || entry.is_symlink {
         entry.is_symlink = true
         entry.is_dir = false
@@ -195,11 +199,22 @@ priv fn read_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str,
     -> Option<Vec<RemoteEntry>> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let policy: ListingPolicy = if direct { .Optional } else { .Required }
+    let filter: Option<view std.Set<str>> = if check.by_name && check.wanted is .Some(names) { .Some(names) } else { .None }
     if cli.feat.mlsd {
-        if move ftp_listing(mut cli, folder, true, policy, mut mode, true, name, sibling)? is .Some(entries) {
+        if move ftp_listing(mut cli, folder, true, policy, mut mode, true, name, sibling, filter)? is .Some(entries) {
             on_primary(entries)
             let legacy_mode = ""
-            let legacy = try { ftp_listing(mut cli, folder, false, .Required, mut legacy_mode, true, name, sibling)? } catch {
+            // A strict full scan can discard each LIST record immediately
+            // after checking it against MLSD. Named lookups still need
+            // their independent dispute and denied-listing evidence.
+            if !check.by_name && name.is_empty() && sibling.is_empty() {
+                if move listing_text(mut cli, folder, false, .Required)? is .Some(text) {
+                    parse_listing_rows(text, machine_listing(text), mut legacy_mode, "", "", mut entries, .Some(folder.clone()))?
+                    if mode.is_empty() { mode = move legacy_mode }
+                }
+                return .Some(sized_listing(mut cli, folder, move entries)?)
+            }
+            let legacy = try { ftp_listing(mut cli, folder, false, .Required, mut legacy_mode, true, name, sibling, filter)? } catch {
                 FtpError { msg } => {
                     if cli.listing_denied && !sibling.is_empty() { check.denied_primary = .Some(move entries) }
                     fail FtpError { msg }
@@ -213,7 +228,7 @@ priv fn read_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str,
             return .Some(sized_listing(mut cli, folder, move entries)?)
         }
     }
-    if move ftp_listing(mut cli, folder, false, policy, mut mode, true, name, sibling)? is .Some(entries) {
+    if move ftp_listing(mut cli, folder, false, policy, mut mode, true, name, sibling, filter)? is .Some(entries) {
         if check.by_name { return .Some(move entries) }
         return .Some(sized_listing(mut cli, folder, move entries)?)
     }
@@ -224,7 +239,7 @@ priv fn server_path(mut cli: FtpClient, path: str) -> str
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if path.starts_with("/") { return absolute_directory(path)? }
-    absolute_directory(join_remote_path(cli.pwd()?, path))?
+    absolute_directory(join_remote_path(cli.pwd(false)?, path))?
 }
 
 // Callers have checked the parent already. SFTP LSTAT and ftpsrv's
@@ -245,6 +260,12 @@ priv fn remote_child(mut cli: FtpClient, path: str, direct: bool) -> Option<Remo
     if cli.feat.turbo && cli.feat.mlst && cli.cfg.encoding == "UTF-8" {
         return sync_remote_entry(mut cli, path)?
     }
+    move listed_child(mut cli, path, direct)?
+}
+
+priv fn listed_child(mut cli: FtpClient, path: str, direct: bool) -> Option<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
     let parent = parent_remote_dir(path)
     let name = basename_of(path)
     let mode = ""

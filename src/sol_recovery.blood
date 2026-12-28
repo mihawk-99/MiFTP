@@ -88,12 +88,36 @@ priv fn transfer_name(job: SolJob, source: str) -> str {
 }
 
 priv fn same_server(row: TransferRow, cfg: ServerConfig) -> bool {
-    row.host == cfg.host && row.port == cfg.port && row.protocol == cfg.protocol && row.user == cfg.user
+    row.host == cfg.host && row.port == cfg.port && row.user == cfg.user &&
+    row.protocol is .Some(kind) && protocol_name(kind) == cfg.protocol
+}
+
+// Cancellation can arrive during the last readback or after a lost
+// rename reply. Preserve warnings that the destination may have changed.
+priv fn published_warning(message: str) -> Option<str> {
+    if message.starts_with(RENAME_UNCONFIRMED) { return .Some(RENAME_UNCONFIRMED) }
+    if message.starts_with(PUBLISHED_MISMATCH) { return .Some(PUBLISHED_MISMATCH) }
+    if message.starts_with(PUBLISHED_UNVERIFIED) { return .Some(PUBLISHED_UNVERIFIED) }
+    .None
+}
+
+priv fn cancelled_reason(message: str) -> str {
+    published_warning(message) ?? "Cancelled"
+}
+
+// A stopped pool reports one shared reason for the files it could not start.
+priv fn service_unavailable(summary: TransferSummary) -> bool {
+    summary.failed_files > 0 && !summary.errors.is_empty() && summary.errors[0].starts_with(FTP_UNAVAILABLE)
 }
 
 // Never serialize raw server messages or paths embedded in errors.
 // Keep a small, fixed set of human-readable categories across restarts.
 priv fn failure_hint(message: str) -> str {
+    if message == FTP_UNAVAILABLE { return FTP_UNAVAILABLE }
+    if published_warning(message) is .Some(warning) { return warning.clone() }
+    if message.starts_with("Partial upload may have another name.") || message == "The partial upload may be linked to another file. Check it before retrying." {
+        return "The partial upload may be linked to another file. Check it before retrying."
+    }
     if message.contains("Insufficient space") { return "Insufficient space" }
     if message.starts_with("Recovery failed") { return "Recovery failed. Check both files before retrying." }
     if message == "Cancelled" { return "Cancelled" }
@@ -109,6 +133,9 @@ priv fn failure_hint(message: str) -> str {
     if message == "Cannot verify the directory listing" || message.starts_with("Cannot verify directory listing") ||
        message.starts_with("Invalid directory listing") || message.starts_with("Cannot confirm listed size") ||
        message.starts_with("Conflicting directory listing size") { return "Cannot verify the directory listing" }
+    if message.starts_with("Partial upload changed. Check the .part file before retrying.") {
+        return "Partial upload changed. Check the .part file before retrying."
+    }
     if message.starts_with("Partial upload changed") || message.starts_with("Partial download changed") ||
        message == "Partial file changed" { return "Partial file changed" }
     if message.starts_with("Cannot verify the original file") { return "Cannot verify the original file" }
@@ -144,29 +171,37 @@ priv fn saved_row(row: TransferRow, outcome: u8) -> SavedTransfer {
     result
 }
 
-priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
-    let scheduled = outcome == 0 && row.start_utc > 0
+priv fn saved_start(row: TransferRow, outcome: u8) -> bool {
     // A worker can have opened a data stream before the desktop samples
     // its first byte. Journal that possibility before dispatch. Overwrite
     // can still be waiting for a prompt, which must survive a restart.
     let staged = outcome == 0 && !row.stage_id.is_empty() && (row.policy is .Resume | .SkipSameSize)
+    staged || row.started || row.recovering || row.scanned
+}
+
+priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
+    let scheduled = outcome == 0 && row.start_utc > 0
     // An interrupted folder can still have paused children and unvisited
     // directories. Retry must see the same inventory after another restart.
     let keep_tree = row.scanned && (outcome == 0 || (outcome == FILE_FAILED && row.incomplete_scan))
+    // A paused attempt can still own a private sibling when other
+    // workers exhaust the server's login budget.
+    let partial = outcome == FILE_FAILED && row.status == FTP_UNAVAILABLE &&
+                  (row.started || row.recovering || !row.children.is_empty())
     SavedTransfer {
-        origin: row.origin,
+        origin: saved_origin(row.origin),
         schedule: if scheduled { .Some(SavedSchedule { start_utc: row.start_utc, paused: row.paused }) } else { .None },
-        filters: row.filters.get_cloned(0),
+        filters: if row_filters(row) is .Some(f) { .Some(f.to_owned()) } else { .None },
         reason: if row.incomplete_scan { "Folder scan incomplete" }
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
         incomplete_scan: row.incomplete_scan, verify: row.verify, verify_existing: row.verify_existing,
         preserve_time: row.preserve_time,
-        plan: if row.plan.is_empty() { .None } else { .Some(row.plan[0].clone()) },
-        stage_id: if outcome == 0 || keep_tree { row.stage_id.clone() } else { "" },
-        scanned: keep_tree, remaining_dirs: if keep_tree { row.remaining_dirs.clone() } else { [] },
-        policy: policy_text(row.policy), protocol: row.protocol.clone(), encoding: row.encoding.clone(), host: row.host.clone(), port: row.port, user: row.user.clone(),
+        plan: if row_plan(row) is .Some(p) { .Some(p.to_owned()) } else { .None },
+        stage_id: if outcome == 0 || keep_tree || partial { row.stage_id.clone() } else { "" },
+        scanned: keep_tree, remaining_dirs: if keep_tree { remaining_dirs(row) } else { [] },
+        policy: policy_text(row.policy), protocol: row_protocol(row), encoding: encoding_name(row.encoding), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
-        priority: row.priority, paused: row.paused || scheduled, outcome, started: staged || row.started || row.recovering || row.scanned,
+        priority: row.priority, paused: row.paused || scheduled, outcome, started: saved_start(row, outcome),
     }
 }
 
@@ -245,41 +280,52 @@ priv fn restore_queue(mut s: SolState, text: str, os: std.os.Os = std.os.target(
     restore_snapshot(mut s, move saved, os)
 }
 
-priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os = std.os.target()) -> bool {
-    if saved.version != 1 || !saved.pages.is_empty() { return false }
-    for r in saved.rows {
+priv fn valid_inventory(children: Vec<ChildFile>, dirs: Vec<str>, os: std.os.Os) -> bool {
+    let names = std.Set.new<str>()
+    for dir in dirs {
+        if !add_inventory_name(mut names, os, dir) { return false }
+    }
+    for child in children {
+        if std.tasks.scope_cancelled() { return false }
+        if (child.cancelled && child.paused) || (child.paused && child.outcome != 0) ||
+           (child.cancelled && child.outcome != 0 && child.outcome != FILE_FAILED) { return false }
+        if !valid_outcome(child.outcome) || !add_inventory_name(mut names, os, child.name) { return false }
+    }
+    // A file cannot also be a directory. A subtree awaiting discovery
+    // cannot overlap another entry, including in archived retries.
+    for path in names.items_view() {
+        for i in 0..path.len() {
+            if path.byte(i) == '/' && names.contains_str(path[0..i]) { return false }
+        }
+    }
+    true
+}
+
+priv fn valid_saved_rows(rows: Vec<SavedTransfer>, os: std.os.Os, paged: bool) -> bool {
+    for r in rows {
         if std.tasks.scope_cancelled() { return false }
         if r.schedule is .Some(t) && (!r.paused || t.start_utc <= 0 || t.start_utc > LAST_SCHEDULE || r.outcome != 0) { return false }
         if r.filters is .Some(f) && (!valid_setting(f.files) || !valid_setting(f.folders)) { return false }
-        if !r.parts.is_empty() { return false }
+        // Restore has already resolved every part. A stranded header can
+        // outlive its child pages, so only validate their keys here.
+        if !r.parts.is_empty() {
+            if !paged || !r.children.is_empty() { return false }
+            let unique = std.Set.new<str>()
+            for key in r.parts {
+                if !valid_part_key(key) || !unique.insert_str_view(key) { return false }
+            }
+        }
+        let files = !r.children.is_empty() || !r.parts.is_empty()
         let interrupted = r.outcome == FILE_FAILED && r.incomplete_scan
         if r.scanned && (!r.started || (r.outcome != 0 && !interrupted)) { return false }
         // A sync comparison authorizes only the selected item. Retry
         // would turn archived children into independent, unguarded jobs.
-        if (r.scanned || !r.children.is_empty()) &&
+        if (r.scanned || files) &&
            (r.plan is .Some(_) || (r.origin is .Some(origin) && !origin.dir)) { return false }
         // An unscanned job starts afresh. Only archived rows may carry
         // children without the inventory needed to resume them.
-        if !r.scanned && (!r.remaining_dirs.is_empty() || (r.outcome == 0 && !r.children.is_empty())) { return false }
-        let names = std.Set.new<str>()
-        for dir in r.remaining_dirs {
-            if !add_inventory_name(mut names, os, dir) { return false }
-        }
-        for child in r.children {
-            if std.tasks.scope_cancelled() { return false }
-            if (child.cancelled && child.paused) || (child.paused && child.outcome != 0) ||
-               (child.cancelled && child.outcome != 0 && child.outcome != FILE_FAILED) { return false }
-            if !valid_outcome(child.outcome) || !add_inventory_name(mut names, os, child.name) { return false }
-        }
-        // A file cannot also be a directory. A subtree awaiting discovery
-        // cannot overlap another entry, including in archived retries.
-        if !r.children.is_empty() || !r.remaining_dirs.is_empty() {
-            for path in names.items_view() {
-                for i in 0..path.len() {
-                    if path.byte(i) == '/' && names.contains_str(path[0..i]) { return false }
-                }
-            }
-        }
+        if !r.scanned && (!r.remaining_dirs.is_empty() || (r.outcome == 0 && files)) { return false }
+        if (!r.children.is_empty() || !r.remaining_dirs.is_empty()) && !valid_inventory(r.children, r.remaining_dirs, os) { return false }
         if !valid_plan(r, os) || !valid_stage_id(r.stage_id) || !valid_local_queue_path(os, r.local) || !valid_queue_path(r.remote) ||
             !valid_setting(r.user) || r.user.is_empty() || !valid_setting(r.host) || r.host.is_empty() ||
             r.host.contains("/") || r.host.contains("@") || r.port == 0 ||
@@ -289,22 +335,28 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os 
             return false
         }
     }
+    true
+}
+
+priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os = std.os.target()) -> bool {
+    if saved.version != 1 || !saved.pages.is_empty() { return false }
+    if !valid_saved_rows(saved.rows, os, false) { return false }
     s.paused = saved.paused
     for r in move saved.rows {
         // Old dispatch checkpoints used started=false until the next UI
         // update. A stage id is the only durable sign of that dispatch.
         let recovering = r.started || (r.outcome == 0 && !r.stage_id.is_empty() && (r.policy == "resume" || r.policy == "skip"))
         let row = TransferRow {
-            origin: r.origin,
-            filters: if move r.filters is .Some(filters) { row_slot(move filters) } else { [] },
+            origin: row_origin(r.origin),
+            extras: row_extras(if move r.filters is .Some(filters) { row_slot(move filters) } else { [] },
+                               if move r.plan is .Some(plan) { row_slot(move plan) } else { [] }, move r.remaining_dirs),
             status: if r.outcome == FILE_FAILED { failure_hint(r.reason) } else { "" },
             op: if r.upload { .Upload } else { .Download },
-            protocol: move r.protocol, encoding: move r.encoding, host: move r.host, port: r.port, user: move r.user,
+            protocol: transport_kind(r.protocol), encoding: encoding_id(r.encoding, r.protocol), host: move r.host, port: r.port, user: move r.user,
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
             incomplete_scan: r.incomplete_scan, verify: r.verify || r.verify_existing, verify_existing: r.verify_existing,
             preserve_time: r.preserve_time,
-            plan: if move r.plan is .Some(plan) { row_slot(move plan) } else { [] }, stage_id: move r.stage_id,
-            scanned: r.scanned, remaining_dirs: move r.remaining_dirs,
+            stage_id: move r.stage_id, scanned: r.scanned,
             policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering, outcome: r.outcome,
         }
         if r.schedule is .Some(t) {
@@ -320,7 +372,7 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os 
 }
 
 priv fn load_queue(mut s: SolState, path: str) needs { std.sys.Fs, std.tasks.Tasks } {
-    let actual = load_state_file(mut s, path, .Queue, restore_disk_queue)
+    let actual = load_state_file(mut s, path, .Queue, restore_workspace_queue)
     s.queue_path = move actual
     if !s.offline.is_empty() {
         let n = s.offline.len()
@@ -388,7 +440,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     let source = if upload { row.local.clone() } else { row.remote.clone() }
     let dest = if upload { row.remote.clone() } else { row.local.clone() }
     job.destination = browser_parent(dest)
-    job.filters = row.filters.get_cloned(0) ?? TransferFilters {}
+    job.filters = if row_filters(row) is .Some(f) { f.to_owned() } else { TransferFilters {} }
     job.priority = row.priority
     job.opts.conflict = row.policy
     job.opts.verify_existing = job.opts.verify_existing || row.verify_existing
@@ -396,8 +448,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     job.opts.preserve_mtime = row.preserve_time
     job.stage_id = row.stage_id.clone()
     job.source_parent = browser_parent(source)
-    if !row.plan.is_empty() {
-        let p: view SavedPlan = row.plan[0]
+    if row_plan(row) is .Some(p) {
         job.local = p.local_root.clone()
         job.remote = p.remote_root.clone()
         job.approved = true
@@ -413,24 +464,28 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
         // Cache the inventory total before the first waiting-queue paint.
         size = inventory_bytes(row.children)
         job.expanded = row.expanded
-        job.resume_tree = .Some(FolderResume { files: row.children.clone(), dirs: row.remaining_dirs.clone() })
+        job.resume_tree = .Some(FolderResume { files: row.children.clone(), dirs: remaining_dirs(row) })
     }
     if basename_of(source) != basename_of(dest) { job.target_name = basename_of(dest) }
     restore_endpoints(mut job, row)
     if row.selected { job.picks.set(0, true) }
     job.paths.push(move source)
     job.sizes.push(size)
-    job.origins.push(row.origin)
+    job.origins.push(saved_origin(row.origin))
     job
+}
+
+priv fn same_encoding(row: TransferRow, cfg: ServerConfig) -> bool {
+    row.encoding is .Some(_) && encoding_name(row.encoding) == cfg.encoding
 }
 
 // Requeue against an exact account. Leave every other row offline and
 // avoid switching the visible tab or carrying credentials across sites.
 priv fn connected_job(s: SolState, row: TransferRow) -> Option<SolJob> {
-    if s.connected && same_server(row, s.cfg) && row.encoding == s.cfg.encoding { return .Some(row_job(s, row)) }
+    if s.connected && same_server(row, s.cfg) && same_encoding(row, s.cfg) { return .Some(row_job(s, row)) }
     for i in 0..s.tabs.len() {
         let tab: view SiteTab = s.tabs[i]
-        if i == s.tab || !tab.connected || !same_server(row, tab.cfg) || row.encoding != tab.cfg.encoding { continue }
+        if i == s.tab || !tab.connected || !same_server(row, tab.cfg) || !same_encoding(row, tab.cfg) { continue }
         let job = row_job(s, row)
         job.cfg = tab.cfg.clone()
         apply_connection_limits(mut job.cfg, s.prefs)
@@ -440,7 +495,7 @@ priv fn connected_job(s: SolState, row: TransferRow) -> Option<SolJob> {
         job.save_secret = tab.save_secret
         job.site_local = tab.directory.clone()
         job.hidden = tab.hidden
-        if row.plan.is_empty() {
+        if row_plan(row) is .None {
             job.local = tab.local.path.clone()
             job.remote = tab.remote.path.clone()
         }
@@ -453,19 +508,18 @@ priv fn connected_job(s: SolState, row: TransferRow) -> Option<SolJob> {
 // cloned session and credentials. While this pass runs, the same account
 // and filename encoding always resolve to the same connected tab.
 priv fn append_restored_path(mut job: SolJob, mut row: TransferRow, options: EngineOptions, mut names: std.Set<str>) -> bool {
-    if job.op != row.op || !same_server(row, job.cfg) || job.cfg.encoding != row.encoding ||
+    if job.op != row.op || !same_server(row, job.cfg) || !same_encoding(row, job.cfg) ||
        job.resume_tree is .Some(_) || (row.scanned && row.recovering) ||
        job.opts.conflict != row.policy || job.priority != row.priority ||
        job.paused != row.paused || job.start_utc != row.start_utc || job.stage_id != row.stage_id ||
        job.recovering != row.recovering || job.opts.verify_sha256 != (options.verify_sha256 || row.verify) ||
        job.opts.verify_existing != (options.verify_existing || row.verify_existing) ||
        job.opts.preserve_mtime != row.preserve_time || !job.target_name.is_empty() ||
-       job.guards.is_empty() != row.plan.is_empty() { return false }
-    if row.filters.get_view(0) is .Some(filters) {
+       job.guards.is_empty() != (row_plan(row) is .None) { return false }
+    if row_filters(row) is .Some(filters) {
         if job.filters != filters { return false }
     } else if job.filters != (TransferFilters {}) { return false }
-    if !row.plan.is_empty() {
-        let p: view SavedPlan = row.plan[0]
+    if row_plan(row) is .Some(p) {
         if job.local != p.local_root || job.remote != p.remote_root || job.folders_only != p.folders_only { return false }
         let .Some(first) = job.guards.get_view_str(basename_of(job.paths[0])) else { return false }
         if first.parents != p.parents { return false }
@@ -476,15 +530,15 @@ priv fn append_restored_path(mut job: SolJob, mut row: TransferRow, options: Eng
     let .Some(name) = direct_child_name(job.source_parent, source) else { return false }
     let .Some(target) = direct_child_name(job.destination, dest) else { return false }
     if name != target || !names.insert_str_view(name) { return false }
-    if !row.plan.is_empty() {
-        job.guards.insert_str_view(name, restored_guard(row.plan[0], row.op))
+    if row_plan(row) is .Some(p) {
+        job.guards.insert_str_view(name, restored_guard(p, row.op))
     }
     restore_endpoints(mut job, row)
     if row.selected { job.picks.set(job.paths.len(), true) }
     if upload { job.paths.push(std.mem.replace(mut row.local, "")) }
     else { job.paths.push(std.mem.replace(mut row.remote, "")) }
     job.sizes.push(row.size)
-    job.origins.push(row.origin)
+    job.origins.push(saved_origin(row.origin))
     true
 }
 

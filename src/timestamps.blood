@@ -8,10 +8,34 @@ priv fn whole_seconds(ns: i64) -> i64 {
     if ns % 1000000000 < 0 { ns / 1000000000 - 1 } else { ns / 1000000000 }
 }
 
+priv fn stamp_pair(value: str, i: u64) -> u8 {
+    (value.byte(i)-'0')*10 + (value.byte(i+1)-'0')
+}
+
 // MLSD and MDTM use UTC. A legacy LIST entry has no reliable timezone
 // and may not even include the year. Leave those timestamps unset.
 priv fn remote_time_ns(value: str) -> Option<i64> {
-    if utc_stamp(value) is .None { return .None }
+    if value.len() < 14 { return .None }
+    for i in 0..14 {
+        if value.byte(i) < '0' || value.byte(i) > '9' { return .None }
+    }
+    // The common whole-second form can go straight to Blood's civil
+    // calendar. Keep fractional seconds, leap seconds and the two
+    // partial years at the nanosecond range limits on the RFC parser.
+    if value.len() == 14 {
+        let year = stamp_pair(value, 0).to_i32()*100 + stamp_pair(value, 2).to_i32()
+        let second = stamp_pair(value, 12)
+        if year >= 1678 && year <= 2261 && second < 60 {
+            let month = stamp_pair(value, 4)
+            let day = stamp_pair(value, 6)
+            let hour = stamp_pair(value, 8)
+            let minute = stamp_pair(value, 10)
+            if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 { return .None }
+            let .Ok(date) = try std.time.date(year, month, day) else { return .None }
+            let seconds = std.time.days_from_civil(date)*86400 + hour.to_i64()*3600 + minute.to_i64()*60 + second.to_i64()
+            return .Some(seconds*1000000000)
+        }
+    }
     if value.len() > 14 {
         if value.byte(14) != '.' || value.len() == 15 { return .None }
         for i in 15..value.len() {
@@ -24,6 +48,11 @@ priv fn remote_time_ns(value: str) -> Option<i64> {
     .Some(t.ns)
 }
 
+priv fn mdtm_time_ns(reply: str) -> Option<i64> {
+    if !reply.starts_with("213 ") { return .None }
+    remote_time_ns(reply[4..])
+}
+
 priv fn download_stamp(mut cli: FtpClient, path: str, listed: Option<str>) -> Option<i64>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
@@ -31,8 +60,8 @@ priv fn download_stamp(mut cli: FtpClient, path: str, listed: Option<str>) -> Op
     if cli.sftp != 0 {
         if (try sftp_info(cli, path)) is .Ok(attrs) { return remote_time_ns(sftp_time(attrs)) }
     } else if cli.feat.mdtm {
-        let r = cli.send_command("MDTM $path")?
-        if r.code == 213 && r.text.len() > 4 && remote_time_ns(r.text[4..]) is .Some(ns) { return .Some(ns) }
+        let r = date_reply(mut cli, path)?
+        if r.code == 213 && mdtm_time_ns(r.text) is .Some(ns) { return .Some(ns) }
     }
     if listed is .None && cli.feat.mlsd {
         // A direct download may have only a SIZE reply. A directory
@@ -46,6 +75,14 @@ priv fn download_stamp(mut cli: FtpClient, path: str, listed: Option<str>) -> Op
     .None
 }
 
+test "MDTM requires a complete positive reply and a UTC timestamp" {
+    assert mdtm_time_ns("213 20210203040506") == .Some(1612325106000000000)
+    assert mdtm_time_ns("213 20210203040506.125") == .Some(1612325106125000000)
+    for invalid in ["", "213 ", "213X20210203040506", "213-20210203040506", "550 20210203040506"] {
+        assert mdtm_time_ns(invalid) is .None
+    }
+}
+
 test "Download timestamps accept UTC fractions, leap days and the Unix epoch" {
     assert remote_time_ns("20210203040506") == .Some(1612325106000000000)
     assert remote_time_ns("19700101000000") == .Some(0)
@@ -54,4 +91,20 @@ test "Download timestamps accept UTC fractions, leap days and the Unix epoch" {
     assert remote_time_ns("20230229235959") is .None
     assert remote_time_ns("20210203040506Z") is .None
     assert remote_time_ns("Mar 12 20:00") is .None
+}
+
+test "FTP calendar preserves civil time and nanosecond bounds on both sides of 1970" {
+    for seconds in [-9214560000i64, -2203891200, -1, 0, 1, 951782400, 4107542400, 9214646399] {
+        assert remote_time_ns(epoch_to_mfmt_utc(seconds)) == .Some(seconds*1000000000)
+    }
+    for stamp in ["19000229010101", "20000001000000", "20000100120000", "20001301000000",
+                  "20240931000000", "20240431235960", "20241001240000", "20241001006000",
+                  "20241001000061", "2024a101000000", "2024050199é0000", "21000229010101",
+                  "16770921001243", "22620411234717"] {
+        assert remote_time_ns(stamp) is .None
+    }
+    assert remote_time_ns("19691231235959.999999999") == .Some(-1)
+    assert remote_time_ns("20161231235960") == remote_time_ns("20170101000000")
+    assert remote_time_ns("22620411234716.854775807") == .Some(std.i64.MAX)
+    assert remote_time_ns("22620411234716.854775808") is .None
 }

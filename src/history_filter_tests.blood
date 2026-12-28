@@ -205,9 +205,11 @@ test "Filtered history selections survive appends and forget shifted retries" {
 }
 
 test "Queue glob rejection preserves Unicode case folding and grapheme boundaries" {
-    for pattern in ["*k*.txt", "*e*", "*.txt", "?ile?.txt", "*a*??b", "??", "**", "é?*", "?́*", "?*.jpg"] {
+    for pattern in ["*k*.txt", "*e*", "*.txt", "?ile?.txt", "*a*??b", "??", "**", "é?*", "?́*", "?*.jpg",
+                    "*é.txt", "é", "*水*", "*́*", "*?́.txt", "*kk*"] {
         let term = queue_pattern(pattern)
-        for name in ["Kit.TXT", "受信-Été.txt", "é", "É", "File📥.txt", "a📥éb", "a\r\nb", "a受信.jpg", ""] {
+        for name in ["Kit.TXT", "受信-Été.txt", "é", "É", "File📥.txt", "a📥éb", "a\r\nb", "a受信.jpg",
+                     "file.txt", "résumé.txt", "kK", "水", ""] {
             assert queue_match(term, name) == matches_pattern(pattern, name)
         }
     }
@@ -222,6 +224,32 @@ test "Queue path matching preserves folded letters, leaf names and suffix bounda
             assert queue_match(term, path) == matches_pattern(pattern, path)
             let leaf = term.glob && matches_pattern(pattern, basename_of(path))
             assert queue_path_match(term, path) == (matches_pattern(pattern, path) || leaf)
+        }
+    }
+}
+
+test "Select all after a Unicode queue search includes only matching transfers" {
+    provide { std.sys.Host } {
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1000u64 }
+        let s = fixture()
+        s.chosen_tab = .Successful
+        let job = new_job(s, .Upload)
+        job.destination = "/archive"
+        for i in 0..count {
+            let suffix = if i%20 == 0 { "CAFÉ" } else if i%20 == 1 { "café" } else { "report" }
+            job.paths.push("/data/$i-$suffix.txt")
+            s.succeeded.push(transfer_row(job, i))
+        }
+        edit(mut s, .QueueSearch)
+        let start = std.perf.now_ns()
+        insert_text(mut s, "*é.txt")
+        blur(mut s)
+        queue_key(mut s, 'a', true, false, false)
+        let elapsed = std.perf.now_ns()-start
+        assert !s.queue_search.scanning && queue_marked(s) == count/20
+        for i in 0..count { assert queue_selected(s, i) == (i%20 == 0) }
+        if count > 10000 {
+            std.sys.Stdio.eprintln("Unicode search and Select all, $count transfers, ${elapsed/1000} us")
         }
     }
 }

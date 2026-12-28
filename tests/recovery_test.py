@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Fault-injection tests. The in-memory FTP fixture binds exclusively to loopback."""
 
+import argparse
+import json
 import os
+import select
 import socket
 import socketserver
 import subprocess
@@ -37,6 +40,8 @@ class FTP(socketserver.StreamRequestHandler):
                 elif cmd == "FEAT":
                     # Deliberately omit XSHA256. --verify must read back the file.
                     reply = "211-Features\r\n SIZE\r\n MKDP\r\n MLSD\r\n211 End"
+                    if s.fault == "turbo-fin":
+                        reply = "211-Features\r\n TURBO\r\n SIZE\r\n MLSD\r\n211 End"
                     if s.fault == "times":
                         reply = "211-Features\r\n SIZE\r\n MKDP\r\n MLST type*;size*;modify*;\r\n211 End"
                     if s.fault in ("full", "quota"):
@@ -70,6 +75,25 @@ class FTP(socketserver.StreamRequestHandler):
                     data.settimeout(5)
                     port = data.getsockname()[1]
                     reply = f"227 Passive (127,0,0,1,{port // 256},{port % 256})"
+                elif s.fault == "turbo-fin" and cmd in ("LIST", "MLSD", "RETR"):
+                    # The data socket must stay live until its command is accepted.
+                    # Once accepted, keep TIME_WAIT off the server's passive ports.
+                    conn, _ = data.accept()
+                    data.close()
+                    with conn:
+                        if select.select([conn], [], [], .01)[0]:
+                            s.early_fin.append(cmd)
+                        self.wfile.write(b"150 Opening\r\n")
+                        conn.settimeout(2)
+                        if conn.recv(1) == b"":
+                            s.accepted_fin.add(cmd)
+                        if cmd == "RETR":
+                            conn.sendall(s.files[arg])
+                        elif cmd == "MLSD":
+                            conn.sendall(f"type=file;size={len(PAYLOAD)}; target\r\n".encode())
+                        else:
+                            conn.sendall(f"-rw-r--r-- 1 ftp ftp {len(PAYLOAD)} Jan 01 2020 target\r\n".encode())
+                    reply = "226 Complete"
                 elif cmd == "LIST":
                     data.close()
                     reply = "502 LIST unsupported"
@@ -124,6 +148,9 @@ class FTP(socketserver.StreamRequestHandler):
                             conn.sendall(b"type=file;size=4; last\r\n")
                     reply = "226 Listing complete"
                 elif cmd in ("RETR", "STOR"):
+                    gate = getattr(s, "upload_gate", None) if cmd == "STOR" else None
+                    if gate:
+                        gate.wait(5)
                     self.wfile.write(b"150 Opening\r\n")
                     conn, _ = data.accept()
                     data.close()
@@ -140,6 +167,8 @@ class FTP(socketserver.StreamRequestHandler):
                             conn.sendall(payload)
                         else:
                             assert arg != "/target", "STOR touched the live destination"
+                            if gate:
+                                time.sleep(s.read_wait)
                             s.writes += 1
                             if s.fault in ("scan", "scan-reset"):
                                 s.first.set()
@@ -151,6 +180,7 @@ class FTP(socketserver.StreamRequestHandler):
                                 return
                     reply = "226 Transfer complete"
                 elif cmd == "RNFR":
+                    s.rename_started = True
                     source = arg
                     reply = "350 Pending"
                 elif cmd == "RNTO":
@@ -177,6 +207,7 @@ def run(server, root, fault, direction="upload", *options):
     server.fault = fault
     server.writes = 0
     server.deletes = 0
+    server.rename_started = False
     server.busy_ports = 4
     server.workers = set()
     paths = [str(target), "/"] if uploading else ["/target", str(root)]
@@ -185,10 +216,19 @@ def run(server, root, fault, direction="upload", *options):
     start = time.monotonic()
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
     elapsed = time.monotonic() - start
-    success = fault in ("reset", "none", "port-pressure")
+    success = fault in ("reset", "none", "port-pressure", "turbo-fin")
     assert result.returncode == (0 if success else 1), (result.stdout, result.stderr)
     assert list(root.iterdir()) == [target]
-    assert list(server.files) == ["/target"], server.files.keys()
+    if fault == "corrupt":
+        # A changed stage can be another writer's file, even when the
+        # server returns the same unapproved bytes a second time.
+        stage, = set(server.files) - {"/target"}
+        assert stage.startswith("/.miftp-") and stage.endswith(".part")
+        assert server.files[stage] == bytes(len(PAYLOAD))
+        assert server.writes == 1 and server.deletes == 0 and not server.rename_started
+        assert "Left unchanged" in result.stderr and stage in result.stderr, result
+    else:
+        assert list(server.files) == ["/target"], server.files.keys()
     assert server.files["/target"] == (PAYLOAD if success or not uploading else ORIGINAL)
     assert target.read_bytes() == (PAYLOAD if success or uploading else ORIGINAL)
     if fault in ("full", "quota", "huge"):
@@ -200,6 +240,15 @@ def run(server, root, fault, direction="upload", *options):
         assert server.writes == 1 and server.deletes == 0 and len(server.workers) == 1
     print(f"PASS {direction} / {fault}")
     return elapsed
+
+
+def check_turbo_fin(server, root):
+    server.early_fin = []
+    server.accepted_fin = set()
+    run(server, root, "turbo-fin", "download", "--no-turbo", "--retries", "0")
+    assert not server.early_fin, server.early_fin
+    assert server.accepted_fin == {"MLSD", "LIST", "RETR"}, server.accepted_fin
+    print("PASS Turbo receivers close their write side after the preliminary reply")
 
 
 def check_limits(server, root):
@@ -277,6 +326,48 @@ def check_streaming(server, root):
     print("PASS upload and download exclusions prune subtrees before listing")
 
 
+def check_stalled_upload(server, root, binary=BINARY, profile=False):
+    # Keep nine uploads active until STOR is accepted, then stop reading
+    # briefly so the large sender must resume partway through its data.
+    tree = root / "stalled" / "tree"
+    tree.mkdir(parents=True)
+    expected = {f"/tree/{i}": bytes([i]) for i in range(8)}
+    data = b"".join(bytes([i]) * len(PAYLOAD) for i in range(64))
+    if profile:
+        expected = {name: data + content for name, content in expected.items()}
+    expected["/tree/large"] = data + b"end"
+    for name, content in expected.items():
+        (tree / Path(name).name).write_bytes(content)
+    server.files = {}
+    server.listings = []
+    server.first = threading.Event()
+    server.writes = 0
+    server.fault = "scan"
+    server.upload_gate = threading.Barrier(9)
+    server.read_wait = 2 if profile else .1
+    try:
+        cmd = [str(binary), "-q", "-H", "127.0.0.1", "-P", str(server.server_address[1]),
+               "-j", "9", "--fixed-workers", "--no-turbo", "--retries", "0", "upload", str(tree), "/"]
+        if profile:
+            import resource
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        started = time.monotonic()
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        elapsed = time.monotonic() - started
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert server.files == expected
+        if profile:
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+            print(json.dumps(dict(binary=binary.name, wall_ms=round(elapsed * 1000, 2),
+                                  cpu_ms=round(cpu * 1000, 2), switches=after.ru_nvcsw - before.ru_nvcsw)),
+                  flush=True)
+        else:
+            print("PASS nine parallel uploads resume after a stalled data receiver")
+    finally:
+        del server.upload_gate, server.read_wait
+
+
 def check_newer(server, root):
     server.files = {f"/times/{i}": str(i).encode() for i in range(40)}
     server.fault = "times"
@@ -317,12 +408,25 @@ def check_cancel(server, root):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stalls", type=Path, nargs="+", metavar="BINARY",
+                        help="profile nine uploads to a stalled receiver on Linux, alternating client order")
+    parser.add_argument("--runs", type=int, default=6, help="repetitions per client with --stalls")
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive")
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), FTP) as server, \
             tempfile.TemporaryDirectory(prefix="miftp-recovery-") as tmp:
         root = Path(tmp)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
+            if args.stalls:
+                for n in range(args.runs):
+                    for binary in (args.stalls[::-1] if n % 2 else args.stalls):
+                        with tempfile.TemporaryDirectory(dir=root) as trial:
+                            check_stalled_upload(server, Path(trial), binary.resolve(), profile=True)
+                return
             run(server, root, "full")
             run(server, root, "quota")
             run(server, root, "huge", "download")
@@ -335,9 +439,11 @@ def main():
             duration = run(server, root, "none", "upload", "--download-limit", "128")
             assert .95 < duration < 5, duration
             print("PASS SHA-256 readback respects the download rate limit")
+            check_turbo_fin(server, root)
             check_limits(server, root)
             check_cancel(server, root)
             check_streaming(server, root)
+            check_stalled_upload(server, root)
             check_newer(server, root)
         finally:
             server.shutdown()

@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+"""Exercise real folder navigation on a private X display and loopback server."""
+
+import logging
+import os
+import signal
+import socket
+import threading
+import time
+import unittest
+
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.ioloop import IOLoop
+from pyftpdlib.log import config_logging
+from pyftpdlib.servers import FTPServer
+
+from accessibility_test import DesktopTest
+
+
+class BrowseTest(DesktopTest):
+    def launch(self):
+        self.local = self.home / "work"
+        self.local.mkdir()
+        self.env["HOME"] = str(self.local)
+        if self._testMethodName in ("test_idle_530_reconnects_once", "test_idle_timeout_reconnects_once"):
+            config = self.home / "cfg/miftp/desktop.json"
+            config.parent.mkdir(parents=True)
+            config.write_text('{"layout":{"timeout":1,"retries":0},"sites":[],"bookmarks":[]}')
+        return super().launch()
+
+    def setUp(self):
+        self.start(1280, 800, 1)
+        self.delay = .04 if self._testMethodName == "test_timing" else 0
+        self.folder = self.home / "remote"
+        (self.folder / "photos").mkdir(parents=True)
+        self.commands = []
+        self.listed = []
+        self.closed = 0
+        self.expire = 0
+        self.idle_fault = None
+        self.hold = False
+        self.closed_port = False
+        self.break_list = False
+        self.invalid = None
+        self.rejected = 0
+        self.incomplete = False
+        case = self
+        config_logging(level=logging.ERROR)
+
+        class Handler(FTPHandler):
+            authorizer = DummyAuthorizer()
+
+            def on_connect(self):
+                self.active_test = True
+
+            def handle_max_cons_per_ip(self):
+                case.rejected += 1
+                super().handle_max_cons_per_ip()
+
+            def pre_process_command(self, line, cmd, arg):
+                case.commands.append(cmd)
+                if case.delay:
+                    time.sleep(case.delay)
+                if cmd == "EPSV" and case.invalid == "passive":
+                    self.respond("invalid reply: 421 now")
+                    return
+                if cmd == "EPSV" and case.invalid == "partial":
+                    self.push("229 Entering")
+                    self.close_when_done()
+                    return
+                if cmd == "EPSV" and case.invalid == "preliminary":
+                    self.respond("150 Still working.")
+                    return
+                if cmd == "EPSV" and case.invalid == "malformed_expiry":
+                    self.respond("530x Not logged in.")
+                    return
+                if cmd == "MLSD" and case.invalid == "machine":
+                    self.push_dtp_data(b"not a listing: 421 now\r\n", isproducer=False, cmd=cmd)
+                    return
+                if cmd == "LIST" and case.invalid == "dispute":
+                    row = b"-rw-r--r--   1 ftp ftp 0 Dec 23 09:43 absent.txt\r\n"
+                    self.push_dtp_data(row, isproducer=False, cmd=cmd)
+                    return
+                if cmd == "EPSV" and case.idle_fault:
+                    fault, case.idle_fault = case.idle_fault, None
+                    if fault == "signed_out":
+                        self.flush_account()
+                        self.respond("530 Not logged in.")
+                    # The other failure leaves the connection open but silent.
+                    return
+                if cmd == "EPSV" and case.hold:
+                    return
+                if cmd == "EPSV" and case.closed_port:
+                    case.closed_port = False
+                    self.close()
+                    return
+                if cmd == "MLSD" and case.break_list:
+                    case.break_list = False
+                    self.respond("150 Opening data connection.")
+                    self.close_when_done()
+                    return
+                if cmd == "EPSV" and case.expire:
+                    case.expire -= 1
+                    self.respond("421 Session expired.")
+                    self.close_when_done()
+                    return
+                if cmd == "XQUOTA" and case.incomplete:
+                    case.incomplete = False
+                    self.respond("350 Incomplete capacity information")
+                else:
+                    super().pre_process_command(line, cmd, arg)
+                if cmd == "XQUOTA":
+                    case.listed.append(time.monotonic())
+
+            def on_disconnect(self):
+                if getattr(self, "active_test", False):
+                    case.closed += 1
+
+        Handler.authorizer.add_user("tester", "temporary", str(self.folder), perm="elr")
+        self.server = FTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
+        # The server releases its slot at close. on_disconnect can run after
+        # a replacement has already been accepted in the same poll cycle.
+        self.server.max_cons_per_ip = 1
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(.02,), daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+        for value in ("127.0.0.1", "tester", "temporary"):
+            self.tool("type", value)
+            self.tool("key", "Tab")
+        self.tool("type", str(self.server.socket.getsockname()[1]))
+        self.tool("key", "Return")
+        self.wait_for(lambda: len(self.listed) == 1)
+
+    def stop_server(self):
+        self.server.close_all()
+        self.thread.join(2)
+        self.assertFalse(self.thread.is_alive())
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            self.assertIsNone(self.app.poll())
+            if time.monotonic() >= deadline:
+                self.fail(f"Timed out after {self.commands}")
+            time.sleep(.02)
+        time.sleep(.12)
+
+    @unittest.skipUnless(os.getenv("MIFTP_BROWSE_BENCH") == "1", "optional latency benchmark")
+    def test_timing(self):
+        """Time F5 invocation through server handling of XQUOTA, in milliseconds."""
+        samples = []
+        for i in range(4):
+            start = time.monotonic()
+            self.tool("key", "F5")
+            self.wait_for(lambda: len(self.listed) == i + 2)
+            samples.append(round((self.listed[-1] - start) * 1000, 1))
+        self.assertEqual(self.commands.count("LIST"), 5)
+        self.assertEqual(self.commands.count("MLSD"), 5)
+        print("ELAPSED", *samples, "LOGINS", self.commands.count("USER"))
+
+    def test_browse_fresh_views_then_download(self):
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: len(self.listed) == 2)
+        (self.folder / "photos" / "new.txt").write_bytes(b"created after listing")
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 3)
+        self.assertEqual(self.commands.count("TYPE"), 1, self.commands)
+        self.assertEqual(self.commands.count("MLSD"), 3, self.commands)
+        self.assertEqual(self.commands.count("LIST"), 3, self.commands)
+        self.tool("key", "Right", "End", "Return")
+        target = self.local / "new.txt"
+        self.wait_for(lambda: target.is_file())
+        self.assertEqual(target.read_bytes(), b"created after listing")
+        self.assertGreaterEqual(self.commands.count("MLSD"), 4)
+        self.assertEqual(self.commands.count("TYPE"), 2)
+        self.assertEqual(self.rejected, 0)
+        self.assertEqual(self.commands.count("USER"), 1, self.commands)
+        self.wait_for(lambda: self.closed == 1)
+
+    def test_tab_change_releases_the_previous_browser(self):
+        self.assertEqual(self.closed, 0)
+        self.tool("key", "ctrl+t")
+        self.wait_for(lambda: self.closed == 1)
+        self.tool("key", "ctrl+w")
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 2)
+        self.assertEqual(self.commands.count("USER"), 2)
+
+    def test_overlapping_control_connection_is_rejected(self):
+        with socket.create_connection(self.server.socket.getsockname(), timeout=2) as extra:
+            with extra.makefile("rb") as reply:
+                self.assertTrue(reply.readline().startswith(b"421 "))
+        self.assertEqual(self.rejected, 1)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.assertEqual(self.closed, 0)
+
+    def test_round_trip_in_one_event_drain_releases_the_browser(self):
+        # Queue both tab switches before SDL can return to the main loop.
+        self.app.send_signal(signal.SIGSTOP)
+        try:
+            self.tool("key", "--delay", "0", "ctrl+t", "ctrl+w", "F5")
+        finally:
+            self.app.send_signal(signal.SIGCONT)
+        self.wait_for(lambda: len(self.listed) == 2)
+        self.assertEqual(self.closed, 1)
+        self.assertEqual(self.commands.count("USER"), 2)
+        self.assertEqual(self.rejected, 0)
+
+    def test_dialog_releases_without_refresh(self):
+        previous = self.commands.copy()
+        self.tool("key", "Right", "End", "F2")
+        self.wait_for(lambda: self.closed == 1)
+        self.assertEqual(previous, self.commands)
+
+    def test_stale_socket_reconnects_once(self):
+        self.closed_port = True
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 2)
+        self.assertEqual(self.commands.count("USER"), 2)
+        self.assertEqual(self.rejected, 0)
+
+    def check_idle_replacement(self, fault):
+        count = len(self.commands)
+        self.idle_fault = fault
+        start = time.monotonic()
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 2)
+        if fault == "timeout":
+            self.assertGreaterEqual(self.listed[-1] - start, 1)
+        self.assertEqual(self.commands[count:count + 2], ["EPSV", "USER"])
+        self.assertEqual(self.commands.count("USER"), 2)
+        self.assertEqual(self.closed, 1)
+        self.assertEqual(self.rejected, 0)
+
+    def test_idle_530_reconnects_once(self):
+        self.check_idle_replacement("signed_out")
+
+    def test_idle_timeout_reconnects_once(self):
+        self.check_idle_replacement("timeout")
+
+    def test_second_expiration_needs_a_new_request(self):
+        self.expire = 2
+        self.tool("key", "F5")
+        self.wait_for(lambda: self.closed == 2)
+        self.assertEqual(self.commands.count("USER"), 2)
+        self.assertEqual(len(self.listed), 1)
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 2)
+        self.assertEqual(self.commands.count("USER"), 3)
+
+    def check_invalid(self, kind):
+        self.invalid = kind
+        self.tool("key", "F5")
+        self.wait_for(lambda: self.closed == 1)
+        self.assertEqual(self.commands.count("USER"), 1, self.commands)
+        self.assertEqual(len(self.listed), 1, self.commands)
+        self.assertEqual(self.rejected, 0)
+
+    def test_malformed_passive_reply_does_not_reconnect(self):
+        self.check_invalid("passive")
+
+    def test_partial_passive_reply_does_not_reconnect(self):
+        self.check_invalid("partial")
+
+    def test_preliminary_passive_reply_does_not_reconnect(self):
+        self.check_invalid("preliminary")
+
+    def test_malformed_expiry_does_not_reconnect(self):
+        self.check_invalid("malformed_expiry")
+
+    def test_malformed_listing_does_not_reconnect(self):
+        self.check_invalid("machine")
+
+    def test_disputed_listing_does_not_reconnect(self):
+        self.check_invalid("dispute")
+
+    def test_unconfirmed_listing_does_not_reconnect(self):
+        self.break_list = True
+        self.tool("key", "F5")
+        self.wait_for(lambda: self.closed == 1)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.assertEqual(len(self.listed), 1)
+
+    def test_cancelled_refresh_does_not_reconnect(self):
+        self.hold = True
+        count = len(self.commands)
+        self.tool("key", "F5")
+        self.wait_for(lambda: "EPSV" in self.commands[count:])
+        self.tool("key", "Escape")
+        self.wait_for(lambda: self.closed == 1)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.assertEqual(self.rejected, 0)
+
+    def test_unfinished_capacity_reply_prevents_reuse(self):
+        self.incomplete = True
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 2 and self.closed == 1)
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 3)
+        self.assertEqual(self.commands.count("USER"), 2)
+
+    def test_idle_session_is_released_without_traffic(self):
+        previous = self.commands.copy()
+        self.assertEqual(self.closed, 0)
+        self.wait_for(lambda: self.closed == 1)
+        self.assertEqual(previous, self.commands)
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 2)
+        self.assertEqual(self.commands.count("USER"), 2)
+
+    def test_expiration_reconnects_once_and_disconnect_closes(self):
+        self.expire = 1
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) == 2)
+        self.assertEqual(self.commands.count("USER"), 2, self.commands)
+        self.assertEqual(self.closed, 1)
+        self.tool("key", "ctrl+d")
+        self.wait_for(lambda: self.closed == 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,6 +20,7 @@ priv struct Desktop {
     // preceding click. Apply modifier changes in event order.
     modifiers: u16 = 0
     resume_poll: bool = false
+    release_login: bool = false
     tip: HoverTip = HoverTip {}
     pressed_row: str = ""
     pressed_control: Option<Rect> = .None
@@ -44,8 +45,10 @@ priv struct Desktop {
     pixels_w: i32 = 0
     pixels_h: i32 = 0
     display: f64 = 1.0
+    labels: Vec<std.cell.Cell<LabelShape>> = []
     sky: SkyCache = SkyCache {}
     base: u64 = 0
+    wings: StillWings = StillWings {}
     motion_layer: u64 = 0
     texture: u64 = 0
     dirty: bool = true
@@ -75,6 +78,8 @@ priv struct Desktop {
 }
 
 priv fn destroy_layers(d: Desktop) needs { Sol } {
+    drop_labels(d.labels)
+    if d.wings.image != 0 { Sol.drop_surface(d.wings.image) }
     if d.sky.image != 0 { Sol.drop_surface(d.sky.image) }
     if d.base != 0 { Sol.drop_surface(d.base) }
     if d.motion_layer != 0 { Sol.drop_surface(d.motion_layer) }
@@ -87,7 +92,13 @@ priv fn resize(mut d: Desktop, mut s: SolState) -> bool needs { Sol } {
     let old_w = d.width
     let old_h = d.height
     if !Sol.window_size(d.window, mut d.width, mut d.height) || !Sol.pixel_size(d.window, mut w, mut h) { return false }
-    if w <= 0 || h <= 0 || d.width <= 0 || d.height <= 0 { return true }
+    if w <= 0 || h <= 0 || d.width <= 0 || d.height <= 0 {
+        // Do not pair new window units with the previous pixel buffer.
+        // Resume with a fresh layout even if the pixel size is unchanged.
+        d.width = 0
+        d.height = 0
+        return true
+    }
     let display = window_units(Sol.window_scale(d.window).to_f64(), Sol.pixel_density(d.window).to_f64())
     if w == d.pixels_w && h == d.pixels_h && old_w == d.width && old_h == d.height && display == d.display { return true }
     d.display = display
@@ -99,6 +110,8 @@ priv fn resize(mut d: Desktop, mut s: SolState) -> bool needs { Sol } {
     s.drag = .None
     s.menu = .None
     destroy_layers(d)
+    d.labels.clear()
+    d.wings = StillWings {}
     d.sky = SkyCache {}
     d.pixels_w = w
     d.pixels_h = h
@@ -121,38 +134,99 @@ priv fn motion_bounds(v: Layout, scale: f64, w: i32, h: i32) -> DisplayBounds {
     DisplayBounds { x, y, width: w - x, height: bottom - y }
 }
 
+// With reduced motion, an unrelated queue update should not resample
+// the artwork. Reuse the last result only when every background pixel
+// still matches the patch saved for animation, including tooltips.
+priv struct StillWings {
+    image: u64 = 0
+    scale: f64 = 0.0
+    width: f64 = 0.0
+    y: f64 = 0.0
+    height: f64 = 0.0
+}
+
+priv fn same_corner(d: Desktop, r: DisplayBounds) -> bool needs { Sol } {
+    Sol.flush(d.base)
+    Sol.flush(d.motion_layer)
+    if Sol.status(d.base) != 0 || Sol.status(d.motion_layer) != 0 { return false }
+    let pitch = Sol.stride(d.base).to_u64()
+    let source = Sol.pixels(d.base) + r.y.to_u64()*pitch + 4*r.x.to_u64()
+    let previous = Sol.pixels(d.motion_layer)
+    let stride = Sol.stride(d.motion_layer).to_u64()
+    for row in 0..r.height.to_u64() {
+        if Sol.compare_pixels(source + row*pitch, previous + row*stride, r.width.to_u64()*4) != 0 { return false }
+    }
+    true
+}
+
+priv fn save_corner(image: u64, base: u64, r: DisplayBounds) -> bool needs { Sol } {
+    let copy = Sol.context(image)
+    defer Sol.drop_context(copy)
+    Sol.compositing(copy, 1) // CAIRO_OPERATOR_SOURCE
+    Sol.source(copy, base, -r.x.to_f64(), -r.y.to_f64())
+    Sol.paint(copy)
+    Sol.context_status(copy) == 0
+}
+
+priv struct MotionFrame {
+    surface: u64
+    area: DisplayBounds
+    edge: Option<DisplayBounds> = .None
+}
+
 // Save just the unobscured log corner on a dashboard redraw. Restore
 // that patch before moving the butterflies, keeping Cairo's original
 // device coordinates and fractional sampling on the full-size surface.
-priv fn compose_frame(mut d: Desktop, s: SolState, scale: f64, seconds: f64, mut area: DisplayBounds) -> u64 needs { Sol } {
+priv fn compose_frame(mut d: Desktop, s: SolState, scale: f64, seconds: f64) -> Option<MotionFrame> needs { Sol } {
+    let full = DisplayBounds { x: 0, y: 0, width: d.pixels_w, height: d.pixels_h }
     // Some fractional densities round the pixel height up independently
-    // of the width. Keep compositing the whole frame in that case because
-    // the bottom edge can be translucent and blend with the preceding frame.
+    // of the width. Preserve a separate frame in that case because the
+    // translucent bottom edge blends with the preceding frame.
     let separate = d.layout.h*scale + 0.0001 < d.pixels_h.to_f64()
-    if !separate && !shows_motion(d.layout, s) { return d.base }
-    let r = if separate { area } else { motion_bounds(d.layout, scale, d.pixels_w, d.pixels_h) }
+    if !separate && !shows_motion(d.layout, s) { return .Some(MotionFrame { surface: d.base, area: full }) }
+    let corner = motion_bounds(d.layout, scale, d.pixels_w, d.pixels_h)
+    let r = if separate { full } else { corner }
     if d.motion_layer != 0 && (Sol.image_width(d.motion_layer) != r.width || Sol.image_height(d.motion_layer) != r.height) {
         Sol.drop_surface(d.motion_layer)
         d.motion_layer = 0
     }
+    let still = s.still && !separate
+    if d.wings.image != 0 && (!still || d.motion_layer == 0 || d.wings.scale != scale ||
+       d.wings.width != d.layout.w || d.wings.y != d.layout.log.y || d.wings.height != d.layout.log.h) {
+        Sol.drop_surface(d.wings.image)
+        d.wings = StillWings {}
+    }
     let refresh = d.dirty || d.motion_layer == 0
     if d.motion_layer == 0 {
         d.motion_layer = Sol.surface(0, r.width, r.height)
-        if Sol.status(d.motion_layer) != 0 { return 0 }
+        if Sol.status(d.motion_layer) != 0 { return .None }
     }
     let target = if separate { d.motion_layer } else { d.base }
+    let update = MotionFrame { surface: target, area: if refresh { full } else { corner } }
     let frame = canvas(target, d.art, 1.0)
     defer drop_canvas(frame)
     if !separate && refresh {
-        let copy = Sol.context(d.motion_layer)
-        defer Sol.drop_context(copy)
-        Sol.source(copy, d.base, -r.x.to_f64(), -r.y.to_f64())
-        Sol.paint(copy)
-        if Sol.context_status(copy) != 0 { return 0 }
+        if d.wings.image != 0 && same_corner(d, r) {
+            Sol.rect(frame.cr, r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64())
+            Sol.clip(frame.cr)
+            Sol.compositing(frame.cr, 1)
+            Sol.source(frame.cr, d.wings.image, r.x.to_f64(), r.y.to_f64())
+            Sol.paint(frame.cr)
+            return if Sol.context_status(frame.cr) == 0 { .Some(move update) } else { .None }
+        }
+        if !save_corner(d.motion_layer, d.base, r) { return .None }
     } else {
-        area = r
         Sol.save(frame.cr)
-        Sol.rect(frame.cr, r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64())
+        // Between dashboard paints the opaque pixels outside the log corner
+        // are unchanged. Only the fractional bottom edge still needs blending.
+        let a = update.area
+        Sol.rect(frame.cr, a.x.to_f64(), a.y.to_f64(), a.width.to_f64(), a.height.to_f64())
+        if separate && !refresh {
+            let bottom = std.f64.floor(d.layout.h*scale).to_i32()
+            let edge = DisplayBounds { x: 0, y: bottom, width: d.pixels_w, height: d.pixels_h - bottom }
+            Sol.rect(frame.cr, 0.0, bottom.to_f64(), edge.width.to_f64(), edge.height.to_f64())
+            update.edge = .Some(edge)
+        }
         Sol.clip(frame.cr)
         Sol.source(frame.cr, if separate { d.base } else { d.motion_layer }, r.x.to_f64(), r.y.to_f64())
         Sol.paint(frame.cr)
@@ -160,7 +234,31 @@ priv fn compose_frame(mut d: Desktop, s: SolState, scale: f64, seconds: f64, mut
     }
     Sol.scale(frame.cr, scale, scale)
     draw_motion(frame, d.layout, s, seconds)
-    if Sol.context_status(frame.cr) == 0 { target } else { 0u64 }
+    if still && refresh {
+        if d.wings.image == 0 {
+            d.wings = StillWings { image: Sol.surface(0, r.width, r.height), scale, width: d.layout.w,
+                                 y: d.layout.log.y, height: d.layout.log.h }
+        }
+        if Sol.status(d.wings.image) != 0 || !save_corner(d.wings.image, target, r) {
+            Sol.drop_surface(d.wings.image)
+            d.wings = StillWings {}
+        }
+    }
+    if Sol.context_status(frame.cr) == 0 { .Some(move update) } else { .None }
+}
+
+priv fn upload_frame(texture: u64, frame: MotionFrame) -> bool needs { Sol } {
+    Sol.flush(frame.surface)
+    let pitch = Sol.stride(frame.surface)
+    let pixels = Sol.pixels(frame.surface)
+    // SDL accepts a pointer to the first updated ARGB32 pixel and the
+    // original row stride. The update rectangles are in device pixels.
+    let area = frame.area
+    let offset = area.y.to_u64()*pitch.to_u64() + 4*area.x.to_u64()
+    if !Sol.update(texture, mut area, pixels + offset, pitch) { return false }
+    let .Some(edge) = frame.edge else { return true }
+    let start = edge.y.to_u64()*pitch.to_u64()
+    Sol.update(texture, mut edge, pixels + start, pitch)
 }
 
 // Cache the file lists and controls while only the log butterflies animate.
@@ -183,26 +281,21 @@ priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
         if showing && (flags & 0x200) != 0 { base.reader = d.reader }
         prepare_sky(mut d.sky, v, d.art.sky, d.base, scale, s.prefs.light)
         base.sky = d.sky
+        begin_labels(mut base, mut d)
         draw_dashboard(base, v, s, mut d.hits)
         if d.tip.visible { draw_tip(base, v, s, d.hits, d.tip) }
+        finish_labels(mut base, mut d)
         if std.os.target() is .Linux && d.reader != 0 {
             let summary = if base.reader == 0 { "" } else { reader_frame(base.reader, s, v, d.hits) }
             Sol.atspi_set(d.reader, terminated(summary), showing, s.prefs.french)
         }
     }
-    let area = DisplayBounds { x: 0, y: 0, width: d.pixels_w, height: d.pixels_h }
     let seconds = (std.perf.now_ns() - d.start).to_f64()/1000000000.0
-    let frame = compose_frame(mut d, s, scale, seconds, mut area)
-    if frame == 0 { return false }
+    let .Some(frame) = compose_frame(mut d, s, scale, seconds) else { return false }
     let moved = d.dirty && (d.drawn_queue_revision != s.queue_view_revision ||
                              d.drawn_tab != s.chosen_tab || d.drawn_queue_top != s.queue_top)
     d.dirty = false
-    Sol.flush(frame)
-    let pitch = Sol.stride(frame)
-    // SDL accepts a pointer to the first updated ARGB32 pixel and the
-    // original row stride. The update rectangle is in device pixels.
-    let offset = area.y.to_u64()*pitch.to_u64() + 4*area.x.to_u64()
-    let shown = Sol.update(d.texture, mut area, Sol.pixels(frame) + offset, pitch) &&
+    let shown = upload_frame(d.texture, frame) &&
                 Sol.blit(d.renderer, d.texture, 0, 0) && Sol.present(d.renderer)
     if shown && moved {
         d.drawn_queue_revision = s.queue_view_revision
@@ -785,10 +878,15 @@ priv fn pump_with_controls(mut d: Desktop, mut s: SolState, filling: bool, contr
     desktop_checkpoint(mut d, mut s, controls)
     if desktop_action_pending(s) { return }
     scroll_file_drag(mut d, mut s, std.perf.now_ns())
-    paint_and_wait(mut d, mut s, false, filling)
+    // Paint the new directory before dropping a large listing. Poll
+    // between chunks, without the idle delay or another worker thread.
+    paint_and_wait(mut d, mut s, false, filling || !s.retired_listing.is_empty())
     // Pause and Refresh can arrive in one drain. Publish the controls
-    // before a nested job can keep the transfer loop away from its next turn.
+    // before releasing old rows or starting a nested job.
     if s.pending is .Some(_) || !(s.manager.files.work is .Idle) { controls(mut s) }
+    let remaining = s.retired_listing.len()
+    if remaining > BACKGROUND_ROWS { s.retired_listing.truncate(remaining-BACKGROUND_ROWS) }
+    else if remaining != 0 { s.retired_listing = [] }
 }
 
 // A menu change or pending job may have stopped the last event drain
@@ -832,7 +930,12 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false, fi
         wait_ms = 0
         let menu = s.menu
         let modal = modal_open(s)
+        let tab = s.tab_id
+        let connected = s.connected
         event(mut d, mut s, ev)
+        // Checkpoints can pump multiple groups of events before dispatch.
+        // Returning to the original tab must not restore its login.
+        if tab != s.tab_id || (connected && !s.connected) || modal_open(s) { d.release_login = true }
         // Repaint before the next activation. A single SDL event drain
         // can contain Escape and a click over the former Upload command.
         if menu != s.menu || ((modal || modal_open(s)) && (ev.kind == 0x300 || ev.kind == 0x401)) ||
@@ -972,7 +1075,7 @@ priv fn finish_desktop_job(mut s: SolState, move result: ConnectionResult, keyri
 }
 
 // Listing and directory operations keep the event loop responsive too.
-priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
+priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob, login: Option<view BrowserLogin> = .None)
     needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
     if job.op is .Connect {
@@ -986,7 +1089,7 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
         job.cfg.ssh_trust = trust.clone()
         s.cfg.ssh_trust = move trust
     }
-    if copying(job.op) { process_transfers(mut d, mut s, move job); return }
+    if copying(job.op) { process_transfers(mut d, mut s, move job, login); return }
     let slots = transfer_slots(s.opts.max_workers)
     let meter = TransferMeter {}
     let notices = std.sync.Mutex.new(ChildBoard {})
@@ -997,8 +1100,8 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
     let start = std.perf.now_ns()
     scope {
         let task = fork {
-            let result = if job.op is .Connect { open_connection(job, connection_file, keyring) }
-                         else { ConnectionResult { reply: execute_job(job, meter, slots, notices) } }
+            let result = if job.op is .Connect { open_connection(job, connection_file, keyring, login) }
+                         else { ConnectionResult { reply: execute_job(job, meter, slots, notices, login) } }
             ready.store(true, .Release)
             wake_desktop()
             result
@@ -1084,6 +1187,20 @@ priv fn close_desktop_services(reader: u64, source: u64) needs { Sol } {
     }
 }
 
+// On 10-bit X11 displays converting every software frame from ARGB8888
+// can stall input. Keep SDL's default for those and unfamiliar visuals.
+priv fn native_x11_surface(format: u32) -> bool {
+    format == 0x16161804 || format == 0x15151002 // SDL_PIXELFORMAT_XRGB8888, SDL_PIXELFORMAT_RGB565
+}
+
+priv fn apply_worker_overrides(mut s: SolState, launch: Launch) {
+    let opts = launch.opts
+    if launch.upload_workers_given { s.opts.upload_workers = opts.upload_workers }
+    if launch.download_workers_given { s.opts.download_workers = opts.download_workers }
+    if !opts.adaptive { s.opts.adaptive = false }
+    if launch.workers_given { s.opts.max_workers = opts.max_workers }
+}
+
 priv fn run_sol(launch: Launch, remote: str) -> u8
     needs { Sol, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
@@ -1104,6 +1221,13 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     if window == 0 { return desktop_failure() }
     defer Sol.destroy_window(window)
     let _ = Sol.min_size(window, std.num.min(920, initial_w), std.num.min(560, initial_h))
+    // SDL's X11 software renderer can start a second 3D renderer just
+    // to present the window surface, even on CPU-only displays. Use the
+    // native X11 surface by default. The renderer choice and explicit
+    // framebuffer settings still take precedence (SDL_HINT_DEFAULT).
+    if std.os.target() is .Linux && native_string(Sol.video_driver()) == "x11" && native_x11_surface(Sol.window_format(window)) {
+        let _ = Sol.hint_priority(c"SDL_FRAMEBUFFER_ACCELERATION", c"0", 0)
+    }
     let renderer = Sol.renderer(window, 0)
     if renderer == 0 { return desktop_failure() }
     defer Sol.destroy_renderer(renderer)
@@ -1146,10 +1270,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     if launch.wait_given { s.prefs.port_wait = cfg.port_wait }
     if launch.retries_given { s.opts.max_retries = opts.max_retries }
     if has_exclusions(launch.filters) { s.filters = launch.filters.clone() }
-    if opts.upload_workers > 0 { s.opts.upload_workers = opts.upload_workers }
-    if opts.download_workers > 0 { s.opts.download_workers = opts.download_workers }
-    if !opts.adaptive { s.opts.adaptive = false }
-    if launch.workers_given { s.opts.max_workers = opts.max_workers }
+    apply_worker_overrides(mut s, launch)
     if launch.streams_given { s.opts.streams_per_file = opts.streams_per_file }
     if !opts.prefer_turbo { s.opts.prefer_turbo = false }
     if opts.verify_sha256 { s.opts.verify_sha256 = true }
@@ -1175,6 +1296,10 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     }
     request(mut s, .Local, s.local.path.clone())
     let connect = auto_connect
+    let login = BrowserLogin {}
+    defer close_login(move login)
+    let offered: Option<u64> = .None
+    let browse_until = 0u64
     while !s.quit {
         if s.save_pin {
             commit_ssh_host(mut s)
@@ -1187,16 +1312,46 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
         if std.mem.replace(mut s.secret_pending, .None) is .Some(secret) {
             if !store_profile_secrets(secret) { problem(mut s, tr(s, "Site saved. The keyring could not store the password.")) }
         }
-        if s.after_cut is .Some(_) && interactive(s) && s.busy is .Idle {
+        let prompt = s.after_cut is .Some(_) && interactive(s) && s.busy is .Idle
+        let dispatch = !prompt && !s.optimize && s.pending is .None && !s.paused && ready_job(s) is .Some(_) &&
+                       s.confirm is .Idle && s.naming is .Idle && s.page is .None
+        // A short pause between clicks need not start another FTP login.
+        // Keep one control connection for at most eight seconds. Switching
+        // tabs, disconnecting, opening a dialog or starting unrelated work
+        // releases it. There is no idle traffic or stored directory data.
+        if offered is .Some(tab) {
+            let expired = browse_until != 0 && std.perf.now_ns() >= browse_until
+            let browsing = browse_until != 0 && s.confirm is .Idle && s.naming is .Idle && s.page is .None && !s.error
+            let eligible = if s.pending is .Some(job) {
+                job.tab_id == tab && ((browsing && job.op is .Remote | .ExpandRemote | .Refresh) ||
+                    (copying(job.op) && job.guards.is_empty() && !job.cut && !job.recovering &&
+                     job.stage_id.is_empty() && job.resume_tree is .None))
+            } else { dispatch || browsing }
+            if d.release_login || expired || prompt || s.optimize || !s.connected || s.tab_id != tab || !eligible {
+                discard_login(login)
+                offered = .None
+            }
+        }
+        d.release_login = false
+        if prompt {
             show_cut_prompt(mut s)
             d.dirty = true
         } else if s.optimize { optimize_transfers(mut d, mut s) }
         else if s.pending is .Some(_) {
             let pending = std.mem.replace(mut s.pending, .None)
             if move pending is .Some(job) {
-                process_job(mut d, mut s, move job)
+                let browse = job.cfg.protocol == "ftp" && job.cfg.proxy.kind == "direct" && !job.cfg.active &&
+                             job.op is .Connect | .Remote | .ExpandRemote | .Refresh
+                let opening: Option<u64> = if browse || (job.op is .Connect && !s.offline.is_empty()) {
+                    .Some(job.tab_id)
+                } else { .None }
+                if offered is .Some(_) || opening is .Some(_) { process_job(mut d, mut s, move job, .Some(login)) }
+                else { process_job(mut d, mut s, move job) }
+                if offered is .Some(_) && opening is .None { discard_login(login) }
+                offered = opening
+                browse_until = if browse { std.perf.now_ns() + 8000000000 } else { 0u64 }
             }
-        } else if !s.paused && ready_job(s) is .Some(_) && s.confirm is .Idle && s.naming is .Idle && s.page is .None {
+        } else if dispatch {
             if next_ready(mut s) is .Some(next) {
                 apply_connection_limits(mut next.cfg, s.prefs)
                 next.opts = dispatch_options(s.opts, next.opts)

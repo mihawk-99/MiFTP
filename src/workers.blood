@@ -105,7 +105,10 @@ priv fn release_slot(slots: TransferSlots) {
     let _ = slots.active.fetch_sub(1, .Release)
 }
 
+priv const FTP_UNAVAILABLE: str = "FTP service unavailable after repeated 421 replies"
+
 priv struct FilePool {
+    unavailable: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     upload: bool
     opening: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     // Fixed-worker refusals affect this batch only. Healthy sessions
@@ -116,6 +119,43 @@ priv struct FilePool {
     completed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     skipped: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+// A closed control channel is independent evidence of an outage. A
+// capacity refusal by itself is normal when another session can work.
+// Count only exclusive reconnect attempts after a successful transfer.
+// Every worker reserves its slot before claiming under this queue lock,
+// including speculative logins. Idle sessions can outlive their slot.
+priv fn observe_reconnect(queue: std.sync.Mutex<ReadyFiles>, pool: FilePool, slots: TransferSlots,
+                         meter: TransferMeter, startup: UploadStart, slot: FileMeter,
+                         message: str, retries: u64, online: bool, opening: bool) {
+    queue.with { mut ready =>
+        if ready.reconnects is .Some(count) {
+            let rejected = busy_login_code(message) == 421
+            if !rejected || slots.active.load(.Acquire) != 1 || slots.limit.load(.Acquire) == 0 ||
+               pool.online.load(.Acquire) > (if online { 1u64 } else { 0u64 }) ||
+               pool.opening.load(.Acquire) > (if opening { 1u64 } else { 0u64 }) ||
+               (meter.scanning.load(.Acquire) && !ready.handed_off) || meter.preparing.load(.Acquire) != 0 ||
+               startup.loan.load(.Acquire) != SCAN_IDLE || file_stopped(slot) ||
+               ready.revision != meter.reorder.load(.Acquire) || !ready.paused.is_empty() ||
+               !ready.paused_attempts.is_empty() {
+                ready.reconnects = .None
+            } else {
+                ready.reconnects = .Some(count + 1)
+                // Preserve the configured retries on the interrupted
+                // file. Confirm across at least three separate logins.
+                if count >= 2 && count >= retries && !ready.files.is_empty() {
+                    let stopped = for i in 0..meter.rows.len() {
+                        if file_stopped(meter.rows[i]) { break true }
+                    } else { false }
+                    if !stopped {
+                        ready.stopped = true
+                        pool.unavailable.store(true, .Release)
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Only the last successful upload can return a connection. This holder
@@ -189,6 +229,8 @@ priv struct UploadStart {
     // zero may take the scanner. A normal handoff releases ready first.
     peers: std.sync.WaitFlag = std.sync.WaitFlag.new()
     ready: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    dates_ready: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    dates: std.sync.Mutex<DateQueue> = std.sync.Mutex.new<DateQueue>(DateQueue {})
     scanner: std.sync.Mutex<Option<FtpClient>> = std.sync.Mutex.new<Option<FtpClient>>(.None)
 }
 
@@ -212,7 +254,9 @@ priv fn release_session(startup: UploadStart, move session: Option<FtpClient>, b
 }
 
 priv fn close_startup(move startup: UploadStart) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
-    let UploadStart { ready, peers, scanner, .. } = move startup
+    let UploadStart { ready, peers, dates_ready, dates, scanner, .. } = move startup
+    std.sync.WaitFlag.close(move dates_ready)
+    let _ = std.sync.Mutex.into_inner(move dates)
     std.sync.WaitFlag.close(move peers)
     std.sync.WaitFlag.close(move ready)
     if move std.sync.Mutex.into_inner(move scanner) is .Some(cli) { FtpClient.close(move cli) }
@@ -225,7 +269,7 @@ priv fn start_file_worker(
     token: std.tasks.CancelToken, slots: TransferSlots, pool: FilePool, meter: TransferMeter, cfg: ServerConfig,
     feat: ServerFeatures, opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, errors: std.sync.Mutex<Vec<str>>,
     notices: std.sync.Mutex<ChildBoard>, worker: u64, refresh: UploadRefresh,
-    startup: UploadStart,
+    startup: UploadStart, selection: Option<view SolJob> = .None,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let width = meter.preparing.load(.Acquire)
     loop {
@@ -236,8 +280,14 @@ priv fn start_file_worker(
             if worker > 0 && worker < width && meter.scanning.load(.Acquire) && !token.is_cancelled() &&
                !startup.peers.is_set() &&
                !file_stopped(row_meter(meter, 0)) && take_transfer(slots, meter.quota, pool.upload) {
-                let login = fork { try FtpClient.connect(cfg, feat) }
-                pending.push_linear(move login)
+                // A worker may have waited for its slot across the
+                // end of discovery. A late login cannot aid the scan.
+                if !meter.scanning.load(.Acquire) {
+                    release_transfer(slots, meter.quota, pool.upload)
+                } else {
+                    let login = fork { try prepare_connection(cfg, feat, !pool.upload, startup, meter) }
+                    pending.push_linear(move login)
+                }
             }
             // After discarding an interrupted scan's speculative login,
             // wait for validation or streaming before claiming any files.
@@ -249,14 +299,14 @@ priv fn start_file_worker(
                 // Hand the scanner and its existing slot to the same worker.
                 // Releasing it here would undercount active sessions while
                 // concurrent login refusals lower the admission limit.
-                let initial: Option<FtpClient> = if width > 0 && worker == 0 && !meter.scanning.load(.Acquire) &&
+                let initial: Option<FtpClient> = if width > 0 && worker == 0 && startup.ready.is_set() &&
                                                      meter.preparing.swap(0, .AcqRel) > 0 {
                     let saved = startup.scanner.with { mut s => std.mem.replace(mut s, .None) }
                     if saved is .None { release_transfer(slots, meter.quota, pool.upload) }
                     move saved
                 } else { .None }
                 file_worker(token, slots, pool, meter, cfg, feat, opts, queue, errors, notices, worker, refresh,
-                            startup, move initial, mut pending)
+                            startup, move initial, mut pending, selection)
             }
             let unused = !pending.is_empty()
             for login in move pending {
@@ -269,19 +319,32 @@ priv fn start_file_worker(
     }
 }
 
+priv fn worker_connection(cfg: ServerConfig, feat: ServerFeatures, download_peer: bool = false) -> FtpClient
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+{
+    let stamp = ca_version(cfg)
+    let prompt: Option<SshHostPin> = .None
+    let cli = connect_checked(cfg, feat, mut prompt, download_peer)?
+    cli.ca_stamp = stamp
+    move cli
+}
+
 // A deferred login uses exactly the same error handling and retry
 // budget as an ordinary first attempt.
 priv fn worker_login(cfg: ServerConfig, feat: ServerFeatures,
                      mut login: Vec<std.tasks.Task<Result<FtpClient, FtpError>, std.tasks.NoError>>) -> FtpClient
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if move (try login.pop_linear()) is .Ok(opening) {
         match move std.tasks.Task.join_ok(move opening) {
-            .Ok(cli) => return move cli,
+            .Ok(cli) => {
+                if current_trust(cli) { return move cli }
+                FtpClient.close(move cli)
+            },
             .Err(FtpError { msg }) => fail FtpError { msg },
         }
     }
-    move FtpClient.connect(cfg, feat)?
+    move worker_connection(cfg, feat)?
 }
 
 // Each worker reuses its session and buffer for the lifetime of the feed.
@@ -290,18 +353,21 @@ priv fn file_worker(
     feat: ServerFeatures, opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, errors: std.sync.Mutex<Vec<str>>,
     notices: std.sync.Mutex<ChildBoard>, worker: u64, refresh: UploadRefresh,
     startup: UploadStart, move session: Option<FtpClient>, mut pending: Vec<std.tasks.Task<Result<FtpClient, FtpError>, std.tasks.NoError>>,
+    selection: Option<view SolJob>,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let last_dir = ""
     let last_parent: Option<FolderIdentity> = .None
     let late_conflict = false
+    let restored_files: Option<bool> = .None
     let borrowed = false
     let final_loan = false
     let online = false
+    let served = false
     defer { if online { release_counter(pool.online) } }
     let reserved = session is .Some(_)
     defer { if reserved { release_transfer(slots, meter.quota, pool.upload) } }
     let working = true
-    while working && !token.is_cancelled() {
+    while working && !token.is_cancelled() && !pool.unavailable.load(.Acquire) {
         if online && session is .None {
             release_counter(pool.online)
             online = false
@@ -337,8 +403,20 @@ priv fn file_worker(
         let after = if reuse || speculative { 0u64 } else { pool.retry_after.load(.Acquire) }
         let peer = after != 0 && pool.online.load(.Acquire) != 0
         let delay = after != 0 && (after > std.perf.now_ns() || (peer && opts.max_retries == 0))
-        if !reserved && !speculative && (delay || !take_transfer(slots, meter.quota, pool.upload, reuse)) {
-            if !waiting {
+        // A slot released between files does not signal a free login.
+        // Probe a busy server only after the adaptive cap recovers.
+        let full = !reuse && !speculative && slots.adaptive.load(.Acquire) &&
+                   sampled_bytes(lane(slots, meter.quota, pool.upload).login_after) != 0 &&
+                   pool.online.load(.Acquire) >= flow_limit(slots, meter.quota, pool.upload)
+        if !reserved && !speculative && (delay || full || !take_transfer(slots, meter.quota, pool.upload, reuse)) {
+            // A cold worker may win the last recovered slot before it
+            // increments opening. Keep authenticated sessions across
+            // the retry while the server is limiting this batch.
+            let flow = lane(slots, meter.quota, pool.upload)
+            let recovering = session is .Some(_) && !borrowed && slots.adaptive.load(.Acquire) &&
+                             sampled_bytes(flow.login_after) != 0 &&
+                             sampled_bytes(flow.cap) < worker_ceiling(slots, meter.quota)
+            if !waiting && !recovering {
                 release_session(startup, move session, borrowed, final_loan)
                 borrowed = false
                 session = .None
@@ -352,10 +430,18 @@ priv fn file_worker(
             if !won { release_transfer(slots, meter.quota, pool.upload); continue }
             let saved = startup.scanner.with { mut s => std.mem.replace(mut s, .None) }
             if move std.mem.replace(mut session, move saved) is .Some(cli) { FtpClient.close(move cli) }
+            served = false
             borrowed = true
             final_loan = loan == SCAN_FINAL
         }
         let item = claim_file(queue, meter, speculative || peer, session is .None)
+        // A cold worker may have reserved a slot after the last reply
+        // but before claim_file acquired the queue lock. No file has
+        // started yet. Leave it in the outstanding count for Retry.
+        if pool.unavailable.load(.Acquire) {
+            if pending.is_empty() { release_transfer(slots, meter.quota, pool.upload) }
+            break
+        }
         let .Some(job) = move item else {
             if !pending.is_empty() { break }
             release_transfer(slots, meter.quota, pool.upload)
@@ -407,6 +493,9 @@ priv fn file_worker(
         if opening { let _ = pool.opening.fetch_add(1, .Release) }
         let _ = pool.next.fetch_add(1, .Release)
         let first = saved ?? AttemptGuard {}
+        if !resuming && pool.upload && job.reuse_stage && cfg.protocol != "sftp" {
+            first.listed = listed_prefix(queue, job)
+        }
         let dir = (try std.path.parent(job.local_path)).ok() ?? "."
         if !resuming && dir == last_dir { first.local_parent = last_parent }
         // The producer has already walked shared trees and flat selections.
@@ -435,7 +524,11 @@ priv fn file_worker(
                 turbo_file(cfg, feat, job, slot, slots, current, pool.upload, turbo, mut first, mut extra)?
                 true
             } catch {
-                FtpError { msg } => { observe_failure(slots, meter.quota, pool.upload, msg); error = msg; false }
+                FtpError { msg } => {
+                    observe_failure(slots, meter.quota, pool.upload, msg)
+                    error = if first.partial_error.is_empty() { msg } else { "${first.partial_error}. $msg" }
+                    false
+                }
             }
         } else {
             let since = 0u64
@@ -454,18 +547,26 @@ priv fn file_worker(
                 let cli = match move session {
                     .Some(c) => move c,
                     .None => match (try worker_login(cfg, feat, mut pending)) {
-                        .Ok(c) => move c,
+                        .Ok(c) => {
+                            served = false
+                            queue.with { mut ready => ready.reconnects = .None }
+                            move c
+                        },
                         .Err(FtpError { msg }) => {
                             session = .None
                             error = msg
+                            observe_reconnect(queue, pool, slots, meter, startup, slot, msg,
+                                              opts.max_retries, online, opening)
                             if busy_login(msg) {
                                 let adaptive = slots.adaptive.load(.Acquire)
                                 if adaptive {
                                     refused_login(lane(slots, meter.quota, pool.upload), std.perf.now_ns(),
-                                                  attempts + job.login_retries + 1)
-                                } else if attempts == 0 && (opening || speculative || worker_ceiling(slots, meter.quota) > 1) {
-                                    // No retries left means this file has failed, but
-                                    // untouched files can still use a successful peer.
+                                                  attempts + job.login_retries + 1, pool.online.load(.Acquire))
+                                }
+                                // When no retries are available, even adaptive capacity
+                                // recovery must leave untouched files to a healthy peer.
+                                if attempts == 0 && (!adaptive || opts.max_retries == 0) &&
+                                   (opening || speculative || worker_ceiling(slots, meter.quota) > 1) {
                                     postpone(pool.retry_after, std.perf.now_ns() + retry_millis(job.login_retries + 1)*1000000)
                                 }
                                 if !opening && meter.scanning.load(.Acquire) {
@@ -503,6 +604,7 @@ priv fn file_worker(
                 // smaller requests on a fresh session within the retry
                 // budget. Recheck the source and verify all staged bytes.
                 cli.small_sftp_reads = small_reads
+                first.retries_left = opts.max_retries - attempts - job.login_retries
                 let result = try {
                     if attempts > 0 && job.comparison.is_empty() {
                         first.remote_parent = parent_remote_dir(job.remote_path)
@@ -511,43 +613,77 @@ priv fn file_worker(
                     // A burst of late arrivals can invalidate an entire scan.
                     // Use a targeted probe before staging more conflicting files.
                     if late_conflict && pool.upload && job.must_create && (cli.sftp != 0 || cli.feat.mlst) {
-                        let named = queue.with { mut ready =>
-                            ready.by_name || (!ready.restored_stage.is_empty() && job.child.is_empty())
+                        // Only known files can ignore an unrelated disagreement
+                        // during a late probe. Delay classifying legacy selections
+                        // until there is a conflict, then remember it for this worker.
+                        let named = queue.with { mut ready => ready.by_name }
+                        if !named && job.child.is_empty() && selection is .Some(group) {
+                            if restored_files is .None { restored_files = .Some(restored_lookups(group, meter.reuse_stage)) }
+                            named = restored_files ?? false
                         }
                         require_remote_absent(mut cli, job.remote_path, if named { .Some(job) } else { .None })?
                     }
                     if check_partial {
                         let stage = stage_job(job, pool.upload)
-                        if pool.upload && upload_snapshot(mut cli, stage.remote_path)? != first.partial {
+                        if pool.upload && first.paused_readback is .Some(digest) {
+                            let .Some(saved) = first.partial else {
+                                fail FtpError { msg: "Partial upload changed while paused. Left unchanged: ${stage.remote_path}" }
+                            }
+                            // SFTP has one direct snapshot. FTP may also
+                            // need creation facts from a directory listing.
+                            if cli.sftp == 0 && !upload_still_matches(mut cli, stage, .Inspected(saved.clone()))? {
+                                fail FtpError { msg: "Partial upload changed while paused. Left unchanged: ${stage.remote_path}" }
+                            }
+                            let current = upload_snapshot(mut cli, stage.remote_path)?
+                            if !(current is .Some(live) && live.unique == saved.unique && live.entry.size == job.size) ||
+                               (cli.sftp != 0 && current != first.partial) {
+                                if first.retry_rename {
+                                    first.unconfirmed_partial = true
+                                    fail FtpError { msg: "$RENAME_UNCONFIRMED ${job.remote_path}" }
+                                }
+                                fail FtpError { msg: "Partial upload changed while paused. Left unchanged: ${stage.remote_path}" }
+                            }
+                            first.retry_rename = false
+                            if first.paused_small_reads { small_reads = true; cli.small_sftp_reads = true }
+                            first.partial = move current
+                            job.expected_hash = digest.clone()
+                        } else if pool.upload && upload_snapshot(mut cli, stage.remote_path)? != first.partial {
                             fail FtpError { msg: "Partial upload changed while paused. Left unchanged: ${stage.remote_path}" }
                         }
                         if !pool.upload && local_snapshot(stage.local_path)? != first.local_partial {
                             fail FtpError { msg: "Partial download changed while paused. Left unchanged: ${stage.local_path}" }
                         }
-                        // Only an explicit pause carries a new trusted
-                        // checkpoint into another worker.
+                        // Resume and a refused SFTP rename both carry an
+                        // explicit checkpoint. Never adopt a new occupant.
                         first.claimed_stage = false
                         check_partial = false
                     }
                     if small_reads {
                         attempt.verify_sha256 = true
                         if !pool.upload {
-                            let guard = RemoteGuard { size: .Some(job.size), stamp: job.source_ns }
+                            let guard = RemoteGuard { size: .Some(job.size), stamp: job.source_ns, identity: job.remote_identity.clone() }
                             check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)?
                         }
                     }
                     batch_file(mut cli, job, slot, slots, current, pool.upload, attempt, queue, mut first)?
                 }
+                // Readback retries share the file's existing retry limit.
+                attempts = opts.max_retries - first.retries_left - job.login_retries
                 match result {
                     .Ok(skip) => {
                         late_conflict = false
                         session = .Some(move cli)
                         skipped = skip
+                        if !skip { served = true }
                         ok = true
                         break
                     },
                     .Err(FtpError { msg }) => {
                         error = msg
+                        if first.retry_rename {
+                            check_partial = true
+                            job.reuse_stage = true
+                        }
                         late_conflict = msg.starts_with("Remote file appeared since listing")
                         // A pipelined EOF after a short reply can also leave
                         // libssh2 reporting success with too few bytes.
@@ -565,10 +701,22 @@ priv fn file_worker(
                         if error.starts_with("Partial download changed") || error.starts_with("Partial upload changed") {
                             first.unconfirmed_partial = true
                         }
-                        if first.unconfirmed_target || first.unconfirmed_partial || file_stopped(slot) {
+                        // The server supplied a complete digest and it no
+                        // longer matches. A retry cannot authorize that edit.
+                        if first.unconfirmed_target || first.unconfirmed_partial || file_stopped(slot) ||
+                           msg.starts_with("Remote contents changed during transfer: ") {
                             FtpClient.close(move cli)
                             session = .None
                             break
+                        }
+                        if served && msg == "Server closed control connection" &&
+                           startup.loan.load(.Acquire) == SCAN_IDLE && slots.limit.load(.Acquire) != 0 {
+                            queue.with { mut ready =>
+                                if (!meter.scanning.load(.Acquire) || ready.handed_off) &&
+                                   slots.active.load(.Acquire) == 1 && pool.online.load(.Acquire) == 1 {
+                                    ready.reconnects = .Some(0)
+                                }
+                            }
                         }
                         if passive_retry(error) {
                             session = .Some(move cli)
@@ -603,6 +751,7 @@ priv fn file_worker(
             session = .None
             if pool.upload && first.written {
                 first.partial = paused_upload_info(cfg, feat, stage_job(job, true).remote_path)
+                first.paused_prefix = (try paused_source_prefix(job, first, slot)).ok() ?? ""
                 first.written = false
             }
             if child { post_notice(notices, ChildNotice { batch: meter.id, row: job.row, worker, suspended: true }) }
@@ -627,12 +776,15 @@ priv fn file_worker(
             let _ = pool.next.fetch_sub(1, .Release)
             continue
         }
+        // Login or metadata lookup may have failed before the retry could
+        // confirm which name the server kept. Do not claim either is intact.
+        if !ok && first.retry_rename { error = "$RENAME_UNCONFIRMED ${job.remote_path}" }
         // Cancellation or a failed check can stop a resumed file before
         // checked_file takes responsibility for its saved partial.
-        if !ok && resuming && !first.unconfirmed_target && !first.unconfirmed_partial &&
+        if !ok && resuming && !first.unconfirmed_target && !first.unconfirmed_partial && first.paused_readback is .None &&
            !job.stage_id.is_empty() && !slots.preserve.load(.Acquire) {
             let stage = stage_job(job, pool.upload)
-            if pool.upload { discard_paused_upload(cfg, feat, stage.remote_path, first.partial) }
+            if pool.upload { discard_paused_upload(cfg, feat, stage, slots, slot, mut first) }
             else { discard_owned_download(cfg, stage.local_path, first.local_partial) }
         }
         if child {
@@ -672,7 +824,7 @@ priv fn file_worker(
 priv fn consume_files(
     slots: TransferSlots, meter: TransferMeter, cfg: ServerConfig, feat: ServerFeatures, opts: EngineOptions,
     queue: std.sync.Mutex<ReadyFiles>, upload: bool, started: u64, notices: std.sync.Mutex<ChildBoard>, refresh: UploadRefresh,
-    startup: UploadStart,
+    startup: UploadStart, selection: Option<view SolJob> = .None,
 ) -> TransferSummary needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let pool = FilePool { upload }
     let errors = std.sync.Mutex.new<Vec<str>>([])
@@ -684,7 +836,7 @@ priv fn consume_files(
             let scanning = meter.scanning.load(.Acquire)
             let count = meter.discovered.load(.Acquire)
             let complete = meter.completed.load(.Acquire)
-            if !scanning && complete >= count { break }
+            if !scanning && (complete >= count || pool.unavailable.load(.Acquire)) { break }
             let demand = if scanning { std.num.max(count, meter.preparing.load(.Acquire)) } else { count }
             let wanted = std.num.min(demand, worker_ceiling(slots, meter.quota))
             while tasks.len() < wanted {
@@ -692,7 +844,7 @@ priv fn consume_files(
                 let worker = fork {
                     scope {
                         start_file_worker(std.tasks.scope_token(), slots, pool, meter, cfg, feat, opts,
-                                          queue, errors, notices, id, refresh, startup)
+                                          queue, errors, notices, id, refresh, startup, selection)
                     }
                 }
                 tasks.push_linear(move worker)
@@ -714,15 +866,25 @@ priv fn consume_files(
         print_progress(meter, started, 0, completed, count)
         let _ = try std.sys.Stdio.write_err_bytes("\n")
     }
+    let failed = pool.failed.load(.Relaxed)
+    let details = std.sync.Mutex.into_inner(move errors)
+    let reasons = if pool.unavailable.load(.Acquire) {
+        let remaining = count - meter.completed.load(.Acquire)
+        failed += remaining
+        let report = Vec.with_capacity<str>(details.len() + 1)
+        report.push("$FTP_UNAVAILABLE. $remaining pending.")
+        report.append_move(move details)
+        move report
+    } else { move details }
     TransferSummary {
         total_files: count,
         completed_files: completed,
         skipped_files: pool.skipped.load(.Relaxed),
-        failed_files: pool.failed.load(.Relaxed),
+        failed_files: failed,
         total_bytes: meter.batch.total.load(.Acquire),
         transferred_bytes: batch_reading(meter).done,
         elapsed_ns: std.perf.now_ns() - started,
-        errors: std.sync.Mutex.into_inner(move errors),
+        errors: move reasons,
     }
 }
 
@@ -740,18 +902,18 @@ priv fn stream_with_session(job: SolJob, slots: TransferSlots, meter: TransferMe
 {
     let refresh = UploadRefresh {}
     defer close_refresh(move refresh)
-    stream_batch(job, slots, meter, notices, move initial, refresh, .None)
+    stream_batch(job, slots, meter, notices, move initial, refresh, .None, .None)
 }
 
 priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
                      notices: std.sync.Mutex<ChildBoard>, move initial: Option<FtpClient>, refresh: UploadRefresh,
-                     move observed: Option<std.Map<str, Replacement>>)
+                     move observed: Option<std.Map<str, Replacement>>, move stages: Option<StageInventory>)
     -> TransferSummary needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     let started = std.perf.now_ns()
     let queue = std.sync.Mutex.new(ReadyFiles {
-        by_name: named_destinations(job, meter.reuse_stage),
-        restored_stage: if restored_lookups(job, meter.reuse_stage) { job.stage_id.clone() } else { "" },
+        by_name: named_destinations(job, meter.reuse_stage), stages: move stages,
+        restored_stage: if restored_selection(job, meter.reuse_stage) { job.stage_id.clone() } else { "" },
     })
     if job.resume_tree is .Some(saved) && !meter.rows.is_empty() {
         notices.with { mut board =>
@@ -771,13 +933,14 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
         let startup = UploadStart {}
         defer close_startup(move startup)
         let transfers = fork {
-            consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices, refresh, startup)
+            consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices, refresh, startup, .Some(job))
         }
         let report = ScanReport { cut: job.cut, observed: move observed, exclude: compile_exclusions(job.filters) }
         if (try produce_files(job, queue, meter, slots, notices, mut report, move initial, startup)) is .Err(FtpError { msg }) {
             report.issues.push(msg)
         }
         meter.scanning.store(false, .Release)
+        startup.dates_ready.notify_all()
         startup.ready.notify_all()
         startup.peers.notify_all()
         summary = std.tasks.Task.join_ok(move transfers)

@@ -1,0 +1,265 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Bulk selection in a sorted file pane keeps exact names after a refresh" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 4096u64 }
+        let pane = Browser { items: Vec.with_capacity<RemoteEntry>(n) }
+        for i in 0..n {
+            pane.items.push(RemoteEntry { name: "monthly-backup-report-${i+n}.txt", size: i+1 })
+        }
+        count_items(mut pane)
+        let used = 0u64
+        for shift in [true, false] {
+            // Start both shortcuts with a fresh listing.
+            if !shift {
+                pane = Browser { items: std.mem.replace(mut pane.items, []) }
+                count_items(mut pane)
+            }
+            select_row(mut pane, 0, 30)
+            let before = std.perf.heap_bytes()
+            let begin = std.perf.now_ns()
+            if shift { move_focus(mut pane, KEY_END, 30, true, false) }
+            else { select_all(mut pane) }
+            let us = (std.perf.now_ns()-begin)/1000
+            let bytes = std.perf.heap_bytes()-before
+            used += bytes
+            let total = n*(n+1)/2
+            assert pane.marked.len() == n && pane.bytes == total && pane.anchor == 0
+            assert pane.marked_range == .Some((0, n))
+            let start = std.perf.now_ns()
+            if shift {
+                for key in [KEY_UP, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_DOWN] {
+                    move_focus(mut pane, key, 30, true, false)
+                    let count = pane.selected + 1
+                    assert pane.marked.len() == count && pane.bytes == count*(count+1)/2
+                    assert pane.marked.has_row(pane.items[count-1].name)
+                    if count < n { assert !pane.marked.has_row(pane.items[count].name) }
+                }
+            } else {
+                toggle_mark(mut pane, n-1)
+                assert pane.marked.len() == n-1 && pane.bytes == total-n
+                toggle_mark(mut pane, n-1)
+                assert pane.marked.len() == n && pane.bytes == total
+            }
+            let elapsed = (std.perf.now_ns()-start)/1000
+            if n > 4096 { std.sys.Stdio.eprintln("Bulk $n shift=$shift initial=$us us bytes=$bytes adjust=$elapsed us") }
+        }
+        toggle_mark(mut pane, 3)
+        let next = Browser { items: [
+            RemoteEntry { name: pane.items[2].name.clone(), size: 7 },
+            RemoteEntry { name: pane.items[3].name.clone(), size: 8 },
+            RemoteEntry { name: "new", size: 9 },
+        ] }
+        replace_listing(mut pane, move next, 30)
+        assert pane.marked.len() == 1 && pane.bytes == 7 && sole_selection(pane) == .Some(0)
+        assert used < 65536
+    }
+}
+
+priv fn bulk_folder() -> Browser {
+    let pane = Browser { path: "/reports", items: [
+        RemoteEntry { name: "a", is_dir: true },
+        RemoteEntry { name: "x", is_dir: true, size: 8, size_known: false },
+        RemoteEntry { name: "b", size: std.u64.MAX },
+        RemoteEntry { name: "c", size: 1, size_known: false },
+    ] }
+    for i in 0..1024 {
+        pane.items.push(RemoteEntry { name: "file-${i+1000}", size: i+1, stamp: .Local(LocalStamp { inode: i+1 }) })
+    }
+    count_items(mut pane)
+    pane
+}
+
+test "Bulk selection checks file and folder names before using exceptions" {
+    for reverse in [false, true] {
+        for same_kind in [false, true] {
+            let pane = bulk_folder()
+            pane.items[2].name = if same_kind { "c" } else { "a" }
+            if reverse { sort_column(mut pane, .Name, 30) }
+            let reference = Browser { path: pane.path.clone(), items: pane.items.clone() }
+            for i in 0..reference.items.len() { mark(mut reference, i) }
+            select_all(mut pane)
+            assert pane.marked.all == 0 && pane.marked.len() == pane.items.len()-1
+            assert pane.bytes == reference.bytes && pane.marked_unknown == reference.marked_unknown
+            assert pane.marked_carry.high == reference.marked_carry.high && pane.marked_range is .None
+            assert selected_paths(pane) == selected_paths(reference)
+        }
+    }
+}
+
+test "Bulk selection survives sorting, a changed folder and a deferred delete" {
+    for column in [Column.Name, .Size, .Type, .Mode, .Modified] {
+        for reverse in [false, true] {
+            let pane = bulk_folder()
+            select_all(mut pane)
+            assert pane.marked.all == pane.items.len() && pane.marked_unknown == 1
+            assert pane.marked_carry.high == 1 && pane.bytes == std.u64.MAX
+            toggle_mark(mut pane, 2)
+            assert pane.marked_carry.high == 0 && pane.bytes == 8+1024*1025/2
+            toggle_mark(mut pane, 3)
+            assert pane.marked_unknown == 0
+            toggle_mark(mut pane, 1)
+            assert pane.bytes == 1024*1025/2
+            if !(column is .Name) { sort_column(mut pane, column, 30) }
+            if reverse { sort_column(mut pane, column, 30) }
+            assert move_target(pane, "/reports/x") && move_target(pane, "/reports/unknown")
+            assert !move_target(pane, "/reports/a/child")
+            let job = new_job(SolState {}, .Delete)
+            capture_targets(mut job, pane)
+            assert job.paths == selected_paths(pane) && job.paths.len() == 1025
+            assert job.change.stamps.len() == job.paths.len()
+            for j in 1..job.paths.len() { assert job.change.stamps[j].inode == job.sizes[j] }
+            let next = bulk_folder()
+            next.items[0] = RemoteEntry { name: "a", size: 88 }
+            next.items[1] = RemoteEntry { name: "x", size: 45 }
+            next.items[4] = RemoteEntry { name: "new", size: 123 }
+            next.items[5] = RemoteEntry { name: "file-1001", is_dir: true }
+            next.items[6].size_known = false
+            sort_items(mut next.items)
+            replace_listing(mut pane, move next, 30)
+            assert pane.marked.len() == 1024 && pane.marked_unknown == 1
+            assert pane.bytes == 1024*1025/2-6+88
+            assert !pane.marked.has_row("new") && !pane.marked.has_row("x")
+            assert pane.marked.has_row("a") && pane.marked.has_row("file-1001")
+            assert job.paths.contains("/reports/file-1000") && !job.paths.contains("/reports/new")
+        }
+    }
+}
+
+test "Bulk selection coordinates focus, screen reader, sweep and removed names" {
+    let s = SolState { local: bulk_folder() }
+    let v = layout_custom(1280, 760, Preferences { queue: false })
+    sync_rows(mut s, v)
+    select_row(mut s.local, 1, s.local_rows)
+    choose(mut s.local, s.local.items.len()-2, s.local_rows, false, true)
+    assert s.local.marked.names.len() == 2 && s.local.marked.len() == 1026
+    move_focus(mut s.local, KEY_HOME, s.local_rows, false, true)
+    assert pane_label(s, s.local, true).contains("Not selected. 1026 selected")
+    let x = v.local.x + v.local.w - 40.0
+    let y = v.local.y + LIST_TOP + 0.5*LINE_H
+    begin_drag(mut s, .Local, 5, x, y+5.0*LINE_H, 0x41, true)
+    update_drag(mut s, v, x, y)
+    finish_drag(mut s)
+    assert s.local.marked.len() == 1027 && s.local.marked.has_row("a")
+    begin_drag(mut s, .Local, 0, x, y, 0)
+    assert s.drag is .Some(drag) && drag.collapse
+    refresh_file_pane(mut s, .Local, Browser { path: "/reports", items: [RemoteEntry { name: "new" }] })
+    assert s.drag is .None && s.local.marked.is_empty() && s.local.bytes == 0
+    assert s.local.selected == 0 && s.local.anchor == 0 && selected_paths(s.local).is_empty()
+}
+
+test "Bulk selection falls back to names when a refresh introduces duplicates" {
+    for reverse in [false, true] {
+        let pane = bulk_folder()
+        if reverse { sort_column(mut pane, .Name, 30) }
+        select_all(mut pane)
+        let next = bulk_folder()
+        next.items[2] = RemoteEntry { name: "a", size: 99 }
+        next.items[5] = RemoteEntry { name: "file-1000", size: 7 }
+        next.items[8] = RemoteEntry { name: "file-1004-new", size: 5 }
+        replace_listing(mut pane, move next, 30)
+        let expected = Browser { path: pane.path.clone(), items: pane.items.clone() }
+        for i in 0..expected.items.len() {
+            if expected.items[i].name != "file-1004-new" { mark(mut expected, i) }
+        }
+        assert pane.marked.all == 0 && pane.marked.len() == expected.marked.len()
+        assert pane.bytes == expected.bytes && pane.marked_unknown == expected.marked_unknown
+        assert selected_paths(pane) == selected_paths(expected)
+        assert !pane.marked.has_row("file-1004-new")
+    }
+}
+
+test "Bulk selection keeps Ctrl Shift, collapsed focus and stale tree targets separate" {
+    let s = SolState { local: bulk_folder() }
+    select_all(mut s.local)
+    sort_column(mut s.local, .Size, 20)
+    assert !move_target(s.local, "/reports/a/b", .Some(1))
+    assert move_target(s.local, "/reports/absent", .Some(0))
+    choose(mut s.local, 1, 20, true, false)
+    assert move_target(s.local, "/reports/x/y", .Some(1))
+    assert !s.local.marked.has_row("x") && s.local.marked.len() == 1027
+    move_focus(mut s.local, KEY_HOME, 20, false, true)
+    assert s.local.anchor == 1 && s.local.selected == 0
+    clear_marks(mut s.local)
+    assert s.local.marked.is_empty() && s.local.marked.all == 0
+    choose(mut s.local, 3, 20, true, true)
+    assert s.local.marked.len() == 3 && s.local.anchor == 1 && !s.local.marked.has_row("a")
+    select_all(mut s.local)
+    begin_drag(mut s, .Local, 1, 0.0, 0.0, 0)
+    finish_drag(mut s)
+    assert s.local.marked.len() == 1 && sole_selection(s.local) == .Some(1)
+    assert s.local.marked.has_row("x") && s.local.bytes == 8
+}
+
+test "Measure folder refresh after a full pane selection" {
+    provide { std.sys.Host } {
+        let limit = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { return }
+        for n in [100000u64, 1000000] {
+            if n > limit { continue }
+            // Files only, mixed, size-sorted, duplicate names, and sorting after selection.
+            for mode in [0u64, 1, 2, 3, 4] {
+                let mixed = mode != 0
+                let duplicate = mode == 3
+                let pane = Browser { items: Vec.with_capacity<RemoteEntry>(n) }
+                if mixed {
+                    for k in 0..n/10 {
+                        pane.items.push(RemoteEntry { name: "monthly-backup-report-${n+k*10}.txt", is_dir: true })
+                    }
+                }
+                for k in 0..n {
+                    if mixed && k%10 == 0 { continue }
+                    let number = if duplicate && k == 1 { n } else { n+k }
+                    pane.items.push(RemoteEntry { name: "monthly-backup-report-$number.txt", size: k%512 })
+                }
+                count_items(mut pane)
+                let next = Browser { items: pane.items.clone() }
+                next.items[n-1] = RemoteEntry { name: "zz-added", size: 23 }
+                let prep = std.perf.now_ns()
+                if mode == 2 { sort_column(mut pane, .Size, 30) }
+                let prep_us = (std.perf.now_ns()-prep)/1000
+                select_row(mut pane, 0, 30)
+                let first = std.perf.heap_bytes()
+                let begin = std.perf.now_ns()
+                move_focus(mut pane, KEY_END, 30, true, false)
+                let select_us = (std.perf.now_ns()-begin)/1000
+                let select_bytes = std.perf.heap_bytes()-first
+                let expected = if duplicate { n-1 } else { n }
+                assert pane.marked.len() == expected
+                let sort1 = std.perf.now_ns()
+                if mode == 4 { sort_column(mut pane, .Size, 30) }
+                let sort1_us = (std.perf.now_ns()-sort1)/1000
+                let initial = std.perf.heap_bytes()
+                let refresh_start = std.perf.now_ns()
+                replace_listing(mut pane, move next, 30)
+                let refresh_us = (std.perf.now_ns()-refresh_start)/1000
+                let refresh_bytes = std.perf.heap_bytes()-initial
+                assert pane.marked.len() == expected-1
+                let sort2 = std.perf.now_ns()
+                if mode != 4 { sort_column(mut pane, if mode == 2 { .Size } else { .Name }, 30) }
+                let sort_us = sort1_us+(std.perf.now_ns()-sort2)/1000
+                assert pane.marked.len() == expected-1
+                assert !pane.marked.has_row("zz-added")
+                std.sys.Stdio.eprintln("Scale $n mode=$mode shift=$select_us bytes=$select_bytes refresh=$refresh_us bytes=$refresh_bytes sort=$sort_us prepare=$prep_us")
+            }
+        }
+    }
+}
+
+test "Bulk selection stores surviving names when the folder grows" {
+    let pane = bulk_folder()
+    select_all(mut pane)
+    let next = bulk_folder()
+    for i in 0..8192 { next.items.push(RemoteEntry { name: "new-${10000+i}" }) }
+    replace_listing(mut pane, move next, 30)
+    assert pane.marked.len() == 1028 && pane.marked.has_row("a") && !pane.marked.has_row("new-10000")
+    assert pane.marked.names.len() <= pane.marked.len()
+    select_all(mut pane)
+    for i in 0..pane.items.len() { toggle_mark(mut pane, i) }
+    assert pane.marked.is_empty() && pane.bytes == 0 && pane.marked_unknown == 0
+    assert pane.marked.names.is_empty()
+}

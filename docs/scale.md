@@ -39,7 +39,7 @@ With `--ui`, each maximum includes the time when SDL received the redraw request
 
 Each direction starts a new desktop client with an empty destination, its own configuration, standard passive FTP, Turbo disabled and a limit of 16 workers. Timing runs from process launch until the harness observes a complete saved queue. It includes startup, scanning, transfers and history persistence. The harness polls about every 50 ms and reads the top-level outcomes, which adds overhead for flat selections.
 
-After timing, the harness checks every file's path and contents, all outcomes, the complete set of history entries and the SHA-256 of each referenced page. It also checks that the page directory contains exactly the set referenced by the final manifest. A second desktop process downloads the uploaded files.
+After timing, the harness checks every destination path and byte. It reads the saved history one page at a time, checking the endpoint, direction, paths, file sizes and outcomes against the fixture. It rejects mixed inline and paged entries, empty or oversized pages, duplicate or missing file names and unfinished folders. It verifies each page's SHA-256 and checks that the page directory contains exactly the set referenced by the final manifest. A second desktop process downloads the uploaded files.
 
 * Client peak resident memory comes from Linux `VmHWM`. CPU time sums user and system time across client threads in `/proc`. One busy logical CPU is 100%. Peak CPU is the highest sampled rolling average over at least half a second. Server and harness resource use are excluded.
 * The optional test library in `tests/scale_ui.c` injects a window exposure event every 200 ms after rendering begins. It times delivery to the event loop and completion of the next software frame under SDL's dummy driver. Both intervals start at event creation. Only completed samples count. The probe exercises redraws under load and adds work of its own. The current probe also records the first successful presentation using the same monotonic clock as the launcher. Physical display latency and compositor behavior are outside this test.
@@ -107,9 +107,152 @@ With `--flat --crash`, the harness selects **Resume**. An unattended **Overwrite
 
 The million-file run used `1a4d618` at `--opt 3` (binary `44603e232c4e`). Both directions verified every path and byte and exactly 1,954 final history pages. The upload history used 277.6 MiB, the download history 281.5 MiB. A flat checkpoint records both unfinished and finished rows. Its page count at interruption does **not** tell you how many files were finished. The client used an average of 235% and 236% CPU respectively. Kernel TCP TIME_WAIT counts reached 262,144 in the private network. These trials demonstrate recovery under load. They cannot isolate the overhead of revalidating previously completed files.
 
+### One million recovered files with lighter queue entries
+
+The December 28 test used `run_scale --files 1000000 --flat --crash --timeout 1200` on a private Linux loopback network. Both directions used 16 workers, the Resume policy and binary `8129262f3272` built with `--opt 3`. The test sent SIGKILL at 1,955 checkpoint pages and relaunched the desktop. The timer ends when MiFTP has saved the result. The harness then verified each path, every byte and exactly 1,954 history pages in each direction.
+
+| Direction | Restart to saved result | Peak MiB | First frame | Dispatch p95 | Frame p95 / max | Frames over 100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Upload | 136.24 s | 1,013.2 | 114.9 ms | 1.6 ms | 17.4 / 171.6 ms | 1 of 679 |
+| Download | 128.59 s | 1,138.9 | 86.7 ms | 1.0 ms | 15.4 / 28.0 ms | 0 of 642 |
+
+Against the `1a4d618` measurements above, peak client memory fell by 31% on upload and 22% on download. The 95th-percentile frame time fell by about 80% in both directions. Upload elapsed time was 9.24 seconds longer and download elapsed time 14.26 seconds shorter. Mean CPU use rose from 235% to 290% on upload and from 236% to 269% on download. The largest upload stall occurred 10.9 seconds after SDL initialization. History size stayed at 277.6 and 281.5 MiB.
+
+These are single trials with different amounts of completed work at interruption. They measure behavior under load. They cannot establish sustained network throughput or a one-to-one speed comparison. An intermediate build (`71d2d8c98cc4`) took 345.57 and 168.16 seconds and included a long upload stall. The new startup path postpones unneeded file inspections and uses the scanner when other logins cannot start. Restoring each row no longer allocates storage for unused filters, plans and folder lists.
+
+### Recovery and redraws with 352-byte rows
+
+Two further December 28 trials repeated the same one-million-file command with the same worker limit and interruption point. Build `202481de9f0c` included the listing and selection changes. Build `6b6cb42259d2` also included the smaller row layout and revised page writer. The harness killed each desktop at 1,955 checkpoint pages, then verified one million filenames, file contents, saved outcomes and 1,954 final history pages per direction. These are separate runs for each build and direction.
+
+| Build | Direction | Restart to saved result | Peak MiB | Client CPU seconds | First frame | Dispatch p95 | Frame p95 / max | Frames over 100 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier | Upload | 132.76 s | 1,296.5 | 395.73 | 81.5 ms | 1.8 ms | 18.2 / 33.5 ms | 0 of 662 |
+| Revised | Upload | 116.16 s | 1,019.3 | 368.78 | 80.1 ms | 1.3 ms | 15.2 / 26.5 ms | 0 of 580 |
+| Earlier | Download | 107.17 s | 1,497.8 | 310.95 | 89.1 ms | 1.0 ms | 14.1 / 28.5 ms | 0 of 535 |
+| Revised | Download | 118.09 s | 1,129.5 | 327.21 | 98.4 ms | 1.0 ms | 14.4 / 26.0 ms | 0 of 589 |
+
+The revised build used 277 MiB less peak resident memory uploading and 368 MiB less downloading in these runs. The upload completed 16.60 seconds sooner and the download 10.92 seconds later. The results reflect different machine load, memory pressure and progress when the interruption happened. Use the [paired startup trials](#memory-during-flat-queue-restoration) to compare memory under a fixed history. Use [transfer measurements](benchmarks.md) for separate payload timings.
+
+### Additional recovery runs on December 28
+
+Each row below is one additional run of the flat, one-million-file, 16-worker restart test. The identifiers are prefixes of the optimized binaries' SHA-256 values. The first pair included background page loading. The next pair also included grouped recovery checks. Both builds predate the text layout cache. All four runs matched every destination and all 1,954 history pages in each direction.
+
+| Binary | Direction | Restart to saved result | Peak MiB | Client CPU seconds | First frame | Dispatch p95 | Frame p95 / max | Frames over 100 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `71853d24fa34` | Upload | 125.40 s | 1,019.0 | 387.55 | 82.2 ms | 1.7 ms | 17.4 / 25.9 ms | 0 of 625 |
+| `71853d24fa34` | Download | 163.90 s | 1,030.3 | 357.42 | 97.3 ms | 1.0 ms | 17.2 / 33.8 ms | 0 of 818 |
+| `4ad47800bcd9` | Upload | 109.18 s | 1,124.9 | 359.37 | 106.8 ms | 1.3 ms | 13.6 / 194.1 ms | 1 of 545 |
+| `4ad47800bcd9` | Download | 115.65 s | 1,240.2 | 304.88 | 100.4 ms | 1.0 ms | 11.7 / 18.9 ms | 0 of 577 |
+
+The 194 ms sample included 188 ms before dispatch. The largest difference in elapsed time was between the two downloads. Workload scheduling, storage and connection turnover varied during these trials. A restart can also repeat work performed after the last checkpoint.
+
+The integrated build `92484f0ea069` repeated the same flat test with **1,000,000 files in each direction**. Each desktop was killed at 1,955 checkpoint pages and relaunched with Resume. We verified all one million names, file contents and saved outcomes per direction. The upload history used 277.6 MiB and the download history used 281.5 MiB, each in 1,954 pages.
+
+| Direction | Restart to saved result | Peak MiB | Client CPU seconds | First frame | Dispatch p95 / max | Frame p95 / max | Frames over 100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Upload | 103.64 s | 1,123.8 | 353.08 | 152.0 ms | 1.1 / 1.7 ms | 9.1 / 11.3 ms | 0 / 517 |
+| Download | 104.04 s | 1,231.4 | 301.64 | 231.5 ms | 1.0 / 1.1 ms | 8.2 / 10.5 ms | 0 / 518 |
+
+This is one trial per direction on a local loopback server. Time excludes the original process before interruption and the harness's subsequent verification. Some files were already transferred at restart. Frames were sampled every 200 ms, so a shorter stall between samples could escape detection.
+
+The nested-folder test used 100,000 files, 16 workers and build `1e2b4cb84f93`. It stopped after 59 checkpoint pages on upload and 69 on download. Both restarted transfers matched every file and wrote 196 history pages (15.0 MiB). These times include only work after restart. UI samples were 200 ms apart.
+
+| Direction | Restart to saved result | Peak MiB | Client CPU seconds | First frame | Dispatch p95 / max | Frame p95 / max | Frames over 100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Upload | 5.37 s | 91.6 | 24.63 | 80.4 ms | 1.5 / 2.5 ms | 5.6 / 5.8 ms | 0 / 26 |
+| Download | 3.57 s | 107.9 | 17.20 | 78.4 ms | 1.1 / 1.1 ms | 5.8 / 5.8 ms | 0 / 17 |
+
+### Painting the desktop while transfers run
+
+A release-mode comparison timed the full dashboard paint with two visible file lists, a transfer queue, Unicode filenames and a changing status line. Six pairs alternated the order of 24 cached and 24 uncached paints on one logical CPU per workload. Each pair compared the final pixels. The times below are medians of the mean per-frame times for each group. This measures drawing into a Cairo surface and excludes SDL display time, event handling and file transfers.
+
+| Desktop | Activity | Uncached | Reuse matching text layouts |
+| --- | --- | ---: | ---: |
+| 1280 × 900 | Update status | 3.50 ms | 1.86 ms |
+| 1280 × 900 | Scroll both panes and queue | 3.85 ms | 2.19 ms |
+| 2560 × 970 | Update status | 4.05 ms | 2.19 ms |
+| 2560 × 970 | Scroll both panes and queue | 4.24 ms | 2.57 ms |
+
+```sh
+MIFTP_LARGE_TESTS=1 blood --frozen test --release --show-output -k 'Measure desktop paints'
+```
+
+A separate stress test requested a redraw every 50 ms using the dummy SDL video driver, software rendering and reduced motion. MiFTP, the loopback server and the test shared seven logical CPUs. Each trial restored a 100,000-file upload from a partial checkpoint on tmpfs with 16 simultaneous transfers. The harness verified all names, contents and saved outcomes. The two builds ran in AB, BA, AB order. These trials compare the text cache alone, before the later reduced-motion artwork change.
+
+| Build | Samples over 100 ms | Per-run frame p95 | Seconds after restart |
+| --- | ---: | --- | --- |
+| Without text cache | 93 of 546 | 189.8, 141.1, 132.7 ms | 8.99, 10.10, 9.90 |
+| With text cache | 10 of 560 | 90.7, 74.9, 69.1 ms | 9.87, 8.92, 11.10 |
+
+The worst frame was 358 ms without the cache and 128 ms with it. Transfer times overlapped. To increase the probe rate on a private test run, replace `--ui` with `--ui 50`. The default interval remains 200 ms.
+
+### CPU use in a virtual desktop
+
+The original binary (`c2a69e0f8919`) and a later build (`fa5cf1992477`) ran with the same artwork at 1360 × 810 and 1× scale. MiFTP and a private Xvfb display shared three logical CPUs. Both used SDL's software renderer with GLX disabled. These short tests include MiFTP's X11 framebuffer changes. Each cell reports the median for two launches in reverse order, with 100% representing one fully occupied logical CPU. CPU time covers only MiFTP threads and excludes Xvfb and the input driver.
+
+| Activity | Original | Revised |
+| --- | ---: | ---: |
+| Focused, butterflies moving | 36.61% | 6.03% |
+| Hovering over toolbar buttons, butterflies moving | 55.64% | 12.29% |
+| Focused, reduced motion | 0.011% | 0.014% |
+| Hovering over toolbar buttons, reduced motion | 51.44% | 8.70% |
+
+The focused interval lasted 2.5 seconds and the hover trial moved between toolbar targets 80 times at 33 ms intervals. Screenshots confirmed motion when enabled and matching reduced-motion artwork. No transfer was active. Native Wayland and hardware-accelerated desktops can differ.
+
+### Removing completed files from a million pending rows
+
+When the queue follows insertion order, MiFTP can compact the affected ranges and move each group of survivors together. Manually reordered lists keep their existing path. Four alternating release pairs ran on one logical CPU. Each run used two warmups and eight measured updates per case. The numbers are medians of the four run medians, including sorting and archiving. Input preparation, verification, rendering and disk writes were outside the timer.
+
+| Completed rows | Previous | Revised |
+| --- | ---: | ---: |
+| First | 119.48 µs | 120.13 µs |
+| Last | 285.69 µs | 0.39 µs |
+| Two near the front | 869.99 µs | 140.95 µs |
+| First 1,536 | 970.23 µs | 219.24 µs |
+| 1,536 from the middle | 1,556.40 µs | 172.47 µs |
+| 1,536 scattered, reverse order | 2,201.90 µs | 307.70 µs |
+| Manually reordered | 1,381.78 µs | 1,385.99 µs |
+
+All 800 updates preserved the order of survivors and history. Ordered batches of multiple rows finished sooner in every pair. A single completion at the front still moves the remaining rows. The last-row case moves none.
+
+To repeat the update benchmark on one available logical CPU, adjust the CPU number to your machine.
+
+```sh
+MIFTP_MILLION_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 taskset -c 10 blood --frozen test --release --show-output -k 'Measure pending row' --timeout 180
+```
+
+### Opening one million completed transfers
+
+Six paired launches compared the installed binary `c2a69e0f8919` and `1e2b4cb84f93` on three logical CPUs. The clients read the same synthetic history on tmpfs. We reversed the launch order three times. Median time to the first software frame showing the restored history count fell from 1.62 s to 0.99 s. The first application frame appeared after 199 and 170 ms respectively. Median peak RSS fell from 619.3 to 453.7 MiB. A history launch does no network transfers.
+
+### Opening saved queues across versions
+
+Build `48b0d29` wrote a synthetic queue with 500,000 pending, 250,000 successful and 250,000 skipped transfers across 1,954 pages. The revised build paused one transfer in the middle and saved the queue. Both builds restored every row in order with the edit intact. A separate three-window test interrupted the first queue while the second stayed open, then verified all 1,954 live page hashes after reopening the first.
+
+This covers version 1 and 2 queues and the tested transfer fields. Older versions can replace [newer failure messages](desktop.md#pause-resume-and-retry) with generic ones on save.
+
+## Leaving a large directory
+
+When a new folder appears, MiFTP can release the old file list in groups of 32,768 rows between input checks. Both panes share one slot for deferred work. A second large listing displaced before the first finishes still needs immediate cleanup. This limits how many old listings can accumulate.
+
+An isolated Linux experiment compared immediate cleanup with the first implementation of this change. Each of the 18 samples per version and size used worker-created remote entries with long names and an SDL software window at 960 × 640. The test navigated to the parent and checked the highlighted folder. All times below are milliseconds. The first interval includes painting the parent, polling for input and releasing one group. The last column includes all releases and intervening polls.
+
+| Rows | Cleanup | Median first interval | Longest interval | Median total |
+| ---: | --- | ---: | ---: | ---: |
+| 100,000 | Immediate | 5.10 | 7.60 | 5.10 |
+| 100,000 | In groups | 3.73 | 4.86 | 7.36 |
+| 1,000,000 | Immediate | 47.61 | 72.83 | 47.61 |
+| 1,000,000 | In groups | 2.91 | 12.59 | 46.72 |
+
+At 100,000 entries total cleanup took 2.26 ms longer. Old rows can remain in memory longer. This synthetic test measures desktop responsiveness after a new list arrives. It excludes network, sorting on the worker and physical display latency. The release test also checks that old click targets disappear and the parent selection survives.
+
+~~~sh
+MIFTP_MILLION_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --show-output -k "Remote navigation paints"
+~~~
+
 ## Adjusting a selection with Shift
 
-In a million-entry file pane, extending or shrinking a contiguous selection now updates only the names at its edges. Sorting or toggling individual rows invalidates the saved range. MiFTP also rebuilds the selection in display order if a duplicate name makes the size ambiguous.
+In a million-entry file pane, extending or shrinking a contiguous selection now updates only the names at its edges. Reversing the active column preserves an interval within the files or within the folders. A selection covering every row survives any sort. Other sorts and individual toggles invalidate the saved range. MiFTP also rebuilds the selection in display order if a duplicate name makes the size ambiguous.
 
 Six alternating pairs compared `2dd4b72` with this change alone on one Linux CPU core using Blood 0.0.23 release tests. Each run selected one million synthetic filenames with **Shift+End**, then held Shift through **Up**, **Page Up**, **Page Down** and **Down**. With 30 rows per page these four adjustments remove 31 names and add them back. The table gives median times and cumulative bytes allocated by the test thread. Directory reads, event delivery and drawing are outside the timers.
 
@@ -174,6 +317,27 @@ blood check
 BLOOD_NO_VERDICT_CACHE=1 MIFTP_LARGE_TESTS=1 blood --frozen test --release --show-output -k "File type sorting"
 ~~~
 
+### Reversing the current column
+
+Clicking the active column again reverses the folders and files separately. MiFTP keeps folders first and locates the focus and Shift anchor by name. Adjacent duplicate names trigger the original stable sort so that equal rows retain their order.
+
+Six alternating pairs on one Linux CPU core compared the full sort with this change alone in Blood 0.0.23 release tests. Each run switched a pane of 100,000 synthetic entries to descending order and back. The medians include both directions, with 12 samples per column per build. The timer excludes the initial sort, directory reads, event delivery and drawing.
+
+| Active column | Full sort | Reverse each group |
+| --- | ---: | ---: |
+| Name | 24.30 ms | 0.76 ms |
+| Type | 43.28 ms | 0.78 ms |
+| Size | 20.59 ms | 0.70 ms |
+| Modified | 26.30 ms | 0.72 ms |
+| Permissions | 27.38 ms | 0.69 ms |
+
+The test thread allocated 128 bytes per reversal, down from 4.8 MB for type and 0.8 MB for each other column. The test checks every adjacent pair, the focused name, the Shift anchor and the selected names. To repeat it, run the following in both versions with the same tests in `src/sol_compare_tests.blood`.
+
+~~~sh
+blood check
+BLOOD_NO_VERDICT_CACHE=1 MIFTP_LARGE_TESTS=1 blood --frozen test --release --show-output -k "Reversing a file column"
+~~~
+
 ### Checking the transfer path
 
 An unchanged folder identifier does not prove that the folders above it are still ordinary directories. Each worker rechecks the full local path before publication. On Linux, `eb5f236` uses `openat2` with `RESOLVE_NO_SYMLINKS` and checks the identity of the directory it opened. Systems without that operation check the path one component at a time. In five warm release runs pinned to one core, 100,000 checks of a six-level path took a median 252 ms, down from 872 ms with the component walk in `6783db7`. This measures a local operation on a warm filesystem. A rename can still race the final operation.
@@ -203,6 +367,23 @@ In three runs of the synthetic million-row fixture, the median time for local co
 
 The compact writer omits fields whose defaults the reader can reconstruct. Unchanged and single-row saves still inspect the rows. Trials for those operations conflicted, so there is no clear speed improvement for sparse updates.
 
+### Repeated settings and changing timestamps
+
+Each paired run saved 100,000 synthetic rows with long names and a distinct modification time on every row. The filtered runs excluded `*.rej;*.bak` and `.cache`. History included both completed and skipped files. Every trial reopened the queue and checked the full decoded state. Median results from five release runs per version on three logical CPUs in Linux follow. The baseline already used compact rows and the earlier page writer. The updated version shared the common filter fields while writing a page, wrote source timestamps directly and reused the same writer for completed history.
+
+| Saved rows | Save time before → after | Heap allocations before → after | Page bytes before → after |
+| --- | ---: | ---: | ---: |
+| Active | 51.6 → 47.3 ms | 106,348 → 6,348 | 39,563,369 → 37,763,369 |
+| History | 62.0 → 42.8 ms | 305,949 → 6,145 | 35,663,369 → 33,863,369 |
+| Active with filters | 137.7 → 55.8 ms | 205,564 → 6,152 | 70,663,369 → 46,363,369 |
+| History with filters | 135.7 → 51.7 ms | 205,361 → 5,949 | 68,163,369 → 42,463,369 |
+
+The byte counts exclude the manifest. Allocation counts measure the save only. Time to load unfiltered active rows was unchanged at 110 ms. Loading filtered history took 121 ms, down from 162 ms. A separate compatibility check wrote 4,097 pending and 4,097 completed transfers with both `48b0d29` and the revised source. Both readers recovered the same accounts, paths, transfer settings, filters and source metadata from each writer.
+
+~~~sh
+MIFTP_LARGE_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --show-output --timeout 180 -k 'Profile flat queue saves'
+~~~
+
 ## Reopening large histories
 
 Run `python3 tests/queue_startup_test.py --files 1000000 --scratch "$PWD/build/.blood" ./before ./after ./after ./before` with the two built clients. This creates a synthetic history of completed transfers, without sending files over the network. The probe reports two times from process launch. The first is the initial dashboard frame, which can show a loading message. The second is the frame showing the exact number of successful transfers after reading all 1,954 pages. Peak memory is sampled at the second frame. The four runs reverse the order to reduce warm-cache bias. To test a new client alone, add `--require-loading` to check that a large history shows a loading dashboard before the restored count.
@@ -231,6 +412,36 @@ MiFTP can initialize its fonts and restore the queue while decoding the backgrou
 
 The first two rows used a private font cache without access to the system cache. The last two used the system cache. A warm start with the dark theme showed no consistent improvement in time to first paint. The figures exclude compositor latency.
 
+### Memory during flat queue restoration
+
+The first layout change took a plain transfer row from 528 to 472 bytes on 64-bit Linux. Rows with exclusions, a sync plan or pending scan directories allocate a separate record for those details. Transfer rates stay numeric until the desktop needs to display them.
+
+Four pairs of `--opt 3` builds restored 150,000 completed transfers from 293 pages with the SDL dummy driver. The baseline (`f17dfef7052e`, SHA-256 prefix) included the queue editing improvements on `48b0d29`. The second build (`14e5588db186`) also used smaller rows and reserved space for batches of completed transfers. The order alternated on three CPU cores. Peak resident memory fell in every pair, from a median 136.6 to 128.6 MiB. The exact history count appeared after 385.1 and 371.4 ms at the median. The initial dashboard showed after 112.0 and 108.8 ms, with overlapping ranges. This test covers startup with saved history. Active transfers can hold live and completed rows simultaneously.
+
+Use `python3 tests/queue_startup_test.py --files 150000 --require-loading --scratch "$PWD/build/.blood" ./before ./after ./after ./before` twice to repeat the comparison.
+
+In a separate one-million-row check on December 28, four paired launches restored the same 1,954 history pages with the artwork present. Median time to the restored count fell from 1,582 to 1,347 ms and peak client memory from 615 to 562 MiB. The median first frame took 107 and 102 ms respectively, including one 1,072 ms start on the earlier build. All eight launches showed a loading frame before the saved count. This test uses completed history and no network traffic. The [crash recovery test](#one-million-recovered-files-with-lighter-queue-entries) covers a live queue. The respective executable SHA-256 prefixes were `c2a69e0f8919` and `a3b525ca89d3`.
+
+~~~sh
+python3 tests/queue_startup_test.py --files 1000000 --require-loading ./before ./after ./after ./before ./after ./before ./before ./after
+~~~
+
+The next build (`6b6cb42259d2`) trimmed rows to 352 bytes by keeping page metadata and large folder searches out of ordinary rows and storing protocol, filename encoding and source details compactly. The saved format still uses the original names. Four paired runs of the million-row command above compared it directly with `48b0d29`. The median peak fell from 619 to 453 MiB. Time to see the full count fell from 2,342 to 1,812 ms, with the first frame at 94 and 93 ms. This host was busier than in the previous trial. Compare builds within the same run.
+
+### Loading two pages per task
+
+On December 28, six paired launches restored the same million completed rows on three Linux logical CPUs. With the smaller rows and batched decoding, the median time to the exact count fell **42%**, from 1,428 to 823 ms. Peak resident memory fell **27%**, from 618 to 452 MiB. The first loading frame appeared in 79 and 80 ms. The two optimized binaries were `48b0d29` (`c2a69e0f8919`) and `52662b6080f8`. This measures a saved history on local memory-backed storage. Transfer speed and disk latency are separate.
+
+When at least 128 pages are saved and enough workers are available, up to two helpers read, verify and decode file rows alongside the main recovery worker. Each helper reads at most 512 KiB of input at a time. These input limits exclude decoded objects, the main worker and the restored history. Pages with folder inventories and oversized pages use the main recovery path. The loader merges results in the original order and publishes the queue only after validating every page.
+
+~~~sh
+python3 tests/queue_startup_test.py --files 1000000 --require-loading \
+  ./before ./after ./after ./before ./after ./before \
+  ./before ./after ./before ./after ./after ./before
+~~~
+
+A separate compatibility check used 65,537 pending and 65,537 completed records, including mixed protocols, filename encodings, filters and timestamps. The `48b0d29` reader and the revised reader each loaded both writers’ queues and matched every decoded record. Manifest and page bytes fell from 69.1 to 48.4 MiB on that fixture. The version 2 format is unchanged.
+
 ### Searching the transfer history
 
 The client reuses the set of matching rows when you extend a literal search. In a synthetic history of one million transfers, extending `777` to `7777` took 301–368 ms in the earlier build and about 1 ms with `476d2bf`. This measures filtering after the previous results were available. An unrelated query still requires a fresh search.
@@ -238,6 +449,44 @@ The client reuses the set of matching rows when you extend a literal search. In 
 Six navigation events with a `*.txt` filter over 100,000 history entries took 5.57 ms at the median before `476d2bf` and 3.69 ms after. The 95th percentile fell from 21.47 to 11.39 ms. Each build ran 400 trials, alternating on a single CPU. This includes keyboard handling, list painting and the queue bar.
 
 Four paired runs with one million entries compared fresh searches before and after `96df006`. The median elapsed time went from 191 to 96 ms for `*.zip`, 208 to 90 ms for `1???.txt` and 215 to 128 ms for `*9999*.txt`. A broad `*.txt` search changed little at 129 versus 128 ms. These tests used synthetic ASCII filenames. A large folder, non-ASCII names and the number of matches can all affect search time.
+
+### Updating filters while files move through the queue
+
+A release test simulated one million desktop rows, 500,000 already completed and 16 active. Each sample finished one file and started another. The table compares medians across ten alternating pairs on a single logical CPU. Each time covers **six updates** of the meters and filters. It excludes drawing and network traffic.
+
+| Filter | Discovery in progress, 4,096 more rows exposed | All meters exposed |
+| --- | ---: | ---: |
+| Waiting with `*.txt` | 181.4 → 37.1 ms | 286.5 → 103.6 ms |
+| Active | 3.77 → 1.03 ms | 113.3 → 92.4 ms |
+| All states with `*.txt` | 25.0 → 33.9 ms | 114.6 → 98.8 ms |
+| No filter | 4.64 → 1.69 ms | 81.0 → 79.5 ms |
+
+The Waiting filter now removes matching flat files as they start, keeping their actual queue positions. In the first row, cumulative Blood allocations over all six updates including paint fell from 403,462,480 to 16,816 bytes in both phases. This counter measures allocation traffic. It excludes native rendering and does not describe peak memory. The static text filter during discovery was slower in this set of runs. User reorders, folder changes and filter edits may require a longer scan.
+
+### Selecting and reprioritizing files
+
+On one million live rows, a warmed sequence of six Ctrl clicks took 74.18 ms before and 3.66 µs after caching short selections. Four short Shift extensions took 43.51 ms and 0.78 µs. These are five-pair release medians for selection logic alone. A single waiting batch already stored its marks compactly. Its Ctrl sequence rose from 0.31 to 1.92 µs. Longer selections and structural changes can still trigger a full walk.
+
+A separate five-pair comparison changed the priority of five paths out of one million in a single waiting batch. Reusing the larger partition's vectors cut median time from 13.31 to 5.38 ms. Cumulative allocation across the edit sequence fell from 50,333,056 to 1,184 bytes. The retained vectors can still hold spare capacity.
+
+The following isolated measurements require enough memory for the synthetic queues. Run each against the same test harness on both builds.
+
+~~~sh
+MIFTP_MILLION_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --release --show-output -k 'Measure filtered samples' --timeout 180
+MIFTP_MILLION_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --release --show-output -k 'Measure desktop queue edits' --timeout 180
+~~~
+
+### Editing large queues
+
+When a single transfer is selected in history, Delete and Retry Selected now remove it in place. Pausing or changing the priority of offline transfers also keeps their rows in place. The table compares release builds with `2dd4b72` on synthetic lists of 100,000 transfers. Allocation totals count bytes requested during the command, including any storage released before it returns.
+
+| Action | Median time before → after | Allocated bytes before → after |
+| --- | ---: | ---: |
+| Delete the middle failure | 43.19 → 1.83 ms | 138,411,008 → 0 |
+| Retry the middle failure while disconnected | 37.52 → 1.94 ms | 138,417,784 → 6,776 |
+| Pause the middle third of offline rows and set High priority | 70.91 → 0.25 ms | 276,822,016 → 0 |
+
+The history tests used six pairs on one CPU with alternating build order. Three expanded folders checked row positions after removal. The offline tests used six runs per build in separate groups. Timings cover the handlers and exclude drawing, saving the queue and network transfers. Reproduce the current measurements with `MIFTP_LARGE_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --show-output -k "Sparse history actions" -k "Offline pauses and priorities"`.
 
 ## Verification after the recovery and FTP changes
 

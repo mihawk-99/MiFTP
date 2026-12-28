@@ -15,7 +15,9 @@ priv struct BatchSamples {
 
 priv struct RowChanges {
     finished: Vec<u64> = []
-    started: bool = false
+    first_start: u64 = std.u64.MAX
+    last_start: u64 = 0
+    recheck_queued: bool = false
     touched: Vec<u64> = []
     watch_active: bool = false
     active: std.Set<u64> = std.Set.new<u64>()
@@ -46,8 +48,20 @@ priv fn sample_batch(mut rows: Vec<TransferRow>, mut batch: LiveBatch, mut chang
             let before = rows[index].size
             let started = rows[index].started
             if rows[index].outcome == 0 && part.outcome != 0 { changes.finished.push(index) }
-            include_reading(mut sum, mut rows[index], part, now, false)
-            if rows[index].started != started { changes.started = true }
+            // Once discovery has closed, an unchanged idle reading has no
+            // bytes to contribute and no counters to write back to the row.
+            let idle = !sum.scanning && !started && part.started == 0 && part.outcome == 0 &&
+                       part.done == 0 && part.existing == 0 && part.total == before &&
+                       rows[index].transferred == 0 && rows[index].progress == 0.0 &&
+                       rows[index].incomplete_scan == part.incomplete_scan
+            if !idle { include_reading(mut sum, mut rows[index], part, now, false) }
+            if rows[index].started != started {
+                changes.first_start = std.num.min(changes.first_start, index)
+                changes.last_start = std.num.max(changes.last_start, index)
+                // A folder can still have waiting children after starting.
+                // A reset can add matches. Neither is a simple removal.
+                if started || !rows[index].children.is_empty() { changes.recheck_queued = true }
+            }
             if rows[index].size != before || rows[index].started != started {
                 // Coalesce adjacent counter updates in the same page.
                 if changes.touched.is_empty() || changes.touched[changes.touched.len()-1]/PAGE_ROWS != index/PAGE_ROWS {
@@ -90,16 +104,36 @@ priv fn refresh_active_rows(mut s: SolState, mut active: std.Set<u64>) {
     refresh_queue_cursor(mut s)
 }
 
-// A static filter keeps its matches when the only structural change is
-// removal of live rows. Child, job and offline offsets stay with the hit.
-priv fn shift_matches(mut search: QueueSearch, removed: Vec<u64>) {
+// A newly active flat file leaves the Waiting filter but keeps its slot
+// in the queue. Collect only existing hits, in their old logical order.
+// Finished files have already moved into history and lost their marks.
+priv fn started_matches(mut s: SolState, first: u64, last: u64) -> Vec<u64> {
+    let hidden: Vec<u64> = []
+    for position in 0..s.pending_rows.len() {
+        let i = s.pending_rows[position]
+        if i > last && !s.queue_sorted { break }
+        if i < first || i > last || !includes_parent(s.queue_search, position) { continue }
+        if s.running[i].started && s.running[i].children.is_empty() {
+            hidden.push(position)
+            s.running[i].selected = false
+        }
+    }
+    move hidden
+}
+
+// Only removed slots shift later indices. Child, job and offline offsets
+// stay with the hit. Each hidden flat row has exactly one matching line.
+priv fn shift_matches(mut search: QueueSearch, removed: Vec<u64>, hidden: Vec<u64> = []) {
     search.dirty = false
+    if removed.is_empty() && hidden.is_empty() { return }
     search.included.clear()
     search.order.clear()
     let skipped = 0u64
+    let active = 0u64
     let keep = 0u64
     for i in 0..search.lines.len() {
         let hit = search.lines[i]
+        if active < hidden.len() && hidden[active] == hit.index { active += 1; continue }
         while skipped < removed.len() && removed[skipped] < hit.index { skipped += 1 }
         if skipped < removed.len() && removed[skipped] == hit.index { continue }
         hit.index -= skipped
@@ -110,17 +144,72 @@ priv fn shift_matches(mut search: QueueSearch, removed: Vec<u64>) {
     search.lines.truncate(keep)
 }
 
+// In dispatch order both vectors contain increasing slot numbers, even
+// when earlier samples left holes. Move each stretch of surviving slots
+// once, including the untouched tail after the last completion.
+priv fn remove_finished_slots(mut pending: Vec<u64>, finished: Vec<u64>, count: u64) {
+    let end = pending.len()
+    let next = 0u64
+    let removed = 0u64
+    for k in 0..count {
+        if next == end { break }
+        let slot = finished[k]
+        let lo = next
+        // Check the next position first for alternating completions.
+        if pending[next] < slot {
+            lo += 1
+            if lo < end && pending[lo] < slot {
+                // Distinct slots can advance by at most one position per number.
+                let hi = std.num.min(end, lo + (slot-pending[lo]))
+                lo += 1
+                while lo < hi {
+                    let mid = lo + (hi-lo)/2
+                    if pending[mid] < slot { lo = mid+1 } else { hi = mid }
+                }
+            }
+        }
+        if lo == end || pending[lo] != slot { continue }
+        if removed > 0 && lo > next {
+            if lo == next+1 { pending[next-removed] = pending[next] }
+            else { pending.copy_within(next-removed, next, lo-next) }
+        }
+        removed += 1
+        next = lo+1
+    }
+    if removed == 0 { return }
+    if next < end { pending.copy_within(next-removed, next, end-next) }
+    pending.truncate(end-removed)
+}
+
 priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
+    let queued = s.queue_search.mode is .Queued
+    let started = changes.first_start <= changes.last_start
     let shift = !s.queue_search.dirty && s.chosen_tab is .Waiting && filtering(s.queue_search) &&
-                !(s.queue_search.mode is .Active | .Queued)
+                !(s.queue_search.mode is .Active) && !(queued && changes.recheck_queued)
     let active = move changes.active
     let refresh = changes.watch_active && !s.queue_search.dirty && !s.queue_order_dirty
     defer { if refresh && s.queue_search.dirty { refresh_active_rows(mut s, mut active) } }
     // A folder can finish discovery after its last child was saved.
     // Checkpoint its result even while the children keep it in the queue.
     for i in changes.touched { touch_running(mut s.running_index, i) }
-    for i in changes.finished { touch_running(mut s.running_index, i) }
-    if changes.started || !changes.finished.is_empty() {
+    // A first sample can deliver a whole batch. Count only terminal flat
+    // rows and reserve their destinations once. Small updates keep normal
+    // vector growth instead of extending the histories one sample at a time.
+    let reserve = changes.finished.len() >= PAGE_ROWS &&
+                  changes.finished.len() > std.num.max(s.failed.len(), s.succeeded.len())
+    let failed = 0u64
+    let succeeded = 0u64
+    for i in changes.finished {
+        touch_running(mut s.running_index, i)
+        if reserve && !s.running[i].archived && s.running[i].children.is_empty() {
+            if archive_failed(s.running[i], false) { failed += 1 } else { succeeded += 1 }
+        }
+    }
+    if reserve {
+        s.failed.reserve(failed)
+        s.succeeded.reserve(succeeded)
+    }
+    if started || !changes.finished.is_empty() {
         queue_progress(mut s, true, !changes.finished.is_empty() || filtering(s.queue_search))
     }
     // Discovery can fill in a size before the worker starts. Save the
@@ -129,7 +218,11 @@ priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
     // A byte-only sample leaves the current order and filter intact.
     // Rebuild ranks only after a user reorder or a structural batch edit.
     if s.queue_order_dirty { sync_queue_rows(mut s); return }
-    if changes.finished.is_empty() { return }
+    if changes.finished.is_empty() && !(shift && queued && started) {
+        // Starts alone cannot change a static filter.
+        if shift { s.queue_search.dirty = false }
+        return
+    }
     // Batches can finish out of order. Preserve the same stable history
     // order as a full walk, including two drops completing on one tick.
     let finished = move changes.finished
@@ -144,15 +237,30 @@ priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
         finished[n] = i
         n += 1
     }
-    if n == 0 { return }
-    // A settled folder remains in pending_rows but leaves the Paused
-    // results. Shifting just the removed flat rows would retain its hit.
-    if n < finished.len() && s.queue_search.mode is .Paused { shift = false }
-    if s.queue_sorted || shift || !s.queue_folders.live.is_empty() {
+    // Settled folders remain in pending_rows but leave state filters.
+    if n < finished.len() && s.queue_search.mode is .Paused | .Queued { shift = false }
+    if n == 0 && !(shift && queued && started) { return }
+    let hidden = if shift && queued && started { started_matches(mut s, changes.first_start, changes.last_start) }
+                 else { [] }
+    let removed: Vec<u64> = []
+    if n != 0 && !s.queue_sorted && !shift && s.queue_folders.live.is_empty() {
+        remove_finished_slots(mut s.pending_rows, finished, n)
+    } else if n == 1 {
+        // A single finish needs one stable move of the suffix, even
+        // when the user has put a different file first.
+        let end = s.pending_rows.len()
+        for i in 0..end {
+            if s.pending_rows[i] != finished[0] { continue }
+            s.pending_rows.copy_within(i, i+1, end-i-1)
+            s.pending_rows.truncate(end-1)
+            remove_parent(mut s.queue_folders.live, i)
+            if shift { removed.push(i) }
+            break
+        }
+    } else if n > 1 {
         // Keep the user's order. Only inspect slots in the changed range.
         let first = finished[0]
         let last = finished[n-1]
-        let removed: Vec<u64> = []
         let position = 0u64
         let skipped = 0u64
         let folder = 0u64
@@ -170,14 +278,9 @@ priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
             position += 1
             keep
         }
-        if shift {
-            shift_matches(mut s.queue_search, removed)
-            refresh_queue_cursor(mut s)
-        }
-        return
     }
-    let j = 0u64
-    s.pending_rows.retain { i =>
-        if j < n && finished[j] == i { j += 1; false } else { true }
+    if shift {
+        shift_matches(mut s.queue_search, removed, hidden)
+        refresh_queue_cursor(mut s)
     }
 }

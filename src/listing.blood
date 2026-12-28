@@ -6,11 +6,63 @@ namespace miftp
 // A server can send 226 after a partial or unrecognizable listing. Never
 // publish a partial index or treat a failed parse as an empty directory.
 priv fn parse_directory_listing(text: str, use_mlsd: bool, mut folder_mode: str,
-                                name: str = "", sibling: str = "") -> Vec<RemoteEntry>
+                                name: str = "", sibling: str = "",
+                                names: Option<view std.Set<str>> = .None) -> Vec<RemoteEntry>
     fails { FtpError }
 {
     let out: Vec<RemoteEntry> = []
+    parse_listing_rows(text, use_mlsd, mut folder_mode, name, sibling, mut out, .None, names)?
+    move out
+}
+
+// The MLSD parser already proved its names unique. A matching LIST
+// prefix is therefore unique too. If order changes, index the primary
+// names in row order and mark that prefix as already consumed.
+priv struct ListingPair {
+    count: u64 = 0
+    different: bool = false
+    seen: std.Map<str, bool> = std.Map.new<str, bool>()
+}
+
+priv fn pair_row(mut rows: Vec<RemoteEntry>, mut pair: ListingPair, row: RemoteEntry, number: u64)
+    fails { FtpError }
+{
+    let next = pair.count
+    let i = if pair.seen.is_empty() && next < rows.len() && rows[next].name == row.name {
+        next
+    } else {
+        if pair.seen.is_empty() {
+            pair.seen.reserve(rows.len())
+            for k in 0..rows.len() { let _ = pair.seen.ensure_str(rows[k].name, k < next) }
+        }
+        // Unknown names are appended after all primary names. Keep
+        // checking duplicates, even on an already inconsistent pair.
+        let k = pair.seen.ensure_str(row.name, false)
+        if pair.seen.values_view()[k] {
+            fail FtpError { msg: "Duplicate name in directory listing at line $number" }
+        }
+        pair.seen.with_value_mut(k) { mut matched => matched = true }
+        k
+    }
+    pair.count += 1
+    if i >= rows.len() || !merge_entry(mut rows[i], row) { pair.different = true }
+}
+
+// A complete second view can merge each row into the validated first
+// view. The caller discards the entire result if either view fails.
+priv fn parse_listing_rows(text: str, use_mlsd: bool, mut folder_mode: str, name: str, sibling: str,
+                           mut out: Vec<RemoteEntry>, primary_path: Option<str>,
+                           names: Option<view std.Set<str>> = .None) fails { FtpError }
+{
     let seen = std.Set.new<str>()
+    let pair = ListingPair {}
+    // Reserve once for large replies. Bound the hint by the payload
+    // length so a run of blank lines cannot request a row per byte.
+    if primary_path is .None && text.len() >= 65536 {
+        let estimate = std.num.min(std.bytes.count_byte(text, '\n'), text.len() / 32)
+        seen.reserve(estimate)
+        if name.is_empty() && names is .None { out.reserve(estimate) }
+    }
     let start = 0u64
     let number = 0u64
     let pending = ""
@@ -24,31 +76,35 @@ priv fn parse_directory_listing(text: str, use_mlsd: bool, mut folder_mode: str,
         if end == start || end-start > 65536 {
             fail FtpError { msg: "Empty or oversized directory listing line $number" }
         }
-        let line = text[start..end].clone()
+        let line: view str = text[start..end]
         start = i+1
-        if line.contains("\r") || line.contains("\0") {
+        if std.bytes.find_byte2(line, 0, line.len(), '\r', 0u8) != line.len() {
             fail FtpError { msg: "Invalid directory listing line $number" }
         }
-        if !use_mlsd {
-            if !pending.is_empty() {
-                line = "$pending $line"
-                pending = ""
-            } else if number == 1 && line.starts_with("total ") {
+        if !use_mlsd && pending.is_empty() {
+            if number == 1 && line.starts_with("total ") {
                 let .Some(total) = listing_uint(line[6..].trim()) else {
                     fail FtpError { msg: "Invalid directory listing total" }
                 }
                 positive_total = total > 0
                 continue
             } else if line.contains(";") && !line.contains(" ") && !line.contains("\t") && vms_filename(line) {
-                pending = move line
+                pending = line.to_owned()
                 continue
             }
         }
-        let parsed = if use_mlsd { mlsd_row(line) } else { list_row(line) }
+        // Only a split VMS record needs an owned copy of the line.
+        let parsed = if use_mlsd { mlsd_row(line) }
+                     else if pending.is_empty() { list_row(line) }
+                     else {
+                         let joined = "$pending $line"
+                         pending = ""
+                         list_row(joined)
+                     }
         let .Some(entry) = parsed else {
             fail FtpError { msg: "Unsupported or malformed directory listing at line $number" }
         }
-        if !seen.insert(entry.name.clone()) {
+        if (primary_path is .None || entry.name == "." || entry.name == "..") && !seen.insert(entry.name.clone()) {
             fail FtpError { msg: "Duplicate name in directory listing at line $number" }
         }
         if entry.is_dir && entry.name == "." { current_mode = entry.mode.clone(); continue }
@@ -56,15 +112,22 @@ priv fn parse_directory_listing(text: str, use_mlsd: bool, mut folder_mode: str,
         if !listing_name(entry.name) {
             fail FtpError { msg: "Invalid name in directory listing at line $number" }
         }
+        if primary_path is .Some(_) {
+            pair_row(mut out, mut pair, entry, number)?
+            continue
+        }
         // Validate every row, including duplicate and unrelated names.
         // Keep only the requested siblings for a targeted lookup.
+        if names is .Some(selected) && !selected.contains_str(entry.name) { continue }
         if name.is_empty() || entry.name == name || entry.name == sibling { out.push(move entry) }
     }
     if start != text.len() || !pending.is_empty() || (positive_total && number == 1) {
         fail FtpError { msg: "Incomplete directory listing at line $number" }
     }
+    if primary_path is .Some(path) && (pair.different || pair.count != out.len()) {
+        fail FtpError { msg: "MLSD and LIST disagree about the directory listing for $path" }
+    }
     folder_mode = move current_mode
-    out
 }
 
 priv fn listing_uint(value: str) -> Option<u64> {
@@ -117,10 +180,9 @@ priv fn parse_mlsd_record(raw: str, mut folder_mode: str) -> Option<RemoteEntry>
 
 // Consume exactly one separator. Subsequent spaces and tabs belong to
 // the filename. Some older servers omit the final fact terminator.
-priv fn mlsd_row(raw: str) -> Option<RemoteEntry> {
+priv fn mlsd_row(raw: view str) -> Option<RemoteEntry> {
     let line: view str = std.text.trim_start_view(raw)
-    let end = 0u64
-    while end < line.len() && !listing_space(line.byte(end)) { end += 1 }
+    let end = std.bytes.find_byte2(line, 0, line.len(), ' ', '\t')
     if end == 0 || end+1 >= line.len() { return .None }
     let facts: view str = line[0..end]
     let entry = RemoteEntry { name: line[(end+1)..].clone(), size_known: false }
@@ -134,30 +196,34 @@ priv fn mlsd_row(raw: str) -> Option<RemoteEntry> {
             eq += 1
         }
         if eq == start || eq == facts.len() { return .None }
-        let stop = eq+1
-        while stop < facts.len() && facts.byte(stop) != ';' { stop += 1 }
-        let key = to_upper_ascii(facts[start..eq].clone())
-        let value = facts[(eq+1)..stop].clone()
-        if key == "TYPE" {
+        let stop = std.bytes.find_byte(facts, eq+1, facts.len(), ';')
+        // Fact names are ASCII. Compare them in place and copy only
+        // values that survive the current directory record.
+        let value: view str = facts[(eq+1)..stop]
+        if std.bytes.eq_ignore_ascii_case(facts, start, eq, "TYPE") {
             if !kind.is_empty() || value.is_empty() { return .None }
-            kind = to_upper_ascii(value)
-        } else if key == "SIZE" {
+            kind = if std.bytes.eq_ignore_ascii_case(facts, eq+1, stop, "file") { "FILE" }
+                   else if std.bytes.eq_ignore_ascii_case(facts, eq+1, stop, "dir") { "DIR" }
+                   else { to_upper_ascii(value.to_owned()) }
+        } else if std.bytes.eq_ignore_ascii_case(facts, start, eq, "SIZE") {
             let .Some(size) = listing_uint(value) else { return .None }
             if entry.size_known { return .None }
             entry.size = size
             entry.size_known = true
-        } else if key == "UNIQUE" {
+        } else if std.bytes.eq_ignore_ascii_case(facts, start, eq, "UNIQUE") {
             if !(entry.stamp is .Missing) || value.is_empty() { return .None }
-            entry.stamp = .Remote(move value)
-        } else if key == "MODIFY" {
+            entry.stamp = .Remote(value.to_owned())
+        } else if std.bytes.eq_ignore_ascii_case(facts, start, eq, "MODIFY") {
             if !entry.modify.is_empty() || remote_time_ns(value) is .None { return .None }
-            entry.modify = move value
-        } else if key == "UNIX.MODE" {
+            entry.modify = value.to_owned()
+        } else if std.bytes.eq_ignore_ascii_case(facts, start, eq, "UNIX.NLINK") {
+            if listing_uint(value) is .Some(n) && n > 1 { entry.multiple_links = true }
+        } else if std.bytes.eq_ignore_ascii_case(facts, start, eq, "UNIX.MODE") {
             // Some Python servers include the octal marker in UNIX.mode.
-            if value.starts_with("0o") { value = value[2..].clone() }
-            if !entry.mode.is_empty() || !listing_octal(value) { return .None }
-            while value.len() < 3 { value = "0$value" }
-            entry.mode = move value
+            let mode: view str = value[(if value.starts_with("0o") { 2u64 } else { 0 })..]
+            if !entry.mode.is_empty() || !listing_octal(mode) { return .None }
+            entry.mode = mode.to_owned()
+            while entry.mode.len() < 3 { entry.mode = "0${entry.mode}" }
         }
         start = stop+1
     }

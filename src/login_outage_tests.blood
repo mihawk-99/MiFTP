@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Repeated FTP 421 needs a lost working session and exclusive admission" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        for state in ["no-loss", "slot", "peer", "pending", "scanner", "loan", "handoff", "pause", "row",
+                      "cancel", "edited", "auth", "limit", "file", "retry", "last", "confirmed"] {
+            let pool = FilePool { upload: false }
+            let slots = transfer_slots(4)
+            slots.active.store(if state == "slot" { 2 } else { 1 }, .Release)
+            if state == "pause" { slots.limit.store(0, .Release) }
+            if state == "peer" { pool.online.store(1, .Release) }
+            if state == "pending" { pool.opening.store(1, .Release) }
+            let startup = UploadStart {}
+            defer close_startup(move startup)
+            if state == "loan" { startup.loan.store(SCAN_OFFERED, .Release) }
+            let meter = TransferMeter { rows: [
+                FileMeter { cancelled: std.sync.Atomic.new<bool>(state == "cancel") },
+                FileMeter { paused: std.sync.Atomic.new<bool>(state == "row") },
+            ] }
+            if state == "scanner" { meter.scanning.store(true, .Release) }
+            if state == "handoff" { meter.preparing.store(1, .Release) }
+            if state == "edited" { meter.reorder.store(1, .Release) }
+            let ready = ReadyFiles {}
+            if state != "no-loss" { ready.reconnects = .Some(0) }
+            if state != "last" { ready.files.push_back(FileJob { local_path: "/a", remote_path: "/a", size: 1 }) }
+            let queue = std.sync.Mutex.new(move ready)
+            defer { let _ = std.sync.Mutex.into_inner(move queue) }
+            let message = if state == "auth" { "FTP USER rejected: 530 Login incorrect" }
+                          else if state == "limit" { "FTP login rejected: 530 Too many connections" }
+                          else if state == "file" { "RETR failed: 421 Server shutting down" }
+                          else { "FTP USER rejected: 421 No session available" }
+            let retries = if state == "retry" { 3u64 } else { 1u64 }
+            for _ in 0..3 {
+                assert !pool.unavailable.load(.Acquire)
+                observe_reconnect(queue, pool, slots, meter, startup, row_meter(meter, 0), message, retries, false, false)
+            }
+            assert pool.unavailable.load(.Acquire) == (state == "confirmed")
+        }
+    }
+}

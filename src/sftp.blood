@@ -435,22 +435,31 @@ priv fn sftp_entries(cli: FtpClient, h: u64, folder: str, mut folder_mode: str) 
     entries
 }
 
-// Limit libssh2 read-ahead near the expected end of a file without
-// taking the listed size for EOF. Even an empty file needs a real read
-// so extra bytes still fail the transfer or independent verification.
+// libssh2 can queue four times the requested size. A 448 KiB buffer
+// lets it keep about 62 packets of 30,000 bytes in flight. Taper the
+// window near EOF and retain the 128 KiB cap for tails and probes.
+priv const SFTP_TAIL_BYTES: u64 = 128 * 1024
+
+// Even an empty file needs a real read so extra bytes still fail the
+// transfer or independent verification.
 priv fn sftp_chunk(lane: RateLane, space: u64, remaining: u64) -> u64 {
-    io_chunk(lane, std.num.min(space, std.num.max(1, remaining)))
+    let window = std.num.min(448 * 1024, std.num.max(SFTP_TAIL_BYTES, remaining / 4))
+    let want = std.num.min(window, std.num.max(1, remaining))
+    io_chunk(lane, std.num.min(space, want))
 }
 
 priv fn sftp_read(fd: std.os.Fd, ssh: u64, h: u64, mut buf: std.bytes.Bytes, maximum: u64,
-                  small: bool, slot: FileMeter, timeout: u64) -> u64
+                  small: bool, slot: FileMeter, timeout: u64, continued: bool = false) -> u64
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
     let at = buf.len()
-    // libssh2 reads ahead up to four times this amount. Keep its
-    // retry requests within 8 KiB on servers with small read limits.
-    let cap = std.num.min(maximum, if small { 2048 } else { 131072 })
+    // Start each buffer at the smaller window until the server has
+    // accepted a read. Digest reads reuse an empty buffer each time.
+    // Keep retries within 8 KiB on servers with small read limits.
+    let cap = if small { std.num.min(maximum, 2048) }
+              else if at == 0 && !continued { std.num.min(maximum, SFTP_TAIL_BYTES) }
+              else { maximum }
     buf.resize(at + cap, 0)
     errdefer buf.truncate(at)
     loop {
@@ -491,14 +500,13 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
 {
     let h = sftp_open(cli, path, false, false, false)?
     let hash = std.crypto.Sha256.new()
-    {
-        errdefer { let _ = try close_sftp_handle(cli, h, slot) }
+    let result = try {
         let size = 0u64
         loop {
             cli.io_buf.clear()
             let want = sftp_chunk(slots.receive, DATA_CHUNK_BYTES, expected - size)
             let got = sftp_read(cli.ctrl_fd, cli.ssh, h, mut cli.io_buf, want,
-                                cli.small_sftp_reads, slot, cli.cfg.timeout)?
+                                cli.small_sftp_reads, slot, cli.cfg.timeout, size != 0)?
             if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }
             if got == 0 { break }
             size += got
@@ -507,6 +515,8 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
         }
         if size != expected { fail FtpError { msg: "Incomplete verification read: $path" } }
     }
+    // A short read is retryable on another handle only after a clean CLOSE.
     close_sftp_handle(cli, h, slot)?
+    if result is .Err(FtpError { msg }) { fail FtpError { msg } }
     hex_of_digest(hash.finish())
 }

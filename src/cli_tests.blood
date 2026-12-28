@@ -29,6 +29,44 @@ test "CLI validates transfer numbers and keeps the documented zero limits" {
     assert launch.error.is_empty() && launch.opts.max_workers == 128
 }
 
+test "CLI worker overrides leave unspecified directions and saved desktop limits intact" {
+    let saved = settings_text(SolState { prefs: Preferences { max_transfers: 9, upload_workers: 2, download_workers: 3 } })
+    let cases: Vec<(Vec<str>, u64, u64, u64)> = [
+        (["gui"], 2, 3, 9),
+        (["--download-workers", "0", "gui"], 2, 0, 9),
+        (["--upload-workers", "0", "gui"], 0, 3, 9),
+        (["--upload-workers", "4", "--download-workers", "5", "gui"], 4, 5, 9),
+        (["-j", "7", "--upload-workers", "0", "--download-workers", "0", "gui"], 0, 0, 7),
+    ]
+    for (args, up, down, maximum) in cases {
+        let launch = parse_command(args)
+        let s = SolState {}
+        assert launch.error.is_empty() && restore_settings(mut s, saved)
+        apply_worker_overrides(mut s, launch)
+        assert limit_value(s, .Upload) == up && limit_value(s, .Download) == down
+        let slots = transfer_slots(s.opts.max_workers)
+        update_limits(slots, s.opts)
+        assert flow_limit(slots, s.quota, true) == if up == 0 { maximum } else { up }
+        assert flow_limit(slots, s.quota, false) == if down == 0 { maximum } else { down }
+        assert settings_text(s) == saved
+        for field in [Field.Limit(.Upload), Field.Limit(.Download), Field.MaxTransfers,
+                      Field.UpLimit, Field.DownLimit, Field.Limit(.Retries)] {
+            s.opts.upload_kib = 110
+            s.opts.download_kib = 210
+            s.opts.max_retries = 7
+            edit(mut s, field)
+            blur(mut s)
+            assert settings_text(s) == saved
+            edit(mut s, field)
+            s.input = "6"
+            blur(mut s)
+            assert field_value(s, field) == "6" && settings_text(s) != saved
+            assert restore_settings(mut s, saved)
+            apply_worker_overrides(mut s, launch)
+        }
+    }
+}
+
 test "CLI skips option processing after the separator and consumes password values literally" {
     let launch = parse_options(["-p", "--help", "rm", "--", "--skip"])
     assert launch.error.is_empty() && !launch.help && launch.cfg.pass == "--help"

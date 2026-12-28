@@ -20,7 +20,7 @@ test "Filename encoding selection persists and protects a recovered queue" {
         job.paths = ["/local/Привет"]
         job.destination = "/"
         let row = transfer_row(job, 0)
-        assert row.encoding == "WINDOWS-1251" && saved_row(row, 0).encoding == row.encoding
+        assert row.encoding == encoding_id("WINDOWS-1251") && saved_row(row, 0).encoding == "WINDOWS-1251"
         s.connected = true
         assert connected_job(s, row) is .Some(_)
         s.cfg.encoding = "UTF-8"
@@ -41,4 +41,61 @@ test "Legacy filename encoding checks aliases and forbids lossy conversion" {
         assert parse_options(["--encoding", "latin1", "ls"]).cfg.encoding == "ISO-8859-1"
         assert !parse_options(["--encoding", "cp850", "--sftp", "ls"]).error.is_empty()
     }
+}
+
+test "Queue labels survive checkpoint and child retries only on the same protocol and encoding" {
+    let encodings = ftp_encodings()
+    assert encodings.len() == 12
+    for protocol in ["ftp", "ftps", "ftps-implicit", "sftp"] {
+        for name in encodings {
+            let s = fixture()
+            s.cfg.protocol = protocol.clone()
+            s.cfg.encoding = name.clone()
+            let job = queue_test_job(s, .Download, "/remote/dir", "/local", 2)
+            let row = transfer_row(job, 0)
+            let saved = saved_row(row, FILE_FAILED)
+            saved.children.push(ChildFile { name: "item", size: 5, outcome: FILE_FAILED })
+            if protocol == "sftp" && name != "UTF-8" {
+                assert row.encoding is .None
+                saved.encoding = name.clone()
+                assert !restore_snapshot(mut s, SavedQueue { rows: [move saved] }, .Linux)
+                continue
+            }
+            assert saved.protocol == protocol && saved.encoding == name
+            assert restore_queue(mut s, std.json.encode(SavedQueue { rows: [move saved] }), .Linux)
+            assert s.failed.len() == 1
+            s.connected = true
+            s.paused = true
+            s.cfg.encoding = if name == "UTF-8" { "CP850" } else { "UTF-8" }
+            retry_row(mut s, 0)
+            assert s.offline.len() == 1 && s.queue.is_empty()
+            let child = saved_row(s.offline[0], 0)
+            assert child.protocol == protocol && child.encoding == name && child.remote == "/remote/dir/item"
+            s.cfg.encoding = name.clone()
+            s.cfg.protocol = if protocol == "ftp" { "ftps" } else { "ftp" }
+            restore_connected_queue(mut s)
+            assert s.offline.len() == 1 && s.queue.is_empty()
+            s.cfg.protocol = protocol.clone()
+            restore_connected_queue(mut s)
+            let .Some(retry) = s.queue.pop_front() else { assert false; return }
+            assert retry.cfg.protocol == protocol && retry.cfg.encoding == name && s.offline.is_empty()
+        }
+    }
+}
+
+test "Queue labels reject unknown or noncanonical input without restoring a partial batch" {
+    let s = fixture()
+    let job = queue_test_job(s, .Download, "/remote/item", "/local", 2)
+    let row = transfer_row(job, 0)
+    for field in ["UTF8", "utf-8", "latin1", "SHIFT-JIS", "unknown", "UTF-8//IGNORE", ""] {
+        let bad = saved_row(row, 0)
+        bad.encoding = field.clone()
+        assert !restore_snapshot(mut s, SavedQueue { rows: [saved_row(row, 0), move bad] }, .Linux)
+    }
+    for field in ["FTPS", "ftps-explicit", "unknown", ""] {
+        let bad = saved_row(row, 0)
+        bad.protocol = field.clone()
+        assert !restore_snapshot(mut s, SavedQueue { rows: [saved_row(row, 0), move bad] }, .Linux)
+    }
+    assert s.offline.is_empty()
 }

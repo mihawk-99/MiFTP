@@ -37,6 +37,8 @@ Run `./miftp tui` for the dual-pane terminal commander. Type a name to select, p
 
 Replace the sample server names, ports and paths with the ones for your account.
 
+Use a remote path starting with `/` to choose a location from the server root. A relative upload or download path starts in the server's login folder. MiFTP resolves it before the workers start. If the server cannot confirm that folder or the path contains a parent step (`..`), supply the full path without parent steps. This also avoids ambiguity for `mkdir` and `rm`.
+
 ```bash
 # Open the server’s root folder in the terminal
 ./miftp -H ftp.example.org -P 21 tui /
@@ -65,11 +67,15 @@ Run `./miftp --version` to check your build or `./miftp --help` to see all optio
 
 The `bench` command writes a temporary file in a writable folder on the server. It downloads the file and compares its contents with the generated data. Before cleanup MiFTP checks the remote file again. Servers without XSHA256 require one more download, which uses your download limit and can increase data charges. This check runs outside the reported transfer times. If the file changed or MiFTP cannot confirm it belongs to the test, the command reports its path and leaves it for inspection.
 
-Use `--upload-workers` and `--download-workers` for direction caps or `--fixed-workers` to disable adaptive backoff. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
+Use `--upload-workers` and `--download-workers` to set separate limits, or `--fixed-workers` to disable adaptive backoff. When you launch the desktop, omitting a direction keeps its saved limit. Passing zero lets that direction use the overall limit for this launch. For example, `./miftp -j 8 --download-workers 0 gui` allows up to eight transfers and leaves your saved upload limit in effect. Site limits and server availability still apply. Tabbing through these settings leaves the saved limits alone. Editing a value saves your new choice. The CLI replaces existing files by default. Use `--newer` to replace only when the source is newer, `--resume` to check and reuse data, or `--skip` to skip equal sizes. Combine `--skip` with `--verify` to require matching contents. `--upload-limit` and `--download-limit` are in KiB/s. Use the desktop password field to keep secrets out of command arguments.
+
+With `--newer`, a source in the same second as the destination or earlier is skipped, even with `--verify`. Use a checksum comparison when same-time edits matter. Missing reliable dates stop replacement. If an upload uses a directory date because `MDTM` is unavailable, MiFTP checks the old file before and after staging. Without `XSHA256`, that can require two downloads of the old file.
 
 Use `--verify` to compare SHA-256 values for transferred files. If the server offers XSHA256, MiFTP also compares the original remote file before and after a verified replacement. Otherwise a verified upload reads the staged file back. A verified download can use a second read of the source. The first complete download pins the expected contents for automatic retries.
 
-The desktop’s **Check originals** setting corresponds to `--verify-existing` for command-line uploads and downloads. It includes `--verify` and checks the original remote contents before replacing a file even without XSHA256. A strict upload can download the **old destination twice per attempt** in addition to the staged readback. A strict download reads the source before transferring the replacement. Consider the additional time and data charges on metered connections. Neither option can prevent another client from writing between the final check and an FTP rename.
+The desktop’s **Check originals** setting corresponds to `--verify-existing` for command-line uploads and downloads. It includes `--verify` and checks the original remote contents before replacing a file even without XSHA256. For an ordinary replacement without a server checksum command, a successful strict upload can read the **old destination three times and the new file twice**. The first read records the original contents. MiFTP then compares the new file and the original in two rounds, checking the original last. A new destination needs just one staged readback. Retries and checks before cleaning up a failed upload can add reads. A strict download reads the source before transferring the replacement. Consider the additional time and data charges on metered connections. Another client can still edit a file during the last comparison or between the final check and the server rename.
+
+When `--resume` checks an existing shorter file on FTP or FTPS with `SITE CPFR/CPTO` and `REST STREAM`, MiFTP reads the original before copying and again just before replacement. It also verifies the temporary file and checks the final name after the rename. With no server-side checksum, a successful attempt can download **the original twice and the new file twice**, even if the prefix did not match. MiFTP reports a failed final check and leaves the published file in place. Compare it with your source before retrying.
 
 Use `--no-preserve-time` to skip modification time updates. With FTPS, `-v` shows the verified certificate fingerprint and expiry. SFTP in the terminal requires an existing verified OpenSSH host key. If an SFTP server rejects a large read or replies with unexpectedly short chunks, a file transfer can retry with smaller requests on a new connection. This uses the configured retry budget and includes a full verification read, which adds traffic. Use `--retries 0` to stop after the first attempt.
 
@@ -98,20 +104,26 @@ The integration tests use temporary files and loopback endpoints. For the FTP in
 ```bash
 export FTPSRV_BIN=/path/to/ftpsrv-posix.elf
 python3 tests/e2e_test.py --desktop
-python3 tests/terminal_test.py
+python3 tests/terminal_test.py --loopback
 python3 tests/first_launch_test.py
 python3 tests/accessibility_test.py
 python3 tests/atspi_test.py
 python3 tests/localization_test.py
 python3 tests/recovery_test.py
+python3 tests/turbo_test.py
 python3 tests/restart_test.py
-python3 tests/network_test.py --slow-greeting
+python3 tests/network_test.py --slow-greeting --date-controls --large-admission
+# Use a fresh private network for these 12,630 additional data connections.
+python3 tests/network_test.py --wide-dates
+python3 tests/publication_test.py
+python3 tests/browsing_test.py
 python3 tests/proxy_test.py
 python3 tests/secure_test.py
 python3 tests/implicit_test.py
 python3 tests/ssh_trust_test.py
 python3 tests/sync_test.py --gui
 python3 tests/queue_lifecycle_test.py
+python3 tests/retry_children_test.py
 python3 tests/cut_review_test.py
 python3 tests/volume_move_test.py
 python3 tests/desktop_services_test.py
