@@ -87,9 +87,23 @@ test "Slot filling honors controls clicked just after dismissing a menu" {
             ev.b = std.f32.to_bits(((r.x+5.0)*d.layout.scale).to_f32())
             ev.c = std.f32.to_bits(((r.y+5.0)*d.layout.scale).to_f32())
             assert DesktopEvents.push(mut ev)
-            paint_and_wait(mut d, mut s, false, true)
+            if action is .Pause {
+                ev = std.Default.default()
+                ev.kind = 0x300
+                ev.b = 0x4000003e // F5 starts a potentially long refresh.
+                assert DesktopEvents.push(mut ev)
+            }
+            let slots = transfer_slots(s.opts.max_workers)
+            pump_with_controls(mut d, mut s, true) { mut app =>
+                slots.limit.store(if app.paused { 0 } else { app.opts.max_workers }, .Release)
+            }
             assert s.paused == (action is .Pause) && s.cancel == (action is .Cancel)
-            s.paused = false
+            if action is .Pause {
+                assert s.pending is .Some(job) && job.op is .Refresh
+                assert slots.limit.load(.Acquire) == 0
+                s.pending = .None
+                s.paused = false
+            }
         }
     }
 }

@@ -769,6 +769,9 @@ priv fn pump_with_controls(mut d: Desktop, mut s: SolState, filling: bool, contr
     if desktop_action_pending(s) { return }
     scroll_file_drag(mut d, mut s, std.perf.now_ns())
     paint_and_wait(mut d, mut s, false, filling)
+    // Pause and Refresh can arrive in one drain. Publish the controls
+    // before a nested job can keep the transfer loop away from its next turn.
+    if s.pending is .Some(_) || !(s.manager.files.work is .Idle) { controls(mut s) }
 }
 
 // A menu change or pending job may have stopped the last event drain
@@ -805,7 +808,7 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false, fi
     // SDL's native wait holds the only scheduler slot on a single CPU.
     // Lend it to pending work, then poll without blocking the scheduler.
     if (saving || !s.queue_notice.is_empty() || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
-        let _ = try std.tasks.sleep(std.time.millis(if animate { 33 } else { 8 }))
+        let _ = try std.tasks.sleep(std.time.millis(if filling { 1 } else if animate { 33 } else { 8 }))
         wait_ms = 0
     } else { wait_ms = tip_wait(d.tip, wait_ms, std.perf.now_ns()) }
     while next_desktop_event(mut d, mut ev, wait_ms) {
