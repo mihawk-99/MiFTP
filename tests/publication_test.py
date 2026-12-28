@@ -2391,6 +2391,76 @@ class PublicationTest(unittest.TestCase):
                     self.assertTrue(stages[0].exists(), result)
                     stages[0].unlink()
 
+    def test_verified_pair_requires_missing_stage_facts_before_publication(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for case in ("clean", "new", "same-bytes", "modified", "omit-id", "lost", "checksum"):
+            with self.subTest(case=case):
+                write(target, b"original", EARLY)
+                target.chmod(0o600)
+                if case == "new":
+                    target.unlink()
+                stages, probes, commands = [], [], []
+
+                class Handler(ChecksumHandler if case == "checksum" else FTPHandler):
+                    def process_command(self, cmd, *args, **kwargs):
+                        commands.append(cmd)
+                        return super().process_command(cmd, *args, **kwargs)
+
+                    def on_file_received(self, path):
+                        stages.append(Path(path))
+
+                    def ftp_MLST(self, path):
+                        if stages and not probes and Path(path) == target:
+                            probes.append(path)
+                            stage = stages[0]
+                            if case == "modified":
+                                write(stage, b"edited", LATE)
+                            elif case not in ("clean", "lost"):
+                                copy = stage.with_name("replacement")
+                                write(copy, b"client" if case == "same-bytes" else b"edited", stage.stat().st_mtime)
+                                copy.chmod(stage.stat().st_mode & 0o777)
+                                copy.replace(stage)
+                            return self.respond("550 Permission denied.")
+                        if probes and case == "lost" and Path(path) == stages[0] and len(probes) == 1:
+                            probes.append(path)
+                            return self.respond("550 Permission denied.")
+                        return super().ftp_MLST(path)
+
+                    def ftp_MLSD(self, path):
+                        if not probes:
+                            return super().ftp_MLSD(path)
+                        if case != "omit-id":
+                            return self.respond("502 MLSD unavailable.")
+                        facts = self._current_facts
+                        self._current_facts = [f for f in facts if f != "unique"]
+                        result = super().ftp_MLSD(path)
+                        self._current_facts = facts
+                        return result
+
+                with server(self.remote, Handler) as run:
+                    result = run("--verify-existing", "--retries", "1", "upload", self.client, "/")
+                self.assertTrue(probes, result)
+                self.assertEqual(len(stages), 1, result)
+                self.assertNotIn("DELE", commands)
+                if case == "clean":
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertEqual(target.read_bytes(), b"client")
+                    self.assertEqual(commands.count("RETR"), 3, commands)
+                    continue
+                self.assertEqual(result.returncode, 1, (result, commands))
+                self.assertNotIn("RNTO", commands)
+                if case == "checksum":
+                    self.assertEqual(commands.count("XSHA256"), 3, commands)
+                    self.assertNotIn("RETR", commands)
+                if case == "new":
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), b"original")
+                self.assertIn(stages[0].name, result.stderr)
+                self.assertEqual(stages[0].read_bytes(), b"client" if case in ("same-bytes", "lost") else b"edited")
+                stages[0].unlink()
+
     def test_incomplete_mlst_uses_one_live_pair_for_replacement(self):
         write(self.client, b"client", MIDDLE)
         target = self.target

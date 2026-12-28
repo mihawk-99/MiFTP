@@ -139,13 +139,14 @@ priv fn mlst_absent(feat: ServerFeatures, reply: FtpReply) -> bool {
 priv fn require_remote_absent(mut cli: FtpClient, path: str)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    require_new_destination(mut cli, path, "", 0, .Ready)?
+    let ignored = false
+    require_new_destination(mut cli, path, "", 0, .Ready, mut ignored)?
 }
 
 // A fresh upload has already passed its length check. When a server
 // also requires a fallback listing, inspect the sibling in that same
 // response. Never publish a shorter replacement or delete it as a prefix.
-priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size: u64, proof: UploadCheck)
+priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size: u64, proof: UploadCheck, mut owned: bool)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if cli.sftp != 0 {
@@ -165,9 +166,8 @@ priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size:
         // listing. Confirm the name is still absent on the live server.
         if optional_size(mut cli, path)? is .None {
             if !stage.is_empty() {
-                let ignored = false
-                let target = if proof is .Inspected(saved) { verified_pair(mut cli, path, saved.entry, false)? }
-                             else { check_listed_stage(mut cli, path, ListedStage { name: basename_of(stage), size }, mut ignored)? }
+                let target = if proof is .Inspected(saved) { verified_pair(mut cli, path, saved.entry, false, mut owned)? }
+                             else { check_listed_stage(mut cli, path, ListedStage { name: basename_of(stage), size }, mut owned)? }
                 if target is .Some(_) {
                     fail FtpError { msg: "Remote file appeared since listing: $path" }
                 }
@@ -238,13 +238,13 @@ priv fn check_remote_facts(mut cli: FtpClient, path: str, guard: RemoteGuard, pr
         if cli.sftp != 0 || permissions || !guard.identity.is_empty() || cli.feat.mlst ||
            !cli.feat.size || (!cli.feat.mdtm && guard.stamp is .Some(_)) {
             let current = if proof is .Listed(_) { listed }
-                          else if proof is .Legacy(saved) && !cli.feat.turbo { verified_pair(mut cli, path, saved, true)? }
+                          else if proof is .Legacy(saved) && !cli.feat.turbo { verified_pair(mut cli, path, saved, true, mut owned)? }
                           else if cli.sftp != 0 { upload_info(mut cli, path)? }
                           else if permissions && !cli.feat.unix_mode && !(proof is .Inspected(_)) {
                               remote_child(mut cli, path, false)?
                           } else {
                               let ignored = ""
-                              probe_remote_entry(mut cli, path, mut ignored, proof, guard)?
+                              probe_remote_entry(mut cli, path, mut ignored, proof, mut owned, guard)?
                           }
             let .Some(entry) = current else {
                 fail FtpError { msg: "Remote file disappeared during transfer: $path" }

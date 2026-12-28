@@ -43,7 +43,8 @@ priv fn probe_upload_info(mut cli: FtpClient, path: str, mut unique: str) -> Opt
             },
         }
     } else {
-        let entry = probe_remote_entry(mut cli, path, mut unique, .Ready)?
+        let ignored = false
+        let entry = probe_remote_entry(mut cli, path, mut unique, .Ready, mut ignored)?
         if entry is .None { return .None }
         if entry is .Some(e) && !e.is_dir && !e.is_symlink && e.size_known { return entry }
     }
@@ -208,7 +209,8 @@ priv fn upload_still_matches(mut cli: FtpClient, stage: FileJob, proof: UploadCh
 // Compare like-for-like when both snapshots are listings. If MLST
 // requires a directory fallback, names and modes can be formatted
 // differently and LIST can omit the machine timestamp or Unique.
-priv fn verified_pair(mut cli: FtpClient, path: str, saved: RemoteEntry, exact: bool) -> Option<RemoteEntry>
+priv fn verified_pair(mut cli: FtpClient, path: str, saved: RemoteEntry, exact: bool, mut owned: bool)
+    -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let name = basename_of(path)
@@ -219,15 +221,18 @@ priv fn verified_pair(mut cli: FtpClient, path: str, saved: RemoteEntry, exact: 
         if e.name == name { target = .Some(move e) }
         else if e.name == sibling {
             if exact { matched = e == saved; continue }
-            let before = remote_time_ns(saved.modify)
-            let now = remote_time_ns(e.modify)
-            matched = !e.is_dir && !e.is_symlink && e.size_known && e.size == saved.size &&
+            // A fallback LIST cannot erase the identity or timestamp
+            // recorded before the readback. Confirm omitted facts now.
+            let file = join_remote_path(parent_remote_dir(path), sibling)
+            matched = e.size_known && e.size == saved.size &&
                       (saved.mode.is_empty() || access_bits(e.mode) == access_bits(saved.mode)) &&
-                      (saved.stamp is .Missing || e.stamp is .Missing || saved.stamp == e.stamp) &&
-                      (before is .None || now is .None || before == now)
+                      (try confirm_listed_stage(mut cli, file, saved, mut e)).ok() == .Some(true)
         }
     }
-    if !matched { fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: $sibling" } }
+    if !matched {
+        owned = false
+        fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: $sibling" }
+    }
     target
 }
 
