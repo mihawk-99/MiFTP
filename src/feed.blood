@@ -168,7 +168,7 @@ priv fn drain_scan(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles
             }
             continue
         } else if size < READY_RESUME && state == SCAN_BUSY {
-            // Wait for a file boundary, never interrupt an active RETR.
+            // Wait for a file boundary, never interrupt an active transfer.
             let _ = startup.loan.compare_exchange(state, SCAN_RECALL, .AcqRel, .Relaxed)
         }
         if (try std.tasks.sleep(std.time.millis(5))).is_err() { fail FtpError { msg: "Scan interrupted" } }
@@ -276,8 +276,7 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
 {
     let slot = row_meter(meter, row)
     let upload = job.op is .Upload
-    let lend = !upload && !saved && meter.preparing.load(.Acquire) == 0 &&
-        reusable_scan(scanner[0], job, meter) && scanner[0].rx_pos == scanner[0].rx_buf.len()
+    let lend = !saved && can_lend_scanner(scanner[0], job, meter) && scanner[0].rx_pos == scanner[0].rx_buf.len()
     if !lend && startup.loan.load(.Acquire) == SCAN_HELD { startup.loan.store(SCAN_IDLE, .Release) }
     for n in 0..files.len() {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
@@ -434,6 +433,14 @@ priv fn enter_download_folder(root: ScanDir, path: str, mut entered: Option<std.
 // without opening extra sessions in advance.
 priv fn reusable_scan(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
     job.paths.len() == 1 && reusable_session(cli, job, meter)
+}
+
+// Once an upload folder and its inventory have been checked, its files
+// can drain through the scanner too. Keep relative upload paths on their
+// existing worker sessions and never borrow a reserved startup slot.
+priv fn can_lend_scanner(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
+    (!(job.op is .Upload) || job.destination.starts_with("/")) &&
+        meter.preparing.load(.Acquire) == 0 && reusable_scan(cli, job, meter)
 }
 
 priv fn reusable_session(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
@@ -731,8 +738,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
         return
     }
     let loaned = startup.loan.load(.Acquire) == SCAN_HELD ||
-        (!upload && meter.preparing.load(.Acquire) == 0 && reusable_scan(cli, job, meter) &&
-         (queue.with { mut ready => needs_scanner(ready) }))
+        (can_lend_scanner(cli, job, meter) && (queue.with { mut ready => needs_scanner(ready) }))
     if (loaned || meter.preparing.load(.Acquire) > 0) && report.issues.is_empty() &&
        cli.feat == job.feat && !cli.list_unsupported && cli.rx_pos == cli.rx_buf.len() {
         save_scanner(startup, .Some(move cli), if loaned { SCAN_FINAL } else { SCAN_IDLE })

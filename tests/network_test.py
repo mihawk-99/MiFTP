@@ -741,23 +741,27 @@ def busy_lost_peer(tmp):
     print("PASS a second handed-off file cannot block the scanner after the first fails")
 
 
-def busy_large_download(tmp):
+def busy_large_tree(tmp, upload=False):
     # Fill the queue twice, then make the scanner list another directory.
     # Only the original session can authenticate for this entire run.
     root = tmp / "server"
-    source = root / "batch"
+    root.mkdir(parents=True)
+    source = (tmp if upload else root) / "batch"
     (source / "sub").mkdir(parents=True)
     (source / "sub/next").write_bytes(b"nested")
     for i in range(5200):
         (source / str(i)).write_bytes(str(i).encode())
     with ftp(root, "127.0.0.1", features=True, login_limit=(1, "421 No session available")) as (port, events):
-        run("127.0.0.1", port, "--retries", "1", "-j", "4", "download", "/batch", tmp)
-    assert 1 < events.count("USER") <= 5 and events.count("RETR") == 5201, events[-20:]
-    assert "LIST" in events[events.index("RETR") + 1:], events[-20:]
+        args = ("upload", source, "/") if upload else ("download", "/batch", tmp)
+        run("127.0.0.1", port, "--retries", "1", "-j", "4", *args)
+    start = "STOR" if upload else "RETR"
+    assert 1 < events.count("USER") <= 5 and events.count(start) == 5201, events[-20:]
+    assert "LIST" in events[events.index(start) + 1:], events[-20:]
+    copies = (root if upload else tmp) / "batch"
     for p in source.rglob("*"):
         if p.is_file():
-            assert (tmp / p.relative_to(root)).read_bytes() == p.read_bytes()
-    print("PASS a full queue borrows and returns the only session before the next listing")
+            assert (copies / p.relative_to(source)).read_bytes() == p.read_bytes()
+    print("PASS a full queue borrows and returns the only session before the next listing for", start)
 
 
 def main():
@@ -801,7 +805,8 @@ def main():
             for fixed in (False, True):
                 busy_without_retries(tmp / f"exhausted-{workers}-{fixed}", workers, fixed)
         if "--large-admission" in sys.argv:
-            busy_large_download(tmp / "large-busy")
+            busy_large_tree(tmp / "large-busy")
+            busy_large_tree(tmp / "large-upload", upload=True)
             busy_lost_peer(tmp / "lost-peer")
         if "--slow-greeting" in sys.argv:
             slow_login(tmp, root)
