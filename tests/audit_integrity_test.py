@@ -335,6 +335,56 @@ class IntegrityTest(unittest.TestCase):
             self.assertFalse(attempts)
             self.assertFalse(self.client.exists())
 
+    def test_late_listing_mode_or_timestamp_conflict_stops_replacement(self):
+        write(self.client, b"client", LATE)
+        target = self.target
+        for case in ("target-mode", "stage-mode", "target-time", "stage-time"):
+            with self.subTest(case=case):
+                write(target, b"server", MIDDLE)
+                target.chmod(0o644)
+                stages, changes, renames = [], [], []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n MFMT\r\n211 End")
+
+                    def on_file_received(self, path):
+                        stages.append(Path(path))
+                        stages[-1].chmod(0o644)
+
+                    def ftp_MLSD(self, path):
+                        if "unix.mode" not in self._current_facts:
+                            self._current_facts = [*self._current_facts, "unix.mode"]
+                        return super().ftp_MLSD(path)
+
+                    def ftp_LIST(self, path):
+                        if stages and not changes:
+                            file = target if case.startswith("target") else stages[-1]
+                            changes.append(file)
+                            if case.endswith("mode"):
+                                file.chmod(0o600)
+                            else:
+                                # Some servers reply with machine facts to both commands.
+                                write(file, b"edited", LATE if file == target else MIDDLE)
+                                return self.ftp_MLSD(path)
+                        return super().ftp_LIST(path)
+
+                    def ftp_RNTO(self, path):
+                        renames.append(path)
+                        return super().ftp_RNTO(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("upload", self.client, "/")
+                self.assertEqual(len(changes), 1, result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(renames, [])
+                self.assertEqual(target.read_bytes(), b"edited" if case == "target-time" else b"server")
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600 if case == "target-mode" else 0o644)
+                if case == "stage-time":
+                    self.assertEqual(stages[-1].read_bytes(), b"edited")
+                for stage in stages:
+                    stage.unlink(missing_ok=True)
+
     def test_different_views_block_delete(self):
         tree = self.remote / "tree"
         tree.mkdir()

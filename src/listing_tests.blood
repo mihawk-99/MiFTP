@@ -137,3 +137,20 @@ test "Listing retains opaque MLSD and MLST identities and rejects inconsistent v
     assert (try reconcile_listing("/", mut entries, [plain])).is_ok()
     assert (try reconcile_listing("/", mut entries, [replaced])).is_err()
 }
+
+test "Listing rejects contradictory access or precise times and preserves extra facts" {
+    let .Some(first) = parse_mlsd_line("type=file;size=4;UNIX.mode=0100640;modify=20201231230000.5; notes") else { assert false; return }
+    let .Some(plain) = parse_mlsd_line("type=file;size=4; notes") else { assert false; return }
+    let .Some(legacy) = parse_list_line("-rw-r----- 1 user group 4 Dec 31 2020 notes") else { assert false; return }
+    let .Some(denied) = parse_list_line("-rw------- 1 user group 4 Dec 31 2020 notes") else { assert false; return }
+    let .Some(edited) = parse_mlsd_line("type=file;modify=20201231230000.6; notes") else { assert false; return }
+    let .Some(same) = parse_mlsd_line("type=file;modify=20201231230000.50; notes") else { assert false; return }
+    let entries: Vec<RemoteEntry> = [first.clone()]
+    assert (try reconcile_listing("/", mut entries, [legacy])).is_ok()
+    assert (try reconcile_listing("/", mut entries, [same])).is_ok()
+    assert (try reconcile_listing("/", mut entries, [denied])).is_err()
+    assert (try reconcile_listing("/", mut entries, [edited])).is_err()
+    let incomplete: Vec<RemoteEntry> = [plain]
+    assert (try reconcile_listing("/", mut incomplete, [first.clone()])).is_ok()
+    assert incomplete[0].mode == first.mode && incomplete[0].modify == first.modify
+}
