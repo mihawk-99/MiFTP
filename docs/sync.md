@@ -20,7 +20,7 @@ The preview never queues deletions. An empty selected folder creates a directory
 
 **New**, **Updates** and **Conflicts** filter the rows in view. They leave the selection intact. The footer counts the entire selection, including rows outside the current view. It shows upload and download file counts and bytes, folders and replacements. The byte counts describe the selected files. Verification reads, retries and protocol overhead add network traffic.
 
-Hover over a row or use the arrow keys to see the exact sizes and UTC timestamps. Click the row or press **Space** to cycle through available actions. This creates a custom selection. **Clear all** resets every row to Skip. Choosing a direction again rebuilds the suggestions.
+Hover over a row or use the arrow keys to see the exact sizes and UTC timestamps. Click the row or press **Space** to cycle through available actions. This creates a custom selection. **Skip all** leaves every file untouched, including files hidden by the current filter. Choosing a direction again rebuilds the suggestions.
 
 **Upload all** and **Download all** explicitly choose one side for every eligible row, including conflicts and newer files on the other side. These commands clear **New only** and apply across all views. Check the replacement count before pressing **Queue selected** or **Ctrl+Enter**.
 
