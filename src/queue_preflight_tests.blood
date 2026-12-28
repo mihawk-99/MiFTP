@@ -56,3 +56,33 @@ test "Queue preflight follows remaining selected files after skipping a conflict
     assert waiting_count(s) == 2 && s.queue_caret == .Some(0)
     assert queue_marked(s) == 1 && queue_selected(s, 0)
 }
+
+test "A deferred parallel conflict checkpoints the remaining live batch first" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-conflict") { dir =>
+            let s = SolState { queue_path: "$dir/queue.json" }
+            let blocked = queue_test_job(s, .Upload, "/src/blocked", "/dest", 2)
+            begin_job(mut s, blocked.clone())
+            s.pending = .None
+            let .Some(one) = prepare_batch(mut s, move blocked, 0) else { assert false; return }
+            let active = queue_test_job(s, .Download, "/remote/active", "/local", 2)
+            let .Some(two) = prepare_batch(mut s, move active, 1) else { assert false; return }
+            let live: Vec<LiveBatch> = Vec.new_linear()
+            live.push_linear(LiveBatch { id: 0, first: 0, count: 1, meter: std.sync.Shared.new(move one.meter) })
+            live.push_linear(LiveBatch { id: 1, first: 1, count: 1, meter: std.sync.Shared.new(move two.meter) })
+            let result = BatchResult { id: 0, job: move one.job, reply: SolReply { conflicts: ["blocked"] } }
+            let totals = TransferTotals {}
+            assert complete_batch(mut s, mut live, mut totals, move result)
+            for batch in move live { release_monitor(move batch) }
+            assert s.running.len() == 1 && s.running[0].remote == "/remote/active"
+            assert s.queue.len() == 1 && s.queue.front() is .Some(job) && job.paths == ["/src/blocked"]
+            checkpoint_queue(mut s, true)
+            let restored = SolState {}
+            load_queue(mut restored, s.queue_path)
+            assert restored.offline.len() == 2
+            assert restored.offline[0].remote == "/remote/active"
+            assert queue_text(s) == queue_text(restored)
+        }).is_ok()
+    }
+}
