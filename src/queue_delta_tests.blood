@@ -47,3 +47,110 @@ test "Queue checkpoint records a newly discovered size before the file starts" {
         }).is_ok()
     }
 }
+
+priv fn check_deltas(path: str, count: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } {
+    let s = delta_state(path, count)
+    checkpoint_queue(mut s, true)
+    assert !s.queue_dirty
+    let elapsed = 0u64
+    // Late and early workers settle out of order, including a page boundary.
+    let indices = [count-2, 511u64, 5, count/2, 512, count-1, 1050, 513]
+    for i in indices {
+        s.running[i].outcome = FILE_OK
+        s.running[i].size = i
+        update_pending_rows(mut s, RowChanges { finished: [i] })
+        let start = std.perf.now_ns()
+        periodic_save(mut s)
+        elapsed += std.perf.now_ns() - start
+    }
+    if count > 10000 { std.sys.Stdio.eprintln("Eight periodic saves over $count running rows: ${elapsed/1000} us") }
+    let restored = SolState {}
+    load_queue(mut restored, s.queue_path)
+    assert restored.offline.len() == count-indices.len()
+    assert restored.succeeded.len() == indices.len()
+    for k in 0..indices.len() {
+        assert restored.succeeded[k].remote == "/data/${indices[k]}.bin" && restored.succeeded[k].size == indices[k]
+    }
+    assert restored.offline[5].remote == "/data/6.bin"
+    assert restored.offline[510].remote == "/data/514.bin"
+}
+
+test "Out of order completions across running pages persist exactly once" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 2309u64 }
+        assert (try std.test.with_temp_dir_in(root, "miftp-deltas") { path => check_deltas(path, n) }).is_ok()
+    }
+}
+
+test "Running page reuse honors commands, missing files and a failed publication" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-running") { dir =>
+            let s = delta_state(dir, 1600)
+            let path = s.queue_path.clone()
+            periodic_save(mut s)
+            let key = s.running[1024].checkpoint.keys[0].page.clone()
+            assert !key.is_empty() && s.running_index.pages.len() == 4
+            assert (try std.sys.Fs.remove("$path.parts/$key")).is_ok()
+            s.running[85].outcome = FILE_OK
+            update_pending_rows(mut s, RowChanges { finished: [85] })
+            assert s.running_index.pages[0] is .Inspect && s.running_index.pages[2] is .Saved(_)
+            periodic_save(mut s)
+            assert read_part(path, key) is .Some(_)
+            s.running[799].paused = true
+            queue_changed(mut s)
+            periodic_save(mut s)
+            let earlier = SolState {}
+            load_queue(mut earlier, path)
+            assert earlier.offline.len() == 1599 && earlier.offline[798].paused
+            // The rename must be the commit point. Retry cannot rely on
+            // page keys which belonged to a failed attempt.
+            assert (try std.sys.Fs.rename(path, "$dir/keep")).is_ok()
+            assert (try std.sys.Fs.make_dir_all(path)).is_ok()
+            s.running[1511].outcome = FILE_OK
+            update_pending_rows(mut s, RowChanges { finished: [1511] })
+            s.queue_saved = 0
+            checkpoint_queue(mut s, false)
+            assert s.queue_save_error && s.queue_dirty && s.running_index.pages.is_empty()
+            assert (try std.sys.Fs.remove_tree(path)).is_ok()
+            assert (try std.sys.Fs.rename("$dir/keep", path)).is_ok()
+            let old = SolState {}
+            load_queue(mut old, path)
+            assert old.offline.len() == 1599 && old.succeeded.len() == 1
+            periodic_save(mut s)
+            let restored = SolState {}
+            load_queue(mut restored, path)
+            assert restored.offline.len() == 1598 && restored.succeeded.len() == 2
+            assert restored.succeeded[1].remote == "/data/1511.bin" && restored.offline[798].paused
+        }).is_ok()
+    }
+}
+
+test "Running page reuse skips fully finished ranges without hiding a late file" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-ranges") { path =>
+            let s = delta_state(path, 1030)
+            periodic_save(mut s)
+            let changes = RowChanges {}
+            for i in 0..1024 {
+                if i == 601 { continue }
+                s.running[i].outcome = FILE_OK
+                changes.finished.push(i)
+            }
+            update_pending_rows(mut s, move changes)
+            periodic_save(mut s)
+            assert s.running_index.pages[0] is .Archived && s.running_index.pages[1] is .Saved(_)
+            s.running[1028].outcome = FILE_FAILED
+            update_pending_rows(mut s, RowChanges { finished: [1028] })
+            periodic_save(mut s)
+            let restored = SolState {}
+            load_queue(mut restored, s.queue_path)
+            assert restored.succeeded.len() == 1023 && restored.failed.len() == 1
+            assert restored.offline.len() == 6 && restored.offline[0].remote == "/data/601.bin"
+            assert restored.failed[0].remote == "/data/1028.bin"
+        }).is_ok()
+    }
+}

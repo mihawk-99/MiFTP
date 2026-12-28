@@ -34,7 +34,44 @@ priv struct PageKeys {
     children: Vec<str> = []
 }
 
+// Stable offsets make a page reusable between operator edits. This compact
+// directory stays hot even if the OS has paged out the underlying rows.
+// It is disposable. The manifest and on-disk page format do not depend on it.
+priv enum RunningPage {
+    Inspect
+    Archived
+    Saved(str)
+}
+
+priv struct RunningIndex {
+    count: u64 = 0
+    pages: Vec<RunningPage> = []
+}
+
+priv fn touch_running(mut index: RunningIndex, slot: u64) {
+    let page = slot / PAGE_ROWS
+    if page < index.pages.len() { index.pages[page] = .Inspect }
+}
+
+priv fn reuse_running(mut out: QueueWriter, n: u64) -> bool {
+    if n >= out.running.pages.len() { out.running.pages.push(.Inspect); return false }
+    match out.running.pages[n] {
+        .Inspect => false,
+        .Archived => true,
+        .Saved(key) => {
+            if !out.available.contains_str(key) {
+                out.running.pages[n] = .Inspect
+                return false
+            }
+            let _ = out.parts.insert(key.clone())
+            out.manifest.pages.push(key.clone())
+            true
+        },
+    }
+}
+
 priv struct QueueWriter {
+    running: RunningIndex = RunningIndex {}
     path: str
     paged: bool
     available: std.Map<str, std.sys.Stat>
@@ -210,6 +247,9 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
     let first = 0u64
     while first < rows.len() {
         let end = std.num.min(first + PAGE_ROWS, rows.len())
+        let tracking = section == 1 && out.paged
+        let n = first / PAGE_ROWS
+        if tracking && reuse_running(mut out, n) { first = end; continue }
         // Fully archived ranges no longer need a page or per-row tags.
         // Check every slot, since files finish out of order.
         if section == 1 && rows[first].archived {
@@ -217,7 +257,11 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             for i in first+1..end {
                 if !rows[i].archived { empty = false; break }
             }
-            if empty { first = end; continue }
+            if empty {
+                if tracking { out.running.pages[n] = .Archived }
+                first = end
+                continue
+            }
         }
         let key = if out.paged && rows[first].checkpoint.keys.get_view(0) is .Some(keys) &&
                      keys.count == end - first { keys.page.clone() } else { "" }
@@ -234,6 +278,7 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             }
         }
         if same {
+            if tracking { out.running.pages[n] = .Saved(key.clone()) }
             let _ = out.parts.insert(key.clone())
             out.manifest.pages.push(move key)
         } else {
@@ -260,6 +305,7 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
                 rows[first].checkpoint.keys[0].page = id.clone()
                 // A folder page must also register its child pages.
                 rows[first].checkpoint.keys[0].count = if reusable { end - first } else { 0u64 }
+                if tracking && reusable { out.running.pages[n] = .Saved(id.clone()) }
                 out.manifest.pages.push(move id)
             }
         }
@@ -409,6 +455,13 @@ priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } 
             log_line(mut s, true, tr(s, "Could not remove all unpublished queue pages."))
         }
     }
+    // A failed publication discards this index. Missing parts are rebuilt
+    // from the live rows even when the corresponding page was unchanged.
+    if writer.paged {
+        if s.running_index.count == s.running.len() {
+            writer.running = std.mem.replace(mut s.running_index, RunningIndex {})
+        } else { writer.running.count = s.running.len() }
+    }
     store_rows(mut writer, mut s.running, 1)?
     store_backlog(mut writer, mut s.queue)?
     store_rows(mut writer, mut s.offline, 2)?
@@ -428,6 +481,7 @@ priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } 
         }
     }
     s.queue_parts = move writer.available
+    s.running_index = move writer.running
 }
 
 priv fn read_part(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
