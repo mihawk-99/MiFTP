@@ -59,3 +59,49 @@ test "Queue state bulk pause leaves settled and cancelling rows alone" {
     adjust_selected(mut s, .Pause, false)
     assert !s.running[0].paused && !s.running[1].paused && s.running[2].paused
 }
+
+test "Automatic dispatch keeps the selected history tab, query and scroll position" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let s = fixture()
+        let job = new_job(s, .Upload)
+        job.destination = "/dest"
+        for i in 0..40 { job.paths.push("/src/$i.txt") }
+        s.failed = transfer_rows(job)
+        s.chosen_tab = .Failed
+        apply_query(mut s, "*.txt", .All)
+        select_queue(mut s, 15, false, false)
+        s.queue_top = 14
+        let next = queue_test_job(s, .Upload, "/src/next", "/dest", 2)
+        let pending = PendingQueue { state: move s, step: .Some(.Begin { job: move next }) }
+        apply_queue_step(mut pending)
+        refresh_matches(mut pending.state)
+        assert pending.state.busy is .Upload && pending.state.running.len() == 1
+        assert pending.state.chosen_tab is .Failed && pending.state.queue_top == 14
+        assert pending.state.queue_search.order.len() == 40
+        assert pending.state.queue_caret == .Some(15) && queue_selected(pending.state, 15)
+        assert queue_marked(pending.state) == 1
+    }
+}
+
+test "Automatic dispatch preserves a scrolled waiting list as the next batch starts" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let s = fixture()
+        s.running = transfer_rows(queue_test_job(s, .Upload, "/src/old", "/dest", 2))
+        s.running[0].outcome = FILE_OK
+        sync_queue_rows(mut s)
+        let next = new_job(s, .Upload)
+        next.destination = "/dest"
+        for i in 0..40 { next.paths.push("/src/$i.txt") }
+        s.queue.push_back(move next)
+        select_queue(mut s, 15, false, false)
+        s.queue_top = 14
+        archive_transfer(mut s, false, "")
+        assert s.queue_top == 14
+        let .Some(job) = next_ready(mut s) else { assert false; return }
+        let pending = PendingQueue { state: move s, step: .Some(.Begin { job: move job }) }
+        apply_queue_step(mut pending)
+        refresh_matches(mut pending.state)
+        assert pending.state.queue_top == 14 && pending.state.running.len() == 40
+        assert pending.state.queue_caret == .Some(15) && pending.state.running[15].selected
+    }
+}
