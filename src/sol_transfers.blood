@@ -288,13 +288,13 @@ priv fn add_reading(mut totals: TransferTotals, reading: FileReading) {
     totals.existing += reading.existing
 }
 
-priv fn file_rate_text(finished: u64, elapsed: u64) -> str {
+priv fn file_rate_text(finished: u64, elapsed: u64, french: bool = false) -> str {
     if finished == 0 || elapsed == 0 { return "" }
     let rate = finished.to_f64()*1000000000.0/elapsed.to_f64()
     let value = if rate < 0.01 { "<0.01" }
                 else if rate < 10.0 { fmt_fixed2(std.f64.round(rate*100.0).to_u64(), 100) }
                 else { "${rate.to_u64()}" }
-    "  ·  $value files/s"
+    if french { "  ·  ${value.replace(".", ",")} fichiers/s" } else { "  ·  $value files/s" }
 }
 
 priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: TransferSlots, finished: TransferTotals,
@@ -325,15 +325,14 @@ priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: Transfe
     let state = if s.paused { tr(s, "Queue paused") }
                 else if slots.waiting_for_port.load(.Relaxed) > 0 { tr(s, "Waiting for available FTP ports") }
                 else if n == 0 { tr(s, "Preparing transfers") } else { tr(s, "Transferring") }
-    let rate = file_rate_text(totals.finished - totals.scan_results, now - start)
-    if s.prefs.french { rate = rate.replace("files/s", "fichiers/s") }
+    let rate = file_rate_text(totals.finished - totals.scan_results, now - start, s.prefs.french)
     let left = total - std.num.min(total, done + existing)
     let eta = if totals.scanning { tr(s, "Scanning…") } else if done == 0 || s.paused { "" }
               else if s.prefs.live_speed { transfer_eta(left, s.recent_rate.bytes, s.recent_rate.duration, s.prefs.french) }
               else { transfer_eta(left, done, now - start, s.prefs.french) }
     let limit = if live.len() == 1 && !s.paused { flow_limit(slots, live[0].quota, live[0].upload) }
                 else { s.opts.max_workers }
-    s.status = if s.prefs.french { "$state  ·  $n/$limit actifs  ·  ${totals.finished}/${totals.files} fichiers$rate  ·  Reste : ${fmt_bytes(left)}  $eta" } else { "$state  ·  $n/$limit active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta" }
+    s.status = if s.prefs.french { "$state  ·  $n/$limit actifs  ·  ${totals.finished}/${totals.files} fichiers$rate  ·  Reste : ${pane_units(fmt_bytes(left), true)}  $eta" } else { "$state  ·  $n/$limit active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta" }
 }
 
 priv fn settle_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, result: BatchResult) -> Option<(u64, u64)> {
@@ -613,8 +612,16 @@ priv fn eta_text(left: u64, bytes: u64, ns: u64) -> str {
 }
 
 priv fn transfer_eta(left: u64, bytes: u64, ns: u64, french: bool) -> str {
-    if bytes == 0 || left == 0 { return "" }
-    let seconds = std.f64.ceil(left.to_f64()/bytes.to_f64()*(ns.to_f64()/1000000000.0)).to_u64()
+    eta_label(eta_seconds(left, bytes, ns), french)
+}
+
+priv fn eta_seconds(left: u64, bytes: u64, ns: u64) -> u64 {
+    if bytes == 0 || left == 0 { return 0 }
+    std.f64.ceil(left.to_f64()/bytes.to_f64()*(ns.to_f64()/1000000000.0)).to_u64()
+}
+
+priv fn eta_label(seconds: u64, french: bool) -> str {
+    if seconds == 0 { return "" }
     if french {
         if seconds >= 3600 { return "Fin dans ${seconds/3600} h ${seconds/60%60} min" }
         if seconds >= 60 { return "Fin dans ${seconds/60} min ${seconds%60} s" }

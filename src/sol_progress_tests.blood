@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Sol progress uses matching byte units and decimals across panes and reports" {
+    provide { Sol, std.sys.Host } {
+        assert progress_amount("35.0%", true) == "35,0 %"
+        assert progress_amount("2.45 MiB", true) == "2,45 Mio"
+        assert compact_duration(59, true) == "59 s"
+        assert compact_duration(65, false) == "1:05"
+        assert compact_duration(3840, true) == "1h04"
+        let s = fixture()
+        let item = TreeItem { path: "/notes", size: 1572864, dir: false, modified: "" }
+        let totals = TransferTotals { files: 4, finished: 1, total: 2621440, done: 1048576 }
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        defer { let _ = std.sync.Mutex.into_inner(move notices) }
+        for fr in [false, true] {
+            s.prefs.french = fr
+            report_batches(mut s, mut live, transfer_slots(1), totals, 0, 2000000000, notices)
+            let amount = if fr { "1,50 Mio" } else { "1.50 MiB" }
+            assert s.status.contains(amount)
+            assert s.status.contains(if fr { "0,50 fichiers/s" } else { "0.50 files/s" })
+            assert hint_size(s, .Some(item.clone())) == amount
+            s.busy = .Upload
+            finish_job(mut s, SolReply { summary: .Some(TransferSummary { completed_files: 1, transferred_bytes: item.size }) })
+            assert s.last_result.contains(amount)
+        }
+        for batch in move live { release_monitor(move batch) }
+    }
+}
+
+test "Sol progress draws French queue sizes for both files and children" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let a = Sol.surface(0, 256, 64)
+        let b = Sol.surface(0, 256, 64)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        let s = fixture()
+        s.prefs.french = true
+        let cols = queue_columns(960.0, ColumnStops {})
+        let x = cols.local + cols.arrow + cols.remote
+        let row = TransferRow { op: .Upload, local: "/a", remote: "/b", host: "test", port: 21, size: 1572864 }
+        let file = ChildFile { name: "c", size: 1572864 }
+        let hits: Vec<Target> = []
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(a, art, scale)
+            let expected = canvas(b, art, scale)
+            defer { drop_canvas(c); drop_canvas(expected) }
+            Sol.translate(c.cr, -x, 0.0)
+            for child in [false, true] {
+                for frame in [c, expected] { tint(frame.cr, palette(s).body, 1.0); Sol.paint(frame.cr) }
+                Sol.save(c.cr)
+                Sol.rect(c.cr, x, 0.0, cols.size, LINE_H)
+                Sol.clip(c.cr)
+                if child { child_line(c, s, mut hits, row, file, QueueHit { index: 0 }, 0, 0.0, cols) }
+                else { queue_row(c, s, mut hits, row, QueueHit { index: 0 }, 0.0, cols) }
+                Sol.restore(c.cr)
+                let fg = if child { palette(s).muted } else { palette(s).text }
+                cell(expected, box(0.0, 0.0, cols.size, LINE_H), "1,50 Mio", fg, .Right)
+                assert equal_focus_frames(a, b)
+            }
+        }
+    }
+}
+
+// Compare two live frames which differ only in the final seconds. Clipping
+// the estimate, including clipping just the digits, makes them identical.
+test "Sol progress keeps the remaining time visible at compact widths" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let a = Sol.surface(0, 1920, 64)
+        let b = Sol.surface(0, 1920, 64)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        let s = fixture()
+        s.busy = .Upload
+        s.pending_rows = [0]
+        s.speed = "89.09 MiB/s"
+        let rate = 70u64*1048576
+        let row = TransferRow { op: .Upload, local: "/a", remote: "/b", host: "test", port: 21,
+                                started: true, size: rate*3, transferred: rate, progress: 0.35 }
+        let v = layout_for(960, 636)
+        v.h = STATUS_H
+        let cols = queue_columns(v.w, ColumnStops {})
+        let strip = box(0.0, 0.0, cols.status - 14.0 - 66.0, LINE_H)
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(a, art, scale)
+            let d = canvas(b, art, scale)
+            defer { drop_canvas(c); drop_canvas(d) }
+            for fr in [false, true] {
+                s.prefs.french = fr
+                for (footer, first, last) in [(false, 11u64, 14u64), (false, 3511, 3514), (false, 3611, 3671), (true, 11, 14)] {
+                    for (frame, seconds) in [(c, first), (d, last)] {
+                        tint(frame.cr, palette(s).body, 1.0)
+                        Sol.paint(frame.cr)
+                        let eta = transfer_eta(seconds, 1, 1000000000, fr)
+                        if footer {
+                            s.status = if fr { "Transfert en cours  ·  3/16 actifs  ·  2/5 fichiers  ·  0,36 fichiers/s  ·  Reste : 910,00 Mio  $eta" }
+                                       else { "Transferring  ·  3/16 active  ·  2/5 files  ·  0.36 files/s  ·  910.00 MiB left  $eta" }
+                            status_bar(frame, v, s)
+                        } else {
+                            s.active_rates = [ScreenRate { batch: 1, row: 0, index: 0, child: .None,
+                                started: 1, elapsed: 1000000000, done: rate, left: rate*seconds }]
+                            rate_cells(frame, s, strip, detailed_status(s, row, 0, .None), WHITE)
+                            assert Sol.ellipsized(frame.layout) == 0
+                        }
+                    }
+                    assert !equal_focus_frames(a, b)
+                }
+            }
+        }
+    }
+}

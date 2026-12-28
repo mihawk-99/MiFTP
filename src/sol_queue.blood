@@ -88,29 +88,74 @@ priv fn progress_track(c: Canvas, s: SolState, r: Rect, row: TransferRow, thickn
     if progress > 0.0 { fill(c.cr, box(r.x + 4.0, y, width*progress, thickness), 0.0, fg, 1.0) }
 }
 
-// Use stable column positions for neighboring files, yielding space
+// Only generated quantities pass here. Leave status messages and paths intact.
+priv fn progress_amount(text: str, french: bool) -> str {
+    if !french { return text.clone() }
+    if text.ends_with("%") { return text.replace(".", ",").replace("%", " %") }
+    pane_units(text.clone(), true)
+}
+
+// A clock marks short estimates. Use minutes:seconds below an hour and
+// keep an explicit h for longer durations to avoid confusing the units.
+priv fn compact_duration(seconds: u64, french: bool) -> str {
+    if seconds >= 3600 { return "${seconds/3600}h${two_digits((seconds/60%60).to_i32())}" }
+    if seconds >= 60 { return "${seconds/60}:${two_digits((seconds%60).to_i32())}" }
+    if french { "${seconds} s" } else { "${seconds}s" }
+}
+
+priv fn countdown(c: Canvas, s: SolState, r: Rect, indent: f64, info: StatusDetail, size: f64) needs { Sol } {
+    let fg = palette(s).muted
+    if font_width(c, info.eta, c.art.regular, size) <= r.w - indent {
+        type_line(c, info.eta, box(r.x + indent, r.y, r.w - indent, r.h), size, c.art.regular, fg, .Left)
+        return
+    }
+    let time = compact_duration(info.seconds, s.prefs.french)
+    let width = font_width(c, time, c.art.regular, size) + 16.0
+    if width > r.w { return }
+    let left = r.x + std.f64.min(indent, r.w - width)
+    let x = left + 6.0
+    let y = r.y + r.h*0.5
+    outline(c.cr, box(x-5.0, y-5.0, 10.0, 10.0), 5.0, fg, 1.4)
+    segment(c.cr, x, y-2.8, x, y, fg, 1.3)
+    segment(c.cr, x, y, x+2.0, y+1.0, fg, 1.3)
+    type_line(c, time, box(left + 16.0, r.y, width - 16.0, r.h), size, c.art.regular, fg, .Left)
+}
+
+// Keep the same column positions across neighboring rows. Yield space
 // first from the ETA, then from speed. Never elide part of a unit.
 priv fn rate_cells(c: Canvas, s: SolState, r: Rect, info: StatusDetail, fg: u32) needs { Sol } {
-    if info.speed.is_empty() && !info.text.ends_with("%") { cell(c, r, info.text, fg, .Left); return }
-    let amount = info.text.clone()
-    let room = r.w - 9.0
-    if ui_width(c, amount) > room && amount.ends_with("%") && amount.contains(".") {
-        amount = "${amount.split(".")[0]}%"
+    if info.speed.is_empty() && !info.text.ends_with("%") && !info.text.ends_with("B") {
+        cell(c, r, info.text, fg, .Left)
+        return
     }
-    if info.speed.is_empty() { cell(c, r, amount, fg, .Left); return }
-    let gap = 11.0
-    let amount_width = std.f64.max(ui_width(c, amount), ui_width(c, "99.9%"))
-    let actual_speed = ui_width(c, info.speed)
-    let speed_width = std.f64.max(actual_speed, ui_width(c, "999.99 MiB/s"))
+    let fr = s.prefs.french
+    let amount = progress_amount(info.text, fr)
+    let room = r.w - 9.0
+    // Use the file date size for all three values at the narrowest width.
+    let size = if room < 210.0 { 13.0 } else { 14.3 }
+    let measured = font_width(c, amount, c.art.regular, size)
+    if measured > room && info.text.ends_with("%") && info.text.contains(".") {
+        amount = progress_amount("${info.text.split(".")[0]}%", fr)
+        measured = font_width(c, amount, c.art.regular, size)
+    }
+    let full = box(r.x + 4.0, r.y, room, r.h)
+    if info.speed.is_empty() { type_line(c, amount, full, size, c.art.regular, fg, .Left); return }
+    let gap = if room < 235.0 { 7.0 } else { 11.0 }
+    let percent = if fr { "99,9 %" } else { "99.9%" }
+    let rate = if fr { "999,99 Mio/s" } else { "999.99 MiB/s" }
+    let amount_width = std.f64.max(measured, font_width(c, percent, c.art.regular, size))
+    let speed = pane_units(info.speed.clone(), fr)
+    let actual_speed = font_width(c, speed, c.art.regular, size)
+    let speed_width = std.f64.max(actual_speed, font_width(c, rate, c.art.regular, size))
     let line = box(r.x + 4.0, r.y - 1.0, room, r.h)
-    ui_text(c, amount, box(line.x, line.y, std.f64.min(amount_width, room), line.h), fg, .Left)
+    type_line(c, amount, box(line.x, line.y, std.f64.min(amount_width, room), line.h), size, c.art.regular, fg, .Left)
     let available = room - amount_width - gap
     if actual_speed > available { return }
     let x = line.x + amount_width + gap
-    ui_text(c, info.speed, box(x, line.y, std.f64.min(available, speed_width), line.h), fg, .Left)
-    let remaining = available - speed_width - gap
-    if !info.eta.is_empty() && ui_width(c, info.eta) <= remaining {
-        ui_text(c, info.eta, box(x + speed_width + gap, line.y, remaining, line.h), palette(s).muted, .Left)
+    type_line(c, speed, box(x, line.y, std.f64.min(available, speed_width), line.h), size, c.art.regular, fg, .Left)
+    if info.seconds > 0 {
+        let remaining = available - actual_speed - gap
+        countdown(c, s, box(x + actual_speed + gap, line.y, remaining, line.h), speed_width - actual_speed, info, size)
     }
 }
 
@@ -157,7 +202,7 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     x += cols.arrow
     cell(c, box(x, y, cols.remote, h), row.remote, p.text, .Path)
     x += cols.remote
-    if row.size > 0 { size_cell(c, box(x, y, cols.size, h), row.size, p.text) }
+    if row.size > 0 { size_cell(c, box(x, y, cols.size, h), row.size, p.text, s.prefs.french) }
     x += cols.size
     cell(c, box(x, y, cols.priority, h), tr(s, priority_name(row.priority)), if row.priority == 3 { p.accent } else { p.text }, .Left)
     x += cols.priority
@@ -287,10 +332,13 @@ priv fn status_bar(c: Canvas, v: Layout, s: SolState) needs { Sol } {
     let y = v.h - STATUS_H
     let count = waiting_count(s)
     let queue = if s.queue_number == 1 { tr(s, "Queue") } else { if s.prefs.french { "File ${s.queue_number}" } else { "Queue ${s.queue_number}" } }
-    let text = if count == 0 { if s.prefs.french { "$queue : vide" } else { "$queue: empty" } } else if s.paused { if s.prefs.french { "$queue : $count en pause" } else { "$queue: $count paused" } } else { "$queue: $count" }
-    if !s.pending_rows.is_empty() && copying(s.busy) {
-        text = "$queue: $count  ·  ${(s.progress*100.0).to_u64()}%"
-        fill(c.cr, box(v.w - 246.0, y + STATUS_H - 3.0, 155.0*s.progress, 2.5), 0.0, p.focus, 1.0)
+    let transferring = !s.pending_rows.is_empty() && copying(s.busy)
+    let text = if count == 0 { if s.prefs.french { "$queue : vide" } else { "$queue: empty" } }
+               else if !transferring && s.paused { if s.prefs.french { "$queue : $count en pause" } else { "$queue: $count paused" } }
+               else if s.prefs.french { "$queue : $count" } else { "$queue: $count" }
+    if transferring {
+        let percent = progress_amount("${(s.progress*100.0).to_u64()}%", s.prefs.french)
+        text.push("  ·  $percent")
     }
     let note = action_hint(s, s.hover)
     let selected = if s.queue_focus && s.busy is .Idle && !s.error && note.is_empty() { queue_marked(s) } else { 0u64 }
@@ -301,9 +349,23 @@ priv fn status_bar(c: Canvas, v: Layout, s: SolState) needs { Sol } {
     let summary = if s.prefs.live_speed && copying(s.busy) {
         if s.paused { tr(s, "Paused") }
         else if s.recent_rate.duration == 0 { tr(s, "Live …") }
-        else { if s.prefs.french { "Débit : ${rate_text(s.recent_rate.bytes, s.recent_rate.duration)}" } else { "Live ${rate_text(s.recent_rate.bytes, s.recent_rate.duration)}" } }
-    } else if s.speed.is_empty() { "" } else { if s.prefs.french { "Moy. : ${s.speed}" } else { "Avg ${s.speed}" } }
-    let room = box(5.0, y, v.w - if summary.is_empty() { 300.0 } else { 460.0 }, STATUS_H)
+        else {
+            let rate = rate_text(s.recent_rate.bytes, s.recent_rate.duration)
+            if s.prefs.french { "Débit : ${pane_units(move rate, true)}" } else { "Live $rate" }
+        }
+    } else if s.speed.is_empty() { "" }
+      else if s.prefs.french { "Moy. : ${pane_units(s.speed.clone(), true)}" }
+      else { "Avg ${s.speed}" }
+    // Size the counters from the right. The transfer summary can use the
+    // space that fixed-width counters used to reserve on small displays.
+    let queue_w = std.f64.clamp(ui_width(c, text) + 2.0, 104.0, 216.0)
+    let queue_x = v.w - 79.0 - queue_w
+    let speed_w = if summary.is_empty() { 0.0 } else { std.f64.clamp(ui_width(c, summary), 120.0, 190.0) }
+    let speed_x = queue_x - 36.0 - speed_w
+    let room = box(5.0, y, speed_x - 17.0, STATUS_H)
+    if transferring {
+        fill(c.cr, box(queue_x, y + STATUS_H - 3.0, queue_w*s.progress, 2.5), 0.0, p.focus, 1.0)
+    }
     if s.hover is .Row { pane, index } && !s.queue_save_error && !note.is_empty() {
         let list = if pane is .Local { s.local } else { s.remote }
         let marked = index < list.items.len() && list.marked.contains_str(list.items[index].name)
@@ -314,12 +376,16 @@ priv fn status_bar(c: Canvas, v: Layout, s: SolState) needs { Sol } {
             ui_text(c, hint, box(room.x + offset, y, room.w - offset, STATUS_H), p.muted, .Left)
         }
         ui_text(c, note, room, p.text, .MiddleEllipsis)
+    } else if transferring && note.is_empty() && !s.error && !s.queue_save_error {
+        // Keep the state and time visible even with very large file counts.
+        let size = if ui_width(c, status) <= room.w { 14.3 } else { 13.0 }
+        type_line(c, status, room, size, c.art.regular, p.text, .MiddleEllipsis)
     } else {
         ui_text(c, status, room, if s.error || s.queue_save_error { p.error } else { p.text }, .Left)
     }
-    ui_text(c, summary, box(v.w - 450.0, y, 150.0, STATUS_H), p.accent, .Right)
-    icon(c.cr, .Pulse, v.w - 268.0, y + 13.5, 17.0, p.muted)
-    ui_text(c, text, box(v.w - 246.0, y, 167.0, STATUS_H), p.text, .Left)
+    ui_text(c, summary, box(speed_x, y, speed_w, STATUS_H), p.accent, .Right)
+    icon(c.cr, .Pulse, queue_x - 18.0, y + 13.5, 17.0, p.muted)
+    ui_text(c, text, box(queue_x, y, queue_w, STATUS_H), p.text, .Left)
     let color: u32 = if s.connected { 0x37c56d } else { 0x648778 }
     fill(c.cr, box(v.w - 69.0, y + 8.0, 11.0, 11.0), 5.5, color, 1.0)
     fill(c.cr, box(v.w - 52.0, y + 8.0, 11.0, 11.0), 5.5, if s.error { p.error } else { p.border }, 1.0)
@@ -366,7 +432,7 @@ priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: Transf
     let x = cols.local + cols.arrow
     cell(c, box(x, y, cols.remote, LINE_H), row.remote, fg, .Path)
     x += cols.remote
-    size_cell(c, box(x, y, cols.size, LINE_H), file.size, fg)
+    size_cell(c, box(x, y, cols.size, LINE_H), file.size, fg, s.prefs.french)
     x += cols.size + cols.priority
     let position = hit.index
     let saved = hit.offline || hit.job is .Some(_)
