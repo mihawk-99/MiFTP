@@ -13,6 +13,12 @@ priv fn transient_connection(msg: str) -> bool {
     msg.starts_with("Timed out waiting") || msg.starts_with("TLS read failed") ||
     msg.starts_with("TLS write failed") || msg.contains(": 421 ") || msg.contains(": 425 ") ||
     msg.contains(": 426 ") || msg.starts_with("Unexpected FTP greeting: 421") ||
+    transient_sftp(msg)
+}
+
+// A refused SFTP listing can contain FTP status text in its path.
+priv fn transient_sftp(msg: str) -> bool {
+    msg == "SFTP session expired" || msg == "Timed out waiting for the server" ||
     (msg.starts_with("SFTP ") && (msg.ends_with("(status 6)") || msg.ends_with("(status 7)") || msg.ends_with("(status 0)")))
 }
 
@@ -79,7 +85,7 @@ priv struct FolderFacts {
 }
 
 @derive(Copy)
-priv enum ScanRequest { List, Create, CreateChild, NewFolder, ExistingFolder(FolderFacts), ConfirmFolder, Inspect, CheckUpload }
+priv enum ScanRequest { List, ListedParent, Create, CreateChild, NewFolder, ExistingFolder(FolderFacts), ConfirmFolder, Inspect, CheckUpload }
 
 // A targeted MLST may omit facts that the server included in a full
 // inventory. Fill only the gaps, without losing an observed disagreement.
@@ -114,6 +120,10 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if kind is .List { return cli.list_dir(path)? }
+    if kind is .ListedParent {
+        require_remote_folder(mut cli, path)?
+        return []
+    }
     if kind is .Create | .CreateChild {
         if kind is .Create { cli.mkdir_recursive(path)? }
         else if move remote_folder_step(mut cli, path, true)? is .Some(entry) { return [move entry] }
@@ -253,6 +263,9 @@ priv fn scan_notified(mut cli: FtpClient, kind: ScanRequest, path: str, retries:
 }
 
 test "A directory scan only reconnects for transient communication errors" {
+    assert !transient_sftp("SFTP file attributes failed for /report: 421 docs (permission denied)")
+    assert transient_sftp("SFTP session expired")
+    assert transient_sftp("SFTP directory listing failed for / (status 7)")
     assert transient_connection("Socket send failed: broken pipe")
     assert transient_connection("List completion error: 426 Transfer aborted")
     assert transient_connection("Server closed control connection")

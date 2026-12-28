@@ -5,6 +5,41 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 28 · Starting a transfer from a connected desktop
+
+The Linux build with SHA-256 prefix `d866ae39195d` and FileZilla 3.72.1 each transferred a folder of 16 files of 8 KiB. A private FTP server delayed every command by 40 ms. Both clients started connected with the source selected. The timer starts at Ctrl+V in MiFTP or Enter in FileZilla and ends at the last data close for a download or the last timestamp update or rename for an upload. The test checks filenames, contents and modification dates. It excludes the final screen refresh.
+
+| Workers | Direction | MiFTP from keypress | FileZilla from keypress | MiFTP from first data request | FileZilla from first data request |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2 | Download | 1.111 s | 1.215 s | 0.693 s | 0.626 s |
+| 2 | Upload | 2.721 s | 1.588 s | 2.229 s | 0.972 s |
+| 8 | Download | 0.617 s | 0.704 s | 0.205 s | 0.130 s |
+| 8 | Upload | 1.021 s | 1.187 s | 0.530 s | 0.567 s |
+
+These are medians of five runs per client, direction and worker count. The clients alternated order on an X11 software display. Other local checks ran concurrently. Earlier starts account for MiFTP's download advantage from keypress. FileZilla finished downloads sooner once data requests began. The largest gap was the two-worker upload. MiFTP stages each upload and checks it before renaming, so extra commands are especially costly at this delay. The delay simulates a slow control channel on one host and cannot predict throughput on a real network.
+
+```sh
+python3 tests/performance_test.py ./miftp --case delay --workers 2 --runs 5 --action
+python3 tests/performance_test.py ./miftp --case delay --workers 8 --runs 5 --action
+```
+
+### Folders, missing dates and server limits
+
+Three alternating pairs per case compared `2b10f7a` to individual changes during development. The table measures the median time from launching MiFTP with a saved queue through saving its result, using eight workers.
+
+| Workload | Delay per command | Before | After |
+| --- | ---: | ---: | ---: |
+| Upload one file in each of 40 new folders | 10 ms | 2.470 s | 1.044 s |
+| Download 16 selected files with missing dates | 40 ms | 1.586 s | 1.024 s |
+| Download 256 selected files with missing dates | 10 ms | 3.555 s | 1.269 s |
+| Download 4,200 selected files with missing dates | 1 ms | 5.517 s | 3.156 s |
+
+Workers can check missing dates concurrently. In the last row, the median number of sessions fell from 53 to 8. Repeat the upload with `--case sparse --direction upload` and the download tests with `--case selection-dates --case selection-dates-medium --case selection-dates-wide --direction download`. Add `--workers 8 --runs 3 --no-filezilla` and pass both executables.
+
+The [wide tests](linux.md) exercise the handoff from listing to transferring at 4,096 files. The revised build uploaded all 4,096 files with a one-login limit and all 4,210 with a four-login limit. It preserved a destination that appeared after the listing. The 4,210-file download test also covered missing dates, an incomplete reply and a changed source. When a custom FTPS trust file changed after discovery, MiFTP refused all 4,100 files in two TLS handshakes. Each file kept its own failed result.
+
+In separate Linux trials of 4,200 new 8 KiB uploads, the optimized control read reduced median client CPU time by 15% in the eight-worker desktop test. Elapsed time increased from 3.229 to 3.320 s. The 16-worker command-line test with a separate server process per login used 14% less CPU and elapsed time fell from 1.884 to 1.797 s. The final build limits this optimization to small direct FTP transfers. Forty cancellation trials across both builds published no files, and a further 40 transfers passed the shared rate checks.
+
 ## December 28 desktop results
 
 We compared MiFTP `48b0d29` (binary SHA-256 prefix `c2a69e0f8919`), the revised build (`92484f0ea069`) and FileZilla 3.72.1 on Linux. The clients, FTP server and X11 software display shared seven logical CPUs. Each trial used fresh directories and checked names, contents and modification times.

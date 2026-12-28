@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A new tab starts with the local listing that was on screen. For large
+// listings one tab owns the entries and their Name index. Other members
+// of that snapshot keep only their own selection, focus and pane state.
+// A new tab ID is unique even after tabs are closed or reordered.
+priv fn new_local_pane(mut source: Browser, id: u64) -> Browser {
+    let marks = std.mem.replace(mut source.marked, FileMarks {})
+    let compared = std.mem.replace(mut source.compared, [])
+    let pane = Browser {}
+    if source.items.len() >= BACKGROUND_ROWS {
+        if source.snapshot == 0 { source.snapshot = id }
+        let items = std.mem.replace(mut source.items, [])
+        let order = std.mem.replace(mut source.name_order, .None)
+        pane = source.clone()
+        pane.items = move items
+        pane.name_order = move order
+    } else { pane = source.clone() }
+    source.marked = move marks
+    source.compared = move compared
+    clear_marks(mut pane)
+    move pane
+}
+
+priv fn exchange_rows(mut pane: Browser, mut peer: Browser) -> bool {
+    if peer.snapshot != pane.snapshot || pane.items.is_empty() == peer.items.is_empty() { return false }
+    let items = std.mem.replace(mut pane.items, [])
+    pane.items = std.mem.replace(mut peer.items, move items)
+    let order = std.mem.replace(mut pane.name_order, .None)
+    pane.name_order = std.mem.replace(mut peer.name_order, move order)
+    true
+}
+
+// Always prefer the visible tab. A background refresh may borrow its
+// previous rows for focus restoration and must return them before drawing.
+priv fn exchange_snapshot(mut s: SolState, mut pane: Browser) -> bool {
+    if pane.snapshot == 0 { return false }
+    if exchange_rows(mut pane, mut s.local) { return true }
+    for i in 0..s.tabs.len() {
+        if exchange_rows(mut pane, mut s.tabs[i].local) { return true }
+    }
+    false
+}
+
+priv fn restore_tab_rows(mut s: SolState, mut pane: Browser) {
+    if pane.snapshot != 0 && pane.items.is_empty() {
+        let restored = exchange_snapshot(mut s, mut pane)
+        assert restored
+    }
+}
+
+// Sorting changes the physical row order. Other tabs need the original
+// order and matching name positions until they change folders themselves.
+priv fn detach_sort(mut s: SolState) {
+    let id = s.local.snapshot
+    if id == 0 { return }
+    s.local.snapshot = 0
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].local.snapshot == id {
+            s.tabs[i].local.items = s.local.items.clone()
+            s.tabs[i].local.name_order = s.local.name_order.clone()
+            break
+        }
+    }
+}
+
+priv fn refresh_tab_local(mut s: SolState, mut pane: Browser, move next: Browser) -> Vec<RemoteEntry> {
+    if pane.snapshot == 0 { return swap_listing(mut pane, move next, s.local_rows) }
+    restore_tab_rows(mut s, mut pane)
+    let previous = Browser { snapshot: pane.snapshot, name_order: std.mem.replace(mut pane.name_order, .None) }
+    previous.items = swap_listing(mut pane, move next, s.local_rows)
+    let _ = exchange_snapshot(mut s, mut previous)
+    move previous.items
+}
+
+priv fn refresh_local(mut s: SolState, move next: Browser) -> Vec<RemoteEntry> {
+    let pane = std.mem.replace(mut s.local, Browser {})
+    let prior = refresh_tab_local(mut s, mut pane, move next)
+    s.local = move pane
+    move prior
+}
+
+// Expanding a neighboring folder can make the tree much larger than
+// the listing. Share its immutable branch order independently. Each tab
+// keeps its own history, scroll position and revision.
+priv fn new_local_tree(mut tree: FolderTree, id: u64) -> FolderTree {
+    if tree.nodes.len() < BACKGROUND_ROWS { return tree.clone() }
+    if tree.snapshot == 0 { tree.snapshot = id }
+    FolderTree {
+        snapshot: tree.snapshot, revision: tree.revision, top: tree.top,
+        history: tree.history.clone(), nodes: std.mem.replace(mut tree.nodes, []),
+    }
+}
+
+// Expansion, refresh and collapse replace every child of this path.
+// When another tab still needs the old branch, copy only its ancestors
+// and neighbors. A path outside this tree starts with a fresh root.
+priv fn outside_branch(tree: FolderTree, path: str) -> Vec<Branch> {
+    let .Some(index) = branch_index(tree, path) else { return [] }
+    let end = branch_end(tree, index)
+    let nodes = Vec.with_capacity<Branch>(index+1+tree.nodes.len()-end)
+    for i in 0..index+1 { nodes.push(tree.nodes[i].clone()) }
+    for i in end..tree.nodes.len() { nodes.push(tree.nodes[i].clone()) }
+    move nodes
+}
+
+priv fn exchange_branches(mut tree: FolderTree, mut peer: FolderTree, changed: Option<str>) -> bool {
+    if peer.snapshot != tree.snapshot || tree.nodes.is_empty() == peer.nodes.is_empty() { return false }
+    if changed is .Some(path) {
+        if peer.nodes.is_empty() { peer.nodes = std.mem.replace(mut tree.nodes, []) }
+        tree.nodes = outside_branch(peer, path)
+    } else if tree.nodes.is_empty() { tree.nodes = std.mem.replace(mut peer.nodes, []) }
+    else { peer.nodes = std.mem.replace(mut tree.nodes, []) }
+    true
+}
+
+// A parked tab may be the owner, including when a background transfer
+// refreshes a different member of the same group.
+priv fn exchange_tree(mut s: SolState, mut tree: FolderTree, changed: Option<str> = .None) -> bool {
+    if tree.snapshot == 0 { return false }
+    if exchange_branches(mut tree, mut s.local_tree, changed) { return true }
+    for i in 0..s.tabs.len() {
+        if exchange_branches(mut tree, mut s.tabs[i].local_tree, changed) { return true }
+    }
+    false
+}
+
+priv fn detach_branch(mut s: SolState, mut tree: FolderTree, path: str) {
+    if tree.snapshot == 0 { return }
+    let shared = exchange_tree(mut s, mut tree, .Some(path.clone()))
+    assert shared || !tree.nodes.is_empty()
+    tree.snapshot = 0
+}
+
+priv fn detach_local_branch(mut s: SolState, path: str) {
+    if s.local_tree.snapshot == 0 { return }
+    let tree = std.mem.replace(mut s.local_tree, FolderTree {})
+    detach_branch(mut s, mut tree, path)
+    s.local_tree = move tree
+}

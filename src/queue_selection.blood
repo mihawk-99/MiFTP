@@ -27,7 +27,7 @@ priv struct HistoryMarks {
     last: u64 = 0
 }
 
-// Cache small selections only until the next queue change. Keep one
+// Cache selections only until the next queue change. Keep one
 // common click allocation-free. A Ctrl toggle can move the cursor to
 // an unselected row, whose endpoint flags still need clearing.
 priv struct WaitingMark {
@@ -36,10 +36,16 @@ priv struct WaitingMark {
     row: Option<u64> = .None
     more: Vec<u64> = []
     unmarked: Option<u64> = .None
+    // An unfiltered Shift range has its anchor and caret on the two
+    // edges. Keep row flags authoritative for transfers and commands.
+    span: Option<QueueRange> = .None
 }
 
 priv fn current_mark(s: SolState, mark: WaitingMark, rows: u64) -> bool {
     if mark.revision != s.queue_revision || mark.rows != rows { return false }
+    if mark.span is .Some(r) {
+        return !filtering(s.queue_search) && queue_selected(s, r.start) && queue_selected(s, r.end-1)
+    }
     if mark.row is .Some(i) && !queue_selected(s, i) { return false }
     if mark.unmarked is .Some(i) && queue_selected(s, i) { return false }
     for i in mark.more { if !queue_selected(s, i) { return false } }
@@ -51,6 +57,7 @@ priv fn queue_marked(s: SolState) -> u64 {
     let count = 0u64
     if s.chosen_tab is .Waiting {
         if s.waiting_mark is .Some(mark) && current_mark(s, mark, waiting_count(s)) {
+            if mark.span is .Some(r) { return r.end-r.start }
             return if mark.row is .Some(_) { 1+mark.more.len() } else { 0 }
         }
         for index in s.pending_rows { if s.running[index].selected { count += 1 } }
@@ -206,8 +213,19 @@ priv fn revisit_mark(mut s: SolState, mut next: WaitingMark, i: u64, range: Queu
     if keep { remember_mark(mut next, i) }
 }
 
-// Bound the work for short ranges and Ctrl clicks. Larger selections,
-// filter refreshes and changes to the queue use the complete walk.
+// Include both old and new endpoints even if they remain selected.
+// Large jumps, toggles, filters and structural edits use the full walk.
+priv fn resize_waiting(mut s: SolState, old: QueueRange, next: QueueRange, cursor: Option<QueueEndpoints>, limit: u64) -> bool {
+    let a = std.num.min(old.start, next.start)
+    let b = std.num.max(old.start, next.start)
+    let c = std.num.min(old.end, next.end)
+    let d = std.num.max(old.end, next.end)
+    if b-a > limit || d-c > limit || b >= c { return false }
+    for i in a..b+1 { set_waiting_mark(mut s, i, i >= next.start, cursor) }
+    for i in c-1..d { set_waiting_mark(mut s, i, i < next.end, cursor) }
+    true
+}
+
 priv fn replace_waiting_mark(mut s: SolState, range: QueueRange, cursor: Option<QueueEndpoints>) -> bool {
     let previous = std.mem.replace(mut s.waiting_mark, .None)
     let .Some(ends) = cursor else { return false }
@@ -215,28 +233,42 @@ priv fn replace_waiting_mark(mut s: SolState, range: QueueRange, cursor: Option<
     if range.end > rows || range.end < range.start { return false }
     let length = range.end-range.start
     let limit = 128u64
-    if length > limit { return false }
+    let wide = length > limit
+    if wide {
+        if range.keep || range.toggle || filtering(s.queue_search) { return false }
+        s.waiting_mark = .Some(WaitingMark { revision: s.queue_revision, rows, span: .Some(range) })
+        if previous is .Some(old) && current_mark(s, old, rows) && old.span is .Some(span) {
+            return resize_waiting(mut s, span, range, cursor, limit)
+        }
+        // Crossing the short-range limit by a row or page is still bounded.
+        if length > 2*limit { return false }
+    }
     if filtering(s.queue_search) {
         if ends.anchor is .Some(i) && !includes_parent(s.queue_search, i) { return false }
         if ends.caret is .Some(i) && !includes_parent(s.queue_search, i) { return false }
     }
     let next = WaitingMark { revision: s.queue_revision, rows }
     let done = false
-    if previous is .Some(old) && current_mark(s, old, rows) {
+    let resized = false
+    if previous is .Some(old) && old.span is .None && current_mark(s, old, rows) {
         if range.keep && old.more.len()+1+length > limit { return false }
         if old.unmarked is .Some(i) { set_waiting_mark(mut s, i, false, cursor) }
         if old.row is .Some(i) { revisit_mark(mut s, mut next, i, range, cursor) }
         for i in old.more { revisit_mark(mut s, mut next, i, range, cursor) }
         done = true
     } else if range.keep || range.toggle { return false }
+    else if previous is .Some(old) && old.span is .Some(span) && current_mark(s, old, rows) {
+        // Rebuild the short mark list without writing its unchanged interior.
+        resized = resize_waiting(mut s, span, range, cursor, limit)
+    }
     for i in range.start..range.end {
         let selected = in_selection(s.queue_search, range, range.toggle && queue_selected(s, i), i)
-        if selected { remember_mark(mut next, i) }
+        if selected && !wide { remember_mark(mut next, i) }
         else if range.toggle { next.unmarked = .Some(i) }
         if done { set_waiting_mark(mut s, i, selected, cursor) }
     }
-    s.waiting_mark = .Some(move next)
-    done
+    if !wide { s.waiting_mark = .Some(move next) }
+    done || resized
 }
 
 priv fn mark_queue_rows(mut s: SolState, range: QueueRange, cursor: Option<QueueEndpoints> = .None) {
@@ -340,6 +372,12 @@ priv fn refresh_queue_cursor(mut s: SolState) {
     if s.queue_caret is .Some(i) { s.queue_caret = visible_endpoint(s, i, false) }
     if together { s.queue_anchor = s.queue_caret }
     else if s.queue_anchor is .Some(i) { s.queue_anchor = visible_endpoint(s, i, true) }
+    if s.menu is .Some(menu) && menu.menu is .Queue && s.queue_choice is .Some(row) &&
+       row.selected && row.revision != s.queue_revision {
+        let index = row.index
+        s.queue_choice = selected_waiting_choice(s, index)
+        if s.queue_choice is .None { s.menu = .None; s.hover = .None }
+    }
 }
 
 priv fn show_waiting(mut s: SolState) {
@@ -408,10 +446,11 @@ priv fn remove_selected(mut s: SolState) {
 // matching line is the parent, even when the filter reveals its children.
 priv fn filtered_position(search: QueueSearch, index: u64, include_children: bool) -> u64 {
     let start = 0u64
-    let end = if include_children { search.lines.len() } else { search.order.len() }
+    let detailed = include_children && search.layout is .Detailed
+    let end = if detailed { search.lines.len() } else { search.order.len() }
     while start < end {
         let mid = start + (end-start)/2
-        let parent = if include_children { search.lines[mid].index } else { search.order[mid] }
+        let parent = if detailed { search.lines[mid].index } else { search.order[mid] }
         if parent < index { start = mid+1 } else { end = mid }
     }
     start

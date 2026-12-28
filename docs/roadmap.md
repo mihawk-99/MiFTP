@@ -20,7 +20,15 @@ The [desktop guide](desktop.md) covers the controls and recovery choices. Run th
 - [x] **Transfer queue** — Keep selections on the correct files through conflicts and background work. Scroll to expanded folders without walking every preceding row. Reject damaged inventories before retry.
 - [x] Repeat the final build, independent review, complete local test matrix and paired desktop measurements after integration.
 
-### December 28 verification
+### December 28 · Large listings and transfer limits
+
+Two independent optimized Linux builds with Blood 0.0.23 produced the same executable (SHA-256 prefix `d866ae39195d`). Each of three Blood test runs passed 829 checks with 40 conditional tests skipped. Separate local suites exercised live protocol and desktop cases, including 106 publication tests, 186 queue lifecycle tests, 24 cut checks, 21 browser tests, seven Dolphin drag tests and five end-to-end scenarios. The installed executable passed 18 additional smoke checks.
+
+- [Large folders and queues](scale.md#working-with-a-million-visible-rows) use shared listings, compact search results and faster column sorting. Dialog tests cover delayed clicks and key presses arriving across a tab change or a new confirmation.
+- [Transfer measurements](benchmarks.md) now include the connected desktop command, server login limits and missing dates. FileZilla remains faster in the delayed two-worker upload test. [SFTP checks](sftp-benchmarks.md) include a verified single-file transfer using one login.
+- Two Debian 13.8 builds produced identical unsigned [AppImages](packaging.md). Windows x86-64 and macOS arm64 compiled to objects. Those checks do not cover native linking or execution. Production signing and tests over real network paths remain open.
+
+### Earlier December 28 verification
 
 The Linux executable with SHA-256 prefix `92484f0ea069` was built at `--opt 3` with Blood 0.0.23. A clean offline build reproduced the same bytes. The checks used disposable homes, local servers and virtual displays.
 

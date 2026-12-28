@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Sort only the row numbers. A stable least-significant-digit pass
+// keeps equal keys in the name order established by the listing reader.
+// The low half is always the row index. Load one half of the key into
+// the high bits at a time to keep each extra buffer to eight bytes per row.
+priv fn size_run(mut items: Vec<RemoteEntry>, base: u64, n: u64, mut order: Vec<u32>) {
+    if n < 2 { return }
+    let ordered = true
+    let varies = 0u64
+    let seed = items[base].size
+    let previous = seed
+    for i in 1..n {
+        let key = items[base+i].size
+        if key < previous { ordered = false }
+        varies |= seed ^ key
+        previous = key
+    }
+    if ordered && name_aligned(order, base, n) { return }
+    // Keep the persistent map ahead of the scratch buffers so a
+    // repeated sort can return the larger allocations to the OS.
+    if order.is_empty() { order.reserve(items.len()) }
+    radix_order(mut items, base, n, varies, [], mut order)
+}
+
+// Size is already stored in each row. Only materialize separate keys for
+// text columns where repeated comparisons are expensive.
+priv fn radix_order(mut items: Vec<RemoteEntry>, base: u64, n: u64, varies: u64, keys: Vec<u64>, mut order: Vec<u32>) {
+    let indices = Vec.with_capacity<u64>(n)
+    let scratch = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        // Start in logical Name order even on a different column.
+        indices.push(if order.is_empty() { i } else { order[base+i].to_u64()-base })
+        scratch.push(0)
+    }
+    let mask = 0xffffffffu64
+    let offsets = Vec.with_capacity<u64>(2048)
+    for high in [false, true] {
+        let delta = if high { varies >> 32 } else { varies & mask }
+        if delta == 0 { continue }
+        for i in 0..n {
+            let row = indices[i] & mask
+            let key = if keys.is_empty() { items[base+row].size } else { keys[row] }
+            indices[i] = row | (if high { key & 0xffffffff00000000u64 } else { key << 32 })
+        }
+        for step in [0u64, 11, 22] {
+            if ((delta >> step) & 2047) == 0 { continue }
+            let shift = 32+step
+            offsets.clear()
+            for i in 0..2048 { offsets.push(0) }
+            for item in indices { offsets[(item >> shift) & 2047] += 1 }
+            let at = 0u64
+            for i in 0..2048 {
+                let count = offsets[i]
+                offsets[i] = at
+                at += count
+            }
+            for item in indices {
+                let slot = (item >> shift) & 2047
+                scratch[offsets[slot]] = item
+                offsets[slot] += 1
+            }
+            let old = std.mem.replace(mut indices, [])
+            indices = std.mem.replace(mut scratch, move old)
+        }
+    }
+    // Retain just the name positions, not the sort keys or entries.
+    if order.is_empty() {
+        for i in 0..items.len() { order.push(i.to_u32()) }
+        for i in 0..n { order[base+(indices[i] & mask)] = (base+i).to_u32() }
+    } else {
+        // Convert each previous physical row to its new position in
+        // the spare buffer. This avoids reordering whole entries twice.
+        for i in 0..n { scratch[indices[i] & mask] = base+i }
+        for i in base..base+n { order[i] = scratch[order[i].to_u64()-base].to_u32() }
+    }
+    // indices[destination] is its original source. Walk each cycle
+    // once so filenames, stamps and the rest of the entry stay together.
+    for i in 0..n {
+        if (indices[i] & mask) == i { continue }
+        let at = i
+        while (indices[at] & mask) != i {
+            let from = indices[at] & mask
+            items.swap(base+at, base+from)
+            indices[at] = at
+            at = from
+        }
+        indices[at] = at
+    }
+}
+
+// Already sorted keys preserve ties only in a name-ordered run.
+priv fn name_aligned(order: Vec<u32>, base: u64, n: u64) -> bool {
+    if order.is_empty() { return true }
+    for i in base..base+n { if order[i].to_u64() != i { return false } }
+    true
+}
+
+// The input has unique names and directories first. It is either
+// already in Name order, or carries that order from an earlier sort.
+priv fn header_order(mut pane: Browser, previous_reverse: bool) -> bool {
+    let n = pane.items.len()
+    if n < BACKGROUND_ROWS || n > 0xffffffffu64 { return false }
+    let column = pane.column
+    let order: Vec<u32> = []
+    let dirs = 0u64
+    if move std.mem.replace(mut pane.name_order, .None) is .Some(index) {
+        dirs = index.dirs
+        order = move index.rows
+        if dirs > n || (!order.is_empty() && order.len() != n) { return false }
+    } else {
+        dirs = directory_prefix(pane.items)
+    }
+    if previous_reverse {
+        if order.is_empty() { reverse_ordered_groups(mut pane.items, dirs) }
+        else {
+            for i in 0..dirs { order[i] = (dirs-1-order[i].to_u64()).to_u32() }
+            for i in dirs..n { order[i] = (dirs+(n-1-order[i].to_u64())).to_u32() }
+        }
+    }
+    if column is .Name {
+        restore_name_order(mut pane.items, mut order)
+        return true
+    }
+    if column is .Size {
+        size_run(mut pane.items, 0, dirs, mut order)
+        size_run(mut pane.items, dirs, n-dirs, mut order)
+    } else if !text_run(mut pane.items, 0, dirs, column, mut order) ||
+              !text_run(mut pane.items, dirs, n-dirs, column, mut order) {
+        // An unpackable key can occur after the first group moved.
+        // Use the updated positions to restore names for stable ties.
+        restore_name_order(mut pane.items, mut order)
+        if column is .Type { pane.items.sort_by_key { e => (!e.is_dir, file_type(e)) } }
+        else {
+            pane.items.sort_by { a, b =>
+                if a.is_dir != b.is_dir { if a.is_dir { .Less } else { .Greater } }
+                else if column is .Mode { std.text.cmp(a.mode, b.mode) }
+                else { std.text.cmp(a.modify, b.modify) }
+            }
+        }
+        return true
+    }
+    if order.is_empty() { order = [] }
+    pane.name_order = .Some(HeaderIndex { dirs, rows: move order })
+    true
+}
+
+// Position by name within the ascending header order. Directories
+// and files stay in separate runs. No vector is needed for an identity.
+priv struct HeaderIndex {
+    dirs: u64
+    rows: Vec<u32>
+}
+
+priv fn name_index_position(pane: Browser, index: HeaderIndex, name: str, folder: bool) -> Option<u64> {
+    let n = pane.items.len()
+    let lo = if folder { 0u64 } else { index.dirs }
+    let hi = if folder { index.dirs } else { n }
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        let row = if index.rows.is_empty() { mid } else { index.rows[mid].to_u64() }
+        if pane.reverse { row = if folder { index.dirs-1-row } else { index.dirs+(n-1-row) } }
+        match std.text.cmp(pane.items[row].name, name) {
+            .Less => lo = mid+1,
+            .Greater => hi = mid,
+            .Equal => return .Some(row),
+        }
+    }
+    .None
+}
+
+priv fn restore_name_order(mut items: Vec<RemoteEntry>, mut order: Vec<u32>) {
+    for i in 0..order.len() {
+        if order[i].to_u64() == i { continue }
+        let at = i
+        while order[at].to_u64() != i {
+            let from = order[at].to_u64()
+            items.swap(at, from)
+            order[at] = at.to_u32()
+            at = from
+        }
+        order[at] = at.to_u32()
+    }
+}

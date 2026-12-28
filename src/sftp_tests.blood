@@ -17,8 +17,8 @@ test "SFTP read window respects the tail, available space and rate limit" {
     assert sftp_chunk(lane, space, 0) == 1
 }
 
-test "Verified queued SFTP uploads retry a refused rename without resending" {
-    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+test "Verified queued SFTP uploads retry refused renames and refresh the visible folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO, LocalFiles } {
         if std.sys.Env.var("MIFTP_RENAME_ROOT") is .Some(root) {
             let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_RENAME_PORT") ?? "")).ok() ?? 0).to_u16()
             let hosts = std.sys.Env.var("MIFTP_RENAME_HOSTS") ?? ""
@@ -43,6 +43,28 @@ test "Verified queued SFTP uploads retry a refused rename without resending" {
                 if name == "once" || name == "twice" { assert sum.failed_files == 0 && sum.completed_files == 1 }
                 else { assert sum.failed_files == 1 && sum.completed_files == 0 }
                 if name == "published" { assert sum.errors[0].contains(RENAME_UNCONFIRMED) }
+            }
+            // Upload elsewhere while the pane shows /visible. Its fresh
+            // listing must use the publisher and honor a trust change.
+            for name in ["once", "zero", "twice", "fallback"] {
+                if name == "fallback" { cfg.known_hosts = "${cfg.known_hosts}.fallback" }
+                let opts = EngineOptions { max_workers: 8, max_retries: 0, verify_sha256: true, show_progress: false }
+                let job = SolJob { op: .Upload, cfg: cfg.clone(), opts, approved: true,
+                                    feat: ServerFeatures { probed: true, utf8: true, size: true, mdtm: true, mfmt: true, rest_stream: true },
+                                    local: root.clone(), paths: ["$root/$name"], destination: "/drop", remote: "/visible" }
+                let meter = TransferMeter { stage_id: "11-56" }
+                watch_rows(mut meter, transfer_rows(job), 0)
+                let notices = std.sync.Mutex.new(ChildBoard {})
+                defer { let _ = std.sync.Mutex.into_inner(move notices) }
+                let reply = execute_job(job, meter, transfer_slots(8), notices)
+                assert reply.summary is .Some(sum) && sum.completed_files == 1 && sum.failed_files == 0
+                if name == "once" || name == "zero" {
+                    assert reply.error.is_empty()
+                    assert reply.remote is .Some(dir) && dir.path == "/visible" &&
+                           dir.items.len() == 1 && dir.items[0].name == "sibling"
+                } else {
+                    assert reply.remote is .None && reply.error.contains("revocation")
+                }
             }
         } else {
             assert std.sys.Env.var("MIFTP_RENAME_PORT") is .None && std.sys.Env.var("MIFTP_RENAME_HOSTS") is .None

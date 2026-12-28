@@ -16,6 +16,7 @@ priv struct BatchStart {
 pub struct WaitingJobs {
     priv order: std.VecDeque<BatchStart> = std.VecDeque.new<BatchStart>()
     priv slots: Vec<SolJob> = []
+    priv tabs: TabUsage = TabUsage {}
     priv free: Vec<u64> = []
     priv page_serial: u64 = 0
     // Count unscheduled, unpaused jobs by priority. Link, unlink and
@@ -50,6 +51,7 @@ pub fn WaitingJobs.front(q: WaitingJobs) -> Option<view SolJob> { q.get(0) }
 priv fn hold_batch(mut q: WaitingJobs, move job: SolJob) -> u64 {
     // A shared page belongs to one queue and its exact sequence of jobs.
     if job.waiting_pages.group != 0 { job.waiting_pages = WaitingPages {} }
+    count_tab(mut q.tabs, job.tab_id)
     let slot = (try q.free.pop()).ok() ?? q.slots.len()
     if slot == q.slots.len() { q.slots.push(move job) }
     else { q.slots[slot] = move job }
@@ -91,6 +93,7 @@ priv fn unlink_front(mut q: WaitingJobs) -> Option<u64> {
 
 priv fn release_batch(mut q: WaitingJobs, slot: u64) -> SolJob {
     let vacant = SolJob { op: .Idle, cfg: ServerConfig {}, feat: ServerFeatures {}, opts: EngineOptions {}, local: "", remote: "" }
+    release_tab(mut q.tabs, q.slots[slot].tab_id)
     q.free.push(slot)
     std.mem.replace(mut q.slots[slot], move vacant)
 }

@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "A short live selection stays valid after an in-place priority or pause edit" {
+    let s = delta_state("", 16)
+    s.offline.push(TransferRow { local: "/local/0", remote: "/remote/0", op: .Upload,
+        host: "example.org", user: "user", port: 21, size: 0 })
+    select_queue(mut s, 2, false, false)
+    select_queue(mut s, 9, true, false)
+    select_queue(mut s, 16, true, false)
+    adjust_selected(mut s, .High, false)
+    assert s.running[2].priority == 3 && s.running[9].priority == 3 && s.offline[0].priority == 3
+    assert s.waiting_mark is .Some(mark) && current_mark(s, mark, waiting_count(s))
+    select_queue(mut s, 9, true, false)
+    adjust_selected(mut s, .Pause, false)
+    assert queue_marked(s) == 2 && !s.running[9].paused && s.running[2].paused && s.offline[0].paused
+    assert s.waiting_mark is .Some(mark) && current_mark(s, mark, waiting_count(s))
+    select_queue(mut s, 1, false, false)
+    adjust_selected(mut s, .Cancel, false)
+    for i in 0..16 { assert s.running[i].cancelled == (i == 1) }
+    assert s.offline.len() == 1
+    select_queue(mut s, 16, false, false)
+    adjust_selected(mut s, .Cancel, false)
+    assert s.offline.is_empty() && queue_marked(s) == 0
+}
+
+test "Live edits reach reversed batch slots through quick toggles and full updates" {
+    let s = delta_state("", 300)
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    for start in [150u64, 0u64] {
+        let meter = TransferMeter { id: start }
+        for _ in 0..150 { meter.rows.push(FileMeter {}) }
+        live.push_linear(LiveBatch { id: start, first: start, count: 150, meter: std.sync.Shared.new(move meter) })
+    }
+    adjust_waiting(mut s, 149, .Pause)
+    adjust_waiting(mut s, 150, .Pause)
+    adjust_waiting(mut s, 150, .Pause)
+    adjust_waiting(mut s, 299, .Cancel)
+    apply_controls(mut s, live, notices)
+    assert !s.queue_edits && s.control_rows.is_empty()
+    live[1].meter.with { m => assert deferred_file(m.rows[149]) && !file_cancelled(m.rows[149]) }
+    live[0].meter.with { m => assert !deferred_file(m.rows[0]) && file_cancelled(m.rows[149]) }
+    adjust_waiting(mut s, 149, .Pause)
+    select_queue(mut s, 135, false, false)
+    select_queue(mut s, 205, false, true)
+    adjust_selected(mut s, .Pause, false)
+    adjust_waiting(mut s, 9, .Pause)
+    apply_controls(mut s, live, notices)
+    for i in 0..2 {
+        let start = live[i].first
+        live[i].meter.with { m =>
+            for n in 0..150u64 {
+                let at = start+n
+                assert deferred_file(m.rows[n]) == ((at >= 135 && at <= 205) || at == 9)
+            }
+        }
+    }
+    for i in 0..220 { adjust_waiting(mut s, i, .Pause) }
+    apply_controls(mut s, live, notices)
+    for i in 0..2 {
+        let start = live[i].first
+        live[i].meter.with { m =>
+            for n in 0..150u64 {
+                let at = start+n
+                assert deferred_file(m.rows[n]) == (at < 220 && (at < 135 || at > 205) && at != 9)
+            }
+        }
+    }
+    for batch in move live { release_monitor(move batch) }
+}

@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Measure queue searches through the last published row" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { return }
+        for offline in [true, false] {
+            let s = fixture()
+            let job = new_job(s, .Upload)
+            job.destination = "/files"
+            if offline { s.offline.reserve(n) } else { job.paths.reserve(n) }
+            for i in 0..n {
+                let leaf = if i%10 == 0 { "RAPPORT-$i.csv" } else { "report-$i.txt" }
+                if offline {
+                    s.offline.push(TransferRow {
+                        op: .Upload, host: "ft.test", port: 21,
+                        local: "/src/$leaf", remote: "/files/$leaf", size: i,
+                    })
+                } else { job.paths.push("/src/$leaf") }
+            }
+            if !offline { s.queue.push_back(move job) }
+            for (term, expected) in [("r", n), ("report", n*9/10), ("nothing", 0), ("report-?.txt", 9)] {
+                edit(mut s, .QueueSearch)
+                let bytes = std.perf.heap_bytes()
+                let allocs = std.perf.heap_allocs()
+                let start = std.perf.now_ns()
+                insert_text(mut s, term)
+                let peak = 0u64
+                let calls = 0u64
+                while s.queue_search.dirty {
+                    let then = std.perf.now_ns()
+                    refresh_matches(mut s)
+                    peak = std.num.max(peak, std.perf.now_ns()-then)
+                    calls += 1
+                    assert calls < 100000
+                }
+                let total = std.perf.now_ns()-start
+                let allocated = std.perf.heap_bytes()-bytes
+                let count = std.perf.heap_allocs()-allocs
+                assert queue_lines(s) == expected
+                std.sys.Stdio.eprintln("Search n=$n offline=$offline q=$term us=${total/1000} peak_us=${peak/1000} calls=$calls bytes=$allocated allocations=$count")
+            }
+        }
+    }
+}

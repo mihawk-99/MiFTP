@@ -367,6 +367,39 @@ test "Turbo pause preserves the journaled worker's resume precondition" {
     }
 }
 
+priv layer Fs.ShortHashReads(fault: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if fault && at > 0 { fail std.sys.IoError { kind: .Denied, path: "source" } }
+        std.sys.Fs.read_at(fd, at, std.num.min(3, len), mut into)?
+    }
+    ..
+}
+
+test "Upload verification ignores previous buffer contents and propagates short read errors" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-readback") { root =>
+            let path = "$root/source"
+            let buf = std.bytes.Bytes.with_capacity(DATA_CHUNK_BYTES)
+            for text in ["test file", "x", ""] {
+                assert (try std.sys.Fs.write_atomic(path, text)).is_ok()
+                let .Ok(fd) = try open_hash_input(path) else { assert false; return }
+                defer std.sys.Fs.close_quiet(move fd)
+                if !text.is_empty() {
+                    provide { Fs.ShortHashReads(true) } {
+                        assert (try hash_buffered_file(fd, FileMeter {}, mut buf)).is_err()
+                    }
+                }
+                buf.push_str("previous transfer with a longer suffix")
+                let hash = std.crypto.Sha256.new()
+                hash.update(text)
+                provide { Fs.ShortHashReads(false) } {
+                    assert (try hash_buffered_file(fd, FileMeter {}, mut buf)).ok() == .Some(hex_of_digest(hash.finish()))
+                }
+            }
+        }).is_ok()
+    }
+}
+
 priv layer Fs.StopDuringHash(slot: FileMeter, cancel: bool, read: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
         let count = std.sys.Fs.read_at(fd, at, len, mut into)?

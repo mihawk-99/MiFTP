@@ -1,0 +1,186 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Native SDL timestamps are in nanoseconds. Multiple events can queue
+// before the next screen update, even in a single event drain.
+priv fn file_pointer(mut d: Desktop, mut s: SolState, kind: u32, a: u32, r: Rect, stamp: u64)
+    needs { Sol, std.sys.Fs }
+{
+    let ev: SdlEvent = std.Default.default()
+    ev.kind = kind
+    ev.a = a
+    ev.timestamp = stamp
+    ev.b = std.f32.to_bits(((r.x + r.w*0.1)*d.layout.scale).to_f32())
+    ev.c = std.f32.to_bits(((r.y + r.h*0.5)*d.layout.scale).to_f32())
+    event(mut d, mut s, ev)
+}
+
+priv fn file_click(mut d: Desktop, mut s: SolState, r: Rect, stamp: u64, press: u32 = 0x010101)
+    needs { Sol, std.sys.Fs }
+{
+    file_pointer(mut d, mut s, 0x401, press, r, stamp)
+    file_pointer(mut d, mut s, 0x402, press & 255, r, stamp+1)
+}
+
+test "File pane input ignores clicks queued for an earlier row order" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for side in [ActivePane.Local, .Remote] {
+            for change in ["sort", "refresh", "scroll", "tab", "tree", "other", "same"] {
+                let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+                let s = fixture()
+                s.connected = true
+                s.paused = true
+                for i in 0..32 { s.local.items.push(RemoteEntry { name: "z-${100+i}", size: 100000 }) }
+                s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+                sync_rows(mut s, d.layout)
+                draw_dashboard(c, d.layout, s, mut d.hits)
+                record_file_frames(mut d, s, 1000000)
+                let row = fit_target(d.hits, .Row { pane: side, index: 4 })
+                let visible = if side is .Local { "/home/mihawk/archive.bin" } else { "/remote/archive.bin" }
+                let other = if side is .Local { ActivePane.Remote } else { ActivePane.Local }
+                if change == "sort" {
+                    let head = fit_target(d.hits, .Sort { pane: side, column: .Size })
+                    file_click(mut d, mut s, head, 10000000)
+                    assert !desktop_action_pending(s)
+                    assert clicked_file(s, side, 4).ends_with("test.bin")
+                } else if change == "refresh" {
+                    let path = if side is .Local { s.local.path.clone() } else { s.remote.path.clone() }
+                    let items = s.local.items.clone()
+                    items[4].name = "brand-new.bin"
+                    refresh_file_pane(mut s, side, Browser { path, items })
+                } else if change == "scroll" {
+                    if side is .Local { scroll_pane(mut s.local, s.local_rows, 1.0) }
+                    else { scroll_pane(mut s.remote, s.remote_rows, 1.0) }
+                } else if change == "tree" {
+                    if side is .Local { collapse_tree(mut s.local_tree, 0) }
+                    else { populate_tree(mut s.remote_tree, s.remote, true) }
+                } else if change == "tab" {
+                    new_tab(mut s)
+                    s.connected = true
+                    s.remote = Browser { path: "/different", items: s.local.items.clone() }
+                    blur(mut s)
+                } else if change == "other" {
+                    activate(mut s, .Sort { pane: other, column: .Size }, false)
+                }
+                let same = change == "same" || change == "other" || change == "tree"
+                let marked = selected_count(s, side)
+                file_click(mut d, mut s, row, 90000000)
+                file_click(mut d, mut s, row, 220000000, 0x020101)
+                if same {
+                    assert s.queue.pop_front() is .Some(job) && job.paths == [visible.clone()]
+                    continue
+                }
+                if s.queue.get(0) is .Some(job) {
+                    std.sys.Stdio.eprintln("change=$change shown=$visible queued=${job.paths[0]}")
+                }
+                assert s.pending is .None && s.queue.is_empty() && selected_count(s, side) == marked
+                // Old clicks are still stale after the next frame.
+                record_file_frames(mut d, s, 300000000)
+                for mods in [0x40u16, 1] {
+                    d.modifiers = mods
+                    file_pointer(mut d, mut s, 0x401, 0x010101, row, 230000000)
+                    assert s.drag is .None && selected_count(s, side) == marked
+                }
+                d.modifiers = 0
+                file_click(mut d, mut s, row, 240000000, 0x010103)
+                assert s.menu is .None && selected_count(s, side) == marked
+                draw_dashboard(c, d.layout, s, mut d.hits)
+                let current = if side is .Local { s.local.top } else { s.remote.top }
+                let fresh = fit_target(d.hits, .Row { pane: side, index: current+4 })
+                file_click(mut d, mut s, fresh, 310000000)
+                // Repainting a highlight must not block a quick second click.
+                record_file_frames(mut d, s, 330000000)
+                file_click(mut d, mut s, fresh, 320000000, 0x020101)
+                assert s.queue.len() == 1
+            }
+        }
+    }
+}
+
+test "File pane input cancels a stale drop and a context menu after replacement" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for moved in [false, true] {
+            let s = fixture()
+            s.connected = true
+            s.paused = true
+            s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+            let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+            sync_rows(mut s, d.layout)
+            draw_dashboard(c, d.layout, s, mut d.hits)
+            record_file_frames(mut d, s, 1000000)
+            let source = fit_target(d.hits, .Row { pane: .Local, index: 4 })
+            let target = fit_target(d.hits, .Row { pane: .Remote, index: 0 })
+            file_pointer(mut d, mut s, 0x401, 0x010101, source, 10000000)
+            assert s.drag is .Some(_)
+            if moved {
+                let items = s.local.items.clone()
+                items[0].name = "Another"
+                refresh_file_pane(mut s, .Remote, Browser { path: "/remote", items })
+            }
+            file_pointer(mut d, mut s, 0x400, 1, target, 15000000)
+            file_pointer(mut d, mut s, 0x402, 1, target, 20000000)
+            assert s.drag is .None
+            if moved { assert s.queue.is_empty() && s.pending is .None }
+            else { assert s.queue.pop_front() is .Some(job) && job.destination == "/remote/Desktop" }
+            file_click(mut d, mut s, source, 35000000, 0x010103)
+            assert s.menu is .Some(m) && m.menu is .Context
+            refresh_file_pane(mut s, .Local, Browser { path: "/home/mihawk" })
+            assert s.menu is .None
+        }
+    }
+}
+
+test "File pane input keeps file and tree presses on the displayed side of a moving divider" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for painted in [false, true] {
+            let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0, width: 1280, height: 760 }
+            let s = fixture()
+            s.connected = true
+            s.paused = true
+            s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+            sync_rows(mut s, d.layout)
+            draw_dashboard(c, d.layout, s, mut d.hits)
+            record_file_frames(mut d, s, 1000000)
+            let row = fit_target(d.hits, .Row { pane: .Local, index: 4 })
+            let branch = fit_target(d.hits, .Tree { pane: .Local, index: s.local_tree.top, expand: false })
+            let split = fit_target(d.hits, .Split(.Log))
+            let moved = box(split.x, split.y-LINE_H-0.5*split.h, split.w, split.h)
+            file_pointer(mut d, mut s, 0x401, 0x010101, split, 10000000)
+            file_pointer(mut d, mut s, 0x400, 1, moved, 20000000)
+            file_pointer(mut d, mut s, 0x402, 1, moved, 30000000)
+            assert row_at(s.local, d.layout, d.layout.local, row.y+row.h*0.5) == .Some(5)
+            if painted {
+                draw_dashboard(c, d.layout, s, mut d.hits)
+                record_file_frames(mut d, s, 300000000)
+            }
+            file_click(mut d, mut s, row, 90000000)
+            file_click(mut d, mut s, row, 220000000, 0x020101)
+            if s.queue.get(0) is .Some(job) {
+                std.sys.Stdio.eprintln("Divider painted=$painted showed archive.bin, selected ${job.paths[0]}")
+            }
+            assert s.queue.is_empty() && s.pending is .None && s.local.selected == 0
+            file_click(mut d, mut s, branch, 230000000)
+            assert s.pending is .None
+        }
+    }
+}

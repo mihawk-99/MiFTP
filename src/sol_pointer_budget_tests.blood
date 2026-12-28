@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Row hover shows the marked hint without copying the file pane" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let s = SolState { connected: true }
+        let art = load_art()
+        defer drop_art(art)
+        let a = Sol.surface(0, 1920, 64)
+        let b = Sol.surface(0, 1920, 64)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        let v = layout_for(1920, 900)
+        v.h = STATUS_H
+        let count = 8192u64
+        for i in 0..count {
+            s.local.items.push(RemoteEntry { name: "local-$i" })
+            s.remote.items.push(RemoteEntry { name: "remote-$i" })
+        }
+        for side in [ActivePane.Local, ActivePane.Remote] {
+            s.hover = .Row { pane: side, index: count-1 }
+            assert !action_hint(s, s.hover).is_empty()
+            for (surface, marked) in [(a, false), (b, true)] {
+                if marked {
+                    if side is .Local { select_row(mut s.local, count-1, 10) }
+                    else { select_row(mut s.remote, count-1, 10) }
+                }
+                let c = canvas(surface, art, 1.0)
+                defer drop_canvas(c)
+                tint(c.cr, palette(s).body, 1.0)
+                Sol.paint(c.cr)
+                let before = std.perf.heap_bytes()
+                status_bar(c, v, s)
+                let bytes = std.perf.heap_bytes()-before
+                assert bytes < 65536
+            }
+            assert !equal_focus_frames(a, b)
+            s.hover = .Row { pane: side, index: count }
+            assert action_hint(s, s.hover).is_empty()
+        }
+    }
+}
+
+test "Tree context menu checks the target without copying sibling branches" {
+    provide { std.sys.Host } {
+        let s = SolState { connected: true }
+        let count = 8192u64
+        for i in 0..count {
+            s.local_tree.nodes.push(Branch { path: "/work/$i", depth: 1 })
+            s.remote_tree.nodes.push(Branch { path: "/server/$i", depth: 1 })
+        }
+        s.local.path = "/work/8191"
+        s.remote.path = "/server/8191"
+        for side in [ActivePane.Local, ActivePane.Remote] {
+            let before = std.perf.heap_bytes()
+            for i in [count, 0, count-1] {
+                context_menu(mut s, .Tree { pane: side, index: i, expand: false }, 120.0, 60.0)
+                assert (s.menu is .Some(_)) == (i == count-1)
+            }
+            assert s.active == side
+            let bytes = std.perf.heap_bytes()-before
+            assert bytes < 65536
+        }
+    }
+}

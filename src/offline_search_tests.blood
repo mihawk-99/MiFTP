@@ -1,0 +1,109 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "A broad offline filter yields without exposing stale hits after edits" {
+    provide { Sol } {
+        let s = fixture()
+        let job = queue_test_job(s, .Upload, "/src/file.txt", "/dest", 2)
+        let row = transfer_row(job, 0)
+        for i in 0..65536 { s.offline.push(row.clone()) }
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0 && queue_marked(s) == 0
+        adjust_waiting(mut s, 0, .Cancel)
+        while s.queue_search.scanning { refresh_matches(mut s) }
+        assert queue_lines(s) == 65535 && s.queue_search.order == queue_projection(mut s).order
+        s.offline.push(row.clone())
+        queue_changed(mut s)
+        edit(mut s, .QueueSearch)
+        apply_query(mut s, "*.txt", .Queued)
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        adjust_waiting(mut s, 0, .Pause)
+        while s.queue_search.scanning { refresh_matches(mut s) }
+        assert s.queue_search.order.len() == 65535 && !includes_parent(s.queue_search, 0)
+        assert s.queue_search.order == queue_projection(mut s).order
+        apply_query(mut s, "file", .Paused)
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        adjust_waiting(mut s, 0, .Last)
+        while s.queue_search.scanning { refresh_matches(mut s) }
+        assert s.queue_search.order == [65535u64]
+    }
+}
+
+test "Offline search clears private hits for tab switches, replacements and forced selection" {
+    provide { Sol } {
+        let s = fixture()
+        let job = queue_test_job(s, .Upload, "/src/file.txt", "/dest", 2)
+        let row = transfer_row(job, 0)
+        for i in 0..65536 { s.offline.push(row.clone()) }
+        s.failed.push(row.clone())
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "file")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        activate(mut s, .QueueTab(.Failed), false)
+        assert queue_lines(s) == 1 && !s.queue_search.scanning
+        activate(mut s, .QueueTab(.Waiting), false)
+        assert queue_lines(s) == 65536
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.txt")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.csv")
+        refresh_matches(mut s)
+        handle_key(mut s, 13, 0, false)
+        handle_key(mut s, 'a', 0xc0, false)
+        assert queue_marked(s) == 0 && queue_lines(s) == 0
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.txt")
+        refresh_matches(mut s)
+        handle_key(mut s, 13, 0, false)
+        handle_key(mut s, KEY_END, 0, false)
+        assert s.queue_caret == .Some(65535) && queue_marked(s) == 1
+    }
+}
+
+test "Offline filter input during a checkpoint deletes only the first still eligible file after reload" {
+    provide { Sol, std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "offline-filter") { dir =>
+            let s = SolState { queue_path: "$dir/queue.json", queue_dirty: true }
+            for i in 0..65537 {
+                let name = if i%3 == 0 { "item-$i.txt" } else { "file-$i.bin" }
+                s.offline.push(TransferRow {
+                    local: "/incoming/$name", remote: "/data/$name", op: .Download,
+                    host: "127.0.0.1", port: 21, user: "anonymous", size: 0, policy: .Overwrite,
+                })
+            }
+            edit(mut s, .QueueSearch)
+            insert_text(mut s, "file-?.bin")
+            refresh_matches(mut s)
+            assert s.queue_search.scanning && queue_lines(s) == 0
+            let .Some(save) = move start_checkpoint(mut s, true, true) else { assert false; return }
+            adjust_waiting(mut s, 1, .Pause)
+            save_snapshot(mut save)
+            finish_checkpoint(mut s, move save)
+            assert s.queue_dirty && !s.queue_save_error
+            checkpoint_queue(mut s, true)
+            let restored = SolState {}
+            load_queue(mut restored, s.queue_path)
+            assert restored.offline.len() == 65537 && restored.offline[1].paused && !filtering(restored.queue_search)
+            apply_query(mut restored, "", .Queued)
+            edit(mut restored, .QueueSearch)
+            insert_text(mut restored, "*.bin")
+            refresh_matches(mut restored)
+            assert restored.queue_search.scanning && queue_lines(restored) == 0
+            handle_key(mut restored, KEY_DOWN, 0, false)
+            assert restored.queue_caret == .Some(2) && queue_marked(restored) == 1
+            handle_key(mut restored, 127, 0, false)
+            assert restored.offline.len() == 65536 && restored.offline[1].remote == "/data/file-1.bin"
+            assert restored.offline[2].remote == "/data/item-3.txt"
+        }).is_ok()
+    }
+}

@@ -74,6 +74,8 @@ python3 packaging/verify.py --glibc --desktop /path/to/MiFTP-1.0.0-x86_64.AppIma
 
 A Debian 13.8 build required `GLIBC_2.39` and `GLIBC_ABI_DT_RELR`. The AppImage started with the Ubuntu 24.04 loader and glibc 2.39 in an isolated filesystem. A CachyOS build of the same sources required `GLIBC_2.43` and failed on that runtime. Test the desktop and transfers on each supported distribution.
 
+On December 28 two clean builds in separate Debian 13.8 directories produced byte-identical Linux executables and unsigned AppImages. The test AppImage had SHA-256 prefix `018c677d835f` and the same glibc requirements as the Debian build above. It passed the isolated Ubuntu loader check, command-line and desktop smoke tests, and FTPS certificate checks. This covers one host and a compatibility fixture. Native runs on other distributions are still needed.
+
 ### FTPS on other distributions
 
 OpenSSL in a Debian-built AppImage looks for the system trust store under `/usr/lib/ssl`. If both compiled locations are absent, MiFTP tries the first available system bundle at `/etc/ssl/cert.pem`, `/etc/ssl/certs/ca-certificates.crt` or `/etc/pki/tls/certs/ca-bundle.crt`. An existing trust location, `SSL_CERT_FILE` or `SSL_CERT_DIR` keeps OpenSSL’s usual lookup rules. An explicit CA file in Site Manager or `--ca-file` takes precedence. A failed certificate check ends the connection.

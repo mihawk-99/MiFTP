@@ -54,7 +54,14 @@ class FTP(socketserver.StreamRequestHandler):
                     with conn:
                         # One lane caps the serial case. Others overlap.
                         with server.gates[kind]:
-                            time.sleep(.018)
+                            # The first two settings can encounter a cold
+                            # backend. The server still has just one lane.
+                            # Leave room for scheduler jitter in the
+                            # two-read warm confirmation on busy CI hosts.
+                            if kind in ("cold", "capped"):
+                                time.sleep(.090 if len(server.reads[kind]) <= 6 else .050)
+                            else:
+                                time.sleep(.018)
                             conn.sendall(bytes(int(count)))
                     reply = "226 Complete"
                 else:
@@ -71,8 +78,8 @@ def run():
         server.logins = server.refused = 0
         server.reads = defaultdict(list)
         server.unexpected = []
-        server.gates = {k: threading.Semaphore(1 if k == "serial" else 8)
-                        for k in ("mixed", "large", "serial")}
+        server.gates = {k: threading.Semaphore(1 if k in ("serial", "cold", "capped") else 8)
+                        for k in ("mixed", "large", "serial", "cold", "capped")}
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -93,13 +100,16 @@ def run():
     assert not server.unexpected, server.unexpected
     assert set(server.reads) == set(server.gates)
     assert server.refused == 1, f"refused connection attempted {server.refused} times"
-    assert server.logins - server.refused <= 24, "connections must be reused across widths"
+    tested = sum(map(int, re.findall(r"tested=(\d+)", text)))
+    assert server.logins - server.refused == tested, "connections must be reused across widths"
     assert len(set(name for name, _, _ in server.reads["mixed"])) > 1
     assert all(name.startswith("file-") for name, _, _ in server.reads["mixed"])
     assert len(set(offset for _, offset, _ in server.reads["large"])) > 1
-    assert all(sum(n for _, _, n in v) <= 16 * 1024**2 for v in server.reads.values())
+    assert all(sum(n for _, _, n in v) <= 15 * 1024**2 + 512 * 1024 for v in server.reads.values())
     assert re.search(r"probe serial workers=[12] ", text), text
     assert re.search(r"probe large workers=[48] ", text), text
+    assert re.search(r"probe cold workers=[12] ", text), text
+    assert re.search(r"probe capped workers=[12] .*tested=3 ", text), text
 
 
 if __name__ == "__main__":

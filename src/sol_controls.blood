@@ -33,6 +33,41 @@ priv fn choose_waiting(s: SolState, index: u64) -> Option<RowChoice> {
     .None
 }
 
+// A repaint can be pending after Select All or a transfer can finish
+// under an open menu. Resolve commands from a surviving selection.
+priv fn selected_waiting_choice(s: SolState, preferred: u64) -> Option<RowChoice> {
+    if queue_selected(s, preferred) { return choose_waiting(s, preferred) }
+    if s.queue_caret is .Some(i) && queue_selected(s, i) { return choose_waiting(s, i) }
+    if s.queue_anchor is .Some(i) && queue_selected(s, i) { return choose_waiting(s, i) }
+    if s.waiting_mark is .Some(mark) && current_mark(s, mark, waiting_count(s)) {
+        if mark.row is .Some(i) { return choose_waiting(s, i) }
+        if mark.span is .Some(span) { return choose_waiting(s, span.start) }
+        return .None
+    }
+    // Select All can leave the caret unset. A filter may hide row zero.
+    if filtering(s.queue_search) && !s.queue_search.order.is_empty() {
+        let first = s.queue_search.order[0]
+        if queue_selected(s, first) { return choose_waiting(s, first) }
+    }
+    for i in 0..s.pending_rows.len() {
+        if s.running[s.pending_rows[i]].selected { return choose_waiting(s, i) }
+    }
+    let base = s.pending_rows.len()
+    for j in 0..s.queue.len() {
+        let .Some(job) = s.queue.get(j) else { break }
+        if !job.picks.is_empty() {
+            for i in 0..job.paths.len() {
+                if job.picks.contains(i) { return choose_waiting(s, base+i) }
+            }
+        }
+        base += job.paths.len()
+    }
+    for i in 0..s.offline.len() {
+        if s.offline[i].selected { return choose_waiting(s, base+i) }
+    }
+    .None
+}
+
 priv fn priority_name(priority: u8) -> str {
     if priority == 3 { "High" } else if priority == 1 { "Low" } else { "Normal" }
 }
@@ -59,9 +94,6 @@ priv fn detach_path(mut job: SolJob, index: u64) -> SolJob {
     let aliases = std.mem.replace(mut job.aliases, std.Map.new<str, str>())
     reset_path_caches(mut job)
     let one = job.clone()
-    let name = basename_of(paths[index])
-    if guards.remove(name.clone()) is .Some(pair) { one.guards.insert_str_view(name, move pair) }
-    if aliases.remove(name.clone()) is .Some(alias) { one.aliases.insert_str_view(name, move alias) }
     one.endpoints = detach_endpoints(mut job.endpoints, index)
     if picks.detach(index) { one.picks.set(0, true) }
     if (try paths.remove(index)) is .Ok(path) { one.paths.push(move path) }
@@ -73,6 +105,21 @@ priv fn detach_path(mut job: SolJob, index: u64) -> SolJob {
     job.picks = move picks
     job.guards = move guards
     job.aliases = move aliases
+    // A sibling may share this basename. Leave its lookup intact and
+    // copy just the detached row's evidence without scanning the batch.
+    if !one.paths.is_empty() && (!job.guards.is_empty() || !job.aliases.is_empty()) {
+        let name = basename_view(one.paths[0])
+        if !job.guards.is_empty() {
+            if job.guards.get_cloned_str(name) is .Some(pair) {
+                one.guards.insert_str_view(name, move pair)
+            } else {
+                // A missing comparison must still trigger sync preflight.
+                one.guards.insert_str_view(job.guards.keys_view()[0], job.guards.values_view()[0].clone())
+            }
+        }
+        if job.aliases.get_cloned_str(name) is .Some(alias) { one.aliases.insert_str_view(name, move alias) }
+        if job.guards.is_empty() { compact_aliases(mut job) }
+    }
     move one
 }
 
@@ -89,7 +136,7 @@ priv fn adjust_waiting(mut s: SolState, index: u64, command: RowCommand) {
             s.queue_order_dirty = true
         }
         update_live_row(mut s.running[i], command)
-        s.queue_edits = true
+        note_control(mut s, i)
         if command is .First | .Last { queue_changed(mut s) }
         else {
             touch_running(mut s.running_index, i)
@@ -174,6 +221,15 @@ priv fn take_batch(mut s: SolState, index: u64) -> Option<SolJob> {
     move chosen
 }
 
+// Preserve the full refresh after a reorder, timer or structural edit.
+// Short bursts of clicks can publish just the changed worker rows.
+priv fn note_control(mut s: SolState, row: u64) {
+    if s.queue_edits && s.control_rows.is_empty() { return }
+    s.queue_edits = true
+    if s.control_rows.len() < 128 { s.control_rows.push(row) }
+    else { s.control_rows.clear() }
+}
+
 priv fn set_control(slot: FileMeter, row: TransferRow) {
     slot.priority.store(row.priority, .Release)
     slot.rank.store(row.rank, .Release)
@@ -186,8 +242,16 @@ priv fn apply_controls(mut s: SolState, live: Vec<LiveBatch>, notices: std.sync.
     for i in 0..live.len() {
         let first = live[i].first
         live[i].meter.with { meter =>
-            for j in 0..meter.rows.len() {
-                if !s.running[first + j].archived { set_control(meter.rows[j], s.running[first + j]) }
+            if s.control_rows.is_empty() {
+                for j in 0..meter.rows.len() {
+                    if !s.running[first+j].archived { set_control(meter.rows[j], s.running[first+j]) }
+                }
+            } else {
+                for row in s.control_rows {
+                    if row >= first && row-first < meter.rows.len() && !s.running[row].archived {
+                        set_control(meter.rows[row-first], s.running[row])
+                    }
+                }
             }
             notices.with { mut board =>
                 for change in s.child_edits {
@@ -199,6 +263,7 @@ priv fn apply_controls(mut s: SolState, live: Vec<LiveBatch>, notices: std.sync.
         }
     }
     s.child_edits.clear()
+    s.control_rows.clear()
     s.queue_edits = false
 }
 
@@ -246,6 +311,7 @@ priv fn expand_transfer(mut s: SolState, index: u64) {
     // A filter can reveal matching children independently of expansion.
     // Selecting their parent must preserve the unfiltered folder state.
     if filtering(s.queue_search) {
+        if !(s.queue_search.layout is .Detailed) { return }
         let line = filtered_position(s.queue_search, index, true)
         if line >= s.queue_search.lines.len() || s.queue_search.lines[line].index != index || s.queue_search.lines[line].revealed { return }
     }

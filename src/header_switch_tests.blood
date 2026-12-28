@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Switching between large headers restores names and keeps marks by file" {
+    let n = BACKGROUND_ROWS+5
+    for legacy in [false, true] {
+        let pane = text_listing(n, n/17, legacy)
+        select_row(mut pane, n-1, 15)
+        choose(mut pane, 20, 15, false, true)
+        let focus = pane.items[pane.selected].name.clone()
+        let anchor = pane.items[pane.anchor].name.clone()
+        let expected = pane.clone()
+        for column in [Column.Modified, .Size, .Type, .Type, .Mode, .Mode, .Name, .Name, .Size, .Size, .Name] {
+            expected.reverse = expected.column == column && !expected.reverse
+            expected.column = column
+            order_items(mut expected)
+            sort_column(mut pane, column, 15)
+            assert pane.items == expected.items && pane.reverse == expected.reverse
+            assert pane.marked.names == expected.marked.names && pane.marked.all == expected.marked.all
+            assert pane.items[pane.selected].name == focus && pane.items[pane.anchor].name == anchor
+        }
+    }
+}
+
+test "Measure switching between headers after the first sort" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { return }
+        let pane = text_listing(n, n/17, false)
+        for i in 0..n { pane.items[i].size = (i*21379)%4096 }
+        select_row(mut pane, n/3, 12)
+        let focus = pane.items[pane.selected].name.clone()
+        let step = 0u64
+        for column in [Column.Size, .Name, .Type, .Type, .Name, .Modified, .Size, .Type, .Mode, .Name] {
+            let before = std.perf.heap_bytes()
+            let start = std.perf.now_ns()
+            sort_column(mut pane, column, 12)
+            let us = (std.perf.now_ns()-start)/1000
+            let bytes = std.perf.heap_bytes()-before
+            assert pane.items[pane.selected].name == focus && pane.marked.has_row(focus)
+            for i in 1..n {
+                assert entry_order(pane.items[i-1], pane.items[i], column, pane.reverse) is .Less
+            }
+            std.sys.Stdio.eprintln("Switch step=$step n=$n us=$us bytes=$bytes")
+            step += 1
+        }
+    }
+}
+
+test "Name positions on a large non-name column support comparisons and external drags" {
+    let n = BACKGROUND_ROWS+3
+    for mixed in [true, false] {
+        let source = if mixed { text_listing(n, n/13, false) } else { wide_remote_listing(n) }
+        for column in [Column.Type, .Modified, .Mode, .Size] {
+            let pane = source.clone()
+            select_all(mut pane)
+            sort_column(mut pane, column, 12)
+            for reverse in [false, true] {
+                if reverse { sort_column(mut pane, column, 12) }
+                let .Some(index) = pane.name_order else { assert false; return }
+                assert index.rows.len() == (if mixed { n } else { 0u64 })
+                for i in 0..n {
+                    if i%73 != 0 && i != n-1 && i+1 != index.dirs && i != index.dirs { continue }
+                    let item = source.items[i].clone()
+                    let .Some(at) = name_index_position(pane, index, item.name, item.is_dir) else { assert false; return }
+                    assert pane.items[at] == item && locate(pane, item.name, n) == at
+                    assert marked_name(pane, item.name, .None)
+                    assert has_peer(pane, item)
+                    assert !has_peer(pane, RemoteEntry { is_dir: !item.is_dir, ..item.clone() })
+                    assert !has_peer(pane, RemoteEntry { size: item.size+1, ..item.clone() })
+                }
+                assert !marked_name(pane, "unlisted", .None)
+                assert locate(pane, "unlisted", 99) == 99
+                assert !has_peer(pane, RemoteEntry { name: "unlisted" })
+            }
+        }
+    }
+}

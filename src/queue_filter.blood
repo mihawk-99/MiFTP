@@ -103,6 +103,32 @@ priv fn large_search(s: SolState) -> bool {
     false
 }
 
+// Partial results stay private until all restored rows have been checked.
+priv struct OfflineHits {
+    revision: u64
+    count: u64
+    paused: bool
+    order: Vec<u64>
+    included: Vec<u64>
+}
+
+// In a single flat batch or a restored file list, the logical row
+// number already gives us the exact file offset. Reconstruct just the
+// visible rows instead of storing a second copy of every match.
+@derive(Copy)
+priv enum HitLayout { Detailed, Batch, Offline }
+
+priv fn filtered_count(search: QueueSearch) -> u64 {
+    if search.layout is .Detailed { search.lines.len() } else { search.order.len() }
+}
+
+priv fn filtered_hit(search: QueueSearch, line: u64) -> QueueHit {
+    if search.layout is .Detailed { return search.lines[line] }
+    let index = search.order[line]
+    if search.layout is .Offline { QueueHit { index, offset: index, offline: true } }
+    else { QueueHit { index, offset: index, job: .Some(0) } }
+}
+
 // Logical parent indices are dense. During each progress update, keep
 // membership in one bit per possible parent instead of rebuilding a hash
 // table with up to a million entries. Children share their parent's bit.
@@ -116,8 +142,10 @@ priv struct QueueSearch {
     // While typing, yield between batches of complete history rows.
     // A narrower literal reuses the previous order without copying rows.
     scanning: bool = false
+    building: Option<OfflineHits> = .None
     candidates: Vec<u64> = []
     cursor: u64 = 0
+    layout: HitLayout = .Detailed
     lines: Vec<QueueHit> = []
     order: Vec<u64> = []
     included: Vec<u64> = []
@@ -303,8 +331,10 @@ priv struct NameSlice {
     examined: u64 = 0
 }
 
+priv const SEARCH_SLICE_NS: u64 = 4000000
+
 priv fn yield_search(start: u64, count: u64) -> bool {
-    count != 0 && count%256 == 0 && (count >= 32768 || std.perf.now_ns()-start >= 4000000)
+    count != 0 && count%256 == 0 && (count >= 32768 || std.perf.now_ns()-start >= SEARCH_SLICE_NS)
 }
 
 priv fn cache_names(mut names: Vec<bool>, term: QueuePattern, files: Vec<ChildFile>, end: u64) {
@@ -456,13 +486,22 @@ priv fn cache_waiting_paths(mut job: SolJob, term: QueuePattern, revision: u64, 
         job.search = PathMatches { revision, parent }
     }
     if job.search.parent { return true }
+    if job.search.names.is_empty() && job.paths.len() >= INTERACTIVE_SEARCH_ROWS {
+        job.search.names.reserve(job.paths.len())
+    }
     // A suffix like "*.log" must not select a whole directory named logs.log.
-    let target = term.slash || (term.glob && !term.suffix) || !job.target_name.is_empty() || !job.aliases.is_empty()
+    // A literal-start glob cannot match an absolute slash-prefixed target.
+    // Its leaf was checked with the source unless this job renames it.
+    let path_glob = term.glob && !term.suffix
+    let target = term.slash || !job.target_name.is_empty() || !job.aliases.is_empty() ||
+                 (path_glob && (!job.destination.starts_with("/") || term.text.starts_with("*") || term.text.starts_with("?")))
     for i in job.search.names.len()..job.paths.len() {
         if slice.start != 0 && yield_search(slice.start, slice.examined) { return false }
         let path = job.paths[i]
+        // A root drop has no basename, leaving the destination as the displayed target.
+        let check_target = target || (term.glob && (path.is_empty() || path.ends_with("/")))
         let hit = queue_path_match(term, path) ||
-                  (target && queue_path_match(term, std.path.join(job.destination, transfer_name(job, path))))
+                  (check_target && queue_path_match(term, std.path.join(job.destination, transfer_name(job, path))))
         job.search.names.push(hit)
         slice.examined += 1
     }
@@ -539,7 +578,8 @@ priv fn match_waiting(mut out: QueueSearch, term: QueuePattern, mut job: SolJob,
     let _ = cache_waiting_paths(mut job, term, out.revision, mut slice)
     for i in 0..job.paths.len() {
         if job.search.parent || job.search.names[i] {
-            append_hit(mut out, QueueHit { index: base+i, job: .Some(j), offset: i })
+            if out.layout is .Batch { append_parent(mut out, i) }
+            else { append_hit(mut out, QueueHit { index: base+i, job: .Some(j), offset: i }) }
         }
     }
 }
@@ -584,7 +624,7 @@ priv fn finish_queue_search(mut s: SolState) {
 // open. Keep the order, marks and any unfinished history scan intact.
 // State filters can hide individual children, so reproject those normally.
 priv fn resize_matching_folder(mut search: QueueSearch, index: u64, count: u64) -> bool {
-    if !filtering(search) || search.mode is .Active | .Paused | .Queued | .Errors | .Skipped { return false }
+    if !(search.layout is .Detailed) || !filtering(search) || search.mode is .Active | .Paused | .Queued | .Errors | .Skipped { return false }
     let line = filtered_position(search, index, true)
     if line >= search.lines.len() || search.lines[line].index != index || search.lines[line].revealed { return false }
     let parent = search.lines[line]
@@ -629,6 +669,10 @@ priv fn queue_projection(mut s: SolState) -> QueueSearch {
     }
     for j in 0..s.queue.len() {
         let .Some(slot) = batch_slot(s.queue, j) else { break }
+        if base == 0 && s.queue.len() == 1 && s.offline.is_empty() &&
+           s.queue.slots[slot].paths.len() >= INTERACTIVE_SEARCH_ROWS && s.queue.slots[slot].resume_tree is .None {
+            out.layout = .Batch
+        }
         match_waiting(mut out, term, mut s.queue.slots[slot], j, base, s.paused)
         base += s.queue.slots[slot].paths.len()
     }
@@ -655,12 +699,50 @@ priv fn queue_projection(mut s: SolState) -> QueueSearch {
     move out
 }
 
+// Build the flat offline projection while scanning names. Check the
+// queue revision each time before relying on an earlier row position.
+// An edit, reconnect or folder sends us back to the usual full recheck.
+priv fn scan_offline(mut s: SolState) -> bool {
+    let previous = std.mem.replace(mut s.queue_search.building, .None)
+    if s.offline.len() < INTERACTIVE_SEARCH_ROWS || !s.queue.is_empty() || !s.pending_rows.is_empty() { return false }
+    let start = std.perf.now_ns()
+    let first = s.queue_search.examined
+    let out = QueueSearch { revision: s.queue_search.revision, mode: s.queue_search.mode, layout: .Offline }
+    if previous is .Some(old) {
+        if old.revision != s.queue_revision || old.count != s.offline.len() || old.paused != s.paused { return false }
+        out.order = move old.order
+        out.included = move old.included
+    } else if first != 0 { return false }
+    let term = waiting_pattern(s)
+    let i = first
+    while i < s.offline.len() {
+        if !s.offline[i].children.is_empty() { return false }
+        if yield_search(start, i-first) { break }
+        if scoped(out.mode, s.offline[i].op, false, s.paused || s.offline[i].paused, s.offline[i].priority, true, s.offline[i].start_utc) &&
+           match_parent(mut s.offline[i], term, out.revision) {
+            append_parent(mut out, i)
+        }
+        i += 1
+    }
+    if i < s.offline.len() {
+        s.queue_search.examined = i
+        s.queue_search.building = .Some(OfflineHits {
+            revision: s.queue_revision, count: s.offline.len(), paused: s.paused,
+            order: move out.order, included: move out.included,
+        })
+        return true
+    }
+    out.phrase = s.queue_search.phrase.clone()
+    s.queue_search = move out
+    true
+}
+
 priv fn refresh_matches(mut s: SolState) {
     if !s.queue_search.dirty { return }
     defer refresh_queue_cursor(mut s)
     if !queue_scope_available(s.chosen_tab, s.queue_search.mode) { s.queue_search.mode = .All }
     if !filtering(s.queue_search) {
-        if s.queue_search.scanning || s.queue_search.history is .Some(_) || !s.queue_search.lines.is_empty() {
+        if s.queue_search.scanning || s.queue_search.history is .Some(_) || !(s.queue_search.layout is .Detailed) || !s.queue_search.lines.is_empty() {
             s.queue_search = QueueSearch { revision: s.queue_search.revision }
         }
         s.queue_search.dirty = false
@@ -684,10 +766,17 @@ priv fn refresh_matches(mut s: SolState) {
             }
             return
         }
-        if s.chosen_tab is .Waiting && s.queue_search.history is .None && !waiting_names_ready(mut s) { return }
+        if s.chosen_tab is .Waiting && s.queue_search.history is .None {
+            if scan_offline(mut s) {
+                if s.queue_search.scanning { return }
+            } else if !waiting_names_ready(mut s) { return }
+        }
     }
-    let next = queue_projection(mut s)
-    s.queue_search = move next
+    if s.queue_search.dirty {
+        s.queue_search.building = .None
+        let next = queue_projection(mut s)
+        s.queue_search = move next
+    }
     // Do not let a status transition leave an invisible selection behind.
     if filtering(s.queue_search) && queue_marked(s) != 0 {
         mark_queue(mut s, QueueRange { start: 0, end: 0, keep: true })
@@ -763,6 +852,7 @@ priv fn queue_changed(mut s: SolState, rematch: bool = true, moved: bool = true)
     // An arbitrary command can alter any slot, shift a whole batch, or
     // change its recovery policy. Meter updates and targeted edits can invalidate individual pages.
     s.running_index = RunningIndex {}
+    s.control_rows.clear()
     queue_progress(mut s, rematch, moved)
 }
 

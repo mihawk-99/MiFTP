@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "A root destination keeps its suffix match through dispatch" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/folder.log"
+    job.paths = ["/", "/src/other.bin"]
+    s.queue.push_back(move job)
+    assert choose_waiting(s, 0) is .Some(one) && one.remote == "/folder.log"
+    apply_query(mut s, "*.log", .All)
+    let before = s.queue_search.order.clone()
+    let .Some(batch) = next_ready(mut s) else { assert false; return }
+    begin_job(mut s, move batch, true)
+    refresh_matches(mut s)
+    assert s.queue_search.order == [0u64]
+    assert before == s.queue_search.order
+}
+
+test "Queue menu removes commands when its last selected row finishes" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/data"
+    job.paths = ["/src/same", "/src/same"]
+    s.running = transfer_rows(job)
+    sync_queue_rows(mut s)
+    apply_query(mut s, "same", .All)
+    select_queue(mut s, 0, false, false)
+    let hits: Vec<Target> = []
+    target(mut hits, box(0.0, 0.0, 40.0, 20.0), .QueueItem(0))
+    keyboard_queue_menu(mut s, hits)
+    assert s.queue_choice is .Some(choice) && choice.selected
+    s.running[0].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [0u64] })
+    refresh_matches(mut s)
+    assert queue_marked(s) == 0
+    let entries = menu_entries(s, .Queue)
+    for entry in entries { assert !(entry.action is .Adjust(_)) }
+}
+
+test "Compact queue matches preserve a range through dispatch and completion" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/data"
+    let n = 65536u64
+    for i in 0..n { job.paths.push(if i%3 == 1 { "/src/hit.txt" } else { "/src/miss.bin" }) }
+    s.queue.push_back(move job)
+    apply_query(mut s, "*.txt", .Queued)
+    assert queue_lines(s) == n/3
+    queue_key(mut s, KEY_HOME, false, false, false)
+    queue_key(mut s, KEY_END, false, true, false)
+    assert queue_marked(s) == n/3 && s.queue_anchor == .Some(1) && s.queue_caret == .Some(n-3)
+    s.queue_choice = choose_waiting(s, 1)
+    let .Some(batch) = next_ready(mut s) else { assert false; return }
+    begin_job(mut s, move batch, true)
+    refresh_matches(mut s)
+    assert queue_marked(s) == n/3 && s.queue_anchor == .Some(1) && s.queue_caret == .Some(n-3)
+    s.running[1].started = true
+    s.running[4].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { first_start: 1, last_start: 1, finished: [4u64] })
+    refresh_matches(mut s)
+    assert queue_marked(s) == n/3-2 && s.queue_anchor is .None && s.queue_caret == .Some(n-4)
+    assert s.queue_search.order == queue_projection(mut s).order
+    adjust_chosen(mut s, .High)
+    for i in 0..n {
+        assert (s.running[i].priority == 3) == (i%3 == 1 && i > 4)
+    }
+}

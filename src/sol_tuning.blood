@@ -48,7 +48,18 @@ priv fn probe_sample(pane: Browser, feat: ServerFeatures) -> ProbeSample {
     ProbeSample { path: join_remote_path(pane.path, entry.name), offset, length, size: entry.size }
 }
 
-// At 16 workers, two 256 KiB reads per level total at most 15.5 MiB.
+// Include a possible single-worker confirmation in the 15.5 MiB cap.
+// Only a full sweep to 16 workers can exhaust it. Keep equal read sizes
+// across widths and preserve the tail offset on REST-only servers.
+priv fn reserve_confirmation(mut sample: ProbeSample, feat: ServerFeatures, limit: u64) -> bool {
+    let cap = 248*1024u64
+    if (limit > 0 && limit < 16) || sample.length <= cap { return true }
+    if !feat.pretr && !feat.rest_stream { return false }
+    sample.length = cap
+    if !feat.pretr { sample.offset = sample.size-cap }
+    true
+}
+
 // Small files use two operations (at most 64 KiB each) per worker.
 priv fn probe_reads(mut cli: FtpClient, sample: ProbeSample, worker: u64)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
@@ -188,6 +199,8 @@ priv fn probe_workload(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSam
     let measured = Tuning { upload, streams: 0 }
     let best = 0.0
     let flat = 0u64
+    let confirm = !upload && reserve_confirmation(mut selected, feat, limit)
+    let first_ns = 0u64
     let pool = std.sync.Channel.unbounded<FtpClient>()
     defer std.sync.Channel.close_drain(move pool) { move cli => FtpClient.close(move cli) }
     let start = std.perf.now_ns()
@@ -209,6 +222,22 @@ priv fn probe_workload(cfg: ServerConfig, feat: ServerFeatures, sample: ProbeSam
         // Without a data sample, report one control-channel measurement.
         // More logins cannot teach us a reliable data throughput limit.
         if !upload && selected.length == 0 { break }
+        if width == 1 { first_ns = std.perf.now_ns()-began }
+        // A cold first read can make a serial server appear to benefit
+        // from parallel reads. Once throughput levels off, confirm that
+        // decision on an existing warm connection. Never repeat a write.
+        // A site cap may prevent a further measurement after a slow
+        // start. Check whether the first doubling also showed no gain.
+        let capped = width == limit && width > 2 && trials[1].rate <= trials[0].rate*1.15
+        if confirm && width > 2 && (trial.rate <= best*1.15 || capped) &&
+           efficient_width(trials, ceiling) > 2 && std.perf.now_ns()-start+first_ns < 14000000000 {
+            confirm = false
+            level.store(1, .Release)
+            let .Some(repeat) = measure_width(pool, cfg, feat, selected, local, remote, 1, 1) else { break }
+            if std.tasks.scope_cancelled() || repeat.rate <= 0.0 { break }
+            if repeat.rate > trials[0].rate { trials[0] = repeat }
+            if efficient_width(trials, ceiling) == 1 { break }
+        }
         if trial.rate > best*1.05 { best = trial.rate; flat = 0 } else { flat += 1 }
         let now = std.perf.now_ns()
         if flat >= 2 || now - start + (now - began) >= 14000000000 { break }

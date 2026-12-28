@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Fast extension keys match the displayed file type" {
+    for prefix in ["", ".", "..", "a", ".cache", "hi.7z", "A-é", "x/", "x\\", " ", "🎵", "a:b", "a.."] {
+        for suffix in ["", "a", "tar.gz", ".txt", ".tXT", ".9", ".aBC123x", ".z-7", ".Å", ".Δ", ".", "..", "...", "2.X", "1."] {
+            let item = RemoteEntry { name: "$prefix$suffix" }
+            for kind in 0..3 {
+                item.is_dir = kind == 1
+                item.is_symlink = kind == 2
+                let labels = LabelRanks {}
+                assert type_code(item, mut labels) == packed_text(file_type(item))
+            }
+        }
+    }
+}
+
+test "Long extensions and permission strings keep indexed Name order through shared prefixes" {
+    let n = BACKGROUND_ROWS+7
+    let original = wide_remote_listing(n)
+    let keys = ["abcdefgz", "abcdefgA", "abcdefghijk", "abcdefg", "abcdefgh", "abcdefghi", "abcde水", "abcde檔", "AbcDeFGhi", "abc", "a"]
+    for i in 0..n {
+        original.items[i].name = "example-${1000000+i}.${keys[i%keys.len()]}"
+        original.items[i].mode = keys[(i*7)%keys.len()].clone()
+        original.items[i].size = n-i
+    }
+    count_items(mut original)
+    let pane = original.clone()
+    sort_column(mut pane, .Size, 15)
+    for column in [Column.Type, .Mode] {
+        let exact = Browser { column, items: original.items.clone() }
+        order_items(mut exact)
+        sort_column(mut pane, column, 15)
+        assert pane.items == exact.items
+        assert pane.name_order is .Some(_)
+        sort_column(mut pane, column, 15)
+        exact.reverse = true
+        order_items(mut exact)
+        assert pane.items == exact.items && pane.name_order is .Some(_)
+    }
+    sort_column(mut pane, .Name, 15)
+    assert pane.items == original.items
+    // Too many distinct long labels must still sort correctly.
+    for i in 0..300 { original.items[i].mode = "rw-r--r--$i" }
+    let expected = Browser { column: .Mode, items: original.items.clone() }
+    order_items(mut expected)
+    sort_column(mut original, .Mode, 15)
+    assert original.items == expected.items
+}
+
+priv fn text_listing(n: u64, dirs: u64, legacy: bool) -> Browser {
+    let pane = wide_remote_listing(n)
+    let suffix = [".Txt", ".tXt", ".t", ".txta", ".7Z", ".tar.gz", ".Δ", ".🎵", ".12345678", "", ".", ".file", ".Link"]
+    let dates = ["20261227023143", "", "00000000000000", "20261227023142", "99999999999999", "20261227023143"]
+    let modes = ["755", "0644", "", "644", "4755", "64", "644"]
+    for i in 0..n {
+        let ext = suffix[i%suffix.len()]
+        pane.items[i].name = "report-${1000000+i}$ext"
+        pane.items[i].is_dir = i < dirs
+        pane.items[i].is_symlink = i%73 == 2
+        pane.items[i].modify = dates[i%dates.len()].clone()
+        pane.items[i].mode = modes[i%modes.len()].clone()
+        pane.items[i].size = n-i
+    }
+    if legacy {
+        // Exercise fallback *after* sorting the first group.
+        pane.items[n-1].is_symlink = false
+        pane.items[n-1].name = "z.123456789"
+        pane.items[n-1].modify = "20261227023143.1"
+        pane.items[n-2].modify = "Dec 27 10:02"
+        pane.items[n-1].mode = "-rw-r--r--"
+    }
+    count_items(mut pane)
+    move pane
+}
+
+test "Text headers and refreshed listings agree with full comparisons for both name directions" {
+    let n = BACKGROUND_ROWS+7
+    for (dirs, legacy) in [(n/5, false), (n/3, true), (0u64, false), (n, false)] {
+        let source = text_listing(n, dirs, legacy)
+        for column in [Column.Type, .Modified, .Mode] {
+            let expected = Browser { column, items: source.items.clone() }
+            order_items(mut expected)
+            for descending in [false, true] {
+                let pane = source.clone()
+                if descending { sort_column(mut pane, .Name, 12) }
+                select_row(mut pane, n/2-3, 12)
+                choose(mut pane, n/2+4, 12, false, true)
+                let anchor = pane.items[pane.anchor].name.clone()
+                let focused = pane.items[pane.selected].name.clone()
+                let marked = pane.marked.names.clone()
+                sort_column(mut pane, column, 12)
+                assert pane.unique_names && !pane.reverse && pane.items == expected.items
+                assert pane.items[pane.selected].name == focused && pane.items[pane.anchor].name == anchor
+                assert pane.marked.len() == 8 && pane.marked.names == marked
+                assert pane.marked_range is .None
+            }
+            for reverse in [false, true] {
+                let next = source.clone()
+                next.unique_names = distinct_names(next)
+                order_listing(mut next, column, reverse)
+                expected.reverse = reverse
+                order_items(mut expected)
+                assert next.items == expected.items
+            }
+        }
+    }
+}
+
+test "Text headers preserve duplicates and reject ambiguous packed keys" {
+    assert packed_text("a\0b") is .None && packed_text("123456789") is .None
+    assert packed_date("2026010100000x") is .None && packed_date("202601010000") is .None
+    let source = text_listing(BACKGROUND_ROWS, 0, false)
+    source.items[1].name = source.items[0].name.clone()
+    source.items[1].modify = source.items[0].modify.clone()
+    source.items[1].mode = source.items[0].mode.clone()
+    for column in [Column.Type, .Modified, .Mode] {
+        let expected = Browser { column, items: source.items.clone() }
+        order_items(mut expected)
+        let pane = source.clone()
+        sort_column(mut pane, column, 12)
+        assert !pane.unique_names && pane.items == expected.items
+        expected.reverse = true
+        order_items(mut expected)
+        sort_column(mut pane, column, 12)
+        assert pane.items == expected.items
+    }
+}

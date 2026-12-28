@@ -51,6 +51,12 @@ priv fn await_ssh(fd: std.os.Fd, ssh: u64, start: u64, timeout: u64)
 priv fn await_sftp(cli: FtpClient, start: u64)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
+    // Some servers end the subsystem after a successful publication.
+    // EAGAIN on this channel must not consume the entire timeout.
+    if cli.refreshing_sftp {
+        let channel = SecureIO.sftp_channel(cli.sftp)
+        if channel != 0 && SecureIO.channel_eof(channel) == 1 { fail FtpError { msg: "SFTP session expired" } }
+    }
     await_ssh(cli.ctrl_fd, cli.ssh, start, cli.cfg.timeout)?
 }
 
@@ -238,7 +244,7 @@ priv fn sftp_message(sftp: u64, action: str, path: str) -> str needs { SecureIO 
 }
 
 // Only lstat is used to decide whether to traverse a remote directory.
-priv fn sftp_stat(cli: FtpClient, path: str, op: i32, mut attrs: SftpAttrs)
+priv fn sftp_stat(cli: FtpClient, path: str, op: i32, mut attrs: SftpAttrs, probe: Option<view FileMeter> = .None)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
@@ -252,8 +258,26 @@ priv fn sftp_stat(cli: FtpClient, path: str, op: i32, mut attrs: SftpAttrs)
         } else { SecureIO.stat(cli.sftp, name, path.len().to_u32(), op, mut attrs) }
         if rc == 0 { return }
         if rc != SSH_AGAIN { fail FtpError { msg: sftp_message(cli.sftp, "file attributes", path) } }
-        await_sftp(cli, start)?
+        if probe is .Some(slot) {
+            errdefer stop_sftp_socket(cli.ctrl_fd)
+            if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+            await_ssh(cli.ctrl_fd, cli.ssh, start, 1)?
+        } else { await_sftp(cli, start)? }
     }
+}
+
+// Check the current host policy again after discovery and any pause.
+// A server may have closed the scanner before its first file. Probe
+// only the root, before any OPEN or payload, then fall back to the
+// normal checked login if this session is no longer usable.
+priv fn sftp_scan_ready(cli: FtpClient, slot: FileMeter) -> bool
+    needs { SecureIO, std.tasks.Tasks }
+{
+    let prompt: Option<SshHostPin> = .None
+    let attrs = SftpAttrs {}
+    if (try verify_ssh_host(cli.ssh, cli.cfg, mut prompt)).is_err() { return false }
+    if (try sftp_stat(cli, "/", 1, mut attrs, .Some(slot))).is_err() || !sftp_dir(attrs) { return false }
+    (try verify_ssh_host(cli.ssh, cli.cfg, mut prompt)).is_ok()
 }
 
 priv fn sftp_info(cli: FtpClient, path: str) -> SftpAttrs

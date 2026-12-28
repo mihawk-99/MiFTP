@@ -198,10 +198,26 @@ priv fn confirm_cut(mut s: SolState, job: SolJob, reply: SolReply) {
     s.after_cut = .Some(move removal)
 }
 
+priv fn cut_prompt_ready(s: SolState) -> bool {
+    s.after_cut is .Some(_) && s.pending is .None && s.busy is .Idle && interactive(s)
+}
+
 priv fn show_cut_prompt(mut s: SolState) {
+    if !cut_prompt_ready(s) { return }
     let .Some(job) = std.mem.replace(mut s.after_cut, .None) else { return }
-    if !s.connected || s.cfg.host != job.cfg.host || s.cfg.user != job.cfg.user ||
-        s.cfg.protocol != job.cfg.protocol || s.cfg.encoding != job.cfg.encoding || s.cfg.port != job.cfg.port { return }
+    // Never offer to delete a cut's originals in another tab, even if
+    // that tab is signed in to the same account.
+    if s.tab_id != job.tab_id {
+        for i in 0..s.tabs.len() {
+            if s.tabs[i].id != job.tab_id { continue }
+            if !s.tabs[i].connected || !endpoint_matches(s.tabs[i].cfg, job.cfg) ||
+               s.tabs[i].cfg.encoding != job.cfg.encoding { return }
+            switch_tab(mut s, i)
+            break
+        }
+    }
+    if s.tab_id != job.tab_id || !s.connected || !endpoint_matches(s.cfg, job.cfg) ||
+       s.cfg.encoding != job.cfg.encoding { return }
     // This dialog can arrive while the user is navigating elsewhere.
     // An Enter meant for that control must leave the originals intact.
     s.menu = .None
@@ -209,6 +225,7 @@ priv fn show_cut_prompt(mut s: SolState) {
     s.hover = .None
     s.dialog_focus = .Cancel
     s.page = .Delete
+    s.prompt_revision += 1
     s.held = .Some(move job)
     blur(mut s)
 }

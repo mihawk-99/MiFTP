@@ -3,6 +3,22 @@
 
 namespace miftp
 
+// dial_tcp installs a 100 ms receive timeout. On Linux read(2) shares
+// recv(2)'s timeout and EOF semantics on this TCP stream. Use a single
+// bounded read with Blood's pool handoff instead of first trying a
+// nonblocking receive, checking flags and timeouts and polling for every
+// pending reply. Keep data sockets and virtual transports on their provider.
+priv layer Net.TimedControl(control: i32): std.sys.Net needs { std.sys.Net, std.sys.Fs } {
+    fn recv_upto(fd: std.os.Fd, mut buf: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        if control >= 0 && fd.borrow().raw_fd() == control && std.sys.Net.native_fd(fd) is .Some(_) {
+            if std.tasks.scope_cancelled() { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+            return std.sys.Fs.read_some_max(fd, mut buf, limit)?
+        }
+        std.sys.Net.recv_upto(fd, mut buf, limit)?
+    }
+    ..
+}
+
 priv const RENAME_UNCONFIRMED: str = "Rename not confirmed. Check the destination before retrying."
 priv const PUBLISHED_MISMATCH: str = "Published file differs from the source. Check it before retrying."
 priv const PUBLISHED_UNVERIFIED: str = "Published file could not be verified. Check it before retrying."
@@ -819,6 +835,7 @@ priv struct AttemptGuard {
     paused_readback: Option<str> = .None
     paused_small_reads: bool = false
     retry_rename: bool = false
+    retry_download: bool = false
     paused_prefix: str = ""
     local_parent: Option<FolderIdentity> = .None
     remote_parent: str = ""
@@ -1019,8 +1036,8 @@ priv fn existing_upload_size(mut cli: FtpClient, job: FileJob, listed: Option<u6
 
 // Even two matching streams can describe an obsolete version if the
 // source changed as the server closed the last read. Retain the scan's
-// size, timestamp and server identity for a fresh verified download.
-priv fn check_verified_source(mut cli: FtpClient, job: FileJob, slots: TransferSlots, slot: FileMeter)
+// size, timestamp and server identity for verification and retry.
+priv fn confirm_download_source(mut cli: FtpClient, job: FileJob, slots: TransferSlots, slot: FileMeter)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let source = RemoteGuard { size: .Some(job.size), stamp: job.source_ns, identity: job.remote_identity.clone() }
@@ -1062,7 +1079,7 @@ priv fn verify_ftp_upload(mut cli: FtpClient, stage: FileJob, name: str, before:
     let result = if stage.size >= 8388608 && slots.active.load(.Relaxed) <= 1 && std.tasks.Tasks.width() > 1 {
         try parallel_hashes(mut cli, fd, stage.remote_path, stage.size, slots, slot, mut local)
     } else {
-        local = hash_open_file(fd, slot, .None)?
+        local = hash_buffered_file(fd, slot, mut cli.io_buf)?
         try hash_remote_size(mut cli, stage.remote_path, .Some(stage.size), slots, slot)
     }
     loop {
@@ -1143,6 +1160,18 @@ priv fn sftp_upload_digest(mut cli: FtpClient, stage: FileJob, before: Option<st
 }
 
 priv fn checked_file(
+    mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+    upload: bool, opts: EngineOptions, before: Option<std.sys.Stat>, move guard: RemoteGuard, mut first: AttemptGuard,
+) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    // For small files these replies account for much of the client CPU.
+    // Keep the interruptible network wait for larger payloads.
+    let control = if cli.timed_control && job.size <= 65536 { cli.ctrl_fd.borrow().raw_fd() } else { -1i32 }
+    provide { Net.TimedControl(control) } {
+        transfer_checked_file(mut cli, job, slot, slots, current, upload, opts, before, move guard, mut first)?
+    }
+}
+
+priv fn transfer_checked_file(
     mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
     upload: bool, opts: EngineOptions, before: Option<std.sys.Stat>, move guard: RemoteGuard, mut first: AttemptGuard,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
@@ -1390,7 +1419,12 @@ priv fn checked_file(
         // A fresh download was hashed as it arrived. A resumed file
         // also has an existing prefix that needs to be read locally.
         hashing_source = upload
-        let digest = if received.is_empty() { hash_local(stage.local_path, slot)? } else { received.clone() }
+        let digest = if !received.is_empty() { received.clone() }
+                     else if upload && cli.sftp == 0 {
+                         let fd = open_hash_input(stage.local_path)?
+                         defer std.sys.Fs.close_quiet(move fd)
+                         hash_buffered_file(fd, slot, mut cli.io_buf)?
+                     } else { hash_local(stage.local_path, slot)? }
         hashing_source = false
         if !upload && received.is_empty() { received = digest.clone() }
         if (!job.expected_hash.is_empty() && digest != job.expected_hash) ||
@@ -1435,7 +1469,7 @@ priv fn checked_file(
         if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
         else if guard.size is .Some(_) || guard.stamp is .Some(_) {
             check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)?
-        } else if verify { check_verified_source(mut cli, job, slots, slot)? }
+        } else if verify || first.retry_download { confirm_download_source(mut cli, job, slots, slot)? }
         if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
         let _ = transfer_parent(job.local_path, first.local_parent)?
         // Resolve a conflict that already exists while the last write
@@ -1594,7 +1628,7 @@ priv fn finish_turbo_download(cfg: ServerConfig, feat: ServerFeatures, stage: Fi
             let source_sha = ""
             verify_sha256_parallel(mut cli, fd, stage.remote_path, stage.size, stage.expected_hash, slots, slot, mut source_sha)?
             if stage.comparison.is_empty() && guard.size is .None {
-                check_verified_source(mut cli, stage, slots, slot)?
+                confirm_download_source(mut cli, stage, slots, slot)?
             }
         }
         downloaded = .Some(st)

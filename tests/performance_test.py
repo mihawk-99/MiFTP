@@ -28,15 +28,23 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 TLS_CASES = {"ftps", "ftps-large", "ftpsdelay", "ftpssingle"}
 RECOVERED = {"recovered", "recovered-delay"}
+SELECTED_DATES = {"selection-dates", "selection-dates-medium", "selection-dates-wide"}
+# Files per leaf. The scanner uses two extra data channels per folder.
+LEAF_WIDTH = {"sparse": 1, "sparse-2": 2, "sparse-3": 3, "sparse-4": 4, "sparse-fast": 1}
+
 # Number of files, bytes each, delay for each control command, per-connection bytes/s.
 CASES = {"wide": (4200, 8192, 0, 0), "small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
          "missingdates": (16, 8192, .04, 0), "wide-dates": (4200, 8192, .001, 0),
-         "selection": (16, 8192, .04, 0), "nested": (2, 8192, .04, 0),
+         "selection": (16, 8192, .04, 0), "selection-dates": (16, 8192, .04, 0),
+         "selection-dates-wide": (4200, 8192, .001, 0), "selection-dates-medium": (256, 8192, .01, 0), "nested": (2, 8192, .04, 0),
          "recovered": (256, 8192, 0, 0), "recovered-delay": (16, 8192, .04, 0),
          "single": (1, 8192, .04, 0), "onefolder": (1, 8192, .04, 0),
          # Each large workload has a short final chunk after full buffers.
          "large": (1, 128 * MIB + 11, 0, 0), "parallel": (16, 8 * MIB + 13, 0, 0),
          "burst": (32, 4 * MIB + 17, 0, 0),
+         "sparse-2": (80, 8192, .01, 0), "sparse-3": (120, 8192, .01, 0),
+         "sparse": (40, 8192, .01, 0), "sparse-4": (160, 8192, .01, 0),
+         "sparse-fast": (400, 8192, 0, 0),
          "mixed": (12, 0, .04, 0),  # Sizes vary by file in trial().
          "ftps": (300, 8192, 0, 0), "ftps-large": (1, 128 * MIB + 11, 0, 0),
          "ftpsdelay": (16, 8192, .04, 0), "ftpssingle": (1, 8192, .04, 0),
@@ -189,6 +197,9 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
     lock = threading.Lock()
 
     active = set()
+    measure_peak = case in LEAF_WIDTH or case in SELECTED_DATES
+    if measure_peak:
+        stats.update(inflight=0, peak=0)
     limit = ADMISSION[case][2] if case in ADMISSION else 0
     if limit:
         stats.update(accepted=0, refused=0, late_refusals=0, scanner_reads=0)
@@ -242,7 +253,7 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
                 super().ftp_EPSV(line)
 
         def ftp_MLSD(self, path):
-            if case in ("missingdates", "wide-dates", "admit-dates", "admit-wide-dates"):
+            if case in SELECTED_DATES or case in ("missingdates", "wide-dates", "admit-dates", "admit-wide-dates"):
                 self._current_facts = [fact for fact in self._current_facts if fact != "modify"]
             return super().ftp_MLSD(path)
 
@@ -269,6 +280,9 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
                     stats.setdefault("after_publish", []).append(cmd)
                 stats["commands"][cmd] += 1
                 if cmd in ("RETR", "STOR"):
+                    if measure_peak:
+                        stats["inflight"] += 1
+                        stats["peak"] = max(stats["peak"], stats["inflight"])
                     now = time.perf_counter()
                     stats.setdefault("first", now)
                     stats["connections"].setdefault(self.remote_port, now)
@@ -314,6 +328,8 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
             with lock:
                 stats["last"] = time.perf_counter()
                 stats["finished"] += 1
+                if measure_peak:
+                    stats["inflight"] -= 1
                 if "copies" in stats:
                     stats["copies"][filename] += 1
                     if stats["copies"][filename] == 1:
@@ -350,7 +366,28 @@ def filezilla(home, local, port, workers):
     return ["filezilla", "-a", str(local), f"ftp://bench:temporary@127.0.0.1:{port}/"]
 
 
-def start_folder(child, collect, upload):
+def trigger(key):
+    # Exclude folder selection, preparation and observer polling from
+    # both clients. Include dispatch, login and inventory work following
+    # the final keyboard command.
+    time.sleep(.12)
+    start = time.perf_counter()
+    run("xdotool", "key", "--delay", "0", key)
+    return start
+
+
+def start_miftp(child, collect, upload):
+    window = wait(child, lambda: run("xdotool", "search", "--onlyvisible", "--name",
+                                     "MiFTP$", check=False)).splitlines()[-1]
+    run("xdotool", "windowfocus", window)
+    wait(child, lambda: collect()["commands"]["XQUOTA"])
+    time.sleep(.35)
+    source, target = ("Left", "Right") if upload else ("Right", "Left")
+    run("xdotool", "key", "--delay", "60", source, "End", "ctrl+c", target)
+    return trigger("ctrl+v")
+
+
+def start_folder(child, collect, upload, action):
     def listed():
         commands = collect()["commands"]
         return commands["MLSD"] or commands["LIST"]
@@ -363,10 +400,14 @@ def start_folder(child, collect, upload):
     time.sleep(.35)
     # The source pane contains just the test item and its parent marker.
     # End selects the last row and the configured default action starts it.
-    run("xdotool", "mousemove", "180" if upload else "765", "525", "click", "1", "key", "End", "Return")
+    select = ("xdotool", "mousemove", "180" if upload else "765", "525", "click", "1", "key", "End")
+    if action:
+        run(*select)
+        return trigger("Return")
+    run(*select, "Return")
 
 
-def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, selection=None, recovered=False, adaptive=False):
+def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, selection=None, recovered=False, adaptive=False, action=False):
     args = [f"/clients/{client}", "-H", "127.0.0.1", "-P", str(port), "-u", "bench", "-p", "temporary",
             "-j", str(workers), "--no-turbo", "--retries", "2" if adaptive else "0"]
     if not adaptive:
@@ -378,6 +419,8 @@ def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, s
             args.append("--verify")
         return args + ["-q"] + (["upload", str(local / "payload"), "/"] if upload else
                                ["download", "/payload", str(local)])
+    if action:
+        return args + ["gui", "/"]
     config = home / ".config/miftp"
     config.mkdir(parents=True)
     row = dict(host="127.0.0.1", port=port, protocol="ftps" if ftps else "ftp", user="bench", local=str(local / "payload"),
@@ -398,7 +441,7 @@ def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, s
 
 
 def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False, nagle=False,
-          process_server=False):
+          process_server=False, action=False):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -408,7 +451,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     count, size, delay, rate = CASES[case]
     source, target = (local, remote) if upload else (remote, local)
     recovered = case in RECOVERED
-    selection = recovered or case == "selection"
+    selection = recovered or case == "selection" or case in SELECTED_DATES
     if not selection and case != "single":
         (source / "payload").mkdir()
     if case in ("private", "partial"):
@@ -420,6 +463,11 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         (source / "payload/2026/invoices").mkdir(parents=True)
         names = [f"payload/2026/invoices/{i:06d}.bin" for i in range(count)]
     sizes = [size] * count
+    if case in LEAF_WIDTH:
+        width = LEAF_WIDTH[case]
+        names = [f"payload/group-{i//width:05d}/{i:06d}.bin" for i in range(count)]
+        for name in names:
+            (source / name).parent.mkdir(exist_ok=True)
     if case == "mixed":
         names = [f"payload/group-{i//4}/{i:06d}.bin" for i in range(count)]
         sizes = [0, 8192, 128 * 1024, 2 * MIB] * 3
@@ -457,7 +505,10 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         fz = client == "FileZilla"
         cmd = (filezilla(home, local, port, workers) if fz else
                miftp(client, home, local, port, workers, upload, cli, case in TLS_CASES, verify,
-                     list(zip(names, sizes)) if selection else None, recovered, case in ADMISSION))
+                     list(zip(names, sizes)) if selection else None, recovered, case in ADMISSION, action))
+        if action and not fz:
+            # The initial local pane follows HOME. Keep XDG state outside it.
+            env["HOME"] = str(local)
         if policy != "overwrite":
             cmd.insert(1, "--" + policy)
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -483,7 +534,9 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                 timing["wall_s"] = round(finished - started, 6)
             else:
                 if fz:
-                    start_folder(child, collect, upload)
+                    pressed = start_folder(child, collect, upload, action)
+                elif action:
+                    pressed = start_miftp(child, collect, upload)
                 wait(child, lambda: collect()["finished"] >= transfers, 30)
                 wait(child, complete, 5)
             if not cli and not fz:
@@ -491,6 +544,15 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     queue = json.loads((home / ".config/miftp/queue.json").read_bytes())
                     if selection:
                         results = [row["outcome"] for row in queue["rows"]]
+                        for key in queue.get("pages", []):
+                            try:
+                                data = (home / ".config/miftp/queue.json.parts" / key).read_bytes()
+                            except FileNotFoundError:
+                                # A new checkpoint may have retired an older page.
+                                return None
+                            if hashlib.sha256(data).hexdigest() != key:
+                                raise AssertionError("Saved queue page digest mismatch")
+                            results.extend(row["outcome"] for row in json.loads(data))
                         if len(results) != count or not all(results):
                             return None
                         if len(set(results)) != 1:
@@ -501,14 +563,17 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                 if result != (2 if recovered else 1):
                     raise AssertionError(f"MiFTP desktop outcome {result}")
                 finished = time.perf_counter()
-                timing["queue_s"] = round(finished - started, 6)
+                if action:
+                    timing["action_queue_s"] = round(finished - pressed, 6)
+                else:
+                    timing["queue_s"] = round(finished - started, 6)
                 if wait_refresh:
                     refreshed = wait(child, lambda: stats.get("refreshed"), 8)
                     timing["refresh_s"] = round(refreshed - stats["published"], 6)
                     timing["refresh_commands"] = stats["after_publish"]
                     if stats["after_publish"][-5:] != ["EPSV", "MLSD", "EPSV", "LIST", "XQUOTA"]:
                         raise AssertionError(f"Unexpected final refresh commands: {stats}")
-            if not fz and not recovered:
+            if not fz and not recovered and not action:
                 timing["before_data_s"] = round(stats["first"] - started, 6)
                 timing["after_data_s"] = round(finished - stats["last"], 6)
             if not cli:
@@ -526,13 +591,17 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait()
-        if not fz:
+        # A command-driven trial also launches xdotool after startup.
+        # Avoid reporting observer CPU and launch delays as transfer costs.
+        if not fz and not action:
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
             timing["cpu_s"] = round(after.ru_utime - usage.ru_utime + after.ru_stime - usage.ru_stime, 6)
     stores = count if upload and not recovered else 0
     if (stats["finished"] != transfers or stats["commands"]["STOR"] != stores or
             stats["commands"]["RETR"] != transfers - stores):
         raise AssertionError(f"Unexpected transfer counts: {stats}")
+    if case in SELECTED_DATES and stats["commands"]["MDTM"] != count:
+        raise AssertionError(f"Expected one date request per selected file: {stats}")
     if verify:
         if len(stats["copies"]) != count or any(n != 2 for n in stats["copies"].values()):
             raise AssertionError(f"Expected one transfer and one verification read per file: {stats}")
@@ -542,7 +611,13 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         timing["login_limit"] = ADMISSION[case][2]
         for key in ("accepted", "refused", "late_refusals", "scanner_reads"):
             timing[key] = stats[key]
-    if len(stats["connections"]) > workers:
+    # Idle logins can retire between folders or date probes. Count live
+    # transfers here and keep the distinct session count in the report.
+    if "peak" in stats:
+        if stats["inflight"] or not 0 < stats["peak"] <= workers:
+            raise AssertionError(f"Unexpected concurrent transfers: {stats}")
+        timing["peak"] = stats["peak"]
+    elif len(stats["connections"]) > workers:
         raise AssertionError(f"Unexpected number of transfer sessions: {stats}")
     expected = set(names)
     if {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()} != expected:
@@ -579,6 +654,12 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         if stats.get("published", 0) < stats["last"]:
             raise AssertionError(f"Missing final upload metadata or publication: {stats}")
         timing["publish_s"] = round(stats["published"] - stats["first"], 6)
+    if action:
+        if stats["first"] < pressed:
+            raise AssertionError("Transfer started before desktop input")
+        end = stats["published"] if upload else stats["last"]
+        timing["action_s"] = round(end - pressed, 6)
+        timing["setup_s"] = round(stats["first"] - pressed, 6)
     return dict(client=client, case=case, direction="upload" if upload else "download", policy=policy,
                 files=count, bytes=sum(sizes), seconds=round(seconds, 6), files_s=round(count / seconds, 2),
                 mib_s=round(sum(sizes) / MIB / seconds, 2), workers=workers,
@@ -599,7 +680,7 @@ def inside(opts):
     for case, direction, client in opts["jobs"]:
         with tempfile.TemporaryDirectory(dir="/bench") as tmp:
             record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
-                           opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"], opts["process_server"])
+                           opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"], opts["process_server"], opts["action"])
             print(json.dumps(record), flush=True)
 
 
@@ -611,6 +692,8 @@ def batches(opts):
     sockets = 0
     for case in opts["case"]:
         cost = CASES[case][0] * (2 if opts["verify"] else 1)
+        if case in LEAF_WIDTH:
+            cost += 2 * (CASES[case][0] // LEAF_WIDTH[case] + 4)
         for direction in opts["direction"]:
             for n in range(opts["runs"]):
                 clients = opts["clients"]
@@ -632,8 +715,8 @@ def summarize(opts, results):
                 samples = [r for r in results if (r["client"], r["case"], r["direction"]) ==
                            (client, case, direction)]
                 medians = [f"{key}={statistics.median(r[key] for r in samples):.6f}"
-                           for key in ("seconds", "payload_s", "publish_s", "session_spread_s",
-                                       "wall_s", "queue_s", "refresh_s", "cpu_s") if key in samples[0]]
+                           for key in ("action_s", "setup_s", "action_queue_s", "seconds", "payload_s", "publish_s", "session_spread_s",
+                                       "wall_s", "queue_s", "refresh_s", "cpu_s", "peak") if key in samples[0]]
                 print(f"{client:20} {case:10} {direction:10} median", *medians)
 
 
@@ -651,6 +734,8 @@ def main():
     args.add_argument("--case", choices=CASES, action="append")
     args.add_argument("--direction", choices=("download", "upload"), action="append")
     args.add_argument("--no-filezilla", action="store_true")
+    args.add_argument("--action", action="store_true",
+                      help="Measure a connected desktop's transfer command through final data or publication")
     args.add_argument("--wait-refresh", action="store_true",
                       help="Time the final desktop directory refresh after upload publication")
     args.add_argument("--cli", action="store_true", help="Measure MiFTP command launch through exit (no desktop clients)")
@@ -660,6 +745,10 @@ def main():
     if opts.process_server and (not opts.case or not set(opts.case) <= {"smoke", "small", "wide"} or
                                 opts.verify or opts.wait_refresh):
         args.error("--process-server requires --case smoke, small or wide without --verify or --wait-refresh")
+    folders = {"smoke", "delay", "small", "wide", "large", "parallel", "burst", "limited", "nested", "mixed",
+               "onefolder", *LEAF_WIDTH}
+    if opts.action and (opts.cli or opts.verify or opts.process_server or not set(opts.case or []) <= folders):
+        args.error("--action requires a plain FTP desktop folder without --verify or --process-server")
     miftp_only = opts.cli or opts.no_filezilla
     if opts.verify and not miftp_only:
         args.error("--verify requires --cli or --no-filezilla")
@@ -672,13 +761,14 @@ def main():
     if RECOVERED.intersection(opts.case or []) and (opts.cli or not opts.no_filezilla or opts.verify or
                                                    opts.direction != ["upload"]):
         args.error("Recovery tests require --no-filezilla --direction upload without --cli or --verify")
-    if "selection" in (opts.case or []) and (opts.cli or not opts.no_filezilla):
+    selected_dates = SELECTED_DATES.intersection(opts.case or [])
+    if (selected_dates or "selection" in (opts.case or [])) and (opts.cli or not opts.no_filezilla):
         args.error("Individual queue rows require --no-filezilla")
     if not opts.cli and opts.policy != "overwrite":
         args.error("Alternate conflict policies require --cli")
     if not opts.cli and "private" in (opts.case or []):
         args.error("Private replacement trials require --cli to avoid desktop conflict prompts")
-    if {"missingdates", "wide-dates"}.intersection(opts.case or []) and (not miftp_only or opts.direction != ["download"]):
+    if (selected_dates or {"missingdates", "wide-dates"}.intersection(opts.case or [])) and (not miftp_only or opts.direction != ["download"]):
         args.error("Missing date trials require --cli or --no-filezilla and --direction download")
     if set(ADMISSION).intersection(opts.case or []) and (not opts.cli or opts.direction != ["download"]):
         args.error("Login limit trials require --cli --direction download")
@@ -696,6 +786,8 @@ def main():
         tools.extend(["xvfb-run", "Xvfb", "xauth", "dbus-run-session"])
     if not opts.no_filezilla and not opts.cli:
         tools.extend(["filezilla", "xdotool"])
+    elif opts.action:
+        tools.append("xdotool")
     for tool in tools:
         if not shutil.which(tool):
             args.error(f"Missing benchmark dependency: {tool}")
@@ -708,7 +800,7 @@ def main():
             args.error("Provide executable paths with unique basenames")
         clients.append(path.name)
         binds += ["--ro-bind", path.resolve(), "/clients/" + path.name]
-    data = dict(clients=clients, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
+    data = dict(clients=clients, action=opts.action, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
                 process_server=opts.process_server,
                 wait_refresh=opts.wait_refresh, verify=opts.verify, nagle=opts.nagle,
                 case=opts.case or ["small", "delay", "limited"], direction=opts.direction or ["download", "upload"])

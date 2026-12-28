@@ -21,13 +21,14 @@ test "Optimizer loopback measurements distinguish small and large workloads" {
         let .Some(port) = std.sys.Env.var("MIFTP_TUNING_PORT") else { return }
         let cfg = ServerConfig { host: "127.0.0.1", port: ((try std.num.parse_u64(port)).ok() ?? 0).to_u16(), timeout: 3 }
         let level = std.sync.Atomic.new<u64>(1)
-        for kind in ["mixed", "large", "serial"] {
+        for kind in ["mixed", "large", "serial", "cold", "capped"] {
+            let limit = if kind == "capped" { 3u64 } else { 8 }
             let sample = probe_fixture(kind, feat)
             let start = std.perf.now_ns()
-            let result = probe_server(cfg, feat, sample, level, 8)
+            let result = probe_server(cfg, feat, sample, level, limit)
             let ms = (std.perf.now_ns() - start)/1000000
             std.sys.Stdio.eprintln("probe $kind workers=${result.files} streams=${result.streams} tested=${result.tested} time=$ms ms")
-            assert result.files > 0 && result.files <= 8 && result.measured_data
+            assert result.files > 0 && result.files <= limit && result.tested <= limit && result.measured_data
         }
         // A refused connection cannot provide a control-channel benchmark.
         cfg.user = "no-session"
@@ -78,10 +79,17 @@ test "Probe limits combine global, directional and site caps" {
     assert probe_limit(opts, SiteQuota { maximum: 6 }, false) == 6
     assert probe_limit(opts, SiteQuota { maximum: 6 }, true) == 3
     assert probe_limit(opts, SiteQuota { maximum: 1 }, true) == 1
-    for cap in 1..17 {
-        let total = 0u64
-        for n in probe_widths(cap, 16) { total += n*2*262144 }
-        assert total <= 16252928
+    for cap in 0..17 {
+        for feat in [ServerFeatures { pretr: true }, ServerFeatures { rest_stream: true }, ServerFeatures {}] {
+            let file = ProbeSample { length: 262144, size: if feat.rest_stream { 16777216 } else { 262144 } }
+            file.offset = file.size-file.length
+            let repeat = reserve_confirmation(mut file, feat, cap)
+            let total = if repeat { 2*file.length } else { 0u64 }
+            for n in probe_widths(cap, 16) { total += n*2*file.length }
+            assert total <= 16252928
+            if !feat.pretr { assert file.offset + file.length == file.size }
+            if cap == 16 && !feat.pretr && !feat.rest_stream { assert !repeat }
+        }
     }
 }
 

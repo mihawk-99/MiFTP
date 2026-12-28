@@ -113,8 +113,9 @@ python3 tests/recovery_test.py
 python3 tests/turbo_test.py
 python3 tests/restart_test.py
 python3 tests/network_test.py --slow-greeting --date-controls --large-admission
-# Use a fresh private network for these 12,630 additional data connections.
+# Run each wide test in its own fresh loopback namespace.
 python3 tests/network_test.py --wide-dates
+python3 tests/network_test.py --wide-upload
 python3 tests/publication_test.py
 python3 tests/browsing_test.py
 python3 tests/proxy_test.py
@@ -133,6 +134,8 @@ python3 tests/scale_test.py --files 5000 --workers 16
 mkdir -p build/previews
 BLOOD_NO_VERDICT_CACHE=1 MIFTP_TEST_DIR="$PWD/build/previews" blood test
 ```
+
+The wide download and upload tests reach the 4,096-file handoff between discovery and transfers. The upload tests enforce a login limit of one or four with retries disabled. The single-login download test allows one retry. To repeat the 4,100-file FTPS trust-change test, use `MIFTP_LARGE_TESTS=1 python3 tests/secure_test.py --ftps`. The [desktop benchmarks](scale.md#working-with-a-million-visible-rows) have separate X11 and disk requirements.
 
 Use `MIFTP_LARGE_TESTS=1 python3 tests/restart_test.py` to interrupt uploads and downloads during a scan of 4,200 files and one pending subfolder. It checks nine pages of saved child records, verifies the copies on disk and checks that completed files stay untouched.
 

@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Resizing the queue cannot redirect a previous Remove press to another file" {
+    provide { Sol, SolTest, std.sys.Host } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"MiFTP queue divider", 1280, 760, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        for painted in [true, false] {
+            let d = Desktop { window: win, renderer, art: load_art(), hand: 0, beam: 0, start: 0 }
+            defer drop_art(d.art)
+            defer destroy_layers(d)
+            let s = fixture()
+            s.connected = true
+            s.paused = true
+            s.prefs.log = false
+            enqueue(mut s, .Upload, ["/tmp/a", "/tmp/b", "/tmp/c"], "/data")
+            assert resize(mut d, mut s) && present(mut d, s)
+            let old = fit_target(d.hits, .Unqueue(0))
+            let split = fit_target(d.hits, .Split(.Queue))
+            let moved = box(split.x, split.y+split.h*0.5-LINE_H, split.w, split.h)
+            file_pointer(mut d, mut s, 0x401, 0x010101, split, Sol.ticks_ns())
+            file_pointer(mut d, mut s, 0x400, 1, moved, Sol.ticks_ns())
+            file_pointer(mut d, mut s, 0x402, 1, moved, Sol.ticks_ns())
+            let stamp = Sol.ticks_ns()
+            if painted {
+                assert present(mut d, s)
+                assert hit(d.hits, old.x+old.w*0.1, old.y+old.h*0.5).action == .Unqueue(1)
+            }
+            file_click(mut d, mut s, old, stamp)
+            if waiting_count(s) != 3 && s.queue.get(0) is .Some(job) {
+                std.sys.Stdio.eprintln("painted=$painted press pointed to a, kept ${job.paths[0]} and ${job.paths[1]}")
+            }
+            assert waiting_count(s) == 3
+            assert present(mut d, s)
+            file_click(mut d, mut s, old, Sol.ticks_ns(), 0x020101)
+            assert waiting_count(s) == 3
+            file_click(mut d, mut s, old, Sol.ticks_ns())
+            assert s.queue.get(0) is .Some(job) && job.paths == ["/tmp/a", "/tmp/c"]
+        }
+    }
+}

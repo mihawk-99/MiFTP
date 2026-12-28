@@ -263,3 +263,43 @@ test "Bulk selection stores surviving names when the folder grows" {
     assert pane.marked.is_empty() && pane.bytes == 0 && pane.marked_unknown == 0
     assert pane.marked.names.is_empty()
 }
+
+test "Size refresh keeps file ties, cursor, viewport and exact names across a shifted run" {
+    for reverse in [false, true] {
+        for change in [0u64, 1, 2, 3] {
+            let pane = bulk_folder()
+            pane.items[1].size = 0
+            for i in 4..pane.items.len() { pane.items[i].size = i%17 }
+            let next = Browser { path: pane.path.clone(), items: pane.items.clone() }
+            sort_column(mut pane, .Size, 30)
+            if reverse { sort_column(mut pane, .Size, 30) }
+            select_all(mut pane)
+            let excluded = locate(pane, "file-1100", 0)
+            toggle_mark(mut pane, excluded)
+            pane.anchor = locate(pane, "file-1300", 0)
+            reveal(mut pane, locate(pane, "file-1500", 0), 30)
+            pane.top = pane.selected-8
+            let i = if change == 1 { 104u64 } else { 504u64 }
+            next.items[i].size = 999
+            if change == 2 { next.items[i].name = "zz-new" }
+            if change == 3 { next.items[i].name = "file-1499"; next.items[i].size = next.items[i-1].size }
+            sort_items(mut next.items)
+            let expected = Browser { path: pane.path.clone(), items: next.items.clone(), column: .Size, reverse, top: pane.top }
+            order_items(mut expected)
+            let cursor = locate(expected, "file-1500", pane.selected)
+            expected.anchor = locate(expected, "file-1300", cursor)
+            reveal(mut expected, cursor, 30)
+            for j in 0..expected.items.len() {
+                let name = expected.items[j].name
+                if name != "file-1100" && name != "zz-new" { mark(mut expected, j) }
+            }
+            replace_listing(mut pane, move next, 30)
+            assert pane.items == expected.items
+            assert pane.anchor == expected.anchor && pane.selected == expected.selected && pane.top == expected.top
+            assert pane.marked.len() == expected.marked.len() && pane.bytes == expected.bytes
+            assert pane.marked_unknown == expected.marked_unknown && pane.marked_carry.high == expected.marked_carry.high
+            assert selected_paths(pane) == selected_paths(expected)
+            assert (pane.marked.all != 0) == (change != 3)
+        }
+    }
+}

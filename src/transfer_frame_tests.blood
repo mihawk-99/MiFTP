@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "File pane input checks both source and destination before activation" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for side in [ActivePane.Local, .Remote] {
+            for kind in ["folder", "site", "login", "port", "protocol", "encoding", "tab", "reconnect"] {
+                for painted in [false, true] {
+                    let s = fixture()
+                    s.connected = true
+                    s.paused = true
+                    s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+                    s.cfg.host = "test.invalid"
+                    let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+                    sync_rows(mut s, d.layout)
+                    draw_dashboard(c, d.layout, s, mut d.hits)
+                    record_file_frames(mut d, s, 1000000)
+                    let source = fit_target(d.hits, .Row { pane: side, index: 4 })
+                    let dest = if side is .Local { ActivePane.Remote } else { ActivePane.Local }
+                    if kind == "folder" {
+                        refresh_file_pane(mut s, dest, Browser { path: "/never-seen", items: s.local.items.clone() })
+                    } else if kind == "site" { s.cfg.host = "other.invalid" }
+                    else if kind == "login" { s.cfg.user = "other" }
+                    else if kind == "port" { s.cfg.port = 2121 }
+                    else if kind == "protocol" { s.cfg.protocol = "sftp" }
+                    else if kind == "encoding" { s.cfg.encoding = "ISO-8859-1" }
+                    else if kind == "tab" { s.tab_id += 1 }
+                    else {
+                        s.connected = false
+                        record_file_frames(mut d, s, 2000000)
+                        s.connected = true
+                    }
+                    if painted { record_file_frames(mut d, s, 300000000) }
+                    file_click(mut d, mut s, source, 10000000)
+                    file_click(mut d, mut s, source, 180000000, 0x020101)
+                    if s.queue.get(0) is .Some(job) {
+                        std.sys.Stdio.eprintln("stale $kind painted=$painted queued=${job.paths[0]} dest=${job.destination}")
+                    }
+                    assert s.queue.is_empty() && s.pending is .None
+                    file_click(mut d, mut s, source, 220000000, 0x010103)
+                    assert s.menu is .None
+                    if !painted { record_file_frames(mut d, s, 300000000) }
+                    // Stale and fresh halves must not become a double-click.
+                    file_click(mut d, mut s, source, 310000000, 0x020101)
+                    assert s.queue.is_empty()
+                    file_click(mut d, mut s, source, 500000000)
+                    file_click(mut d, mut s, source, 660000000, 0x020101)
+                    let .Some(job) = s.queue.pop_front() else { assert false; return }
+                    let path = if side is .Local { s.remote.path.clone() } else { s.local.path.clone() }
+                    assert job.destination == path && job.paths.len() == 1 && job.paths[0].ends_with("/archive.bin")
+                }
+            }
+        }
+    }
+}
+
+test "File pane input checks stale menu and Enter while preserving browsing" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for kind in ["enter", "context", "menu", "choose", "directory", "select", "shift", "f10"] {
+            let s = fixture()
+            s.connected = true
+            s.paused = true
+            s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+            let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+            sync_rows(mut s, d.layout)
+            draw_dashboard(c, d.layout, s, mut d.hits)
+            record_file_frames(mut d, s, 1000000)
+            let source = fit_target(d.hits, .Row { pane: .Local, index: 4 })
+            select_row(mut s.local, if kind == "directory" { 0 } else { 4 }, s.local_rows)
+            if kind == "choose" {
+                file_click(mut d, mut s, source, 10000000, 0x010103)
+                draw_dashboard(c, d.layout, s, mut d.hits)
+                record_file_frames(mut d, s, 20000000)
+            }
+            refresh_file_pane(mut s, .Remote, Browser { path: "/never-seen" })
+            if kind == "menu" || kind == "choose" {
+                let target = fit_target(d.hits, if kind == "menu" { Action.MenuBar(.Transfer) } else { Action.Transfer(.Upload) })
+                file_click(mut d, mut s, target, 23000000)
+            } else if kind == "context" {
+                file_click(mut d, mut s, source, 23000000, 0x010103)
+            } else if kind == "select" || kind == "shift" {
+                if kind == "shift" { d.modifiers = 1 }
+                let next = fit_target(d.hits, .Row { pane: .Local, index: 5 })
+                file_click(mut d, mut s, next, 23000000)
+                assert s.local.selected == 5 && s.local.marked.len() == (if kind == "shift" { 2 } else { 1 })
+            } else {
+                let key: SdlEvent = std.Default.default()
+                key.kind = 0x300
+                key.b = if kind == "f10" { KEY_F10 } else { 13 }
+                key.c = if kind == "f10" { 1 } else { 0 }
+                key.timestamp = 23000000
+                event(mut d, mut s, key)
+            }
+            assert s.queue.is_empty() && s.menu is .None
+            if kind == "directory" { assert s.pending is .Some(job) && job.op is .Local }
+            else { assert s.pending is .None }
+        }
+    }
+}

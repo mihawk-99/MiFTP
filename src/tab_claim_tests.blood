@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Tab ownership follows running siblings, completed folders and queued drops" {
+    let s = SolState { connected: true }
+    for id in [1u64, 1, 2, 1, 0, 3] {
+        s.running.push(TransferRow { op: .Download, host: "test", port: 21, tab_id: id, local: "/a", remote: "/b" })
+    }
+    s.running[5].archived = true
+    s.running[2].children = [ChildFile { name: "child", size: 1 }]
+    assert tab_in_use(s, 3)
+    sync_queue_rows(mut s)
+    assert tab_in_use(s, 3) && tab_in_use(s, 1000)
+    for i in [4u64, 2, 1, 0] { s.running[i].outcome = FILE_OK }
+    update_pending_rows(mut s, RowChanges { finished: [4, 2, 1, 0] })
+    assert tab_in_use(s, 1) && tab_in_use(s, 2) && !tab_in_use(s, 3)
+    s.running[3].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [3] })
+    assert !tab_in_use(s, 1) && tab_in_use(s, 2)
+    archive_transfer(mut s, false, "")
+    assert !tab_in_use(s, 2)
+    for id in [1u64, 1, 2, 0] {
+        let job = new_job(s, .Upload)
+        job.paths = ["/sample"]
+        job.tab_id = id
+        job.paused = true
+        s.queue.push_front(move job)
+    }
+    assert tab_in_use(s, 3)
+    let .Some(slot) = unlink_front(mut s.queue) else { assert false; return }
+    assert !tab_in_use(s, 3)
+    link_batch(mut s.queue, slot, true)
+    assert tab_in_use(s, 3)
+    let _ = s.queue.pop_front()
+    assert tab_in_use(s, 1) && tab_in_use(s, 2) && !tab_in_use(s, 3)
+    rotate_batches(mut s.queue)
+    let _ = s.queue.pop_front()
+    assert tab_in_use(s, 1)
+    let _ = s.queue.pop_front()
+    assert !tab_in_use(s, 1) && tab_in_use(s, 2)
+    s.after_cut = .Some(new_job(s, .Upload))
+    assert tab_in_use(s, 1) && !tab_in_use(s, 3)
+}

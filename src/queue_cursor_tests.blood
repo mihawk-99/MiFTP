@@ -210,7 +210,7 @@ test "Indexed batches preserve duplicate identities when navigating the end of a
     }
 }
 
-test "Short queue ranges and Ctrl clicks agree with a full walk across live, waiting and saved transfers" {
+test "Short and long queue ranges and Ctrl clicks agree with a full walk across live, waiting and saved transfers" {
     let s = fixture()
     s.connected = true
     enqueue(mut s, .Upload, ["/src/a.txt", "/src/hidden.bin", "/src/b.txt"], "/dest")
@@ -223,8 +223,8 @@ test "Short queue ranges and Ctrl clicks agree with a full walk across live, wai
     for _ in 0..3 {
         s.offline.push(TransferRow { op: .Upload, host: "other", port: 21, local: "/src/same.txt", remote: "/same.txt" })
     }
-    for term in ["", "*.txt"] {
-        apply_query(mut s, term, .Queued)
+    for (term, scope) in [("", QueueScope.All), ("", .Queued), ("*.txt", .Queued)] {
+        apply_query(mut s, term, scope)
         let last = waiting_count(s)-1
         let picked: Vec<bool> = []
         for _ in 0..last+1 { picked.push(false) }
@@ -233,14 +233,17 @@ test "Short queue ranges and Ctrl clicks agree with a full walk across live, wai
             (0u64,false,false), (2,true,false), (last,true,false), (last,true,false),
             (last-2,true,true), (22,true,false), (36,true,true), (10,false,true),
             (last,false,true), (0,false,false), (127,false,true), (128,false,true),
-            (last,false,false), (last,true,false), (2,true,false), (0,false,true),
+            (129,false,true), (last,false,true), (last-3,false,true), (last-4,false,true),
+            (127,false,true), (128,false,true), (last,true,true), (last,false,false),
+            (32,false,true), (31,false,true), (2,false,true), (0,false,true),
+            (1,false,true), (last,true,false), (2,true,false), (0,false,true),
         ] {
             select_queue(mut s, index, ctrl, shift)
             if !shift { anchor = index }
             let count = 0u64
             for i in 0..last+1 {
                 if i >= std.num.min(anchor,index) && i <= std.num.max(anchor,index) {
-                    picked[i] = includes_parent(s.queue_search, i) && (shift || !ctrl || !picked[i])
+                    picked[i] = (!filtering(s.queue_search) || includes_parent(s.queue_search, i)) && (shift || !ctrl || !picked[i])
                 } else if !ctrl { picked[i] = false }
                 if picked[i] { count += 1 }
                 assert queue_selected(s, i) == picked[i]
@@ -286,4 +289,30 @@ test "Queued reorder followed by Ctrl Space before the next meter sample retires
     update_pending_rows(mut s, RowChanges { finished: [1u64] })
     refresh_matches(mut s)
     assert s.queue_anchor is .None && s.queue_caret is .None
+}
+
+test "Long waiting ranges keep their endpoints and exact count across a live completion" {
+    let s = delta_state("", 640)
+    select_queue(mut s, 4, false, false)
+    select_queue(mut s, 544, false, true)
+    select_queue(mut s, 542, false, true)
+    assert s.waiting_mark is .Some(mark) && current_mark(s, mark, waiting_count(s))
+    assert queue_marked(s) == 539
+    s.running[102].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [102u64] })
+    refresh_matches(mut s)
+    assert queue_marked(s) == 538 && s.queue_caret == .Some(541)
+    queue_key(mut s, KEY_UP, false, true, false)
+    assert queue_marked(s) == 537
+    for i in 0..s.pending_rows.len() {
+        let row: view TransferRow = s.running[s.pending_rows[i]]
+        assert row.selected == (i >= 4 && i <= 540)
+        assert row.anchored == (i == 4) && row.focused == (i == 540)
+    }
+    queue_key(mut s, '1', true, false, false)
+    assert s.running[541].priority == 3 && s.running[542].priority != 3
+    queue_key(mut s, 32, true, false, false)
+    assert queue_marked(s) == 536 && !s.running[541].selected
+    queue_key(mut s, 27, false, false, false)
+    assert queue_marked(s) == 0
 }

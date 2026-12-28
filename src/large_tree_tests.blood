@@ -1,0 +1,101 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Changing the middle of a folder tree moves each neighboring branch intact" {
+    for prefix in 0..4 {
+        for tail in 0..15 {
+            let original = Browser { path: "/" }
+            for i in 0..prefix+tail+1 {
+                original.items.push(RemoteEntry { name: "folder-$i", is_dir: true })
+            }
+            let tree = FolderTree {}
+            populate_tree(mut tree, original, true)
+            let branch = prefix+1
+            for count in [3u64, 8, 1, 0, 16, 15, 7, 9, 0] {
+                let child = Browser { path: "/folder-$prefix" }
+                for i in 0..count {
+                    child.items.push(RemoteEntry { name: "item-$i", is_dir: true })
+                }
+                let prior = tree.revision
+                populate_tree(mut tree, child, false)
+                assert tree.nodes.len() == 2+prefix+tail+count && tree.revision != prior
+                for i in 0..prefix+tail+1 {
+                    let at = if i <= prefix { 1+i } else { 1+i+count }
+                    assert tree.nodes[at].path == "/folder-$i" && tree.nodes[at].depth == 1
+                    assert tree.nodes[at].open == (i == prefix && count > 0)
+                }
+                for i in 0..count {
+                    assert tree.nodes[branch+1+i].path == "/folder-$prefix/item-$i"
+                }
+            }
+        }
+    }
+}
+
+test "Refresh one branch without disturbing adjacent directories" {
+    let tree = FolderTree {}
+    for root in ["/", "D:/"] {
+        let top = Browser { path: root.clone(), items: [
+            RemoteEntry { name: "A", is_dir: true }, RemoteEntry { name: "B", is_dir: true },
+            RemoteEntry { name: "C", is_dir: true }, RemoteEntry { name: "ignored", is_symlink: true, is_dir: true },
+        ] }
+        populate_tree(mut tree, top, true)
+        assert tree.nodes.len() == 4 && tree.nodes[3].path == "${root}C"
+        let pane = Browser { path: "${root}B", items: [
+            RemoteEntry { name: "a", is_dir: true }, RemoteEntry { name: "skip" },
+            RemoteEntry { name: "z", is_dir: true }, RemoteEntry { name: "link", is_symlink: true, is_dir: true },
+        ] }
+        for round in 0..4 {
+            if round == 1 { count_items(mut pane) }
+            populate_tree(mut tree, pane, true)
+            assert tree.nodes.len() == 6 && tree.nodes[2].open && tree.nodes[3].path == "${root}B/a"
+            assert tree.nodes[4].path == "${root}B/z" && tree.nodes[5].path == "${root}C"
+            assert tree.nodes[3].depth == 2 && !tree.nodes[3].open && !tree.nodes[4].leaf
+            if round == 1 {
+                populate_tree(mut tree, Browser { path: "${root}B/a", items: [RemoteEntry { name: "c", is_dir: true }] }, false)
+                populate_tree(mut tree, Browser { path: "${root}B/z" }, false)
+                assert tree.nodes.len() == 7 && tree.nodes[4].depth == 3 && tree.nodes[5].leaf
+            }
+        }
+        pane.items[0].name = "q"
+        populate_tree(mut tree, pane, false)
+        assert tree.nodes[3].path == "${root}B/q"
+        pane.items.swap(0, 2)
+        populate_tree(mut tree, pane, true)
+        assert tree.nodes[3].path == "${root}B/z" && tree.nodes[4].path == "${root}B/q"
+        assert tree.top == 1 && tree.history[tree.history.len()-1] == pane.path
+        collapse_tree(mut tree, 2)
+        assert tree.nodes.len() == 4 && tree.nodes[3].path == "${root}C" && !tree.nodes[2].open
+        populate_tree(mut tree, Browser { path: pane.path.clone() }, true)
+        assert tree.nodes[2].leaf && !tree.nodes[2].open && tree.nodes.len() == 4
+    }
+}
+
+test "Measure large folder tree refresh and unchanged branch reuse" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 4096u64 }
+        let pane = Browser { path: "/test/quartier/collection" }
+        pane.items.reserve(n)
+        for i in 0..n {
+            pane.items.push(RemoteEntry { name: "work-${1000000+i}", is_dir: true })
+        }
+        count_items(mut pane)
+        let tree = FolderTree {}
+        for step in ["first", "same", "last", "empty"] {
+            if step == "last" { pane.items[n-1].name = "changed" }
+            if step == "empty" { pane.items.clear(); count_items(mut pane) }
+            let start = std.perf.now_ns()
+            let allocated = std.perf.heap_bytes()
+            populate_tree(mut tree, pane, true)
+            let us = (std.perf.now_ns()-start)/1000
+            let bytes = std.perf.heap_bytes()-allocated
+            if n > 4096 { std.sys.Stdio.eprintln("Tree n=$n step=$step us=$us bytes=$bytes") }
+            assert tree.nodes.len() == 4+pane.items.len() && tree.nodes[3].path == pane.path
+            if step == "last" { assert tree.nodes[3+n].path == "${pane.path}/changed" }
+            if step == "same" { assert bytes < 1024 }
+        }
+    }
+}

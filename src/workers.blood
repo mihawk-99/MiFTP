@@ -319,10 +319,15 @@ priv fn start_file_worker(
     }
 }
 
-priv fn worker_connection(cfg: ServerConfig, feat: ServerFeatures, download_peer: bool = false) -> FtpClient
-    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+priv struct DeniedTrust {
+    stamp: Option<std.sys.Stat>
+    message: str
+}
+
+priv fn worker_connection(cfg: ServerConfig, feat: ServerFeatures, stamp: Option<std.sys.Stat>,
+                          download_peer: bool = false) -> FtpClient
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
-    let stamp = ca_version(cfg)
     let prompt: Option<SshHostPin> = .None
     let cli = connect_checked(cfg, feat, mut prompt, download_peer)?
     cli.ca_stamp = stamp
@@ -331,7 +336,7 @@ priv fn worker_connection(cfg: ServerConfig, feat: ServerFeatures, download_peer
 
 // A deferred login uses exactly the same error handling and retry
 // budget as an ordinary first attempt.
-priv fn worker_login(cfg: ServerConfig, feat: ServerFeatures,
+priv fn worker_login(cfg: ServerConfig, feat: ServerFeatures, queue: std.sync.Mutex<ReadyFiles>,
                      mut login: Vec<std.tasks.Task<Result<FtpClient, FtpError>, std.tasks.NoError>>) -> FtpClient
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
@@ -344,7 +349,34 @@ priv fn worker_login(cfg: ServerConfig, feat: ServerFeatures,
             .Err(FtpError { msg }) => fail FtpError { msg },
         }
     }
-    move worker_connection(cfg, feat)?
+    let stamp = ca_version(cfg)
+    if !is_ftps(cfg.protocol) || (!cfg.ca_file.is_empty() && stamp is .None) {
+        return move worker_connection(cfg, feat, stamp)?
+    }
+    // A verified control certificate rejection applies to this batch
+    // and CA version only. Leave in-flight and prepared logins alone.
+    // Return the original diagnostic through normal child settlement.
+    let (revision, denied) = queue.with { mut ready =>
+        let message = if ready.denied is .Some(err) && err.stamp == stamp { err.message.clone() } else { "" }
+        (ready.revision, move message)
+    }
+    if !denied.is_empty() { fail FtpError { msg: move denied } }
+    match move (try worker_connection(cfg, feat, stamp)) {
+        .Ok(cli) => {
+            queue.with { mut ready => ready.denied = .None }
+            move cli
+        },
+        .Err(FtpError { msg }) => {
+            if msg.starts_with(TLS_VERIFY_FAILED) && ca_version(cfg) == stamp {
+                queue.with { mut ready =>
+                    if ready.revision == revision {
+                        ready.denied = .Some(DeniedTrust { stamp, message: msg.clone() })
+                    }
+                }
+            }
+            fail FtpError { msg }
+        },
+    }
 }
 
 // Each worker reuses its session and buffer for the lifetime of the feed.
@@ -365,6 +397,7 @@ priv fn file_worker(
     let served = false
     defer { if online { release_counter(pool.online) } }
     let reserved = session is .Some(_)
+    let check_sftp = session is .Some(scan) && scan.sftp != 0
     defer { if reserved { release_transfer(slots, meter.quota, pool.upload) } }
     let working = true
     while working && !token.is_cancelled() && !pool.unavailable.load(.Acquire) {
@@ -530,12 +563,23 @@ priv fn file_worker(
                     false
                 }
             }
+            // Slices own their own retries. A paused Turbo file resumes
+            // as a standard transfer with its original worker budget.
+            first.retries_left = opts.max_retries
         } else {
+            // Keep already spent retries through a pause without treating
+            // Resume itself as a failure, backoff or a rejected prefix.
+            // A completed upload resuming verification can still retry
+            // publication. SFTP also negotiates smaller reads on retry.
+            let budget = if resuming && cfg.protocol != "sftp" && first.paused_readback is .None {
+                job.login_retries + first.retries_left
+            } else { opts.max_retries }
             let since = 0u64
             let attempts = 0u64
             let small_reads = false
             let check_partial = resuming && !job.stage_id.is_empty()
-            while attempts + job.login_retries <= opts.max_retries && !token.is_cancelled() {
+            while attempts + job.login_retries <= budget && !token.is_cancelled() {
+                first.retries_left = budget - attempts - job.login_retries
                 if !wait_ready(slots, slot) { error = "Cancelled"; break }
                 if attempts > 0 && !passive_retry(error) {
                     // Give a restarting server time to accept a fresh login.
@@ -544,9 +588,17 @@ priv fn file_worker(
                         if !retry_delay(attempts + job.login_retries) { break }
                     }
                 }
+                if check_sftp {
+                    check_sftp = false
+                    if session is .Some(scan) && !sftp_scan_ready(scan, slot) {
+                        if move session is .Some(expired) { FtpClient.close(move expired) }
+                        session = .None
+                    }
+                    if token.is_cancelled() || file_stopped(slot) { error = "Cancelled"; break }
+                }
                 let cli = match move session {
                     .Some(c) => move c,
-                    .None => match (try worker_login(cfg, feat, mut pending)) {
+                    .None => match (try worker_login(cfg, feat, queue, mut pending)) {
                         .Ok(c) => {
                             served = false
                             queue.with { mut ready => ready.reconnects = .None }
@@ -604,12 +656,24 @@ priv fn file_worker(
                 // smaller requests on a fresh session within the retry
                 // budget. Recheck the source and verify all staged bytes.
                 cli.small_sftp_reads = small_reads
-                first.retries_left = opts.max_retries - attempts - job.login_retries
+                let inspecting_leaf = false
                 let result = try {
                     if attempts > 0 && job.comparison.is_empty() {
                         first.remote_parent = parent_remote_dir(job.remote_path)
                     }
                     if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
+                    // Set it once. Retries must not adopt a newer source date.
+                    if job.fetch_date {
+                        job.source_ns = download_stamp(mut cli, job.remote_path, .Some(""), .Some(slot))?
+                        job.fetch_date = false
+                    }
+                    if job.inspect_leaf {
+                        inspecting_leaf = true
+                        let entry = cached_entry(mut cli, queue, job.remote_path)?
+                        remember_target(mut job, entry)?
+                        inspecting_leaf = false
+                        job.inspect_leaf = false
+                    }
                     // A burst of late arrivals can invalidate an entire scan.
                     // Use a targeted probe before staging more conflicting files.
                     if late_conflict && pool.upload && job.must_create && (cli.sftp != 0 || cli.feat.mlst) {
@@ -658,17 +722,24 @@ priv fn file_worker(
                         first.claimed_stage = false
                         check_partial = false
                     }
-                    if small_reads {
-                        attempt.verify_sha256 = true
-                        if !pool.upload {
-                            let guard = RemoteGuard { size: .Some(job.size), stamp: job.source_ns, identity: job.remote_identity.clone() }
-                            check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)?
-                        }
+                    if small_reads { attempt.verify_sha256 = true }
+                    // A fresh download can outlive its original listing
+                    // during a retry. Check before resending the payload
+                    // and again before applying the original timestamp.
+                    if !pool.upload && !attempt.verify_sha256 && first.local is .Some(previous) && previous is .None &&
+                       job.comparison.is_empty() && !job.deferred_check &&
+                       (job.source_ns is .Some(_) || !job.remote_identity.is_empty()) {
+                        first.retry_download = true
                     }
+                    if !pool.upload && (small_reads || first.retry_download) {
+                        confirm_download_source(mut cli, job, slots, slot)?
+                    }
+                    // A row may have stopped during login, inventory or MDTM.
+                    if !wait_ready(slots, slot) || token.is_cancelled() { fail FtpError { msg: "Cancelled" } }
                     batch_file(mut cli, job, slot, slots, current, pool.upload, attempt, queue, mut first)?
                 }
                 // Readback retries share the file's existing retry limit.
-                attempts = opts.max_retries - first.retries_left - job.login_retries
+                attempts = budget - first.retries_left - job.login_retries
                 match result {
                     .Ok(skip) => {
                         late_conflict = false
@@ -703,7 +774,10 @@ priv fn file_worker(
                         }
                         // The server supplied a complete digest and it no
                         // longer matches. A retry cannot authorize that edit.
-                        if first.unconfirmed_target || first.unconfirmed_partial || file_stopped(slot) ||
+                        // A rejected leaf inventory stays rejected for the batch.
+                        // A new login cannot overturn that result or a name collision.
+                        if inspecting_leaf || first.unconfirmed_target || first.unconfirmed_partial || file_stopped(slot) ||
+                           (job.fetch_date && msg == "Cancelled") ||
                            msg.starts_with("Remote contents changed during transfer: ") {
                             FtpClient.close(move cli)
                             session = .None
@@ -746,7 +820,10 @@ priv fn file_worker(
             }
             continue
         }
-        if !ok && !first.unconfirmed_partial && deferred_file(slot) && !token.is_cancelled() {
+        // A rapid Resume can arrive while an interrupted date socket is
+        // closing. Requeue the unopened file without spending a retry.
+        let date_paused = job.fetch_date && error == "Cancelled" && !file_cancelled(slot)
+        if !ok && !first.unconfirmed_partial && (deferred_file(slot) || date_paused) && !token.is_cancelled() {
             if move session is .Some(cli) { FtpClient.close(move cli) }
             session = .None
             if pool.upload && first.written {
@@ -837,7 +914,10 @@ priv fn consume_files(
             let count = meter.discovered.load(.Acquire)
             let complete = meter.completed.load(.Acquire)
             if !scanning && (complete >= count || pool.unavailable.load(.Acquire)) { break }
-            let demand = if scanning { std.num.max(count, meter.preparing.load(.Acquire)) } else { count }
+            // Completed downloads no longer need a worker. Match the queue's
+            // high water mark instead of every file ever seen by a long scan.
+            let outstanding = if !upload && cfg.protocol == "ftp" { count - std.num.min(complete, count) } else { count }
+            let demand = if scanning { std.num.max(outstanding, meter.preparing.load(.Acquire)) } else { outstanding }
             let wanted = std.num.min(demand, worker_ceiling(slots, meter.quota))
             while tasks.len() < wanted {
                 let id = tasks.len()
@@ -849,7 +929,7 @@ priv fn consume_files(
                 }
                 tasks.push_linear(move worker)
             }
-            if !scanning && !opts.show_progress && (tasks.len() >= count || pool.next.load(.Relaxed) >= count || tasks.len() >= 128) { break }
+            if !scanning && !opts.show_progress && (tasks.len() >= demand || pool.next.load(.Relaxed) >= count || tasks.len() >= 128) { break }
             let now = std.perf.now_ns()
             if opts.show_progress && now - last >= 150000000 {
                 print_progress(meter, started, slots.active.load(.Relaxed), complete, count)

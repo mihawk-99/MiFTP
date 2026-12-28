@@ -3,6 +3,18 @@
 
 # SFTP transfer measurements
 
+## December 28 · Reusing the connection for one file
+
+A verified transfer of one 16 MiB file plus 11 bytes took **one SSH login** in the revised Linux build (`d866ae39195d`) and two in `2b10f7a`. With one worker and 30 ms of added round-trip delay, median command time fell from 1.729 s to 1.539 s for downloads and from 2.077 s to 1.888 s for uploads. Each direction ran four times per build on private loopback. The test checked file content, modification time and handle counts. These measurements include login and verification.
+
+```sh
+python3 tests/sftp_performance_test.py "$before" ./miftp --files 1 --size 16777227 --workers 1 --verify --rtt 30 --runs 4
+```
+
+An earlier desktop test isolated the refresh after a verified upload. Reusing the worker for the listing reduced authenticated sessions from three to two. Across six pairs with 30 ms of added round-trip delay, the median time from publication to the final queue save and disconnect fell from 519 ms to 260 ms. This measures the transfer and listing work. It excludes the final screen repaint.
+
+## December 27 · Reading and waiting for data
+
 On December 27, 2026, three optimized Linux builds transferred 5,634 files in 90 trials. The [test harness](../tests/sftp_performance_test.py) used AsyncSSH 2.25.0 on private loopback, libssh2 1.11.1 and a fresh server key and destination for every trial. The client verified the host key. All trials passed checks for filenames, bytes, modification times, file opens and closes, and session limits.
 
 Each cell gives the median **seconds from command launch to exit** for three trials, including authentication, discovery, transfer, publication and any requested verification. Client order rotated. The final build includes both changes.

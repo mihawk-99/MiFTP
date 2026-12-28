@@ -52,7 +52,9 @@ class DesktopTest(unittest.TestCase):
         self.env.update(LIBGL_ALWAYS_SOFTWARE="1", __EGL_VENDOR_LIBRARY_DIRS=tmp.name)
         subprocess.run(["xauth", "-f", auth, "add", display, ".", secrets.token_hex(16)],
                        env=self.env, check=True)
-        server = subprocess.Popen(["Xvfb", display, "-auth", auth, "-nolisten", "tcp",
+        # Keep this private display available during immediate app restarts.
+        # A server reset between the last X client and SDL can reject a login.
+        server = subprocess.Popen(["Xvfb", display, "-noreset", "-auth", auth, "-nolisten", "tcp",
                                    "-extension", "GLX", "-screen", "0", f"{width}x{height}x24"], env=self.env)
         self.addCleanup(self.stop, server)
         for _ in range(60):

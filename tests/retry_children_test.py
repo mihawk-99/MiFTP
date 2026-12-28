@@ -90,6 +90,38 @@ class RetryDesktopTest(DesktopTest):
         self.assertEqual((q.local / "held").read_bytes(), b"source")
         self.assertFalse(stage.exists())
 
+    def test_retry_after_leaf_denial_rechecks_late_arrival_on_restart(self):
+        q = self.site
+        q.workers = 8
+        q.retry_limit = 2
+        source = q.local / "export/sub"
+        source.mkdir(parents=True)
+        q.put(source / "report", b"source")
+        target = q.remote / "export/sub/report"
+        q.before_list = lambda path: "550 Directory listing denied." if path == target.parent else None
+        q.save(q.item("export", upload=True, policy="overwrite", verify=False))
+        self.start(1280, 960, 1)
+        wait_for(self.app, lambda: q.saved()["export"]["outcome"] == 4, "denied leaf")
+        stop(self.app)
+        self.assertFalse(target.exists())
+        self.assertFalse(q.saved()["export"]["incomplete_scan"])
+
+        q.before_list = None
+        q.put(target, b"late arrival")
+        q.logins = 0
+        self.requests.clear()
+        self.launch()
+        self.capture(None)
+        self.click(180, self.height - 41)  # Failed transfers
+        self.click(455, self.height - 41)  # Retry all
+        x, y = self.width // 2 + 130, self.height // 2 + 124
+        self.capture(None, until=lambda im: im.getpixel((x, y))[1] > 200)
+        self.click(self.width // 2 - 20, y)  # Skip existing
+        wait_for(self.app, lambda: not q.saved(), "skip the newly occupied name")
+        stop(self.app)
+        self.assertFalse(any(cmd in ("STOR", "RNTO") for cmd, _ in self.requests), self.requests)
+        self.assertEqual(target.read_bytes(), b"late arrival")
+
     def test_recovery_waits_for_retry_after_publication(self):
         q = self.site
         mismatch = "Published file differs from the source. Check it before retrying."

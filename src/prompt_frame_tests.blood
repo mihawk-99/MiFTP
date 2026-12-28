@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn frame_key(mut d: Desktop, mut s: SolState, key: u32, stamp: u64, mods: u32 = 0)
+    needs { Sol, std.sys.Fs }
+{
+    let ev: SdlEvent = std.Default.default()
+    ev.kind = 0x300
+    ev.b = key
+    ev.c = mods
+    ev.timestamp = stamp
+    event(mut d, mut s, ev)
+}
+
+test "Ctrl+W ignores a stale key after a tab switch and accepts a fresh one" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        new_tab(mut s)
+        new_tab(mut s)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0, layout: layout_tabs(1280, 760, s.prefs, true) }
+        record_file_frames(mut d, s, 1000000)
+        frame_key(mut d, mut s, 9, 20000000, 0xc0)
+        let expected = s.tab_id
+        record_file_frames(mut d, s, 300000000)
+        frame_key(mut d, mut s, 'w', 120000000, 0xc0)
+        assert s.tabs.len() == 3 && s.tab_id == expected
+        frame_key(mut d, mut s, 'w', 310000000, 0xc0)
+        assert s.tabs.len() == 2 && s.tab_id != expected
+    }
+}
+
+// A cut can replace another Delete prompt in one iteration. The button
+// positions and tab can be identical while the held paths are unrelated.
+priv fn present_test_prompt(mut d: Desktop, c: Canvas, kind: str, parked: bool) -> SolState
+    needs { Sol }
+{
+    let s = if kind == "cut" || kind == "replaced" { pending_cut_prompt() } else { fixture() }
+    s.active = .Local
+    s.connected = true
+    select_row(mut s.local, 5, s.local_rows)
+    let job = new_job(s, .Upload)
+    job.paths = ["/home/mihawk/notes.txt"]
+    job.destination = "/other"
+    job.sizes = [1058]
+    if kind == "overwrite" {
+        begin_job(mut s, job.clone())
+        s.pending = .None
+    }
+    if parked { new_tab(mut s) }
+    if kind == "replaced" { activate(mut s, .PermanentDelete, false) }
+    d.layout = layout_tabs(1680, 760, s.prefs, parked)
+    sync_rows(mut s, d.layout)
+    draw_dashboard(c, d.layout, s, mut d.hits)
+    record_file_frames(mut d, s, 1000000)
+    if kind == "replaced" { file_dialog_action(mut s, .Cancel) }
+    if kind == "cut" || kind == "replaced" { show_cut_prompt(mut s) }
+    if kind == "delete" { activate(mut s, .PermanentDelete, false) }
+    if kind == "permissions" { prompt_files(mut s, .Permissions, false); s.input = "0640" }
+    if kind == "overwrite" {
+        assert finish_batch(mut s, BatchResult { id: 0, job: move job, reply: SolReply { conflicts: ["notes.txt"] } }, false)
+    }
+    assert modal_open(s) && s.pending is .None && s.held is .Some(_)
+    move s
+}
+
+test "File prompts reject input queued for an earlier dialog, tab or size" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1680, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for kind in ["cut", "overwrite", "permissions", "delete", "replaced"] {
+            for parked in [true, false] {
+                if parked && !(kind == "cut" || kind == "overwrite") { continue }
+                for method in ["click", "key", "resize", "keyboard", "mouse", "blank", "waiting"] {
+                    let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+                    let s = present_test_prompt(mut d, c, kind, parked)
+                    let initial = s.dialog_focus
+                    if method != "waiting" {
+                        draw_dashboard(c, d.layout, s, mut d.hits)
+                        record_file_frames(mut d, s, 300000000)
+                    }
+                    let fresh = method == "keyboard" || method == "mouse"
+                    let stamp = if fresh { 310000000u64 } else { 120000000u64 }
+                    if method == "click" || method == "mouse" {
+                        let yes = fit_target(d.hits, .Confirm)
+                        file_click(mut d, mut s, yes, stamp)
+                    } else if method == "blank" {
+                        file_click(mut d, mut s, box(10.0, 10.0, 5.0, 5.0), 310000000)
+                    } else if method == "resize" {
+                        let cancel = fit_target(d.hits, .Cancel)
+                        d.layout = layout_tabs(if kind == "overwrite" { 960 } else { 1402 }, 760, s.prefs, parked)
+                        draw_dashboard(c, d.layout, s, mut d.hits)
+                        record_file_frames(mut d, s, 600000000)
+                        assert hit(d.hits, cancel.x+cancel.w*0.1, cancel.y+cancel.h*0.5).action is .Confirm
+                        file_click(mut d, mut s, cancel, 400000000)
+                    } else {
+                        if initial is .Cancel {
+                            frame_key(mut d, mut s, 9, stamp)
+                            if kind == "overwrite" { frame_key(mut d, mut s, 9, stamp+1) }
+                            // Repainting a focused control should not discard a quick Enter.
+                            if fresh { record_file_frames(mut d, s, 400000000) }
+                        }
+                        frame_key(mut d, mut s, 13, stamp+30000000)
+                    }
+                    if fresh { assert s.pending is .Some(j) && j.approved }
+                    else {
+                        assert s.pending is .None && modal_open(s) && s.dialog_focus == initial
+                        assert s.held is .Some(job) && !job.approved
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Ctrl+T and Ctrl+W may round-trip a new blank tab in one event drain" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        for paint in [false, true] {
+            let s = fixture()
+            let original = s.tab_id
+            let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0, layout: layout_tabs(1280, 760, s.prefs, false) }
+            record_file_frames(mut d, s, 1000000)
+            frame_key(mut d, mut s, 't', 16000000, 0xc0)
+            let blank = s.tab_id
+            assert s.tabs.len() == 2 && blank != original && !s.connected
+            if paint { record_file_frames(mut d, s, 300000000) }
+            // This close predates the request that created the tab.
+            frame_key(mut d, mut s, 'w', 15000000, 0xc0)
+            assert s.tab_id == blank && s.tabs.len() == 2
+            frame_key(mut d, mut s, 'w', 17000000, 0xc0)
+            assert s.tab_id == original && s.tabs.is_empty()
+            new_tab(mut s)
+            // Creation from another source doesn't authorize this key.
+            frame_key(mut d, mut s, 'w', 18000000, 0xc0)
+            assert s.tab_id != original && s.tabs.len() == 2
+        }
+    }
+}

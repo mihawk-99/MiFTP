@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn varied_remote_listing(n: u64) -> Browser {
+    let pane = wide_remote_listing(n)
+    for i in 0..n {
+        pane.items[i].size = (i*21379)%4096
+    }
+    move pane
+}
+
+test "Sorted desktop refresh presents the new listing and preserves focus" {
+    provide { Sol, SolTest, DesktopEvents, std.sys.Host, std.tasks.PoolTasks } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { return }
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"Sorted listing", 960, 640, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        let (art, sky_path) = startup_art()
+        let d = Desktop { window: win, renderer, art, sky_path, hand: 0, beam: 0, start: std.perf.now_ns() }
+        defer drop_art(d.art)
+        defer destroy_layers(d)
+        for column in [Column.Name, .Size, .Type] {
+            let s = SolState { connected: true, busy: .Remote }
+            s.prefs.light = true
+            assert resize(mut d, mut s)
+            sync_rows(mut s, d.layout)
+            refresh_file_pane(mut s, .Remote, varied_remote_listing(n))
+            if !(column is .Name) { sort_column(mut s.remote, column, s.remote_rows) }
+            select_row(mut s.remote, n/2, s.remote_rows)
+            let focus = s.remote.items[n/2].name.clone()
+            d.dirty = true
+            assert present(mut d, s)
+            let order = (s.remote.column, s.remote.reverse)
+            let preparing = std.sync.Atomic.new<bool>(false)
+            let ready = std.sync.Atomic.new<bool>(false)
+            let polls = 0u64
+            let (reply, prepare) = scope {
+                let listing = fork {
+                    let reply = SolReply { remote: .Some(varied_remote_listing(n)) }
+                    preparing.store(true, .Release)
+                    let begun = std.perf.now_ns()
+                    prepare_listing(mut reply.remote, order)
+                    let elapsed = std.perf.now_ns()-begun
+                    ready.store(true, .Release)
+                    wake_desktop()
+                    (move reply, elapsed)
+                }
+                while !ready.load(.Acquire) {
+                    if preparing.load(.Acquire) { polls += 1 }
+                    pump(mut d, mut s)
+                }
+                std.tasks.Task.join_ok(move listing)
+            }
+            let start = std.perf.now_ns()
+            finish_job(mut s, move reply)
+            let commit = std.perf.now_ns()
+            d.dirty = true
+            assert present(mut d, s)
+            let frame = std.perf.now_ns()
+            assert s.remote.items == s.retired_listing && s.remote.file_count == n
+            assert s.remote.column == column && s.remote.selected == n/2 && s.remote.anchor == n/2
+            assert s.remote.marked.has_row(focus) && s.remote.marked.len() == 1
+            assert fit_target(d.hits, .Row { pane: .Remote, index: n/2 }).w > 0.0
+            let label = if column is .Name { "Name" } else if column is .Size { "Size" } else { "Type" }
+            std.sys.Stdio.eprintln("Sorted rows=$n column=$label polls=$polls worker_us=${prepare/1000} commit_us=${(commit-start)/1000} frame_us=${(frame-start)/1000}")
+        }
+    }
+}

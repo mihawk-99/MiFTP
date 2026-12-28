@@ -293,6 +293,13 @@ async def changed_scan_trust(port, args, root, handler):
     trust.write_bytes(args[2].read_bytes())
     other, _ = tls_pair(root, "other")
     old = handler.ftp_LIST
+    auth = handler.ftp_AUTH
+    attempts = 0
+    album = root / "server" / "album"
+    if os.environ.get("MIFTP_LARGE_TESTS") == "1":
+        for number in range(3, 4100):
+            (album / str(number)).touch()
+    count = sum(1 for _ in album.iterdir())
     target = root / "refused-copy"
     target.mkdir()
 
@@ -301,14 +308,27 @@ async def changed_scan_trust(port, args, root, handler):
             other.replace(trust)
         return old(self, path)
 
+    def count_auth(self, protocol):
+        nonlocal attempts
+        attempts += 1
+        return auth(self, protocol)
+
     handler.ftp_LIST = replace
+    handler.ftp_AUTH = count_auth
     try:
-        await client(port, [*args[:2], trust, "-j", "1", "--retries", "0"],
-                     "download", "/album", target, failure="certificate verification failed")
+        started = asyncio.get_running_loop().time()
+        result = await client(port, [*args[:2], trust, "-j", "1", "--retries", "0"],
+                              "download", "/album", target, failure="certificate verification failed")
+        elapsed = asyncio.get_running_loop().time() - started
     finally:
         handler.ftp_LIST = old
+        handler.ftp_AUTH = auth
     assert not other.exists() and not any(path.is_file() for path in target.rglob("*"))
-    print("PASS FTPS rechecks a changed trust file before using the scanner")
+    # The scanner and one failed worker handshake must suffice, even
+    # for a folder with many children. Retrying creates a fresh batch.
+    assert f"ok=0/{count} skipped=0 failed={count}" in result
+    assert attempts == 2, (attempts, count, elapsed)
+    print(f"PASS FTPS rejects changed trust for {count} files in {elapsed:.3f}s with {attempts} handshakes")
 
 
 async def explicit_tls(root):
@@ -585,8 +605,14 @@ async def queued_sftp_rename(port, hosts, root, writes, renames):
         target.parent.mkdir(parents=True)
         target.write_bytes(b"original")
         os.utime(target, (1577836800,) * 2)
+    (remote.parent / "drop").mkdir()
+    (remote.parent / "visible").mkdir()
+    trusted = local / "known_hosts"
+    trusted.write_bytes(hosts.read_bytes())
+    (local / "known_hosts.fallback").write_bytes(hosts.read_bytes())
+    (local / "fallback").write_bytes(data)
     env = dict(os.environ, MIFTP_RENAME_ROOT=str(local), MIFTP_RENAME_PORT=str(port),
-               MIFTP_RENAME_HOSTS=str(hosts), BLOOD_NO_VERDICT_CACHE="1")
+               MIFTP_RENAME_HOSTS=str(trusted), BLOOD_NO_VERDICT_CACHE="1")
     process = await asyncio.create_subprocess_exec(
         "blood", "test", "--release", "--show-output", "-k", "Verified queued SFTP uploads",
         cwd=BINARY.parent, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -598,6 +624,9 @@ async def queued_sftp_rename(port, hosts, root, writes, renames):
         raise
     assert process.returncode == 0, (out, err)
     assert renames == expected, renames
+    assert all((remote.parent / "drop" / name).read_bytes() == data for name in ("once", "zero", "twice", "fallback"))
+    assert trusted.read_bytes() == b"@revoked " + hosts.read_bytes()
+    assert (local / "known_hosts.fallback").read_bytes() == b"@revoked " + hosts.read_bytes()
     for name in expected:
         assert writes[name] == len(data), (name, writes)
         target = remote / name / "report"
@@ -608,6 +637,7 @@ async def queued_sftp_rename(port, hosts, root, writes, renames):
             assert len(stages) == 1 and stages[0].read_bytes() == data
         else:
             assert not stages
+    print("PASS SFTP refresh uses the publisher, replaces an expired worker and rejects a revoked host")
     print("PASS SFTP retries verified renames within budget and never resends an uncertain upload")
 
 
@@ -837,6 +867,45 @@ async def same_time_sftp_uploads(port, args, root, reads):
     print("PASS SFTP preserves same-second edits and reads an unchanged resume or skip target once")
 
 
+async def sftp_scanner_login(port, args, root, hosts, auth_attempts):
+    # A complete, flat inventory can hand its authenticated session to
+    # one worker without skipping either direction's verification.
+    source = root / "handoff"
+    source.mkdir()
+    files = {"one": b"first", "two": b"second"}
+    for name, data in files.items():
+        (source / name).write_bytes(data)
+    flags = [*args, "-j", "1", "--verify", "--retries", "0"]
+    for transfer in [("upload", source, "/"), ("download", "/handoff", root / "received")]:
+        before = len(auth_attempts)
+        await client(port, flags, *transfer)
+        assert len(auth_attempts) == before + 1, transfer[0]
+    assert {p.name: p.read_bytes() for p in (root / "received" / "handoff").iterdir()} == files
+
+    # Replacing the policy during discovery or during the final root
+    # probe must stop the transfer before a file is opened.
+    trusted = hosts.read_bytes()
+    for name in ("revoked-at-handoff", "revoked-during-probe"):
+        source = root / name
+        source.write_bytes(b"must stay local")
+        before = len(auth_attempts)
+        try:
+            await client(port, flags, "upload", source, "/", failure="revocation")
+            assert len(auth_attempts) == before + 1 and hosts.read_bytes() == b"@revoked " + trusted
+            assert not (root / "server" / name).exists()
+        finally:
+            hosts.write_bytes(trusted)
+
+    # The server can close the channel immediately after a successful
+    # scan. A fresh login is still available with retries disabled.
+    source = root / "expired-scanner"
+    source.write_bytes(b"fresh channel")
+    before = len(auth_attempts)
+    await client(port, flags, "upload", source, "/")
+    assert len(auth_attempts) == before + 2 and (root / "server" / source.name).read_bytes() == source.read_bytes()
+    print("PASS SFTP reuses a clean scanner, rechecks host revocation and replaces an expired login")
+
+
 async def ssh(root):
     server_root = root / "server"
     server_root.mkdir(parents=True)
@@ -901,7 +970,27 @@ async def ssh(root):
                 raise asyncssh.SFTPFailure("Temporary rename refusal")
             return super().posix_rename(oldpath, newpath)
 
+        def rename(self, oldpath, newpath):
+            result = super().rename(oldpath, newpath)
+            if newpath in (b"/drop/once", b"/drop/zero", b"/drop/twice", b"/drop/fallback"):
+                self.published = newpath
+                (server_root / "visible" / "sibling").touch()
+                if newpath in (b"/drop/zero", b"/drop/fallback"):
+                    asyncio.get_running_loop().call_soon(self.channel.close)
+            return result
+
         async def scandir(self, path):
+            if path == b"/visible":
+                if not getattr(self, "published", None) and not (server_root / "drop" / "zero").exists():
+                    raise asyncssh.SFTPPermissionDenied("Only the publishing session can refresh")
+                if getattr(self, "published", None) == b"/drop/twice":
+                    trusted = root / "queued" / "known_hosts"
+                    trusted.write_bytes(b"@revoked " + trusted.read_bytes())
+                if (server_root / "drop" / "fallback").exists():
+                    # The publisher expired. Trust can change during the fresh listing too.
+                    assert not getattr(self, "published", None)
+                    trusted = root / "queued" / "known_hosts.fallback"
+                    trusted.write_bytes(b"@revoked " + trusted.read_bytes())
             if path == b"/closing":
                 # End the session after READDIR returns EOF, before CLOSE.
                 asyncio.get_running_loop().call_soon(self.channel.close)
@@ -916,6 +1005,14 @@ async def ssh(root):
 
         async def lstat(self, path):
             lookups.append(path)
+            if path == b"/revoked-during-probe":
+                self.revoke_after_scan = True
+            if path == b"/revoked-at-handoff" or (path == b"/" and getattr(self, "revoke_after_scan", False)):
+                replacement = hosts.with_suffix(".new")
+                replacement.write_bytes(b"@revoked " + hosts.read_bytes())
+                replacement.replace(hosts)
+            if path == b"/expired-scanner" and lookups.count(path) == 1:
+                asyncio.get_running_loop().call_soon(self.channel.close)
             attrs = super().lstat(path)
             if path.startswith(b"/readback-pause-local/") and path.endswith(b".part"):
                 # Hold the completed stage's metadata reply so the pause
@@ -1138,6 +1235,7 @@ async def ssh(root):
         await client(port, [*args, "--identity", key], "ls", "/")
         await client(port, [*args, "--identity", plain], "ls", "/", password=False)
         print("PASS SSH key authentication with and without a passphrase")
+        await sftp_scanner_login(port, args, root, hosts, auth_attempts)
         await agent_login(port, args, root, plain)
         with proxy("socks5", auth=False, expected=HOST, ports=[port]) as (url, seen):
             await client(port, [*args, "--proxy", url], "ls", "/")

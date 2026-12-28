@@ -214,6 +214,10 @@ priv struct SolState {
     remote_tree: FolderTree = FolderTree {}
     chosen_tab: TransferTab = .Waiting
     running: Vec<TransferRow> = []
+    // Replacing running rows, even at the same length, requires
+    // sync_queue_rows. Individual completions release their own tab.
+    running_tabs: TabUsage = TabUsage {}
+    running_tab_slots: u64 = 0
     pending_rows: Vec<u64> = []
     failed: Vec<TransferRow> = []
     succeeded: Vec<TransferRow> = []
@@ -232,6 +236,8 @@ priv struct SolState {
     queue_run: u64 = 1
     child_edits: Vec<ChildEdit> = []
     queue_edits: bool = false
+    // With pending edits, an empty list requests a complete worker update.
+    control_rows: Vec<u64> = []
     queue_sorted: bool = false
     queue_order_dirty: bool = false
     queue_folders: QueueFolders = QueueFolders {}
@@ -253,6 +259,8 @@ priv struct SolState {
     queue_top: u64 = 0
     destination: str = ""
     reveal_paths: Vec<str> = []
+    // A second prompt can replace the first between two paints.
+    prompt_revision: u64 = 0
     confirm: Operation = .Idle
     cancel: bool = false
     quit: bool = false
@@ -456,6 +464,7 @@ priv fn begin_job(mut s: SolState, move job: SolJob, from_queue: bool = false) {
         // Stop can interrupt an SDL event drain before the last child
         // commands reach the workers. Their row offsets end with that run.
         s.child_edits.clear()
+        s.control_rows.clear()
         s.queue_edits = false
         s.running = transfer_rows(job)
         s.queue_sorted = false
@@ -737,11 +746,15 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         s.alternatives = move reply.alternatives
         s.apply_all = true
         s.confirm = op
+        s.prompt_revision += 1
         s.status = tr(s, "Waiting for your choice")
         return
     }
     if op is .ExpandLocal | .ExpandRemote {
-        if move reply.local is .Some(pane) { populate_tree(mut s.local_tree, pane, false) }
+        if move reply.local is .Some(pane) {
+            detach_local_branch(mut s, pane.path)
+            populate_tree(mut s.local_tree, pane, false)
+        }
         if move reply.remote is .Some(pane) { populate_tree(mut s.remote_tree, pane, false) }
         if !reply.error.is_empty() { problem(mut s, reply.error) }
         else { s.status = tr(s, "Ready") }

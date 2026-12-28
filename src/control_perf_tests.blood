@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+priv fn test_control_priority(slot: FileMeter) -> u8 { slot.priority.load(.Acquire) }
+
+test "Measure point edits through live queue control delivery" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1024u64 }
+        let checked = 0u64
+        for mode in ["flat","folder","offline"] {
+            let count = if mode == "flat" { n } else { 1u64 }
+            let s = delta_state("", count)
+            if mode == "folder" {
+                s.running[0].children.reserve(n)
+                for i in 0..n { s.running[0].children.push(ChildFile { name: "item-$i", size: i }) }
+            }
+            if mode == "offline" {
+                s.offline.reserve(n)
+                for i in 0..n {
+                    s.offline.push(TransferRow { local: "/local/$i", remote: "/remote/$i", op: .Upload,
+                        host: "example.org", user: "user", port: 21, size: i })
+                }
+            }
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            defer { let _ = std.sync.Mutex.into_inner(move notices) }
+            let meter = TransferMeter { controls: worker_files() }
+            watch_ordered_rows(mut meter, s.running, 0)
+            let live: Vec<LiveBatch> = Vec.new_linear()
+            live.push_linear(LiveBatch { id: 0, first: 0, count, meter: std.sync.Shared.new(move meter) })
+            if mode == "folder" {
+                let before = std.perf.now_ns()
+                for i in 0..32u64 {
+                    change_child(mut s, 0, n-1-i, i%2==1)
+                    apply_controls(mut s, live, notices)
+                }
+                let elapsed = std.perf.now_ns()-before
+                assert notices.with { board => child_command(board, 0, 0, n-1) == 1 && child_command(board, 0, 0, n-2) == 2 }
+                std.sys.Stdio.eprintln("Folder n=$n count=32 ns=$elapsed")
+            } else {
+                let middle = n/2
+                select_queue(mut s, middle, false, false)
+                for kind in ["direct","single","sparse","all","cancel"] {
+                    if kind == "direct" && mode != "flat" { continue }
+                    if kind == "cancel" { select_queue(mut s, 0, false, false) }
+                    if kind == "all" { queue_key(mut s, 'a', true, false, false) }
+                    let selected = 0u64
+                    let edit = 0u64
+                    let sent = 0u64
+                    let loops = if kind == "all" || kind == "cancel" { 1u64 } else { 4u64 }
+                    let alloc = std.perf.heap_bytes()
+                    for i in 0..loops {
+                        let t = std.perf.now_ns()
+                        if kind == "single" || kind == "sparse" { select_queue(mut s, middle+i, false, false) }
+                        if kind == "sparse" {
+                            select_queue(mut s, middle+i+3, true, false)
+                            select_queue(mut s, middle+i+7, true, false)
+                        }
+                        let u = std.perf.now_ns()
+                        if kind == "direct" { adjust_waiting(mut s, middle+i, .Pause) }
+                        else if kind == "cancel" { adjust_selected(mut s, .Cancel, false) }
+                        else if kind == "all" { adjust_selected(mut s, .Low, false) }
+                        else { adjust_selected(mut s, .High, false) }
+                        let v = std.perf.now_ns()
+                        apply_controls(mut s, live, notices)
+                        let w = std.perf.now_ns()
+                        selected += u-t
+                        edit += v-u
+                        sent += w-v
+                    }
+                    let bytes = std.perf.heap_bytes()-alloc
+                    std.sys.Stdio.eprintln("Control $mode $kind n=$n count=$loops select=$selected edit=$edit apply=$sent bytes=$bytes")
+                    if mode == "flat" {
+                        live[0].meter.with { m =>
+                            if kind == "direct" { assert deferred_file(m.rows[middle]) && deferred_file(m.rows[middle+3]) }
+                            if kind == "single" { assert test_control_priority(m.rows[middle]) == 3 }
+                            if kind == "sparse" { assert test_control_priority(m.rows[middle+10]) == 3 }
+                            if kind == "all" { assert test_control_priority(m.rows[n-1]) == 1 }
+                            if kind == "cancel" { assert file_cancelled(m.rows[0]) && !file_cancelled(m.rows[1]) }
+                        }
+                    } else {
+                        assert s.offline.len() == n && s.offline[n-1].size == n-1
+                        if kind == "single" { assert s.offline[middle-1].priority == 3 }
+                        if kind == "sparse" { assert s.offline[middle+9].priority == 3 }
+                        if kind == "all" { assert s.offline[n-1].priority == 1 }
+                        if kind == "cancel" { assert s.running[0].cancelled }
+                    }
+                }
+            }
+            assert !s.queue_edits && s.control_rows.is_empty()
+            checked += 1
+            for batch in move live { release_monitor(move batch) }
+        }
+        assert checked == 3
+    }
+}

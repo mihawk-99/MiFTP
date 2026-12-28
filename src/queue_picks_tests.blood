@@ -206,3 +206,169 @@ test "Split selections retain metadata prefixes, search results and endpoints on
         }
     }
 }
+
+test "Partial queue edits keep source comparisons and aliases on both sides of duplicate names" {
+    let s = fixture()
+    for majority in [false, true] {
+        let job = new_job(s, .Upload)
+        job.paths = ["/a/é.txt", "/a/shared", "/b/shared", "/a/third", "/a/fourth"]
+        job.destination = "/remote"
+        let parents = SyncParents { local: SyncParent { identity: "folder", above: 2 } }
+        for key in ["é.txt", "shared", "third", "fourth"] {
+            job.guards.insert_str_view(key, Difference {
+                parents: parents.clone(), direction: .Upload, path: key.clone(),
+                local: .Some(TreeItem { path: key.clone(), dir: false, size: 321, modified: "20260101010101" }),
+                remote: .Some(TreeItem { path: key.clone(), dir: false, size: 123, modified: "20250101010101" }),
+            })
+            if key != "fourth" { job.aliases.insert_str_view(key, "renamed-$key") }
+        }
+        for i in 0..job.paths.len() { job.picks.set(i, (i < 2) != majority) }
+        let part = split_picked(mut job)
+        assert job.guards.len()+part.guards.len() == 5
+        assert job.aliases.len()+part.aliases.len() == 4
+        for selected in [false, true] {
+            let batch: view SolJob = if selected { part } else { job }
+            for path in batch.paths {
+                let key = basename_of(path)
+                assert transfer_name(batch, path) == (if key == "fourth" { key.clone() } else { "renamed-$key" })
+                let plan = transfer_guard(batch, path)
+                assert plan.len() == 1 && plan[0].path == key && plan[0].parents == parents
+                assert plan[0].local is .Some(source) && source.size == 321
+                assert plan[0].remote is .Some(target) && target.size == 123
+            }
+        }
+    }
+}
+
+test "Splitting an incomplete comparison never bypasses synchronization preflight" {
+    let s = fixture()
+    for name in ["first", "second"] {
+        let job = new_job(s, .Download)
+        job.paths = ["/src/first", "/src/second"]
+        job.guards.insert_str_view(name, Difference { path: name.clone() })
+        job.picks.set(0, true)
+        let part = split_picked(mut job)
+        assert !part.guards.is_empty() && !job.guards.is_empty()
+        assert transfer_guard(part, part.paths[0]).is_empty() == (name != "first")
+        assert transfer_guard(job, job.paths[0]).is_empty() == (name != "second")
+    }
+}
+
+test "A one-file split preserves renamed siblings and sparse comparison checks" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.paths = ["/first/shared", "/second/shared", "/first/other"]
+    job.aliases.insert_str_view("shared", "shared-copy")
+    job.picks.set(0, true)
+    let part = split_picked(mut job)
+    assert transfer_name(part, part.paths[0]) == "shared-copy"
+    assert transfer_name(job, job.paths[0]) == "shared-copy"
+    assert transfer_name(job, job.paths[1]) == "other"
+    job.guards.insert_str_view("shared", Difference { path: "shared" })
+    job.guards.insert_str_view("prior", Difference { path: "prior" })
+    job.picks.set(1, true)
+    let sparse = split_picked(mut job)
+    assert sparse.guards.len() == 2 && sparse.guards.contains_str("prior") && sparse.guards.contains_str("shared")
+    assert transfer_guard(sparse, sparse.paths[0]).is_empty()
+}
+
+test "Matching source basenames keeps exact Unicode and trailing slash behavior" {
+    for (path, name) in [("", ""), ("/",""), ("////",""), ("single","single"),
+                         ("single///","single"), ("/données/été///","été"),
+                         ("/données/́x", "́x"), ("/👋/報告書.pdf", "報告書.pdf")] {
+        assert basename_of(path) == name && basename_view(path) == name
+    }
+}
+
+test "A bulk split followed by an individual edit keeps incomplete plans guarded" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.paths = ["/src/A", "/src/B", "/src/C"]
+    job.guards.insert_str_view("A", Difference { path: "A" })
+    job.guards.insert_str_view("C", Difference { path: "C" })
+    job.picks.set(2, true)
+    let c = split_picked(mut job)
+    assert c.paths == ["/src/C"] && c.guards.contains_str("C")
+    let a = detach_path(mut job, 0)
+    assert a.paths == ["/src/A"] && a.guards.contains_str("A")
+    assert job.paths == ["/src/B"] && !job.guards.is_empty()
+    assert transfer_guard(job, job.paths[0]).is_empty()
+}
+
+test "Individual edits never turn a sparse comparison into an ordinary transfer" {
+    let s = fixture()
+    for index in [0u64, 1u64] {
+        let job = new_job(s, .Download)
+        job.paths = ["/src/A", "/src/B"]
+        job.guards.insert_str_view("A", Difference { path: "A" })
+        let one = detach_path(mut job, index)
+        assert !job.guards.is_empty() && !one.guards.is_empty()
+        assert transfer_guard(one, one.paths[0]).is_empty() == (index != 0)
+        assert transfer_guard(job, job.paths[0]).is_empty() == (index == 0)
+    }
+}
+
+test "Individual edits preserve aliases and evidence for same basenames in different folders" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.paths = ["/first/shared", "/second/shared", "/second/other"]
+    job.guards.insert_str_view("shared", Difference { path: "shared" })
+    job.guards.insert_str_view("other", Difference { path: "other" })
+    job.aliases.insert_str_view("shared", "shared-copy")
+    let one = detach_path(mut job, 0)
+    assert one.paths == ["/first/shared"] && job.paths == ["/second/shared", "/second/other"]
+    assert transfer_name(one, one.paths[0]) == "shared-copy"
+    assert transfer_name(job, job.paths[0]) == "shared-copy"
+    assert one.guards.len() == 1 && one.guards.contains_str("shared")
+    assert job.guards.len() == 2 && job.guards.contains_str("shared") && job.guards.contains_str("other")
+}
+
+test "Repeated Keep both splits compact obsolete aliases and retain same-name siblings" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    for i in 0..128u64 {
+        let name = if i%5 == 0 { "shared" } else { "source-$i" }
+        job.paths.push("/group-$i/$name")
+        if i%5 != 0 && i%3 == 0 { continue }
+        job.aliases.insert_str_view(name, "copy-$name")
+    }
+    let seen = std.Set.new<str>()
+    while job.paths.len() > 1 {
+        for i in 0..job.paths.len() { job.picks.set(i, i%2 == 0) }
+        let part = split_picked(mut job)
+        for selected in [false, true] {
+            let batch: view SolJob = if selected { part } else { job }
+            assert batch.aliases.len() <= 2*batch.paths.len()
+            for path in batch.paths {
+                if selected { assert seen.insert(path.clone()) }
+                let key = basename_of(path)
+                let rename = key == "shared"
+                if !rename && (try std.num.parse_u64(key[7..])).ok() is .Some(i) { rename = i%3 != 0 }
+                assert transfer_name(batch, path) == (if rename { "copy-$key" } else { key.clone() })
+            }
+        }
+    }
+    assert seen.insert(job.paths[0].clone())
+    assert seen.len() == 128
+}
+
+test "Individual pauses compact obsolete Keep both names without changing destinations" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    for i in 0..128u64 {
+        let name = "file-$i"
+        job.paths.push("/src/$name")
+        if i != 0 { job.aliases.insert_str_view(name, "copy-$name") }
+    }
+    s.queue.push_back(move job)
+    for i in 0..127u64 {
+        let index = 127-i
+        adjust_waiting(mut s, index, .Pause)
+        let .Some(rest) = s.queue.front() else { assert false; return }
+        assert rest.paths.len() == index && rest.aliases.len() <= 2*index
+        assert transfer_name(rest, rest.paths[0]) == "file-0"
+        if index > 1 { assert transfer_name(rest, rest.paths[index-1]) == "copy-file-${index-1}" }
+        assert choose_waiting(s, 127) is .Some(last) && last.paused && last.remote == "/dest/copy-file-$index"
+    }
+}

@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn verify_detached_pages(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
+    for kind in ["guard", "alias", "plain"] {
+        let s = fixture()
+        s.queue_path = "$root/$kind.json"
+        s.paused = true
+        s.local.path = "/local"
+        s.remote.path = "/remote"
+        let job = new_job(s, .Upload)
+        job.destination = "/remote"
+        job.source_parent = "/local"
+        let count = PAGE_ROWS+6
+        for i in 0..count {
+            let name = "étoile-$i"
+            job.paths.push("/local/$name")
+            job.sizes.push(i)
+            if kind == "guard" {
+                job.guards.insert_str_view(name, Difference {
+                    path: name.clone(), direction: .Upload,
+                    local: .Some(TreeItem { path: name.clone(), dir: false, size: i, modified: "20261225000000" }),
+                    remote: .Some(TreeItem { path: name.clone(), dir: false, size: i+2, modified: "20261224000000" }),
+                })
+            }
+            if kind == "alias" && (i == 0 || i == count-1) { job.aliases.insert_str_view(name, "copy-$name") }
+        }
+        s.queue.push_back(move job)
+        queue_changed(mut s)
+        for pass in 0..4 {
+            if pass == 1 { adjust_waiting(mut s, count-1, .Pause) }
+            if pass == 2 {
+                select_queue(mut s, 0, false, false)
+                select_queue(mut s, 2, true, false)
+                assert schedule_rows(mut s, 12345)
+            }
+            if pass == 3 { adjust_waiting(mut s, 1, .First) }
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty && !s.queue_save_error && s.queue_parts.len() >= 2
+            let restored = fixture()
+            restored.connected = true
+            load_queue(mut restored, s.queue_path)
+            restore_connected_queue(mut restored)
+            assert queue_text(restored) == queue_text(s)
+            let visited = 0u64
+            for j in 0..restored.queue.len() {
+                let .Some(group) = restored.queue.get(j) else { assert false; return }
+                assert group.guards.len() == (if kind == "guard" { group.paths.len() } else { 0 })
+                for i in 0..group.paths.len() {
+                    let num = group.sizes[i]
+                    let name = "étoile-$num"
+                    let alias = kind == "alias" && (num == 0 || num == count-1)
+                    assert group.paths[i] == "/local/$name"
+                    assert transfer_name(group, group.paths[i]) == (if alias { "copy-$name" } else { name.clone() })
+                    assert group.paused == (pass >= 1 && num == count-1)
+                    assert (group.start_utc == 12345) == (pass >= 2 && (num == 0 || num == 2))
+                    if kind == "guard" {
+                        assert group.guards.get_view_str(name) is .Some(pair) && pair.remote is .Some(dest) && dest.size == num+2
+                    }
+                    visited += 1
+                }
+            }
+            assert visited == count
+        }
+    }
+}
+
+test "Detached row followed by scheduling and reorder across paged save and reload" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("TMPDIR") ?? ""
+        assert !root.is_empty()
+        assert (try std.test.with_temp_dir_in(root, "miftp-detach") { folder => verify_detached_pages(folder) }).is_ok()
+    }
+}

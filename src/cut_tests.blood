@@ -131,3 +131,83 @@ test "A folder replaced with a link after discovery cannot redirect uploads or d
         }).is_ok()
     }
 }
+
+test "Background cut preserves the foreground permissions dialog until the user closes it" {
+    provide { std.sys.Host } {
+        for success in [true, false] {
+            let s = fixture()
+            s.connected = true
+            s.cfg.host = "files.test"
+            s.active = .Remote
+            let owner = s.tab_id
+            let job = new_job(s, .Download)
+            job.cut = true
+            job.source_parent = "/source"
+            job.destination = s.local.path.clone()
+            job.paths = ["/source/archive"]
+            job.sizes = [32]
+            begin_job(mut s, job.clone())
+            s.pending = .None
+            new_tab(mut s)
+            let visible = s.tab_id
+            // An identical connection in another tab does not own the cut.
+            s.cfg = job.cfg.clone()
+            s.connected = true
+            s.active = .Local
+            select_row(mut s.local, 5, s.local_rows)
+            prompt_files(mut s, .Permissions, false)
+            assert s.page is .Permissions && s.field is .Mode && s.held is .Some(_)
+            s.input = "0640"
+            s.cursor = 3
+            s.edit_anchor = .Some(1)
+            let sum = TransferSummary { total_files: 1, completed_files: 1,
+                receipt: [CutItem { local: "/home/mihawk/archive", remote: "/source/archive" }] }
+            let reply = SolReply { summary: .Some(move sum), local: .Some(Browser {
+                path: job.destination.clone(), items: [RemoteEntry { name: "archive" }],
+            }) }
+            if !success { reply.error = "Cancelled" }
+            assert !finish_batch(mut s, BatchResult { id: 0, job: move job, reply: move reply }, false)
+            if s.tab_id != visible || s.input != "0640" {
+                std.sys.Stdio.eprintln("cut success=$success expected tab=$visible mode=0640 got tab=${s.tab_id} mode='${s.input}'")
+            }
+            assert s.tab_id == visible && s.page is .Permissions && s.field is .Mode
+            assert s.input == "0640" && s.cursor == 3 && s.edit_anchor == .Some(1)
+            assert s.held is .Some(current) && current.tab_id == visible && current.paths == ["/home/mihawk/notes.txt"]
+            assert s.tabs[0].local.items.len() == 1 && s.tabs[0].local.items[0].name == "archive"
+            show_cut_prompt(mut s)
+            assert s.page is .Permissions && s.tab_id == visible && s.input == "0640"
+            file_dialog_action(mut s, .Cancel)
+            if success {
+                assert s.after_cut is .Some(saved) && saved.tab_id == owner && !saved.approved
+                show_cut_prompt(mut s)
+                assert s.page is .Delete && s.tab_id == owner && s.dialog_focus is .Cancel
+                assert s.held is .Some(cut) && cut.receipt.len() == 1 && !cut.approved && cut.paths == ["/source/archive"]
+                file_dialog_action(mut s, .Cancel)
+            } else { assert s.after_cut is .None && s.tab_id == visible }
+            assert s.page is .None && s.pending is .None && s.held is .None
+        }
+    }
+}
+
+test "Background cut waits for pending jobs and rejects a stale owner even on a matching account" {
+    for change in ["none", "disconnected", "encoding", "host", "unknown"] {
+        let s = pending_cut_prompt()
+        let original = s.tab_id
+        new_tab(mut s)
+        let visible = s.tab_id
+        s.cfg = s.tabs[0].cfg.clone()
+        s.connected = true
+        s.pending = .Some(new_job(s, .Refresh))
+        show_cut_prompt(mut s)
+        assert s.after_cut is .Some(_) && s.page is .None && s.tab_id == visible
+        s.pending = .None
+        if change == "disconnected" { s.tabs[0].connected = false }
+        if change == "encoding" { s.tabs[0].cfg.encoding = "shift-jis" }
+        if change == "host" { s.tabs[0].cfg.host = "other.test" }
+        if change == "unknown" { s.tabs[0].id += 40 }
+        show_cut_prompt(mut s)
+        assert s.after_cut is .None && s.pending is .None
+        if change == "none" { assert s.tab_id == original && s.page is .Delete && s.dialog_focus is .Cancel }
+        else { assert s.tab_id == visible && s.page is .None && s.held is .None }
+    }
+}

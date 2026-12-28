@@ -21,6 +21,65 @@ priv fn discard_batches(mut s: SolState) {
     if old.slots.len() > 2048 || old.lines > 2048 { s.retired_jobs.push(move old) }
 }
 
+// Renames alone are cheap to copy by source name. Keep the original
+// lookup for same-name siblings, then compact it only when over half of
+// its keys must be obsolete. This bounds retention across repeated splits.
+priv fn copy_aliases(mut batch: SolJob, names: std.Map<str, str>) {
+    batch.aliases.reserve(std.num.min(names.len(), batch.paths.len()))
+    for path in batch.paths {
+        let key = basename_view(path)
+        if names.get_cloned_str(key) is .Some(alias) { batch.aliases.insert_str_view(key, move alias) }
+    }
+}
+
+priv fn compact_aliases(mut job: SolJob) {
+    if job.aliases.len() <= 2*job.paths.len() { return }
+    let old = std.mem.replace(mut job.aliases, std.Map.new<str, str>())
+    copy_aliases(mut job, old)
+}
+
+// Synchronization checks and renamed destinations belong to source
+// basenames. Move only the keys in the smaller half. A repeated basename
+// can occur in both halves and must keep the same evidence on each side.
+priv fn split_names(mut kept: SolJob, mut part: SolJob) {
+    let guards = !kept.guards.is_empty()
+    let aliases = !kept.aliases.is_empty()
+    if !guards {
+        if aliases {
+            copy_aliases(mut part, kept.aliases)
+            compact_aliases(mut kept)
+        }
+        return
+    }
+    part.guards.reserve(std.num.min(kept.guards.len(), part.paths.len()))
+    if aliases { part.aliases.reserve(std.num.min(kept.aliases.len(), part.paths.len())) }
+    for path in part.paths {
+        let name = basename_view(path)
+        if kept.guards.remove(name) is .Some(pair) { part.guards.insert_str_view(name, move pair) }
+        if aliases && kept.aliases.remove(name) is .Some(alias) { part.aliases.insert_str_view(name, move alias) }
+    }
+    // A detached path with no matching key cannot affect any sibling.
+    if !part.guards.is_empty() || !part.aliases.is_empty() {
+        let single = part.paths.len() == 1
+        let only = if single { basename_of(part.paths[0]) } else { "" }
+        for path in kept.paths {
+            let name = basename_view(path)
+            if single && name != only { continue }
+            if part.guards.get_cloned_str(name) is .Some(pair) {
+                kept.guards.insert_str_view(name, move pair)
+            }
+            if aliases && part.aliases.get_cloned_str(name) is .Some(alias) {
+                kept.aliases.insert_str_view(name, move alias)
+            }
+            if single { break }
+        }
+    }
+    // An incomplete synchronization plan must still fail its preflight.
+    // An empty map would turn those paths into ordinary transfers.
+    if kept.guards.is_empty() && !part.guards.is_empty() { kept.guards = part.guards.clone() }
+    else if part.guards.is_empty() && !kept.guards.is_empty() { part.guards = kept.guards.clone() }
+}
+
 // Partition each waiting batch once. A selection of 100,000 paths must
 // never clone or compact the original vector once per selected file.
 priv fn split_picked(mut job: SolJob) -> SolJob {
@@ -32,7 +91,11 @@ priv fn split_picked(mut job: SolJob) -> SolJob {
     let origins = std.mem.replace(mut job.origins, [])
     let marks = std.mem.replace(mut job.picks, QueuePicks {})
     let endpoints = std.mem.replace(mut job.endpoints, QueueEndpoints {})
+    let guards = std.mem.replace(mut job.guards, std.Map.new<str, Difference>())
+    let aliases = std.mem.replace(mut job.aliases, std.Map.new<str, str>())
     let other = job.clone()
+    job.guards = move guards
+    job.aliases = move aliases
     // Reuse the original vectors for the larger half. Priority and pause
     // leave path matches valid unless splitting changes the target name.
     let n = paths.len()
@@ -79,6 +142,7 @@ priv fn split_picked(mut job: SolJob) -> SolJob {
         if names { search.names.truncate(used) } else { search.names.clear() }
         job.search = move search
     }
+    split_names(mut job, mut other)
     // The caller expects the remaining paths in the original slot.
     let picked = if retain_picked { std.mem.replace(mut job, move other) } else { move other }
     picked.picks = QueuePicks { count: picked.paths.len(), all: true }
@@ -95,8 +159,43 @@ priv fn take_picked(mut q: WaitingJobs) -> Option<u64> {
     .Some(hold_batch(mut q, move part))
 }
 
+// These edits keep parent positions stable. A waiting batch split or
+// offline removal still needs the ordinary partition and index updates.
+priv fn adjust_marked_rows(mut s: SolState, command: RowCommand, resume: bool) -> bool {
+    let .Some(mark) = std.mem.replace(mut s.waiting_mark, .None) else { return false }
+    let .Some(first) = mark.row else { return false }
+    if !current_mark(s, mark, waiting_count(s)) { return false }
+    let live = s.pending_rows.len()
+    let offline = live+s.queue.rows
+    if first >= live && (first < offline || command is .Cancel) { return false }
+    for i in mark.more {
+        if i >= live && (i < offline || command is .Cancel) { return false }
+    }
+    for k in 0..mark.more.len()+1 {
+        let i = if k == 0 { first } else { mark.more[k-1] }
+        if i < live {
+            let row = s.pending_rows[i]
+            if s.running[row].cancelled || s.running[row].outcome != 0 { continue }
+            touch_running(mut s.running_index, row)
+            update_live_row(mut s.running[row], command)
+            if command is .Pause { s.running[row].paused = !resume }
+            note_control(mut s, row)
+        } else {
+            s.running_index.offline_count = 0
+            if command is .Pause { s.offline[i-offline].paused = !resume }
+            else { s.offline[i-offline].priority = new_priority(s.offline[i-offline].priority, command) }
+        }
+    }
+    queue_progress(mut s, true)
+    mark.revision = s.queue_revision
+    s.waiting_mark = .Some(move mark)
+    true
+}
+
 priv fn adjust_selected(mut s: SolState, command: RowCommand, resume: bool) {
     if !(s.chosen_tab is .Waiting) { return }
+    if !(command is .First | .Last) && adjust_marked_rows(mut s, command, resume) { return }
+    s.control_rows.clear()
     if command is .Cancel && all_batches_picked(s.queue) { discard_batches(mut s) }
     let reorder = command is .First | .Last
     for i in s.pending_rows {
@@ -107,8 +206,8 @@ priv fn adjust_selected(mut s: SolState, command: RowCommand, resume: bool) {
             if command is .Pause { s.running[i].paused = !resume }
             s.queue_edits = true
         } else if reorder {
-            if s.running[i].rank == 1 { s.running[i].rank = 2 }
-            if s.running[i].rank == 999999999 { s.running[i].rank = 999999998 }
+            if s.running[i].rank == 1 { s.running[i].rank = 2; s.queue_edits = true }
+            if s.running[i].rank == 999999999 { s.running[i].rank = 999999998; s.queue_edits = true }
         }
     }
     if reorder { s.queue_sorted = true; s.queue_order_dirty = true }
@@ -129,14 +228,26 @@ priv fn adjust_selected(mut s: SolState, command: RowCommand, resume: bool) {
     if command is .First {
         while (try moved.pop()).ok() is .Some(slot) { link_batch(mut s.queue, slot, true) }
     } else { for slot in moved { link_batch(mut s.queue, slot) } }
-    if reorder || command is .Cancel {
+    if command is .Cancel {
+        // Keep unselected rows in place, including their checkpoint keys.
+        // A live-row cancellation often leaves every offline row untouched.
+        let before = s.offline.len()
+        s.offline.retain { row => !row.selected }
+        if s.offline.len() != before {
+            let count = s.offline.len()
+            // A large deletion must also release the unused row storage.
+            if count == 0 { s.offline = [] }
+            else if s.offline.cap() > 4096 && count < s.offline.cap()/4 {
+                let old = std.mem.replace(mut s.offline, Vec.with_capacity<TransferRow>(count))
+                for row in move old { s.offline.push(move row) }
+            }
+            rebuild_folders(mut s.queue_folders.offline, s.offline)
+        }
+    } else if reorder {
         let offline = std.mem.replace(mut s.offline, [])
         let rest: Vec<TransferRow> = []
         for row in move offline {
-            if row.selected {
-                if command is .Cancel { continue }
-                update_live_row(mut row, command)
-            }
+            if row.selected { update_live_row(mut row, command) }
             if (command is .First && !row.selected) || (command is .Last && row.selected) { rest.push(move row) }
             else { s.offline.push(move row) }
         }

@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Individual offline retries append without rebuilding unrelated saved transfers" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 8192u64 }
+        let s = fixture()
+        s.paused = true
+        s.offline.reserve(n+8)
+        for i in 0..n {
+            let row = TransferRow { local: "/local/$i", remote: "/remote/$i", op: .Upload,
+                host: "offline.example", user: "user", port: 21, size: i }
+            if i == 7 {
+                row.expanded = true
+                row.children.push(ChildFile { name: "child", size: 7 })
+                append_folder(mut s.queue_folders.offline, i, row)
+            }
+            s.offline.push(move row)
+        }
+        let job = new_job(s, .Upload)
+        job.destination = "/destination"
+        job.paths = ["/incoming/1","/incoming/2","/incoming/3","/incoming/4","/incoming/5"]
+        s.failed = transfer_rows(job)
+        s.failed[2].incomplete_scan = true
+        s.failed[2].scanned = true
+        s.failed[2].expanded = true
+        s.failed[2].children = [ChildFile { name: "child2", size: 10, paused: true }]
+        append_folder(mut s.queue_folders.failed, 2, s.failed[2])
+        let bytes = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        for i in 0..4u64 {
+            s.chosen_tab = .Failed
+            retry_row(mut s, 0)
+            assert s.offline.len() == n+1+i && s.queue.is_empty()
+        }
+        let elapsed = std.perf.now_ns()-start
+        let used = std.perf.heap_bytes()-bytes
+        if n > 10000 { std.sys.Stdio.eprintln("Retries n=$n count=4 ns=$elapsed bytes=$used") }
+        assert s.offline[7].size == 7 && s.offline[n-1].size == n-1 && s.offline[n].local == "/incoming/1"
+        assert s.offline[n+2].children[0].paused && s.queue_folders.offline.len() == 2
+        assert s.queue_folders.offline[0].parent == 7 && s.queue_folders.offline[1].parent == n+2
+        assert queue_lines(s) == n+6
+        if n <= 10000 {
+            assert used < 65536
+            // A connected background tab still receives all matching retries.
+            s.tabs = [SiteTab {}, SiteTab { id: 7, connected: true, cfg: s.cfg.clone() }]
+            retry_row(mut s, 0)
+            assert s.failed.is_empty() && s.offline.len() == n && s.queue_folders.offline.len() == 1
+            assert s.queue.get(0) is .Some(batch) && batch.tab_id == 7
+            assert waiting_count(s) == n+5
+        }
+    }
+}

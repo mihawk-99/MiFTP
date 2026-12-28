@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Measure cross-tab checks and full dashboard paints" {
+    provide { Sol, SolTest, std.sys.Host } {
+        if std.sys.Env.var("MIFTP_TAB_BENCH") != .Some("1") { return }
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 900)
+        defer Sol.drop_surface(surface)
+        for waiting in [false,true] {
+            let s = fixture()
+            s.connected = true
+            new_tab(mut s)
+            s.connected = true
+            switch_tab(mut s, 0)
+            assert s.tab_id == 1
+            let n = 1000000u64
+            let start = std.perf.now_ns()
+            if waiting {
+                for i in 0..n {
+                    let job = new_job(s, .Upload)
+                    job.paths = ["/in/report"]
+                    job.sizes = [256]
+                    job.destination = "/remote"
+                    s.queue.push_back(move job)
+                }
+            } else {
+                s.busy = .Upload
+                s.running.reserve(n)
+                for i in 0..n {
+                    s.running.push(TransferRow { tab_id: 1, op: .Upload, local: "/in/report", remote: "/remote/report", host: "localhost", port: 21 })
+                }
+            }
+            let built = std.perf.now_ns()
+            sync_queue_rows(mut s)
+            let synced = std.perf.now_ns()
+            std.sys.Stdio.eprintln("waiting=$waiting n=$n build_us=${(built-start)/1000} sync_us=${(synced-built)/1000}")
+            let v = layout_custom(1280, 900, s.prefs)
+            sync_rows(mut s, v)
+            for trial in 0..4 {
+                for tab in [trial%2, (trial+1)%2] {
+                    switch_tab(mut s, tab)
+                    assert s.connected && s.tab_id == tab + 1
+                    let t = std.perf.now_ns()
+                    for j in 0..12 {
+                        assert tab_in_use(s, s.tab_id) == (tab == 0)
+                    }
+                    let t2 = std.perf.now_ns()
+                    let hits: Vec<Target> = []
+                    for j in 0..6 {
+                        let c = canvas(surface, art, v.scale)
+                        defer drop_canvas(c)
+                        s.status = "Transfers $j"
+                        draw_dashboard(c, v, s, mut hits)
+                        Sol.flush(surface)
+                    }
+                    let t3 = std.perf.now_ns()
+                    std.sys.Stdio.eprintln("trial=$trial tab=$tab waiting=$waiting check_ns=${(t2-t)/12} frame_us=${(t3-t2)/6000}")
+                }
+            }
+        }
+    }
+}

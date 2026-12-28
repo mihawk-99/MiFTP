@@ -100,7 +100,22 @@ pub fn FileMarks.has_row(set: FileMarks, name: str) -> bool {
     (set.all != 0) != set.names.contains_str(name)
 }
 
+// The searched listing owns these answers. Reordering is safe. Any
+// change to a name, kind or size must clear them or replace the listing.
+priv struct PeerAnswer {
+    name: str
+    size: u64
+    is_dir: bool
+    size_known: bool
+    missing: bool
+}
+
 priv struct Browser {
+    // Only changes that can reassign row positions invalidate clicks.
+    revision: u64 = 0
+    snapshot: u64 = 0
+    compared_from: u64 = 0
+    compared: Vec<PeerAnswer> = []
     path: str = "/"
     folder_mode: str = ""
     folder_stamp: LocalStamp = LocalStamp {}
@@ -109,9 +124,14 @@ priv struct Browser {
     selected: u64 = 0
     anchor: u64 = 0
     marked: FileMarks = FileMarks {}
+    // Only a fresh worker reply may carry prepared counts and order.
+    // Consumed on installation, never inherited by another refresh.
+    prepared: bool = false
     // A verified listing keeps its names across reorders and focus changes.
     // A replacement starts unverified, even on the same path.
     unique_names: bool = false
+    // A verified listing can return to Name order without sorting again.
+    name_order: Option<HeaderIndex> = .None
     // Present only when every name in this half-open range is unique
     // and the range accounts for the entire selection.
     marked_range: Option<(u64, u64)> = .None
@@ -351,6 +371,29 @@ priv fn sole_selection(pane: Browser) -> Option<u64> {
     if pane.marked.len() != 1 { return .None }
     let focus = pane.selected
     if focus < pane.items.len() && pane.marked.has_row(pane.items[focus].name) { return .Some(focus) }
+    first_marked_row(pane)
+}
+
+// The caller has checked that exactly one name is marked. The editor
+// uses its first matching entry even if a later duplicate has focus.
+priv fn first_marked_row(pane: Browser) -> Option<u64> {
+    if pane.unique_names || pane.column is .Name {
+        // Ctrl+Arrow leaves the original selection at the anchor.
+        for index in [pane.selected, pane.anchor] {
+            if index >= pane.items.len() || !pane.marked.has_row(pane.items[index].name) { continue }
+            if pane.unique_names { return .Some(index) }
+            let item = pane.items[index]
+            let first = index
+            // Equal names are adjacent within each group, and folders
+            // come first in either direction.
+            if !item.is_dir && pane.items[0].is_dir {
+                let folder = RemoteEntry { name: item.name.clone(), is_dir: true }
+                first = ordered_position(pane, folder) ?? index
+            }
+            while first > 0 && pane.items[first-1].name == item.name { first -= 1 }
+            return .Some(first)
+        }
+    }
     for i in 0..pane.items.len() {
         if pane.marked.has_row(pane.items[i].name) { return .Some(i) }
     }
@@ -392,6 +435,7 @@ priv fn entry_order(a: RemoteEntry, b: RemoteEntry, column: Column, reverse: boo
 }
 
 priv fn order_items(mut pane: Browser) {
+    pane.name_order = .None
     // For type, order ties by name first. The stable key sort keeps
     // that order, computing each type once without copying filenames.
     let column = if pane.column is .Type { Column.Name } else { pane.column }
@@ -426,6 +470,10 @@ priv fn marked_name(pane: Browser, name: str, row: Option<u64>) -> bool {
     if !pane.marked.has_row(name) { return false }
     if pane.marked.all == 0 { return true }
     if row is .Some(i) && i < pane.items.len() && pane.items[i].name == name { return true }
+    if pane.name_order is .Some(index) {
+        return name_index_position(pane, index, name, true) is .Some(_) ||
+               name_index_position(pane, index, name, false) is .Some(_)
+    }
     if !(pane.column is .Name) {
         for e in pane.items { if e.name == name { return true } }
         return false
@@ -437,48 +485,77 @@ priv fn marked_name(pane: Browser, name: str, row: Option<u64>) -> bool {
 }
 
 priv fn locate(pane: Browser, name: str, fallback: u64) -> u64 {
-    for i in 0..pane.items.len() { if pane.items[i].name == name { return i } }
+    if pane.name_order is .Some(index) {
+        if name_index_position(pane, index, name, true) is .Some(i) { return i }
+        if name_index_position(pane, index, name, false) is .Some(i) { return i }
+    } else {
+        for i in 0..pane.items.len() { if pane.items[i].name == name { return i } }
+    }
     if pane.items.is_empty() { 0 } else { std.num.min(fallback, pane.items.len() - 1) }
+}
+
+// Every file-pane sort keeps directories in the first run.
+priv fn directory_prefix(items: Vec<RemoteEntry>) -> u64 {
+    let lo = 0u64
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if items[mid].is_dir { lo = mid+1 } else { hi = mid }
+    }
+    lo
 }
 
 // The active column already orders each group, with the name as the
 // last key. Equal keys must stay in their original order. They can only
 // occur at adjacent identical names, so defer those listings to the sort.
-priv fn reverse_groups(mut items: Vec<RemoteEntry>) -> Option<u64> {
-    let n = items.len()
-    let dirs = 0u64
-    for i in 0..n {
-        if items[i].is_dir { dirs += 1 }
-        if i > 0 && items[i-1].name == items[i].name { return .None }
+priv fn reverse_groups(mut items: Vec<RemoteEntry>, unique: bool) -> Option<u64> {
+    if !unique {
+        for i in 1..items.len() {
+            if items[i-1].name == items[i].name { return .None }
+        }
     }
-    for i in 0..dirs/2 { items.swap(i, dirs-1-i) }
-    for i in 0..(n-dirs)/2 { items.swap(dirs+i, n-1-i) }
+    let dirs = directory_prefix(items)
+    reverse_ordered_groups(mut items, dirs)
     .Some(dirs)
 }
 
+priv fn reverse_ordered_groups(mut items: Vec<RemoteEntry>, dirs: u64) {
+    let n = items.len()
+    for i in 0..dirs/2 { items.swap(i, dirs-1-i) }
+    for i in 0..(n-dirs)/2 { items.swap(dirs+i, n-1-i) }
+}
+
 priv fn sort_column(mut pane: Browser, column: Column, rows: u64) {
+    pane.revision += 1
     let n = pane.items.len()
     let same = pane.column == column
     if !same && n >= 1024 && pane.column is .Name && !pane.unique_names {
         pane.unique_names = distinct_names(pane)
     }
+    let indexed = !same && pane.unique_names && (pane.column is .Name || pane.name_order is .Some(_))
+    let previous_reverse = pane.reverse
+    if pane.items.is_empty() {
+        pane.reverse = same && !pane.reverse
+        pane.column = column
+        pane.name_order = .None
+        return
+    }
+    let focused = pane.items[pane.selected].clone()
+    let anchor: Option<RemoteEntry> = if pane.anchor == pane.selected { .None } else { .Some(pane.items[pane.anchor].clone()) }
     pane.reverse = same && !pane.reverse
     pane.column = column
-    if pane.items.is_empty() { return }
-    let focused = pane.items[pane.selected].name.clone()
-    let anchor = pane.items[pane.anchor].name.clone()
     // A complete selection survives any reorder. A shorter interval can
     // be reflected only when it stays in one of the two reversed groups.
     let range = pane.marked_range
     if range != .Some((0, n)) { pane.marked_range = .None }
-    if same && reverse_groups(mut pane.items) is .Some(dirs) {
+    if same && reverse_groups(mut pane.items, pane.unique_names) is .Some(dirs) {
         if range is .Some((first, end)) {
             if end <= dirs { pane.marked_range = .Some((dirs-end, dirs-first)) }
             else if first >= dirs { pane.marked_range = .Some((dirs+(n-end), dirs+(n-first))) }
         }
-    } else { order_items(mut pane) }
-    pane.anchor = locate(pane, anchor, 0)
-    let i = locate(pane, focused, 0)
+    } else if !indexed || !header_order(mut pane, previous_reverse) { order_items(mut pane) }
+    let i = refreshed_position(pane, focused, 0)
+    pane.anchor = if anchor is .Some(entry) { refreshed_position(pane, entry, 0) } else { i }
     reveal(mut pane, i, rows)
 }
 
@@ -489,6 +566,19 @@ priv fn browser_parent(path: str) -> str {
         return (try std.path.parent_in(.Windows, path)).ok() ?? path.clone()
     }
     parent_remote_dir(path)
+}
+
+// A replacement or size update can shift an entire run by one row.
+// Return the entering row when every other name in the gap matches.
+priv fn shifted_entry(before: Browser, after: Browser, first: u64, end: u64) -> Option<u64> {
+    if end-first < 2 { return .None }
+    let right = before.items[first].name == after.items[first+1].name
+    let old = if right { first } else { first+1 }
+    let new = if right { first+1 } else { first }
+    for k in 0..end-first-1 {
+        if before.items[old+k].name != after.items[new+k].name { return .None }
+    }
+    .Some(if right { first } else { end-1 })
 }
 
 // Match by name, even when the same path now contains unrelated files.
@@ -512,8 +602,15 @@ priv fn restore_marks(pane: Browser, mut next: Browser) {
         // A refresh may expose many more files than the old listing held.
         if pane.marked.len() > m/2 { next.marked.all = m }
     }
-    let changed = std.Set.with_capacity<str>(n-first-tail)
-    for i in first..n-tail {
+    let old = first
+    if next.unique_names && n == m && shifted_entry(pane, next, first, m-tail) is .Some(entering) {
+        old = if entering == first { n-tail-1 } else { first }
+        first = entering
+        tail = m-entering-1
+    }
+    let unmatched = n-first-tail
+    let changed = std.Set.with_capacity<str>(unmatched)
+    for i in old..old+unmatched {
         if pane.marked.has_row(pane.items[i].name) { let _ = changed.insert_str_view(pane.items[i].name) }
     }
     for j in 0..m {
@@ -534,26 +631,90 @@ priv fn replace_listing(mut pane: Browser, move next: Browser, rows: u64) {
     let _ = swap_listing(mut pane, move next, rows)
 }
 
+// This is the same fresh Name-ascending order used by both listing readers.
+priv fn order_listing(mut next: Browser, column: Column, reverse: bool) {
+    next.name_order = .None
+    let ascending = next.column is .Name && !next.reverse
+    next.column = column
+    next.reverse = reverse
+    // A verified fresh listing already has ascending names in each group.
+    // Stable column sorting preserves ties. Only unique names allow
+    // reversing whole groups without disturbing identical keys.
+    if next.unique_names && ascending && !(column is .Name) &&
+       header_order(mut next, false) {
+        if next.reverse { reverse_ordered_groups(mut next.items, next.dir_count) }
+    } else if next.column is .Size && next.unique_names && ascending {
+        next.items.sort_by { a, b =>
+            if a.is_dir != b.is_dir { if a.is_dir { .Less } else { .Greater } }
+            else if a.size < b.size { .Less } else if a.size > b.size { .Greater } else { .Equal }
+        }
+        if next.reverse { reverse_ordered_groups(mut next.items, next.dir_count) }
+    } else if next.reverse || !(next.column is .Name) { order_items(mut next) }
+}
+
+// Move only counts and ordering to the listing worker. An ambiguous name
+// can tie on one column but not another, so preserve its initial stable
+// order until we know the final column.
+priv fn prepare_listing(mut result: Option<Browser>, order: (Column, bool)) {
+    if !(result is .Some(pane) && pane.items.len() >= BACKGROUND_ROWS) || std.tasks.scope_cancelled() { return }
+    let .Some(next) = std.mem.replace(mut result, .None) else { return }
+    let (column, reverse) = order
+    count_items(mut next)
+    next.prepared = true
+    next.unique_names = !std.tasks.scope_cancelled() && distinct_names(next)
+    if next.unique_names && !std.tasks.scope_cancelled() { order_listing(mut next, column, reverse) }
+    result = .Some(move next)
+}
+
+// A failed synchronized refresh keeps both original panes. An ordinary
+// refresh can still install the local listing after a remote failure.
+priv fn prepare_refresh(mut reply: SolReply, op: Operation, synced: bool,
+                        local_order: (Column, bool), remote_order: (Column, bool)) {
+    if !(op is .Local | .Remote | .Refresh) || (op is .Refresh && synced && !reply.error.is_empty()) { return }
+    prepare_listing(mut reply.local, local_order)
+    prepare_listing(mut reply.remote, remote_order)
+}
+
+// Unchanged entries can move when neighbours are added or removed. A
+// changed sort key or a duplicate still needs the first match by name.
+priv fn refreshed_position(next: Browser, item: RemoteEntry, fallback: u64) -> u64 {
+    if next.unique_names && ordered_position(next, item) is .Some(i) { return i }
+    locate(next, item.name, fallback)
+}
+
 // Return the old rows to the caller so desktop navigation can release
 // large listings in batches between input polls.
 priv fn swap_listing(mut pane: Browser, move next: Browser, rows: u64) -> Vec<RemoteEntry> {
-    count_items(mut next)
+    // A replacement can reuse a Browser value. Never inherit answers
+    // from before a listing change, even when the path is unchanged.
+    next.revision = pane.revision + 1
+    next.snapshot = 0
+    next.compared.clear()
+    if !next.prepared { count_items(mut next) }
     if next.folder_mode.is_empty() && browser_parent(next.path) == pane.path && next.path != pane.path {
         let leaf = basename_of(next.path)
         for e in pane.items {
             if e.is_dir && e.name == leaf { next.folder_mode = e.mode.clone(); break }
         }
     }
-    // Non-name sorts cannot establish uniqueness once rows are reordered.
-    next.unique_names = pane.marked.all != 0 && next.path == pane.path && distinct_names(next)
-    next.column = pane.column
-    next.reverse = pane.reverse
-    if next.reverse || !(next.column is .Name) { order_items(mut next) }
+    if !next.prepared {
+        next.unique_names = pane.marked.all != 0 && next.path == pane.path && distinct_names(next)
+        order_listing(mut next, pane.column, pane.reverse)
+    } else if next.column != pane.column || next.reverse != pane.reverse {
+        // The installed pane chooses the final order, even Name ascending.
+        next.column = pane.column
+        next.reverse = pane.reverse
+        order_items(mut next)
+    }
+    next.prepared = false
     if next.path == pane.path && !pane.items.is_empty() {
         next.top = pane.top
-        let i = locate(next, pane.items[pane.selected].name, pane.selected)
-        next.anchor = locate(next, pane.items[pane.anchor].name, i)
-        if !pane.marked.is_empty() { restore_marks(pane, mut next) }
+        let i = refreshed_position(next, pane.items[pane.selected], pane.selected)
+        next.anchor = if pane.anchor == pane.selected { i } else { refreshed_position(next, pane.items[pane.anchor], i) }
+        if next.unique_names && pane.marked.all == 0 && pane.marked.len() == 1 &&
+           i < next.items.len() && pane.marked.has_row(next.items[i].name) {
+            mark(mut next, i)
+        } else if !pane.marked.is_empty() { restore_marks(pane, mut next) }
         // Do not silently select an unrelated row when a marked file disappears.
         reveal(mut next, i, rows)
     } else if next.path == browser_parent(pane.path) {
@@ -755,6 +916,8 @@ priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply) -> boo
     // A pane can show a listing without space information.
     let disk = (try storage(mut cli, folder)).ok() ?? .None
     let space = disk ?? Capacity { available: 0 }
+    // Recheck the publisher and any fresh fallback after reading the visible folder.
+    if cli.sftp != 0 && job.op is .Upload { verify_ssh_host(cli.ssh, job.cfg, mut reply.ssh_prompt)? }
     if job.op is .Connect { reply.certificate = certificate_summary(cli.control_tls) }
     reply.feat = cli.feat
     reply.remote = .Some(Browser { path: folder, items, free: space.available, total: space.total, space_known: disk is .Some(_), folder_mode })
@@ -1075,7 +1238,8 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
             }
             let secure_refresh = is_ftps(job.cfg.protocol) && !job.cfg.active && job.cfg.proxy.kind == "direct" &&
                                  !job.cut && !job.recovering && !meter.reuse_stage && job.guards.is_empty()
-            let refresh = UploadRefresh { requested: job.op is .Upload && (job.cfg.protocol == "ftp" || secure_refresh) &&
+            let ssh_refresh = fresh_sftp_job(job, meter)
+            let refresh = UploadRefresh { requested: job.op is .Upload && (job.cfg.protocol == "ftp" || secure_refresh || ssh_refresh) &&
                 job.remote.starts_with("/") && job.feat.probed }
             // Keep the completed preflight separate from any earlier
             // confirmation. An empty map proves absence at that time.
@@ -1090,10 +1254,18 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
                 // can retry the read on a new connection, never the upload.
                 if !std.tasks.scope_cancelled() && reply.summary is .Some(sum) && sum.failed_files == 0 &&
                    cli.feat == job.feat && !cli.list_unsupported && cli.rx_pos == cli.rx_buf.len() &&
+                   (!ssh_refresh || (sum.total_files == 1 && cli.cfg == job.cfg && cli.ssh != 0 && cli.sftp != 0)) &&
                    (!secure_refresh || (cli.cfg == job.cfg && reusable_control(cli) && current_trust(cli))) {
+                    if ssh_refresh {
+                        verify_ssh_host(cli.ssh, job.cfg, mut reply.ssh_prompt)?
+                        cli.refreshing_sftp = true
+                    }
                     match try read_remote(mut cli, job, mut reply) {
                         .Ok(_) => return reply,
-                        .Err(FtpError { msg }) => if !transient_connection(msg) { fail FtpError { msg } },
+                        .Err(FtpError { msg }) => {
+                            let retry = if ssh_refresh { transient_sftp(msg) } else { transient_connection(msg) }
+                            if !retry { fail FtpError { msg } }
+                        },
                     }
                 }
             }

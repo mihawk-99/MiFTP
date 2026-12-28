@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Use real synchronization grouping, then pause individual rows through
+// the queue context-menu handler. No dispatch or checkpoint is involved.
+test "Measure repeated queue splits with synchronization and renamed files" {
+    provide { std.sys.Host } {
+        let large = std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1")
+        let n = if large { 100000u64 } else { 128u64 }
+        for (kind, wide) in [("guard",false),("guard",true),("alias",false),("alias",true),("plain",false),("plain",true)] {
+            let s = fixture()
+            s.paused = true
+            if kind == "guard" {
+                let report = TreeReport { differences: Vec.with_capacity<Difference>(n) }
+                for i in 0..n {
+                    let name = "annual-archive-document-$i.txt"
+                    report.differences.push(Difference {
+                        direction: .Upload, path: name.clone(),
+                        local: .Some(TreeItem { path: name.clone(), dir: false, size: i, modified: "20260101010101" }),
+                        remote: .Some(TreeItem { path: name.clone(), dir: false, size: i+1, modified: "20250601010101" }),
+                    })
+                }
+                assert enqueue_sync(mut s, "/local", "/remote", move report, false) == n
+            } else {
+                let job = new_job(s, .Upload)
+                job.destination = "/remote"
+                job.source_parent = "/local"
+                job.paths.reserve(n)
+                job.sizes.reserve(n)
+                for i in 0..n {
+                    let name = "annual-archive-document-$i.txt"
+                    job.paths.push("/local/$name")
+                    job.sizes.push(i)
+                    if kind == "alias" { job.aliases.insert_str_view(name, "alternative-$i.txt") }
+                }
+                s.queue.push_back(move job)
+            }
+            assert s.queue.len() == 1
+            let row = if wide { n/3 } else { n/2 }
+            let stop = if wide { 2*n/3 } else { row+4 }
+            let rounds = if wide { 1u64 } else { 4u64 }
+            for round in 0..rounds {
+                select_queue(mut s, row, false, false)
+                if wide { select_queue(mut s, stop-1, false, true) }
+                s.queue_choice = choose_waiting(s, row)
+                let before = std.perf.heap_bytes()
+                let start = std.perf.now_ns()
+                adjust_chosen(mut s, .Pause)
+                let elapsed = (std.perf.now_ns()-start)/1000
+                let bytes = std.perf.heap_bytes()-before
+                let entries = 0u64
+                for j in 0..s.queue.len() {
+                    let .Some(batch) = s.queue.get(j) else { assert false; return }
+                    entries += batch.guards.len()+batch.aliases.len()
+                }
+                assert waiting_count(s) == n && s.queue.len() == round+2
+                if large {
+                    std.sys.Stdio.eprintln("Split $kind n=$n wide=$wide round=$round us=$elapsed bytes=$bytes entries=$entries")
+                }
+            }
+            let paused = 0u64
+            for j in 0..s.queue.len() {
+                let .Some(batch) = s.queue.get(j) else { assert false; return }
+                if batch.paused { paused += batch.paths.len() }
+                for i in 0..batch.paths.len() {
+                    let number = batch.sizes[i]
+                    let name = "annual-archive-document-$number.txt"
+                    assert batch.paths[i] == "/local/$name"
+                    assert batch.paused == (number >= row && number < stop)
+                    if kind == "guard" {
+                        let .Some(pair) = batch.guards.get_view_str(name) else { assert false; return }
+                        assert pair.path == name && pair.remote is .Some(remote) && remote.size == number+1
+                        assert pair.local is .Some(local) && local.size == number
+                    } else if kind == "alias" { assert transfer_name(batch, batch.paths[i]) == "alternative-$number.txt" }
+                }
+            }
+            assert paused == stop-row
+        }
+    }
+}

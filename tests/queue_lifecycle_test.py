@@ -79,6 +79,7 @@ class DesktopQueue(unittest.TestCase):
         self.before_list = None
         self.rejected_list_overlap = None
         self.before_mlsd = None
+        self.leaf_log = None
         self.late_mode = False
         self.workers = 2
         self.retry_limit = None
@@ -152,6 +153,8 @@ class DesktopQueue(unittest.TestCase):
                 return super().pre_process_command(line, cmd, arg)
 
             def process_command(self, cmd, *args, **kwargs):
+                if fixture.leaf_log is not None and cmd in ("MKD", "MLSD", "LIST", "STOR"):
+                    fixture.leaf_log.append((self.remote_port, cmd, Path(args[0])))
                 if fixture.on_file_command and cmd in ("MLST", "SIZE", "STOR", "RETR", "DELE", "MDTM", "RNTO"):
                     reply = fixture.on_file_command(cmd, Path(args[0]))
                     if isinstance(reply, str):
@@ -226,6 +229,8 @@ class DesktopQueue(unittest.TestCase):
                     return
                 if fixture.before_list:
                     reply = fixture.before_list(Path(path))
+                    if isinstance(reply, str):
+                        return self.respond(reply)
                     if reply is not None:
                         return self.push_dtp_data(reply, cmd="LIST")
                 if fixture.late_mode and not fixture.reads:
@@ -531,6 +536,102 @@ class DesktopQueue(unittest.TestCase):
             self.assertEqual(self.saved()[name]["outcome"], 1)
             self.assertEqual((self.remote / name).read_bytes(), name.encode())
 
+    def sparse_upload(self, count=16):
+        self.workers = 8
+        self.retry_limit = 0
+        self.leaf_log = []
+        for i in range(count):
+            leaf = self.local / "export" / f"group-{i}"
+            leaf.mkdir(parents=True)
+            self.put(leaf / "notes", leaf.name.encode())
+        self.save(self.item("export", upload=True, policy="overwrite"))
+        self.finish()
+        return self.remote / "export"
+
+    def test_leaf_upload_checks_on_the_transferring_session(self):
+        # Each leaf is a new directory with exactly one file. Its checks
+        # can overlap discovery of the next sibling on the first session.
+        target = self.sparse_upload()
+        self.assertEqual(self.saved()["export"]["outcome"], 1)
+        for leaf in target.iterdir():
+            checks = [(cmd, port) for port, cmd, path in self.leaf_log
+                      if (path == leaf and cmd in ("MLSD", "LIST")) or
+                      (path.parent == leaf and cmd == "STOR")]
+            self.assertEqual([cmd for cmd, _ in checks[:3]], ["MLSD", "LIST", "STOR"])
+            self.assertEqual(len({port for _, port in checks[:3]}), 1, (leaf, checks))
+            self.assertEqual((leaf / "notes").read_bytes(), leaf.name.encode())
+        self.assertEqual(len(list(target.iterdir())), 16)
+
+    def test_leaf_upload_never_stages_past_a_conflict(self):
+        def add_file(leaf):
+            if leaf.name == "group-3":
+                self.put(leaf / "notes", b"new arrival", 1_700_000_000)
+
+        self.before_mlsd = add_file
+        target = self.sparse_upload()
+        self.assertEqual(self.saved()["export"]["outcome"], 4)
+        self.assertEqual((target / "group-3/notes").read_bytes(), b"new arrival")
+        self.assertFalse(any(cmd == "STOR" and path.parent.name == "group-3"
+                             for _, cmd, path in self.leaf_log))
+
+    def test_leaf_upload_rejects_a_malformed_inventory(self):
+        self.before_list = lambda leaf: b"broken record\r\n" if leaf.name == "group-5" else None
+        target = self.sparse_upload()
+        self.assertEqual(self.saved()["export"]["outcome"], 4)
+        self.assertEqual(list((target / "group-5").iterdir()), [])
+        self.assertFalse(any(cmd == "STOR" and path.parent.name == "group-5"
+                             for _, cmd, path in self.leaf_log))
+
+    def test_leaf_denial_is_final_for_this_inventory_even_with_retries(self):
+        self.workers = 8
+        self.retry_limit = 2
+        self.leaf_log = []
+        source = self.local / "export/sub"
+        source.mkdir(parents=True)
+        self.put(source / "report", b"source")
+        refused = []
+
+        def deny(path):
+            if path == self.remote / "export/sub":
+                refused.append(self.logins)
+                return "550 Directory listing denied."
+
+        self.before_list = deny
+        self.save(self.item("export", upload=True, policy="overwrite", verify=False))
+        self.finish()
+        row = self.saved()["export"]
+        self.assertEqual(row["outcome"], 4)
+        self.assertFalse(row["incomplete_scan"])
+        child, = row["children"]
+        self.assertEqual((child["name"], child["outcome"]), ("sub/report", 4))
+        self.assertEqual(len(refused), 1)
+        # Only the final directory refresh needs another session.
+        self.assertLessEqual(self.logins, refused[0] + 1)
+        self.assertFalse(any(cmd == "STOR" for _, cmd, _ in self.leaf_log))
+        self.assertEqual(list((self.remote / "export/sub").iterdir()), [])
+
+    def test_leaf_worker_keeps_transfer_retries_after_valid_inventory(self):
+        self.workers = 8
+        self.retry_limit = 2
+        source = self.local / "export/sub"
+        source.mkdir(parents=True)
+        self.put(source / "report", b"source")
+        attempts = []
+
+        def refuse_once(cmd, path):
+            if cmd == "STOR":
+                attempts.append(path)
+                if len(attempts) == 1:
+                    return "451 Temporary storage problem."
+
+        self.on_file_command = refuse_once
+        self.save(self.item("export", upload=True, policy="overwrite", verify=False))
+        self.finish()
+        self.assertEqual(self.saved()["export"]["outcome"], 1)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual((self.remote / "export/sub/report").read_bytes(), b"source")
+        self.assertFalse(list(self.remote.rglob("*.part")))
+
     def check_nested_login(self, upload):
         self.workers = 1
         self.retry_limit = 0
@@ -733,6 +834,39 @@ class DesktopQueue(unittest.TestCase):
     def test_upload_refresh_respects_zero_retries(self):
         self.upload_refresh(0, False)
 
+    def test_upload_creates_only_new_children_of_listed_parent(self):
+        folder = self.remote / "team/reports"
+        folder.mkdir(parents=True)
+        (self.local / "new/inner").mkdir(parents=True)
+        self.put(self.local / "new/inner/file", b"report")
+        self.leaf_log = []
+        self.save(self.item("new", remote="/team/reports/new", upload=True, policy="overwrite"))
+        self.finish()
+        self.assertEqual(self.saved()["team/reports/new"]["outcome"], 1)
+        self.assertEqual((folder / "new/inner/file").read_bytes(), b"report")
+        self.assertEqual([path for _, cmd, path in self.leaf_log if cmd == "MKD"],
+                         [folder / "new", folder / "new/inner"])
+
+    def test_upload_does_not_recreate_removed_parent(self):
+        folder = self.remote / "team/reports"
+        folder.mkdir(parents=True)
+        self.put(self.local / "file", b"report")
+
+        def before_list(path):
+            if path == folder:
+                # Complete the empty preflight view as the parent disappears.
+                self.before_list = None
+                folder.rmdir()
+                return b""
+
+        self.before_list = before_list
+        self.leaf_log = []
+        self.save(self.item("file", remote="/team/reports/file", upload=True, policy="overwrite"))
+        self.finish()
+        self.assertEqual(self.saved()["team/reports/file"]["outcome"], 4)
+        self.assertFalse(folder.exists())
+        self.assertFalse(any(cmd in ("MKD", "STOR") for _, cmd, _ in self.leaf_log))
+
     def upload_root_race(self, change, empty=False):
         folder = self.remote / "tree"
         source = self.local / "tree"
@@ -857,6 +991,64 @@ class DesktopQueue(unittest.TestCase):
 
     def test_recovery_keeps_identity_through_publication(self):
         self.check_live_upload_identity(True)
+
+    def check_fresh_download_retry(self, change=None):
+        # The first RETR is refused. The next login must not publish
+        # different bytes with the original source's modification time.
+        self.retry_limit = 1
+        self.workers = 1
+        self.omit_mlsd_dates = change in ("date", "during")
+        self.legacy_modes = change == "no-mdtm"
+
+        def interrupt(name):
+            if change == "identity":
+                swap = self.remote / "replacement"
+                self.put(swap, b"edit")
+                swap.replace(self.remote / name)
+            elif change and change != "during":
+                self.put(self.remote / name, b"edit", 1_700_000_000)
+            return True
+
+        def edit_on_retry(cmd, path):
+            if cmd == "RETR" and self.reads and self.reads[0] == path:
+                self.put(path, b"edit", 1_700_000_000)
+
+        self.on_first_read = interrupt
+        if change == "during":
+            self.on_file_command = edit_on_retry
+        names = ("report", "sibling")
+        for name in names:
+            self.put(self.remote / name, b"same")
+        self.save(*(self.item(name, size=4, origin=dict(dir=False), verify=False, policy="overwrite") for name in names))
+        self.finish()
+        self.assertTrue(self.reads)
+        for name in names:
+            source, target = self.remote / name, self.local / name
+            if change and source == self.reads[0]:
+                self.assertEqual(self.saved()[name]["outcome"], 4)
+                self.assertFalse(target.exists())
+                self.assertEqual(self.reads.count(source), 2 if change == "during" else 1)
+            else:
+                self.assertEqual(self.saved()[name]["outcome"], 1)
+                self.assertEqual(target.read_bytes(), b"same")
+                self.assertEqual(target.stat().st_mtime_ns, source.stat().st_mtime_ns)
+                self.assertEqual(self.reads.count(source), 2 if source == self.reads[0] else 1)
+        self.assertFalse(list(self.local.glob(".miftp-*.part")))
+
+    def test_fresh_download_retry_checks_mdtm(self):
+        self.check_fresh_download_retry("date")
+
+    def test_fresh_download_retry_checks_mlsd_without_mdtm(self):
+        self.check_fresh_download_retry("no-mdtm")
+
+    def test_fresh_download_retry_checks_again_before_publication(self):
+        self.check_fresh_download_retry("during")
+
+    def test_fresh_download_retry_checks_identity(self):
+        self.check_fresh_download_retry("identity")
+
+    def test_fresh_download_retry_keeps_unchanged_file(self):
+        self.check_fresh_download_retry()
 
     def recovered_download_identity(self, *names):
         # A successful RETR can still refer to a file that has since been

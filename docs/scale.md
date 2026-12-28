@@ -3,6 +3,60 @@
 
 # Large desktop queues
 
+## Working with a million visible rows
+
+We compared `2b10f7a` with the desktop changes during development on December 28. All the X11 measurements below used an optimized generic Linux build, Xvfb and software rendering. The tests wait for the screen to change, including the time needed to deliver input. These are medians on one machine. The programs ran in alternating order and shared the machine with other work.
+
+### File panes and tabs
+
+| Interaction with 1,000,000 files | Before | After | Observations per build |
+| --- | ---: | ---: | ---: |
+| Point at a file until its name appears in the status bar | 99.1 ms | 11.8 ms | 96 |
+| Open the context menu on the last page | 125.7 ms | 11.6 ms | 32 |
+| Sort by size | 966 ms | 121 ms | 6 |
+| Sort by last modified | 1,353 ms | 149 ms | 6 |
+| Sort by type | 410 ms | 136 ms | 6 |
+| Return to filename order from last modified | 1,106 ms | 67 ms | 6 |
+| Refresh a folder sorted by size | 1,526 ms | 1,067 ms | 6 |
+| Longest gap between visible responses during refresh | 552 ms | 27 ms | 6 |
+| Open another tab on the same listing | 73.5 ms | 3.8 ms | 16 |
+| Close one of those tabs | 19.6 ms | 3.7 ms | 16 |
+
+The sort test selected three files and compared the visible names, selection summary and column header to a smaller reference listing. It opened the File menu 25 ms after each header click. The refresh test added or removed a file, pressed F5 and moved the pointer back and forth over Cancel. The interval between inputs was at least 25 ms. The gap includes the time to render the refreshed rows.
+
+For large lists with distinct names, MiFTP can sort row numbers by size or compact text keys and move each complete entry into place. It retains up to four bytes per row to find a file in filename order after a sort. Repeated names and unsupported key formats have comparison-based fallbacks. Sorting can still occupy the event loop. The quicker refresh uses a background listing and sort.
+
+Four additional tabs on the same flat listing took a median **457.8 MiB** of extra resident memory before the change and **0.08 MiB** after it. This compares the first four opens in each of two fresh launches per build. Tabs share unchanged local listings and expanded folder trees. Each keeps its own selection and scroll position. Sorting a shared listing can still require a separate copy. A separate in-memory test with a million subdirectories measured 416,028,336 bytes allocated for opening, switching and closing tabs before sharing the tree and 28,016 after. Those totals measure allocations, distinct from resident memory.
+
+### The waiting queue
+
+On an offline queue of 1,000,000 files, entering `z` matched 666,666 items. The median time until the matching names and direction icons appeared fell from **181 ms to 140 ms**. The corresponding increase in resident memory fell from **42.6 MiB to 6.7 MiB**. Each build ran twice. The test checked the file names copied from both ends of the results and a sample of the Select All result. It also checked the display after clearing the filter.
+
+In five pairs of in-memory searches, the longest processing step for 900,000 offline matches fell from a median 61.3 ms to 3.8 ms. With a single batch of a million pending files, matching `report-?.txt` took 5 allocations instead of 909,023. The search retains row numbers and membership bits in these large queues. Timing for one processing step excludes input and painting.
+
+### Repeat the desktop measurements
+
+Use the [Linux test dependencies](linux.md), python-xlib, Pillow with XCB and enough free inodes in a private temporary directory. The listing tests create a million sparse files. The queue test writes a separate synthetic history. Set `before` and `after` to matching optimized executables with their adjacent assets. The programs print JSON and run under private displays.
+
+```sh
+before=/path/to/previous/miftp
+after=./miftp
+for mode in headers refresh tabs
+do
+    rounds=3
+    if [ "$mode" = tabs ]; then rounds=2; fi
+    python3 tests/desktop_listing_bench.py "$mode" \
+        "$before" "$after" "$after" "$before" --files 1000000 --rounds "$rounds"
+done
+python3 tests/desktop_queue_bench.py "$before" "$after" "$after" "$before" --files 1000000 --mode both
+for app in "$before" "$after" "$after" "$before" "$before" "$after" "$after" "$before"
+do
+    MIFTP_RESPONSE_FILES=1000000 MIFTP_BIN="$app" python3 tests/desktop_response_test.py
+done
+MIFTP_MILLION_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --show-output --timeout 180 -k 'Measure queue searches'
+MIFTP_MILLION_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --show-output --timeout 180 -k 'Measure opening tabs on large directory trees'
+```
+
 ## Reproduce a run
 
 On Linux, use the [integration test dependencies](linux.md) and a tuned FTP test server with both control and data sockets restricted to loopback. The isolated test also needs Bubblewrap with unprivileged namespaces. Its private network contains only the loopback interface. The test build of `ftpsrv-posix.elf` used here initializes `ifaddr_wait` to zero in `srv.c` so it can start without a second interface. The optional `--ui` probe requires a C compiler and SDL3 development files.
@@ -161,6 +215,17 @@ The nested-folder test used 100,000 files, 16 workers and build `1e2b4cb84f93`. 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Upload | 5.37 s | 91.6 | 24.63 | 80.4 ms | 1.5 / 2.5 ms | 5.6 / 5.8 ms | 0 / 26 |
 | Download | 3.57 s | 107.9 | 17.20 | 78.4 ms | 1.1 / 1.1 ms | 5.8 / 5.8 ms | 0 / 17 |
+
+### December 28 · Recovery with the revised file panes
+
+Build `d866ae39195d` completed the flat queue test with 16 workers and one million files in each direction. Each run was interrupted after 1,955 checkpoint pages. After restart the test compared every destination name and byte, checked each saved outcome and verified 1,954 history pages per direction. Upload history used 277.6 MiB and download history used 281.5 MiB.
+
+| Direction | Restart to saved result | Peak MiB | Client CPU seconds | First frame | Dispatch p95 / max | Frame p95 / max | Frames over 100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Upload | 186.57 s | 896.6 | 349.24 | 134.6 ms | 2.1 / 8.9 ms | 11.2 / 29.0 ms | 0 / 927 |
+| Download | 120.52 s | 1,124.0 | 322.99 | 101.0 ms | 1.2 / 4.3 ms | 6.9 / 19.3 ms | 0 / 601 |
+
+Both runs took longer and used less peak resident memory than the earlier `92484f0ea069` runs. Other builds and local tests shared the host during this run. The timer excludes work before interruption and the harness's final verification. These are recovery checks with different machine loads, so they cannot establish a throughput change. The UI probe sampled the desktop every 200 ms.
 
 ### Painting the desktop while transfers run
 

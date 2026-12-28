@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Selected cancellation keeps a large offline backlog in place and preserves expanded folders" {
+    let s = delta_state("", 3)
+    let n = 8192u64
+    for i in 0..n {
+        let row = TransferRow { local: "/local/$i", remote: "/remote/$i", op: .Upload,
+            host: "example.org", user: "user", port: 21, size: i }
+        if i == 4 || i == n-1 {
+            row.expanded = true
+            row.children.push(ChildFile { name: "child-$i", size: i })
+        }
+        append_folder(mut s.queue_folders.offline, i, row)
+        s.offline.push(move row)
+    }
+    let total = queue_lines(s)
+    assert total == n+5
+    select_queue(mut s, 1, false, false)
+    let before = std.perf.heap_bytes()
+    adjust_selected(mut s, .Cancel, false)
+    let cost = std.perf.heap_bytes()-before
+    assert s.running[1].cancelled && s.offline.len() == n && queue_lines(s) == total
+    assert cost < 65536
+    select_queue(mut s, 4, false, false)
+    select_queue(mut s, 7, true, false)
+    select_queue(mut s, 9, true, false)
+    adjust_selected(mut s, .Cancel, false)
+    assert s.offline.len() == n-3 && queue_lines(s) == total-4
+    assert s.offline[0].size == 0 && s.offline[1].size == 2 && s.offline[3].size == 5 && s.offline[4].size == 7
+    assert s.offline[n-4].children[0].name == "child-8191"
+    assert s.queue_folders.offline.len() == 1
+    select_queue(mut s, 3, false, false)
+    select_queue(mut s, waiting_count(s)-2, false, true)
+    adjust_selected(mut s, .Cancel, false)
+    assert s.offline.len() == 1 && s.offline.cap() < 1024
+    assert s.queue_folders.offline[0].parent == 0 && queue_lines(s) == 5
+    queue_key(mut s, 'a', true, false, false)
+    adjust_selected(mut s, .Cancel, false)
+    assert s.offline.is_empty() && s.queue_folders.offline.is_empty()
+}

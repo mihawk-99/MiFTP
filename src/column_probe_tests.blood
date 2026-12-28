@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn sort_deck(n: u64, dates: bool, mode: str) -> Browser {
+    let suffix = [".Txt", ".jpg", ".tar.gz", ".PNG", ".pdf", ".tXt", ".7z", ".log", ".bin", ".csv", ".Δ", ""]
+    let times = ["20261227105611", "20261227110956", "", "20250110130122", "20261227000100", "20230323100302", "20251211050220", "20251218121212", "20241231230331", "20241113172144", "20240328091500", "20260130153000"]
+    let pane = Browser { path: "/reports", items: Vec.with_capacity<RemoteEntry>(n) }
+    for i in 0..n {
+        let id = 1000000+i
+        let ext = if dates || mode == "one" { ".txt" } else if mode == "many" { ".unique-$id" } else { suffix[i%suffix.len()].clone() }
+        let random = 1000000+(i*131071)%n
+        let key = if !dates || mode == "one" { "20261227105611" }
+                  else if mode == "many" { "2026122$random" }
+                  else if mode == "ordered" { "2026122$id" }
+                  else { times[i%times.len()].clone() }
+        pane.items.push(RemoteEntry { name: "report-$id$ext", size: i, modify: move key,
+                                      is_dir: i<n/20, is_symlink: mode == "mixed" && i%50 == 1 })
+    }
+    count_items(mut pane)
+    move pane
+}
+
+test "Time raw column headers by direction" {
+    provide { std.sys.Host, Sol } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { return }
+        for dates in [false, true] {
+            let column = if dates { Column.Modified } else { Column.Type }
+            let col = if dates { "date" } else { "type" }
+            for mode in ["one", "mixed", "many", "ordered"] {
+                if !dates && mode == "ordered" { continue }
+                for descending in [false, true] {
+                    let s = SolState { local: sort_deck(n, dates, mode), local_rows: 30 }
+                    if descending { sort_column(mut s.local, .Name, 30) }
+                    select_row(mut s.local, n*8/10, 30)
+                    s.local.anchor = n*6/10
+                    let focus = s.local.items[s.local.selected].size
+                    let anchor = s.local.items[s.local.anchor].size
+                    let heap = std.perf.heap_bytes()
+                    let start = std.perf.now_ns()
+                    activate(mut s, .Sort { pane: .Local, column }, false)
+                    let us = (std.perf.now_ns()-start)/1000
+                    let bytes = std.perf.heap_bytes()-heap
+                    assert s.local.unique_names && !s.local.reverse
+                    assert s.local.items[s.local.selected].size == focus && s.local.items[s.local.anchor].size == anchor
+                    for i in 1..n { assert entry_order(s.local.items[i-1], s.local.items[i], column, false) is .Less }
+                    std.sys.Stdio.eprintln("n=$n col=$col mode=$mode descending=$descending us=$us bytes=$bytes")
+                }
+            }
+        }
+    }
+}
+
+test "Time mode headers and legacy values" {
+    provide { std.sys.Host, Sol } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { return }
+        let modes = ["775", "0640", "755", "", "644", "4755", "600", "6750"]
+        let dates = ["Jan 12 10:23", "Sep 11 12:11", "", "2026-01-14 12:34", "20261201000102.200"]
+        for mode in ["mixed", "one", "legacy", "legacy_date"] {
+            let column = if mode == "legacy_date" { Column.Modified } else { Column.Mode }
+            for descending in [false, true] {
+                let s = SolState { local: wide_remote_listing(n), local_rows: 30 }
+                for i in 0..n {
+                    if mode == "legacy_date" { s.local.items[i].modify = dates[i%dates.len()].clone() }
+                    else if mode == "legacy" { s.local.items[i].mode = if i%2 == 0 { "drwxr-xr-x" } else { "-rw-r--r--" } }
+                    else if mode == "mixed" { s.local.items[i].mode = modes[i%modes.len()].clone() }
+                }
+                count_items(mut s.local)
+                if descending { sort_column(mut s.local, .Name, 30) }
+                select_row(mut s.local, n*8/10, 30)
+                s.local.anchor = n*6/10
+                let heap = std.perf.heap_bytes()
+                let start = std.perf.now_ns()
+                activate(mut s, .Sort { pane: .Local, column }, false)
+                let us = (std.perf.now_ns()-start)/1000
+                let bytes = std.perf.heap_bytes()-heap
+                assert s.local.unique_names && !s.local.reverse
+                for i in 1..n { assert entry_order(s.local.items[i-1], s.local.items[i], column, false) is .Less }
+                std.sys.Stdio.eprintln("n=$n col=perm mode=$mode descending=$descending us=$us bytes=$bytes")
+            }
+        }
+    }
+}

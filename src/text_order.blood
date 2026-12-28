@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Pack the first byte in the most significant position. A zero byte
+// follows every shorter prefix, so embedded zeros need the general sort.
+priv fn packed_text(key: str) -> Option<u64> {
+    if key.len() > 8 { return .None }
+    let n = 0u64
+    for i in 0..key.len() {
+        let digit = key.byte(i)
+        if digit == 0 { return .None }
+        n |= digit.to_u64() << (56-8*i)
+    }
+    .Some(n)
+}
+
+// A short label ends with a zero byte. For labels of eight bytes or
+// more use the first seven bytes followed by the label's nonzero rank.
+// Sort each distinct long label just once, including shared prefixes.
+priv struct RankedLabel {
+    word: str
+    id: u64
+}
+
+priv struct LabelRanks {
+    words: Vec<RankedLabel> = []
+    codes: std.Map<str, u64> = std.Map.new<str, u64>()
+}
+
+priv fn label_code(key: str, mut labels: LabelRanks) -> Option<u64> {
+    if key.len() < 8 { return packed_text(key) }
+    if labels.codes.get_cloned_str(key) is .Some(n) { return .Some(n) }
+    if labels.words.len() == 255 || key.contains("\0") { return .None }
+    let n = labels.words.len()+1
+    for i in 0..7 { n |= key.byte(i).to_u64() << (56-8*i) }
+    labels.words.push(RankedLabel { word: key.clone(), id: n & 255 })
+    labels.codes.insert_str_view(key, n)
+    .Some(n)
+}
+
+// Walk backward only as far as a short ASCII extension can reach.
+// Let file_type handle links, folders, dotfiles and unusual suffixes.
+priv fn type_code(e: RemoteEntry, mut labels: LabelRanks) -> Option<u64> {
+    if !e.is_symlink && !e.is_dir {
+        let end = e.name.len()
+        let i = end
+        let key = 0u64
+        while i > 0 && end-i < 8 {
+            i -= 1
+            let c = e.name.byte(i)
+            if c == '.' {
+                if i > 0 && key != 0 {
+                    let before = e.name.byte(i-1)
+                    if before != '/' && before != '\\' && before != '.' { return .Some(key) }
+                }
+                break
+            }
+            if c >= 'a' && c <= 'z' { c -= 32 }
+            else if !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') { break }
+            key = (key >> 8) | (c.to_u64() << 56)
+        }
+    }
+    label_code(file_type(e), mut labels)
+}
+
+priv fn rank_labels(mut labels: LabelRanks, mut keys: Vec<u64>) -> bool {
+    if labels.words.len() < 2 { return false }
+    labels.words.sort_by { a, b => std.text.cmp(a.word, b.word) }
+    let ranks: Vec<u64> = [0u64]
+    for _ in labels.words { ranks.push(0) }
+    let changed = false
+    for i in 0..labels.words.len() {
+        let id = labels.words[i].id
+        ranks[id] = i+1
+        if id != i+1 { changed = true }
+    }
+    if changed {
+        for i in 0..keys.len() {
+            let id = keys[i] & 255
+            if id != 0 { keys[i] = keys[i]-id+ranks[id] }
+        }
+    }
+    changed
+}
+
+// The fixed-width UTC digits sort lexically. Put unknown dates first
+// and use the regular string comparator for legacy listing formats.
+priv fn packed_date(text: str) -> Option<u64> {
+    if text.is_empty() { return .Some(0) }
+    if text.len() != 14 { return .None }
+    let n = 1u64
+    for i in 0..14 {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = (n << 4) | (c-48).to_u64()
+    }
+    .Some(n)
+}
+
+priv fn text_run(mut items: Vec<RemoteEntry>, base: u64, n: u64, column: Column, mut order: Vec<u32>) -> bool {
+    if n < 2 { return true }
+    if column is .Mode {
+        let i = 1u64
+        while i < n && !(std.text.cmp(items[base+i-1].mode, items[base+i].mode) is .Greater) { i += 1 }
+        if i == n && name_aligned(order, base, n) { return true }
+    } else if column is .Modified {
+        let i = 1u64
+        while i < n && !(std.text.cmp(items[base+i-1].modify, items[base+i].modify) is .Greater) { i += 1 }
+        if i == n && name_aligned(order, base, n) { return true }
+    }
+    if order.is_empty() { order.reserve(items.len()) }
+    let labels = LabelRanks {}
+    let keys = Vec.with_capacity<u64>(n)
+    let ordered = true
+    let varies = 0u64
+    let previous = 0u64
+    for i in 0..n {
+        let item: view RemoteEntry = items[base+i]
+        let packed = if column is .Type { type_code(item, mut labels) }
+                     else if column is .Mode { label_code(item.mode, mut labels) }
+                     else { packed_date(item.modify) }
+        let .Some(key) = packed else { return false }
+        if key < previous { ordered = false }
+        if i > 0 { varies |= key ^ previous }
+        keys.push(key)
+        previous = key
+    }
+    if rank_labels(mut labels, mut keys) { ordered = false; varies |= 255 }
+    if !ordered || !name_aligned(order, base, n) {
+        radix_order(mut items, base, n, varies, keys, mut order)
+    }
+    true
+}

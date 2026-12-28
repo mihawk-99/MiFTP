@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Closing a tab must not close a different tab at the same index before its first frame" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for method in ["left", "middle"] {
+            for repainted in [false, true] {
+                let s = fixture()
+                s.connected = true
+                for _ in 0..3 { new_tab(mut s) }
+                let id = s.tabs[1].id
+                let closed = s.tabs[0].id
+                let active = s.tab_id
+                let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0,
+                                  layout: layout_tabs(1280, 760, s.prefs, true) }
+                sync_rows(mut s, d.layout)
+                draw_dashboard(c, d.layout, s, mut d.hits)
+                record_file_frames(mut d, s, 1000000)
+                let action = if method == "left" { Action.CloseTab(0) } else { Action.SwitchTab(0) }
+                let hit = fit_target(d.hits, action)
+                let button = if method == "left" { 1u32 } else { 2u32 }
+                file_click(mut d, mut s, hit, 10000000, 0x010100 | button)
+                assert s.tabs.len() == 3 && s.tabs[0].id == id && s.tab_id == active
+                if repainted {
+                    draw_dashboard(c, d.layout, s, mut d.hits)
+                    record_file_frames(mut d, s, 300000000)
+                }
+                file_click(mut d, mut s, hit, 220000000, 0x020100 | button)
+                if s.tabs.len() != 3 {
+                    std.sys.Stdio.eprintln("method=$method repainted=$repainted clicked=$closed removed=$id remaining=${s.tabs.len()}")
+                }
+                assert s.tabs.len() == 3 && s.tabs[0].id == id && s.tab_id == active
+                draw_dashboard(c, d.layout, s, mut d.hits)
+                record_file_frames(mut d, s, 400000000)
+                file_click(mut d, mut s, fit_target(d.hits, action), 410000000, 0x010100 | button)
+                assert s.tabs.len() == 2 && s.tab_id == active
+            }
+        }
+    }
+}
+
+test "Background tab close ignores a resize that put another tab at the old coordinates" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1294, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for middle in [false, true] {
+            for repainted in [true, false] {
+                let s = fixture()
+                for _ in 0..10 { new_tab(mut s) }
+                let active = s.tab_id
+                let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0,
+                                  layout: layout_tabs(1294, 760, s.prefs, true) }
+                sync_rows(mut s, d.layout)
+                draw_dashboard(c, d.layout, s, mut d.hits)
+                record_file_frames(mut d, s, 1000000)
+                // Seven visible tabs start at slot 7. Shrinking the
+                // window to five slots moves slot 10 into its place.
+                let old = fit_target(d.hits, if middle { Action.SwitchTab(7) } else { Action.CloseTab(7) })
+                d.layout = layout_tabs(960, 760, s.prefs, true)
+                sync_rows(mut s, d.layout)
+                if repainted {
+                    draw_dashboard(c, d.layout, s, mut d.hits)
+                    record_file_frames(mut d, s, 100000000)
+                    let current = hit(d.hits, old.x+old.w*0.1, old.y+old.h*0.5)
+                    assert current.action == (if middle { Action.SwitchTab(10) } else { Action.CloseTab(10) })
+                }
+                let press = if middle { 0x010102u32 } else { 0x010101u32 }
+                file_click(mut d, mut s, old, 50000000, press)
+                if s.tab_id != active || s.tabs.len() != 11 {
+                    std.sys.Stdio.eprintln("middle=$middle repainted=$repainted expected active=$active tabs=11 got active=${s.tab_id} tabs=${s.tabs.len()}")
+                }
+                assert s.tab_id == active && s.tabs.len() == 11
+                draw_dashboard(c, d.layout, s, mut d.hits)
+                record_file_frames(mut d, s, 200000000)
+                file_click(mut d, mut s, old, 210000000, press)
+                assert s.tab_id != active && s.tabs.len() == 10
+            }
+        }
+    }
+}

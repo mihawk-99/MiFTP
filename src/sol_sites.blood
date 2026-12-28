@@ -241,7 +241,7 @@ priv fn file_color(p: Palette, file: Icon, light: bool, selected: bool) -> u32 {
 }
 
 priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i: u64, row: Rect, cols: Columns,
-                      mut hits: Vec<Target>) needs { Sol } {
+                      mut hits: Vec<Target>, missing: Option<bool> = .None) needs { Sol } {
     let p = palette(s)
     let item = pane.items[i]
     let marked = pane.marked.has_row(item.name)
@@ -261,7 +261,7 @@ priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i
     let file = file_icon(item, ext)
     let color = file_color(p, file, s.prefs.light, current)
     icon(c.cr, file, row.x + 15.0, y + h*0.5, 17.5, color)
-    let fg = if !current && s.compare && s.connected && missing_peer(s, side, item) { p.accent } else { text }
+    let fg = if !current && s.compare && s.connected && (missing ?? missing_peer(s, side, item)) { p.accent } else { text }
     filename_cell(c, box(row.x + 28.0, y, cols.name - 32.0, h), item.name, ext, fg)
     let x = row.x + cols.name
     if !item.is_dir && !item.is_symlink {
@@ -301,13 +301,106 @@ priv fn missing_peer(s: SolState, side: ActivePane, item: RemoteEntry) -> bool {
     if side is .Local { !has_peer(s.remote, item) } else { !has_peer(s.local, item) }
 }
 
+priv fn peer_matches(a: RemoteEntry, b: RemoteEntry) -> bool {
+    a.name == b.name && a.size == b.size && a.is_dir == b.is_dir && (a.is_dir || (a.size_known && b.size_known))
+}
+
+// Check every comparison field before reusing a result. The opposite
+// listing can change at any moment, even without changing path or length.
+priv fn covered_rows(pane: Browser, peer: Browser, end: u64) -> bool {
+    if pane.top < peer.compared_from || end > peer.compared_from + peer.compared.len() { return false }
+    for i in pane.top..end {
+        let q = pane.items[i]
+        let a = peer.compared[i-peer.compared_from]
+        if a.name != q.name || a.size != q.size || a.size_known != q.size_known || a.is_dir != q.is_dir { return false }
+    }
+    true
+}
+
+priv fn prepare_comparison(mut s: SolState) {
+    if !s.connected || !s.compare { return }
+    prepare_answers(s.local, mut s.remote, s.local_rows, !s.queue_focus && s.active is .Local)
+    prepare_answers(s.remote, mut s.local, s.remote_rows, !s.queue_focus && s.active is .Remote)
+}
+
+priv fn prepare_answers(pane: Browser, mut peer: Browser, rows: u64, active: bool) {
+    if peer.column is .Name | .Size || peer.name_order is .Some(_) || peer.items.len() < 1024 { return }
+    let end = std.num.min(pane.items.len(), pane.top+rows)
+    if end <= pane.top || covered_rows(pane, peer, end) { return }
+    // An active selection needs no comparison accent.
+    let needed = false
+    for i in pane.top..end {
+        let q = pane.items[i]
+        if (q.is_dir || q.size_known) && !(active && pane.marked.has_row(q.name)) { needed = true; break }
+    }
+    if !needed { return }
+    // Include a few wheel steps either way. Compare selected rows too
+    // because they may lose focus before the next draw.
+    let first = pane.top-std.num.min(12u64, pane.top)
+    let limit = std.num.min(pane.items.len(), end+12)
+    let missing = scan_peers(pane, peer, first, limit, false)
+    peer.compared_from = first
+    peer.compared.clear()
+    for i in first..limit {
+        let q = pane.items[i]
+        peer.compared.push(PeerAnswer { name: q.name.clone(), size: q.size, is_dir: q.is_dir,
+            size_known: q.size_known, missing: missing[i-first] })
+    }
+}
+
+priv fn missing_rows(pane: Browser, peer: Browser, end: u64, active: bool) -> Vec<bool> {
+    if peer.column is .Name | .Size || peer.name_order is .Some(_) || end <= pane.top { return [] }
+    if covered_rows(pane, peer, end) {
+        let result = Vec.with_capacity<bool>(end-pane.top)
+        for i in pane.top..end { result.push(peer.compared[i-peer.compared_from].missing) }
+        return move result
+    }
+    if end == pane.top+1 { return [] }
+    scan_peers(pane, peer, pane.top, end, active)
+}
+
+priv fn scan_peers(pane: Browser, peer: Browser, first: u64, end: u64, active: bool) -> Vec<bool> {
+    let count = end-first
+    let names = std.Set.with_capacity<str>(count)
+    // Reject impossible sizes before hashing. A bucket hit always requires
+    // an exact size, name and kind check, including duplicate names.
+    let sizes = [false; 128]
+    let missing = Vec.with_capacity<bool>(count)
+    let pending = 0u64
+    for i in first..end {
+        let item = pane.items[i]
+        let needed = !(active && pane.marked.has_row(item.name)) && (item.is_dir || item.size_known)
+        if needed {
+            let _ = names.insert_str_view(item.name)
+            sizes[item.size%sizes.len()] = true
+            pending += 1
+        }
+        missing.push(true)
+    }
+    if pending == 0 { return move missing }
+    for e in peer.items {
+        if !sizes[e.size%sizes.len()] || !names.contains_str(e.name) { continue }
+        for i in 0..count {
+            if !missing[i] || !peer_matches(pane.items[first+i], e) { continue }
+            missing[i] = false
+            pending -= 1
+            if pending == 0 { return move missing }
+        }
+    }
+    move missing
+}
+
 priv fn has_peer(pane: Browser, item: RemoteEntry) -> bool {
     if !item.is_dir && !item.size_known { return false }
     // Only name and size sorts depend entirely on the fields we compare.
     // A matching peer can have different permissions, timestamp or link type.
     if !(pane.column is .Name | .Size) {
+        if pane.name_order is .Some(index) {
+            let .Some(i) = name_index_position(pane, index, item.name, item.is_dir) else { return false }
+            return peer_matches(pane.items[i], item)
+        }
         for e in pane.items {
-            if e.name == item.name && e.size == item.size && e.is_dir == item.is_dir && (e.is_dir || e.size_known) { return true }
+            if peer_matches(item, e) { return true }
         }
         return false
     }
@@ -377,9 +470,14 @@ priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane
         ui_text(c, "..", box(r.x + 28.0, parent.y, 40.0, 25.0), p.text, .Left)
         target(mut hits, parent, .Parent(side))
         let end = std.num.min(pane.items.len(), pane.top + list_rows(r))
+        let active = !s.queue_focus && s.active == side
+        let missing = if !s.compare || !s.connected { [] }
+                      else if local { missing_rows(pane, s.remote, end, active) }
+                      else { missing_rows(pane, s.local, end, active) }
         for i in pane.top..end {
             let row = box(r.x, r.y + LIST_TOP + (i - pane.top).to_f64()*v.row_h, r.w, v.row_h)
-            file_list_row(c, s, side, pane, i, row, cols, mut hits)
+            let result: Option<bool> = if missing.is_empty() { .None } else { .Some(missing[i - pane.top]) }
+            file_list_row(c, s, side, pane, i, row, cols, mut hits, result)
         }
         if pane.items.is_empty() && !s.error && s.busy is .Idle && r.h >= LIST_TOP + 55.0 {
             let empty = if local && !s.hidden { tr(s, "No visible files   ·   Ctrl+H to show hidden files") } else { tr(s, "This folder is empty") }

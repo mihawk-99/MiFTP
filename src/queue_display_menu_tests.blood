@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Select all before a repaint opens the keyboard menu on the first filtered transfer" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/data"
+    job.paths = ["/src/other", "/src/match-1", "/src/match-2"]
+    s.queue.push_back(move job)
+    s.queue_focus = true
+    apply_query(mut s, "match", .All)
+    queue_key(mut s, 'a', true, false, false)
+    assert queue_marked(s) == 2 && s.queue_caret is .None
+    let hits: Vec<Target> = []
+    target(mut hits, box(0.0, 0.0, 50.0, 20.0), .QueueTab(.Waiting))
+    keyboard_queue_menu(mut s, hits)
+    assert s.menu is .Some(menu) && menu.menu is .Queue
+    assert s.queue_choice is .Some(choice) && choice.selected && choice.index == 1
+    adjust_chosen(mut s, .High)
+    assert s.queue.get(0) is .Some(first) && first.priority == 2 && first.paths == ["/src/other"]
+    assert s.queue.get(1) is .Some(matches) && matches.priority == 3 && matches.paths == ["/src/match-1", "/src/match-2"]
+}
+
+test "An open queue menu follows the remaining priority when a transfer starts" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/data"
+    job.paths = ["/src/first", "/src/second"]
+    s.running = transfer_rows(job)
+    s.running[0].priority = 3
+    s.running[1].priority = 1
+    sync_queue_rows(mut s)
+    apply_query(mut s, "", .Queued)
+    select_queue(mut s, 1, false, false)
+    select_queue(mut s, 0, false, true)
+    let hits: Vec<Target> = []
+    target(mut hits, box(0.0, 0.0, 50.0, 20.0), .QueueItem(0))
+    keyboard_queue_menu(mut s, hits)
+    assert s.queue_choice is .Some(choice) && choice.selected && choice.priority == 3
+    s.running[0].started = true
+    update_pending_rows(mut s, RowChanges { first_start: 0, last_start: 0 })
+    refresh_matches(mut s)
+    assert queue_marked(s) == 1 && !s.running[0].selected && s.running[1].selected
+    assert s.queue_choice is .Some(next) && next.selected && next.index == 1 && next.priority == 1
+    for entry in menu_entries(s, .Queue) {
+        if entry.action is .Adjust(.High) { assert !entry.key.contains("✓") }
+        if entry.action is .Adjust(.Low) { assert entry.key.contains("✓") }
+    }
+}
+
+test "Shrinking a long selection across expanded transfers updates only the two ends" {
+    let s = fixture()
+    s.running = [recovered_inventory(s)]
+    sync_queue_rows(mut s)
+    let flat = new_job(s, .Upload)
+    flat.destination = "/data"
+    for i in 0..126 { flat.paths.push(if i%2 == 0 { "/src/keep.txt" } else { "/src/other.bin" }) }
+    s.queue.push_back(move flat)
+    s.queue.push_back(row_job(s, recovered_inventory(s)))
+    s.offline.push(recovered_inventory(s))
+    for i in [0u64, 127, 128] { expand_transfer(mut s, i) }
+    assert waiting_count(s) == 129 && queue_lines(s) == 138
+
+    for (anchor, end, next) in [(0u64, 128u64, 127u64), (128, 0, 1)] {
+        select_queue(mut s, anchor, false, false)
+        select_queue(mut s, end, false, true)
+        assert queue_marked(s) == 129
+        let cursor = QueueEndpoints { anchor: .Some(anchor), caret: .Some(next) }
+        let range = QueueRange { start: std.num.min(anchor, next), end: std.num.max(anchor, next)+1 }
+        s.queue_caret = .Some(next)
+        assert replace_waiting_mark(mut s, range, .Some(cursor))
+        assert queue_marked(s) == 128 && queue_lines(s) == 138
+        for i in 0..129 { assert queue_selected(s, i) == (i != end) }
+        assert s.running[0].anchored == (anchor == 0) && !s.running[0].focused
+        assert s.offline[0].anchored == (anchor == 128) && !s.offline[0].focused
+        assert s.queue.get(0) is .Some(files) && (files.endpoints.caret == .Some(0)) == (next == 1)
+        assert s.queue.get(1) is .Some(tree) && (tree.endpoints.caret == .Some(0)) == (next == 127)
+    }
+    apply_query(mut s, "*.txt", .All)
+    assert queue_lines(s) == 69 && queue_marked(s) == 0
+    queue_key(mut s, KEY_HOME, false, false, false)
+    queue_key(mut s, KEY_END, false, true, false)
+    assert queue_marked(s) == 66
+    queue_key(mut s, KEY_UP, false, true, false)
+    assert s.queue_caret == .Some(127) && s.queue_anchor == .Some(0)
+    assert queue_marked(s) == 65 && !s.offline[0].selected
+    for i in 0..128 { assert queue_selected(s, i) == (i == 0 || i%2 == 1) }
+}

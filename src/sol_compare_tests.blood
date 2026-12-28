@@ -186,3 +186,145 @@ test "Reversing a file column keeps duplicate rows in stable order" {
         }
     }
 }
+
+test "Directory comparison batches only visible rows and keeps exact matches after changes" {
+    let pane = Browser { top: 1, items: [
+        RemoteEntry { name: "offscreen" },
+        RemoteEntry { name: "Ω", size: 1, is_dir: true, size_known: false },
+        RemoteEntry { name: "a.txt", size: 2, modify: "20250101010101", mode: "700", is_symlink: true },
+        RemoteEntry { name: "a.txt", size: 130 },
+        RemoteEntry { name: "A.txt", size: 2 },
+        RemoteEntry { name: "unknown", size_known: false },
+        RemoteEntry { name: "approx" },
+        RemoteEntry { name: "folder", is_dir: true },
+        RemoteEntry { name: ".hidden" },
+    ] }
+    let peer = Browser { items: [
+        RemoteEntry { name: "Ω", size: 1, is_dir: true, size_known: false },
+        RemoteEntry { name: "a.txt", size: 258 },
+        RemoteEntry { name: "a.txt", size: 2 },
+        RemoteEntry { name: "unknown" },
+        RemoteEntry { name: "approx", size_known: false },
+        RemoteEntry { name: "folder" },
+    ] }
+    let end = pane.items.len()
+    for column in [Column.Modified, .Mode, .Type] {
+        for reverse in [false, true] {
+            peer.column = column
+            peer.reverse = reverse
+            order_items(mut peer)
+            let missing = missing_rows(pane, peer, end, false)
+            assert missing == [false, false, true, true, true, true, true, true]
+            for i in pane.top..end { assert missing[i-pane.top] == !has_peer(peer, pane.items[i]) }
+        }
+    }
+    pane.top = end-2
+    assert missing_rows(pane, peer, end, false) == [true, true]
+    peer.items.push(RemoteEntry { name: ".hidden" })
+    assert missing_rows(pane, peer, end, false) == [true, false]
+    peer.items.clear()
+    assert missing_rows(pane, peer, end, false) == [true, true]
+}
+
+test "Directory comparison paints the same accents after peer sorts and focus changes" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let s = SolState { connected: true, compare: true, active: .Local }
+        s.local.items = [
+            RemoteEntry { name: "a", size: 1 },
+            RemoteEntry { name: "b", size: 1 },
+            RemoteEntry { name: "c", size: 2 },
+            RemoteEntry { name: "d", size: 2 },
+        ]
+        s.remote.items = [
+            RemoteEntry { name: "a", size: 1, mode: "700" },
+            RemoteEntry { name: "b", size: 129 },
+            RemoteEntry { name: "c", size: 2, size_known: false },
+            RemoteEntry { name: "d", size: 2, is_symlink: true },
+        ]
+        let art = load_art()
+        defer drop_art(art)
+        let v = layout_custom(1280, 900, s.prefs)
+        sync_rows(mut s, v)
+        select_row(mut s.local, 0, s.local_rows)
+        let a = Sol.surface(0, 1280, 900)
+        let b = Sol.surface(0, 1280, 900)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        let baseline = canvas(a, art, v.scale)
+        let current = canvas(b, art, v.scale)
+        defer { drop_canvas(baseline); drop_canvas(current) }
+        let hits: Vec<Target> = []
+        for queue in [false, true] {
+            s.queue_focus = queue
+            for column in [Column.Name, .Modified, .Mode, .Type] {
+                s.remote.column = column
+                order_items(mut s.remote)
+                hits.clear()
+                if column is .Name {
+                    tint(baseline.cr, WHITE, 1.0)
+                    Sol.paint(baseline.cr)
+                    site_grid(baseline, v, s, mut hits, s.local, .Local)
+                } else {
+                    tint(current.cr, WHITE, 1.0)
+                    Sol.paint(current.cr)
+                    site_grid(current, v, s, mut hits, s.local, .Local)
+                    assert equal_focus_frames(a, b)
+                }
+            }
+        }
+        s.compare = false
+        tint(current.cr, WHITE, 1.0)
+        Sol.paint(current.cr)
+        site_grid(current, v, s, mut hits, s.local, .Local)
+        assert !equal_focus_frames(a, b)
+    }
+}
+
+test "Directory comparison reuses nearby answers and forgets replaced peers" {
+    let s = SolState { connected: true, compare: true, active: .Local, local_rows: 3, remote_rows: 3 }
+    for i in 0..1100u64 {
+        let name = "report-${10000+i}"
+        s.local.items.push(RemoteEntry { name: name.clone(), size: 1 })
+        s.remote.items.push(RemoteEntry { name: name.clone(), size: if i == 7 { 129 } else { 1 } })
+    }
+    sort_column(mut s.remote, .Modified, 3)
+    prepare_comparison(mut s)
+    assert s.local.compared.is_empty()
+    assert s.remote.compared.len() == 15
+    s.local.top = 6
+    assert covered_rows(s.local, s.remote, 9)
+    assert missing_rows(s.local, s.remote, 9, false) == [false, true, false]
+    s.local.items[6].mode = "400"
+    s.local.items[6].modify = "20261225121212"
+    s.local.items[6].is_symlink = true
+    assert covered_rows(s.local, s.remote, 9)
+    s.local.items[6].size_known = false
+    assert !covered_rows(s.local, s.remote, 9)
+    s.local.items[7].size = 129
+    s.local.items[8].is_dir = true
+    prepare_comparison(mut s)
+    assert missing_rows(s.local, s.remote, 9, false) == [true, false, true]
+    s.local.items[7].name = "changed"
+    assert !covered_rows(s.local, s.remote, 9)
+    s.local.top = 41
+    prepare_comparison(mut s)
+    assert s.remote.compared.len() == 27
+    assert missing_rows(s.local, s.remote, 44, false) == [false, false, false]
+    sort_column(mut s.remote, .Mode, 3)
+    assert covered_rows(s.local, s.remote, 44)
+    new_tab(mut s)
+    assert s.remote.compared.is_empty()
+    switch_tab(mut s, 0)
+    assert covered_rows(s.local, s.remote, 44)
+    let replacement = s.remote.clone()
+    assert !replacement.compared.is_empty()
+    replacement.items[42].size_known = false
+    replace_listing(mut s.remote, move replacement, 3)
+    assert s.remote.compared.is_empty()
+    select_all(mut s.local)
+    prepare_comparison(mut s)
+    assert s.remote.compared.is_empty()
+    s.queue_focus = true
+    prepare_comparison(mut s)
+    assert covered_rows(s.local, s.remote, 44)
+    assert missing_rows(s.local, s.remote, 44, false) == [false, true, false]
+}

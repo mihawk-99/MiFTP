@@ -55,6 +55,7 @@ def integration(root):
     for directory in (local, remote, queue.parent):
         directory.mkdir(parents=True)
     offsets = []
+    upload_closed = threading.Event()
     profile = ""
     listings, reads, published = [], [], []
     auth = DummyAuthorizer()
@@ -64,6 +65,13 @@ def integration(root):
 
     class Handler(FTPHandler):
         authorizer = auth
+
+        def on_file_received(self, path):
+            if Path(path).parent == remote and Path(path).match(".miftp-*.part"):
+                upload_closed.set()
+
+        # A killed client can send EOF or reset the data connection.
+        on_incomplete_file_received = on_file_received
 
         def ftp_FEAT(self, line):
             if profile:
@@ -215,12 +223,16 @@ def integration(root):
             put(remote / "up", OLD, 1_000_000_000)
             queue.write_text(json.dumps(dict(version=1, paused=False,
                                              rows=[row(True, "up"), row(False, "down")])))
+            upload_closed.clear()
             child = start("--upload-limit", "2048", "--download-limit", "2048")
             try:
                 wait_for(child, copying, "simultaneous partial uploads and downloads")
             finally:
                 stop(child, crash=True)
 
+            # The server can still be draining buffered bytes after SIGKILL.
+            # Measure the persisted length only after it closes the upload.
+            assert upload_closed.wait(5), "server did not close the interrupted upload"
             pending = saved()
             assert len(pending) == 2 and all(r["stage_id"] and r["verify"] for r in pending), pending
             assert (local / "down").read_bytes() == (remote / "up").read_bytes() == OLD

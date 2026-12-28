@@ -65,6 +65,8 @@ priv shareable extern service SecureIO {
     fn release_ssh(ssh: u64) -> i32 = "libssh2_session_free"
     fn sftp_init(ssh: u64) -> u64 = "libssh2_sftp_init"
     fn sftp_error(sftp: u64) -> std.ffi.CULong = "libssh2_sftp_last_error"
+    fn sftp_channel(sftp: u64) -> u64 = "libssh2_sftp_get_channel"
+    fn channel_eof(channel: u64) -> i32 = "libssh2_channel_eof"
     fn sftp_shutdown(sftp: u64) -> i32 = "libssh2_sftp_shutdown"
     @target(os: "windows")
     fn win_stat(sftp: u64, @ptr path: [u8], size: u32, op: i32, mut attrs: WinSftpAttrs) -> i32 = "libssh2_sftp_stat_ex"
@@ -172,6 +174,8 @@ priv fn certificate_summary(tls: u64) -> str needs { SecureIO } {
     std.text.from_utf8_slice(buf.view_range(0, n.to_u64())) ?? ""
 }
 
+priv const TLS_VERIFY_FAILED: str = "TLS certificate verification failed for "
+
 priv fn certificate_error(code: i64) -> str needs { SecureIO } {
     let buf = std.bytes.Bytes.zeroed(256)
     let n = SecureIO.cert_reason(code, mut buf.slice_mut(0, 256), 256)
@@ -238,14 +242,14 @@ priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64, timeout:
         if err != 2 && err != 3 {
             let reason = SecureIO.result(tls).to_i64()
             if reason != 0 {
-                fail FtpError { msg: "TLS certificate verification failed for $host (${certificate_error(reason)}). Check the hostname and trusted CA." }
+                fail FtpError { msg: "$TLS_VERIFY_FAILED$host (${certificate_error(reason)}). Check the hostname and trusted CA." }
             }
             fail FtpError { msg: "TLS handshake failed for $host (code $err)" }
         }
         await_tls(fd, err, start, timeout)?
     }
     if SecureIO.result(tls).to_i64() != 0 {
-        fail FtpError { msg: "TLS certificate verification failed for $host" }
+        fail FtpError { msg: "$TLS_VERIFY_FAILED$host" }
     }
     tls
 }

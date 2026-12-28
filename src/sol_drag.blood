@@ -51,17 +51,29 @@ priv fn refresh_file_pane(mut s: SolState, side: ActivePane, move pane: Browser)
     // Source row indices, including deferred multi-selection collapse,
     // belong to the old listing. Never reuse them for a different file.
     if s.drag is .Some(drag) && !drag.external && drag.source == side { s.drag = .None }
+    let moved = if side is .Local { s.local.path != pane.path } else { s.remote.path != pane.path }
+    if s.menu is .Some(menu) && ((menu.menu is .Context && (s.active == side || moved)) ||
+       (moved && menu.menu is .Transfer | .Edit)) {
+        s.menu = .None
+        s.hover = .None
+    }
     let path = if s.drag is .Some(drag) && drag.target == .Some(side) && (!drag.external || side is .Remote) {
         drop_path(s, side, drag)
     } else { "" }
-    let previous = if side is .Local { swap_listing(mut s.local, move pane, s.local_rows) }
+    let previous = if side is .Local { refresh_local(mut s, move pane) }
                    else { swap_listing(mut s.remote, move pane, s.remote_rows) }
     // Both panes share one slot. A rapid sequence of refreshes cannot
     // accumulate an unbounded backlog of old listings.
     if previous.len() > BACKGROUND_ROWS && s.retired_listing.is_empty() {
         s.retired_listing = move previous
     }
-    if side is .Local { populate_tree(mut s.local_tree, s.local, true) }
+    if side is .Local {
+        if s.local_tree.snapshot != 0 {
+            let path = s.local.path.clone()
+            detach_local_branch(mut s, path)
+        }
+        populate_tree(mut s.local_tree, s.local, true)
+    }
     else { populate_tree(mut s.remote_tree, s.remote, true) }
     if path.is_empty() { return }
     let .Some(drag) = std.mem.replace(mut s.drag, .None) else { return }
@@ -276,6 +288,7 @@ priv fn file_drop(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, st
         let .Some(drag) = std.mem.replace(mut s.drag, .None) else { return }
         if paths.is_empty() { return }
         blur(mut s)
+        if stale_drop(d, s, drag, ev.timestamp) { return }
         if drag.target is .Some(.Remote) && s.connected {
             let dest = drop_path(s, .Remote, drag)
             enqueue(mut s, .Upload, move paths, dest)
@@ -309,8 +322,8 @@ priv fn context_menu(mut s: SolState, a: Action, x: f64, y: f64) {
             else { s.remote.selected = index }
         }
     } else if a is .Tree { pane, index, .. } {
-        let tree = if pane is .Local { s.local_tree } else { s.remote_tree }
-        let path = if pane is .Local { s.local.path.clone() } else { s.remote.path.clone() }
+        let tree: view FolderTree = if pane is .Local { s.local_tree } else { s.remote_tree }
+        let path: view str = if pane is .Local { s.local.path } else { s.remote.path }
         if index >= tree.nodes.len() || tree.nodes[index].path != path { return }
         s.active = pane
         if pane is .Local { clear_marks(mut s.local) } else { clear_marks(mut s.remote) }

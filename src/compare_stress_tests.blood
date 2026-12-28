@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Compare stress across sorted disjoint million-row panes" {
+    provide { Sol, std.sys.Host } {
+        if std.sys.Env.var("MIFTP_MILLION_TESTS") != .Some("1") { return }
+        let n = 1000000u64
+        let s = SolState { connected: true }
+        s.local.items.reserve(n)
+        s.remote.items.reserve(n)
+        // Ascending names and sizes with identical extension, timestamp
+        // and mode are in the correct order for all five columns.
+        for i in 0..n {
+            let number = 1000000+i
+            s.local.items.push(RemoteEntry { name: "local-$number.txt", size: i })
+            s.remote.items.push(RemoteEntry { name: "other-$number.txt", size: i })
+        }
+        count_items(mut s.local)
+        count_items(mut s.remote)
+        let art = load_art()
+        defer drop_art(art)
+        let v = layout_custom(1280, 900, s.prefs)
+        sync_rows(mut s, v)
+        let d = Desktop { window: 0, renderer: 0, hand: 0, beam: 0, start: 0, art,
+            pixels_w: 1280, pixels_h: 900, base: Sol.surface(0,1280,900) }
+        defer destroy_layers(d)
+        prepare_sky(mut d.sky, v, art.sky, d.base, v.scale, false)
+        s.compare = true
+        for (name, column) in [("Name",Column.Name),("Size",.Size),("Modified",.Modified),("Mode",.Mode),("Type",.Type)] {
+            s.local.column = column
+            s.remote.column = column
+            for j in 0..3u64 {
+                let top = j*1000
+                for (phase, offset) in [("cold", 0u64), ("hover",0), ("scroll",3), ("wheel",9)] {
+                    s.hover = if phase == "hover" { .Row { pane: .Local, index: top+1 } } else { .None }
+                    s.local.top = top+offset
+                    s.remote.top = n-s.remote_rows-top-offset
+                    let before = std.perf.heap_bytes()
+                    let start = std.perf.now_ns()
+                    prepare_comparison(mut s)
+                    let c = canvas(d.base, art, v.scale)
+                    c.sky = d.sky
+                    begin_labels(mut c, mut d)
+                    draw_dashboard(c, v, s, mut d.hits)
+                    finish_labels(mut c, mut d)
+                    drop_canvas(c)
+                    Sol.flush(d.base)
+                    let us = (std.perf.now_ns()-start)/1000
+                    let allocated = std.perf.heap_bytes()-before
+                    assert Sol.status(d.base) == 0
+                    std.sys.Stdio.eprintln("Compare $name phase=$phase trial=$j visible=${s.local_rows} us=$us bytes=$allocated")
+                }
+            }
+        }
+    }
+}

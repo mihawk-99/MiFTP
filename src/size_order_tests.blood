@@ -1,0 +1,101 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn size_listing(n: u64, dirs: u64, kind: str) -> Browser {
+    let pane = wide_remote_listing(n)
+    let seed = 33292133u64
+    for i in 0..n {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        pane.items[i].is_dir = i < dirs
+        pane.items[i].size_known = i%31 != 0
+        pane.items[i].size = if kind == "tied" { (i * 21379)%4096 }
+            else if kind == "scrambled" { if i%97 == 0 { std.u64.MAX } else if i%91 == 0 { 0 } else { seed } }
+            else if kind == "high" { ((seed & 137) << 32) | 19 }
+            else if kind == "sorted" { i }
+            else if kind == "reversed" { n-1-i }
+            else { 1923 }
+    }
+    count_items(mut pane)
+    move pane
+}
+
+test "Size headers preserve complete rows, name ties, focus, anchor and marks" {
+    let n = BACKGROUND_ROWS+5
+    for (kind, dirs) in [("tied", n/3), ("scrambled", 0u64), ("high", n), ("sorted", 1), ("reversed", n-1), ("equal", n/2)] {
+        let expected = size_listing(n, dirs, kind)
+        expected.column = .Size
+        order_items(mut expected)
+        for descending in [false, true] {
+            let pane = size_listing(n, dirs, kind)
+            if descending { sort_column(mut pane, .Name, 12) }
+            select_row(mut pane, n/2-3, 12)
+            choose(mut pane, n/2+4, 12, false, true)
+            let anchor = pane.items[pane.anchor].name.clone()
+            let focused = pane.items[pane.selected].name.clone()
+            let marked = pane.marked.names.clone()
+            sort_column(mut pane, .Size, 12)
+            assert !pane.reverse && pane.items == expected.items
+            assert pane.items[pane.selected].name == focused && pane.items[pane.anchor].name == anchor
+            assert pane.marked.len() == 8 && pane.marked.names == marked
+            assert pane.marked_range is .None
+        }
+        let fresh = size_listing(n, dirs, kind)
+        fresh.unique_names = distinct_names(fresh)
+        assert fresh.unique_names
+        order_listing(mut fresh, .Size, false)
+        assert fresh.items == expected.items
+        expected.reverse = true
+        order_items(mut expected)
+        let other = size_listing(n, dirs, kind)
+        other.unique_names = distinct_names(other)
+        order_listing(mut other, .Size, true)
+        assert other.items == expected.items
+    }
+}
+
+test "Size sorting keeps ambiguous names in stable order" {
+    let pane = size_listing(BACKGROUND_ROWS, 0, "tied")
+    pane.items[1].name = pane.items[0].name.clone()
+    pane.items[1].size = pane.items[0].size
+    let first = pane.items[0].stamp.clone()
+    let second = pane.items[1].stamp.clone()
+    let expected = pane.clone()
+    expected.column = .Size
+    order_items(mut expected)
+    sort_column(mut pane, .Size, 8)
+    assert !pane.unique_names && pane.items == expected.items
+    assert pane.items[0].stamp == first && pane.items[1].stamp == second
+    expected.reverse = true
+    order_items(mut expected)
+    sort_column(mut pane, .Size, 8)
+    assert pane.items == expected.items
+}
+
+test "Measure size header and refresh orders on fresh names" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { return }
+        for kind in ["tied", "scrambled", "high", "sorted", "equal", "reversed"] {
+            for mode in ["header", "refresh"] {
+                let pane = size_listing(n, n/13, kind)
+                pane.unique_names = distinct_names(pane)
+                assert pane.unique_names
+                select_row(mut pane, n*7/8, 12)
+                let before = std.perf.heap_bytes()
+                let start = std.perf.now_ns()
+                if mode == "header" { sort_column(mut pane, .Size, 12) }
+                else { order_listing(mut pane, .Size, false) }
+                let us = (std.perf.now_ns()-start)/1000
+                let bytes = std.perf.heap_bytes()-before
+                std.sys.Stdio.eprintln("Size mode=$mode case=$kind n=$n us=$us bytes=$bytes")
+                for i in 1..n {
+                    assert entry_order(pane.items[i-1], pane.items[i], .Size, false) is .Less
+                }
+            }
+        }
+    }
+}

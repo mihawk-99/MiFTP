@@ -323,11 +323,14 @@ priv fn archive_finished(mut s: SolState, i: u64) {
         host: "", port: 0, local: "", remote: "",
     }
     let row = std.mem.replace(mut s.running[i], move empty)
+    release_tab(mut s.running_tabs, row.tab_id)
     row.completed_in = s.queue_run
     archive_row(mut s, move row, false, "Failed", .Some(i))
 }
 
 priv fn sync_queue_rows(mut s: SolState) {
+    // Completing a parallel batch can shift the remaining worker offsets.
+    s.control_rows.clear()
     // A deferred rank change can move the cursor after another click,
     // without a second queue revision. Recheck marks in the new order.
     s.waiting_mark = .None
@@ -335,15 +338,19 @@ priv fn sync_queue_rows(mut s: SolState) {
     s.queue_order_dirty = false
     s.pending_rows.clear()
     s.queue_folders.live.clear()
+    let tabs = TabUsage {}
     for i in 0..s.running.len() {
         if s.running[i].archived { continue }
         if s.running[i].outcome == 0 || !s.running[i].children.is_empty() {
             if !s.queue_sorted { append_folder(mut s.queue_folders.live, s.pending_rows.len(), s.running[i]) }
+            count_tab(mut tabs, s.running[i].tab_id)
             s.pending_rows.push(i)
             continue
         }
         archive_finished(mut s, i)
     }
+    s.running_tabs = move tabs
+    s.running_tab_slots = s.running.len()
     if s.queue_sorted {
         let ranks: Vec<u64> = []
         for row in s.running { ranks.push(if row.rank == 0 { 500000000 } else { row.rank }) }
@@ -458,6 +465,8 @@ priv struct Branch {
 }
 
 priv struct FolderTree {
+    snapshot: u64 = 0
+    revision: u64 = 0
     nodes: Vec<Branch> = []
     top: u64 = 0
     history: Vec<str> = []
@@ -468,19 +477,36 @@ priv fn branch_index(tree: FolderTree, path: str) -> Option<u64> {
     .None
 }
 
+priv fn branch_end(tree: FolderTree, index: u64) -> u64 {
+    let depth = tree.nodes[index].depth
+    let end = index+1
+    while end < tree.nodes.len() && tree.nodes[end].depth > depth { end += 1 }
+    end
+}
+
+// Keep branches outside this subtree in place when its width stays
+// the same. Move the tail just once in the direction safe for overlap.
+priv fn resize_branch(mut tree: FolderTree, index: u64, count: u64) {
+    tree.revision += 1
+    tree.top = std.num.min(tree.top, index)
+    let depth = tree.nodes[index].depth
+    let end = branch_end(tree, index)
+    let n = tree.nodes.len()
+    let next = index+1+count
+    if next > end {
+        tree.nodes.reserve(next-end)
+        for _ in end..next { tree.nodes.push(Branch { path: "", depth: depth+1 }) }
+        for i in 0..n-end { tree.nodes.swap(n-1-i, tree.nodes.len()-1-i) }
+    } else if next < end {
+        for i in 0..n-end { tree.nodes.swap(end+i, next+i) }
+        tree.nodes.truncate(next+(n-end))
+    }
+}
+
 priv fn collapse_tree(mut tree: FolderTree, index: u64) {
     if index >= tree.nodes.len() { return }
     tree.nodes[index].open = false
-    let depth = tree.nodes[index].depth
-    let end = index + 1
-    while end < tree.nodes.len() && tree.nodes[end].depth > depth { end += 1 }
-    let i = 0u64
-    tree.nodes.retain { _ =>
-        let keep = i <= index || i >= end
-        i += 1
-        keep
-    }
-    tree.top = std.num.min(tree.top, index)
+    resize_branch(mut tree, index, 0)
 }
 
 priv fn populate_tree(mut tree: FolderTree, pane: Browser, visit: bool) {
@@ -489,7 +515,8 @@ priv fn populate_tree(mut tree: FolderTree, pane: Browser, visit: bool) {
         tree.history.push(pane.path.clone())
         if tree.history.len() > 25 { assert (try tree.history.remove(0)).is_ok() }
     }
-    if branch_index(tree, pane.path) is .None {
+    let found = branch_index(tree, pane.path)
+    if found is .None {
         let drive = !pane.path.starts_with("/") && absolute_local(.Windows, pane.path)
         let path = if drive { pane.path[0..3].clone() } else { "/" }
         tree.nodes = [Branch { path: path.clone(), depth: 0 }]
@@ -501,29 +528,33 @@ priv fn populate_tree(mut tree: FolderTree, pane: Browser, visit: bool) {
             tree.nodes[i - 1].open = true
             tree.nodes.push(Branch { path: path.clone(), depth: i })
         }
+        found = branch_index(tree, pane.path)
     }
-    let index = branch_index(tree, pane.path) ?? 0
-    collapse_tree(mut tree, index)
-    let depth = tree.nodes[index].depth + 1
-    let children: Vec<Branch> = []
-    // Expanded paths can arrive directly from a worker without counts.
-    // A fully counted flat listing has no folders to insert.
+    let index = found ?? 0
+    // Expansion replies may not have counts. A fully counted flat
+    // listing needs no scan. Folder counts can include symbolic links.
+    let count = 0u64
     if pane.file_count != pane.items.len() {
-        for e in pane.items {
-            if e.is_dir && !e.is_symlink {
-                children.push(Branch { path: std.path.join(pane.path, e.name), depth })
-            }
-        }
+        for e in pane.items { if e.is_dir && !e.is_symlink { count += 1 } }
     }
-    tree.nodes[index].leaf = children.is_empty()
-    tree.nodes[index].open = !children.is_empty()
-    if !children.is_empty() {
-        let old = std.mem.replace(mut tree.nodes, [])
-        let i = 0u64
-        for node in move old {
-            tree.nodes.push(move node)
-            if index == i { tree.nodes.append_cloned(children) }
-            i += 1
+    resize_branch(mut tree, index, count)
+    tree.nodes[index].leaf = count == 0
+    tree.nodes[index].open = count != 0
+    if count > 0 {
+        let depth = tree.nodes[index].depth + 1
+        let at = index+1
+        for e in pane.items {
+            if !e.is_dir || e.is_symlink { continue }
+            // An unchanged direct child already owns its joined path.
+            // Re-expansion still resets any nested branch and leaf state.
+            if direct_child_name(pane.path, tree.nodes[at].path) is .Some(name) && name == e.name {
+                tree.nodes[at].open = false
+                tree.nodes[at].leaf = false
+                tree.nodes[at].depth = depth
+            } else {
+                tree.nodes[at] = Branch { path: std.path.join(pane.path, e.name), depth }
+            }
+            at += 1
         }
     }
     if visit { tree.top = if index > 0 { index - 1 } else { 0 } }
@@ -536,7 +567,10 @@ priv fn tree_action(mut s: SolState, side: ActivePane, index: u64, expand: bool)
     let node = if local { s.local_tree.nodes[index].clone() } else { s.remote_tree.nodes[index].clone() }
     if !expand { navigate(mut s, side, node.path); return }
     if node.open {
-        if local { collapse_tree(mut s.local_tree, index) }
+        if local {
+            detach_local_branch(mut s, node.path)
+            collapse_tree(mut s.local_tree, index)
+        }
         else { collapse_tree(mut s.remote_tree, index) }
     } else if !node.leaf {
         request(mut s, if local { .ExpandLocal } else { .ExpandRemote }, node.path)

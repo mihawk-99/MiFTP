@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Reordering a queued selection also publishes normalized ranks for unselected live files" {
+    for move_to in [RowCommand.First, .Last] {
+        let s = delta_state("", 4)
+        s.queue.push_back(queue_test_job(s, .Upload, "/other/one", "/dest", 2))
+        let meter = TransferMeter {}
+        watch_ordered_rows(mut meter, s.running, 0)
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        defer { let _ = std.sync.Mutex.into_inner(move notices) }
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        live.push_linear(LiveBatch { id: 0, first: 0, count: 4, meter: std.sync.Shared.new(move meter) })
+        adjust_waiting(mut s, 0, move_to)
+        adjust_waiting(mut s, 2, move_to)
+        apply_controls(mut s, live, notices)
+        sync_queue_rows(mut s)
+        assert s.running[2].rank != s.running[0].rank
+        select_queue(mut s, 4, false, false)
+        s.queue_choice = choose_waiting(s, 4)
+        adjust_chosen(mut s, move_to)
+        apply_controls(mut s, live, notices)
+        sync_queue_rows(mut s)
+        assert s.running[2].rank == s.running[0].rank
+        // A later point edit must not be needed to repair the ranks.
+        live[0].meter.with { m => assert file_rank(m.rows[2]) == file_rank(m.rows[0]) }
+        adjust_waiting(mut s, if move_to is .First { 3 } else { 1 }, .Pause)
+        apply_controls(mut s, live, notices)
+        live[0].meter.with { m =>
+            assert deferred_file(m.rows[3])
+            assert file_rank(m.rows[2]) == file_rank(m.rows[0])
+        }
+        for batch in move live { release_monitor(move batch) }
+    }
+}

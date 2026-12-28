@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Measure menus for a single selection near either end of the pane" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("MIFTP_MILLION_TESTS") != .Some("1") { return }
+        let n = 1000000u64
+        let s = SolState { active: .Local, local_rows: 10, connected: true }
+        s.local.items.reserve(n)
+        for i in 0..n { s.local.items.push(RemoteEntry { name: "report-${1000000+i}.txt", size: n-i }) }
+        count_items(mut s.local)
+        for by_size in [false, true] {
+            if by_size { sort_column(mut s.local, .Size, 10) }
+            for index in [0u64, n-1] {
+                for ctrl in [false, true] {
+                    select_row(mut s.local, index, 10)
+                    if ctrl { move_focus(mut s.local, if index == 0 { KEY_END } else { KEY_HOME }, 10, false, true) }
+                    let begin = std.perf.now_ns()
+                    for trial in 0..8 {
+                        let entries = menu_entries(s, .Context)
+                        let edit = false
+                        for item in entries { if item.action is .ViewEdit { edit = true } }
+                        assert edit
+                    }
+                    let elapsed = (std.perf.now_ns()-begin)/8
+                    std.sys.Stdio.eprintln("Menu size=$by_size selected=$index ctrl=$ctrl ns=$elapsed")
+                }
+            }
+        }
+    }
+}
+
+test "Menu commands distinguish marked focus from first duplicate after Ctrl navigation" {
+    for side in [ActivePane.Local, ActivePane.Remote] {
+        for reverse in [false, true] {
+            for column in [Column.Name, Column.Size] {
+                let pane = Browser { column, reverse, items: [
+                    RemoteEntry { name: "mid", is_dir: true },
+                    RemoteEntry { name: "alpha", is_dir: true },
+                    RemoteEntry { name: "zenith", is_dir: true },
+                    RemoteEntry { name: "alpha.txt", size: 1 },
+                    RemoteEntry { name: "mid", size: 3 },
+                    RemoteEntry { name: "report.txt", size: 4, is_symlink: true },
+                    RemoteEntry { name: "report.txt", size: 4 },
+                    RemoteEntry { name: "zenith.txt", size: 5 },
+                ] }
+                order_items(mut pane)
+                count_items(mut pane)
+                let s = SolState { connected: true, active: side }
+                let n = pane.items.len()
+                for name in ["mid", "report.txt", "alpha.txt"] {
+                    let first = n
+                    let last = n
+                    for i in 0..n {
+                        if pane.items[i].name != name { continue }
+                        if first == n { first = i }
+                        last = i
+                    }
+                    assert last < n
+                    select_row(mut pane, last, 3)
+                    for ctrl in [false, true] {
+                        if ctrl { move_focus(mut pane, KEY_HOME, 3, false, true) }
+                        let expected = if ctrl { first } else { last }
+                        assert sole_selection(pane) == .Some(expected)
+                        if side is .Local { s.local = pane.clone() } else { s.remote = pane.clone() }
+                        let show_edit = false
+                        let show_open = false
+                        for item in menu_entries(s, .Context) {
+                            if item.action is .ViewEdit { show_edit = true }
+                            if item.action is .Open { show_open = true }
+                        }
+                        assert show_edit == (name == "alpha.txt")
+                        assert show_open == pane.items[expected].is_dir
+                        assert editable_selection(s) == show_edit
+                    }
+                }
+            }
+        }
+    }
+}

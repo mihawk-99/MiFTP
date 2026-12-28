@@ -3,6 +3,41 @@
 
 namespace miftp
 
+test "Flat waiting matches keep a single index per file and preserve the last selection" {
+    provide { Sol } {
+        let n = 65536u64
+        for offline in [true, false] {
+            let s = fixture()
+            let job = new_job(s, .Upload)
+            job.destination = "/dest"
+            for i in 0..n {
+                let path = if i%10 == 5 { "/source/note-$i.bin" } else { "/source/note-$i.txt" }
+                if offline {
+                    s.offline.push(TransferRow { op: .Upload, host: "test", port: 21, size: i, local: path.clone(), remote: path.clone() })
+                } else { job.paths.push(path.clone()) }
+            }
+            if !offline { s.queue.push_back(move job) }
+            edit(mut s, .QueueSearch)
+            let bytes = std.perf.heap_bytes()
+            insert_text(mut s, "*.txt")
+            while s.queue_search.dirty { refresh_matches(mut s) }
+            let allocated = std.perf.heap_bytes()-bytes
+            assert queue_lines(s) == n-6554
+            assert s.queue_search.order[0] == 0 && s.queue_search.order[5] == 6
+            handle_key(mut s, 13, 0, false)
+            handle_key(mut s, KEY_END, 0, false)
+            assert s.queue_caret == .Some(n-2) && queue_marked(s) == 1
+            assert queue_selected(s, n-2) && !queue_selected(s, n-1)
+            handle_key(mut s, 127, 0, false)
+            refresh_matches(mut s)
+            assert queue_lines(s) == n-6555 && waiting_count(s) == n-1
+            assert !includes_parent(s.queue_search, n-2)
+            // Includes vector growth, membership bits and name caches.
+            assert allocated < 32*n
+        }
+    }
+}
+
 test "Flat waiting search resumes a partial job before End and Select all" {
     provide { Sol } {
         let s = fixture()
@@ -67,4 +102,40 @@ test "Flat waiting search rechecks completed, moved and status-only matches befo
         handle_key(mut s, 127, 0, false)
         assert s.running[2].cancelled && !s.running[1].cancelled && s.offline.len() == 32768
     }
+}
+
+test "Literal-start filename globs avoid joining identical target names and keep distinct paths" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/data/projectfolder"
+    for i in 0..4096 { job.paths.push("/src/report-$i.txt") }
+    let term = queue_pattern("report-?.txt")
+    let slice = NameSlice { start: 0 }
+    let before = std.perf.heap_allocs()
+    assert cache_waiting_paths(mut job, term, 1, mut slice)
+    let count = std.perf.heap_allocs()-before
+    assert count < 64
+    for i in 0..4096 { assert job.search.names[i] == (i < 10) }
+    job.aliases.insert("report-23.txt", "report-1.txt")
+    assert cache_waiting_paths(mut job, term, 2, mut slice)
+    assert job.search.names[23]
+    job.aliases = std.Map.new<str, str>()
+    for (i, pattern) in [(3u64, "?data*"), (4, "*data*"), (5, "/data/*"), (6, "/data/projectfolder/report-23.txt")] {
+        assert cache_waiting_paths(mut job, queue_pattern(pattern), i, mut slice)
+        assert job.search.names[23]
+    }
+    job.destination = "D:/documents"
+    assert cache_waiting_paths(mut job, queue_pattern("d:*"), 7, mut slice)
+    assert job.search.names[23]
+}
+
+test "A paused root drop matches the displayed destination filename" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    enqueue(mut s, .Upload, ["/", "/src/note.txt"], "/datadir")
+    let .Some(job) = s.queue.get(0) else { assert false; return }
+    assert transfer_header(job, 0).remote == "/datadir"
+    apply_query(mut s, "datadir*", .All)
+    assert s.queue_search.order == [0u64]
 }

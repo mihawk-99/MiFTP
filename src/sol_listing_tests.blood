@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn fresh_listing() -> Browser {
+    let pane = Browser { path: "/reports", items: [
+        RemoteEntry { name: "z", is_dir: true },
+        RemoteEntry { name: "a.txt", size: 7, mode: "0770", modify: "20261227" },
+        RemoteEntry { name: "b.jpg", size: 7, mode: "0770", modify: "20261227" },
+        RemoteEntry { name: "c.txt", size: 1, size_known: false },
+    ] }
+    for i in 4..BACKGROUND_ROWS {
+        pane.items.push(RemoteEntry { name: "report-${100000+i}.txt", size: i%7 })
+    }
+    move pane
+}
+
+test "Prepared listings match each column, keep directory groups and consume their counts once" {
+    let source = fresh_listing()
+    for column in [Column.Name, .Size, .Type, .Modified, .Mode] {
+        for reverse in [true, false] {
+            let expected = Browser { column, reverse, items: source.items.clone() }
+            order_items(mut expected)
+            count_items(mut expected)
+            let reply = SolReply { remote: .Some(source.clone()) }
+            prepare_listing(mut reply.remote, (column, reverse))
+            let .Some(next) = move reply.remote else { assert false; return }
+            assert next.prepared && next.unique_names && next.column == column && next.reverse == reverse
+            assert next.items == expected.items && next.dir_count == 1 && next.file_count == BACKGROUND_ROWS-1
+            assert next.total_bytes == expected.total_bytes && next.total_unknown
+            let pane = Browser { column, reverse }
+            replace_listing(mut pane, move next, 10)
+            assert !pane.prepared && pane.items == expected.items
+        }
+    }
+}
+
+test "Prepared listings use the latest order, focus, anchor and selection after a key change" {
+    for reverse in [false, true] {
+        let reply = SolReply { local: .Some(fresh_listing()) }
+        prepare_listing(mut reply.local, (.Size, !reverse))
+        let .Some(next) = move reply.local else { assert false; return }
+        let pane = fresh_listing()
+        pane.items[1].size = 99
+        select_row(mut pane, 1, 10)
+        if reverse { sort_column(mut pane, .Size, 10); sort_column(mut pane, .Size, 10) }
+        pane.anchor = locate(pane, "c.txt", 0)
+        replace_listing(mut pane, move next, 10)
+        assert pane.reverse == reverse
+        if reverse { assert pane.column is .Size } else { assert pane.column is .Name }
+        assert pane.items[pane.selected].name == "a.txt" && pane.items[pane.anchor].name == "c.txt"
+        assert pane.marked.len() == 1 && pane.marked.has_row("a.txt") && pane.bytes == 7
+        let expected = fresh_listing()
+        expected.column = pane.column
+        expected.reverse = reverse
+        order_items(mut expected)
+        assert pane.items == expected.items
+    }
+}
+
+test "Prepared listings preserve stable duplicate order and separate Ctrl focus from a missing mark" {
+    let changed = fresh_listing()
+    changed.items[1].name = "b.jpg"
+    changed.items[1].size = 42
+    changed.items[3].name = "z"
+    sort_items(mut changed.items)
+    let reply = SolReply { local: .Some(changed.clone()), remote: .Some(fresh_listing()) }
+    prepare_listing(mut reply.local, (.Size, false))
+    prepare_listing(mut reply.remote, (.Type, true))
+    let .Some(ambiguous) = move reply.local else { assert false; return }
+    let .Some(unique) = move reply.remote else { assert false; return }
+    assert !ambiguous.unique_names && ambiguous.items == changed.items
+    let pane = fresh_listing()
+    select_all(mut pane)
+    replace_listing(mut pane, move ambiguous, 10)
+    assert pane.items == changed.items && pane.marked.all == 0 && pane.marked.has_row("b.jpg")
+    assert pane.items[1].size == 42 && pane.items[2].size == 7
+    pane = Browser { path: "/reports", items: [RemoteEntry { name: "gone" }, RemoteEntry { name: "b.jpg" }] }
+    select_row(mut pane, 0, 10)
+    reveal(mut pane, 1, 10)
+    replace_listing(mut pane, move unique, 10)
+    assert pane.items[pane.selected].name == "b.jpg" && pane.marked.is_empty()
+}
+
+test "Cancelled desktop refresh leaves discarded listings unprepared" {
+    provide { std.tasks.PoolTasks } {
+        let reply = SolReply { local: .Some(fresh_listing()), remote: .Some(fresh_listing()) }
+        scope {
+            std.tasks.scope_token().cancel()
+            prepare_refresh(mut reply, .Refresh, false, (.Size, true), (.Type, true))
+        }
+        assert reply.local is .Some(local) && !local.prepared && local.column is .Name
+        assert reply.remote is .Some(remote) && !remote.prepared && remote.column is .Name
+    }
+}
+
+test "Synchronized refresh failure leaves both panes intact and ordinary partial refresh keeps local results" {
+    for synced in [true, false] {
+        let reply = SolReply { local: .Some(fresh_listing()), error: "Remote listing failed" }
+        prepare_refresh(mut reply, .Refresh, synced, (.Size, true), (.Type, true))
+        assert reply.local is .Some(local) && local.prepared == !synced
+        let s = SolState { synced, busy: .Refresh, local_rows: 8, remote_rows: 8 }
+        s.local = Browser { path: "/before", column: .Size, reverse: true, items: [RemoteEntry { name: "kept" }] }
+        s.remote = Browser { path: "/elsewhere", items: [RemoteEntry { name: "visible" }] }
+        select_row(mut s.local, 0, 8)
+        select_row(mut s.remote, 0, 8)
+        finish_job(mut s, move reply)
+        assert s.error && s.remote.path == "/elsewhere" && s.remote.marked.has_row("visible")
+        if synced { assert s.local.path == "/before" && s.local.marked.has_row("kept") }
+        else { assert s.local.path == "/reports" && s.local.items.len() == BACKGROUND_ROWS && !s.local.prepared }
+    }
+}

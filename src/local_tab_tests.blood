@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Large local tabs keep independent sorting, selection, navigation and background refresh" {
+    provide { Sol } {
+        let n = BACKGROUND_ROWS + 11
+        let s = SolState { local: wide_remote_listing(n), local_rows: 20, connected: true }
+        s.cfg.host = "one"
+        for i in 0..n { s.local.items[i].size = n-i }
+        count_items(mut s.local)
+        select_row(mut s.local, 7, 20)
+        choose(mut s.local, 10, 20, false, true)
+        let name = s.local.items[10].name.clone()
+        activate(mut s, .Sort { pane: .Local, column: .Size }, false)
+        assert s.local.name_order is .Some(_) && s.local.items[0].size == 1
+        let job = new_job(s, .Download)
+        new_tab(mut s)
+        assert s.local.marked.is_empty() && s.local.items[0].size == 1
+        select_row(mut s.local, 3, 20)
+        new_tab(mut s)
+        assert s.local.marked.is_empty() && s.local.items.len() == n
+        switch_tab(mut s, 0)
+        assert s.local.items[s.local.selected].name == name && s.local.marked.len() == 4
+        switch_tab(mut s, 1)
+        assert s.local.selected == 3 && s.local.marked.len() == 1
+        blur(mut s)
+        activate(mut s, .Sort { pane: .Local, column: .Name }, false)
+        assert s.local.items[0].size == n && s.local.items[s.local.selected].size == 4
+        switch_tab(mut s, 2)
+        assert s.local.items[0].size == 1 && s.local.marked.is_empty()
+        let reply = SolReply { local: .Some(Browser {
+            path: s.local.path.clone(), items: [RemoteEntry { name: name.clone(), size: 99 }],
+        }) }
+        route_batch(mut s, job, mut reply)
+        assert reply.local is .None && s.tab == 2 && s.local.items.len() == n
+        assert s.local.items[0].size == 1 && s.local.name_order is .Some(_)
+        switch_tab(mut s, 0)
+        assert s.local.items.len() == 1 && s.local.items[0].size == 99 && s.local.marked.has_row(name)
+        switch_tab(mut s, 1)
+        assert s.local.items.len() == n && s.local.items[0].size == n
+        close_tab(mut s, 0)
+        assert s.tab == 0 && s.local.items.len() == n
+        close_tab(mut s, 0)
+        assert s.tabs.is_empty() && s.local.items.len() == n && s.local.items[0].size == 1
+        new_tab(mut s)
+        refresh_file_pane(mut s, .Local, Browser { path: "/elsewhere" })
+        assert s.local.items.len() == 0 && s.local.path == "/elsewhere"
+        switch_tab(mut s, 0)
+        assert s.local.items.len() == n && s.local.items[0].size == 1 && s.local.name_order is .Some(_)
+    }
+}
+
+test "Closing inactive and active local tabs preserves all remaining snapshots" {
+    let n = BACKGROUND_ROWS + 3
+    let s = SolState { local: wide_remote_listing(n), local_rows: 14 }
+    count_items(mut s.local)
+    for _ in 0..3 { new_tab(mut s) }
+    refresh_file_pane(mut s, .Local, wide_remote_listing(n+4))
+    new_tab(mut s)
+    close_tab(mut s, 0)
+    assert s.local.items.len() == n+4
+    close_tab(mut s, 3)
+    assert s.local.items.len() == n+4
+    switch_tab(mut s, 0)
+    assert s.local.items.len() == n
+    close_tab(mut s, 0)
+    assert s.local.items.len() == n
+    close_tab(mut s, 1)
+    assert s.local.items.len() == n && s.tabs.is_empty()
+}
+
+test "Measure opening site tabs on one large local listing" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { BACKGROUND_ROWS }
+        let s = SolState { local: wide_remote_listing(n), local_rows: 17 }
+        count_items(mut s.local)
+        select_all(mut s.local)
+        let before = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        for i in 0..4 { new_tab(mut s) }
+        let open = std.perf.now_ns()
+        for i in 0..50 {
+            switch_tab(mut s, i%5)
+            assert s.local.items.len() == n && s.local.marked.len() == (if i%5 == 0 { n } else { 0 })
+        }
+        let switches = std.perf.now_ns()
+        for i in 0..4 { close_tab(mut s, s.tab) }
+        let end = std.perf.now_ns()
+        let bytes = std.perf.heap_bytes()-before
+        assert s.tabs.is_empty() && s.local.items.len() == n && s.local.marked.len() == n
+        std.sys.Stdio.eprintln("Tabs entries=$n opening_us=${(open-start)/1000} switching_us=${(switches-open)/1000} closing_us=${(end-switches)/1000} bytes=$bytes")
+        assert bytes < 1048576
+    }
+}
+
+// The open branches can be larger than the current listing when the user
+// has expanded a large neighboring folder.
+test "Local folder tabs preserve tree scroll and expansion through independent edits" {
+    let n = BACKGROUND_ROWS + 13
+    let s = SolState { local: Browser { path: "/root" }, connected: true }
+    s.local.items = [RemoteEntry { name: "wide", is_dir: true }, RemoteEntry { name: "z", is_dir: true }]
+    count_items(mut s.local)
+    populate_tree(mut s.local_tree, s.local, true)
+    let wide = Browser { path: "/root/wide" }
+    for i in 0..n { wide.items.push(RemoteEntry { name: "p-$i", is_dir: true }) }
+    populate_tree(mut s.local_tree, wide, false)
+    let original = s.local_tree.revision
+    let job = new_job(s, .Download)
+    assert s.local_tree.nodes.len() == n+4 && s.local_tree.nodes[2].open
+    s.local_tree.top = 57
+    new_tab(mut s)
+    assert s.local_tree.top == 57
+    scroll_tree(mut s.local_tree, 8, 11.0)
+    new_tab(mut s)
+    tree_action(mut s, .Local, 2, true)
+    assert s.local_tree.nodes.len() == 4 && s.local_tree.nodes[3].path == "/root/z"
+    switch_tab(mut s, 0)
+    assert s.local_tree.top == 57 && s.local_tree.revision == original && s.local_tree.nodes[2].open
+    switch_tab(mut s, 1)
+    assert s.local_tree.top == 68
+    let reply = SolReply { local: .Some(Browser {
+        path: "/root", items: [RemoteEntry { name: "new", is_dir: true }],
+    }) }
+    route_batch(mut s, job, mut reply)
+    assert s.local_tree.top == 68 && s.local_tree.nodes.len() == n+4
+    assert s.local_tree.nodes[n+2].path == "/root/wide/p-${n-1}"
+    switch_tab(mut s, 0)
+    assert s.local_tree.nodes.len() == 3 && s.local_tree.nodes[2].path == "/root/new"
+    close_tab(mut s, 0)
+    new_tab(mut s)
+    s.busy = .ExpandLocal
+    finish_job(mut s, SolReply { local: .Some(Browser { path: "/root/wide" }) })
+    assert s.local_tree.nodes.len() == 4 && s.local_tree.nodes[2].leaf
+    switch_tab(mut s, 0)
+    assert s.local_tree.nodes.len() == n+4 && !s.local_tree.nodes[2].leaf
+    new_tab(mut s)
+    switch_tab(mut s, 1)
+    close_tab(mut s, 3)
+    switch_tab(mut s, 0)
+    assert s.local_tree.nodes.len() == n+4
+    new_tab(mut s)
+    refresh_file_pane(mut s, .Local, Browser { path: "/elsewhere" })
+    assert s.local_tree.nodes.len() == 2 && s.local_tree.nodes[1].path == "/elsewhere"
+    switch_tab(mut s, 0)
+    assert s.local_tree.nodes.len() == n+4 && s.local_tree.nodes[1].path == "/root"
+}
+
+test "Measure opening tabs on large directory trees" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { BACKGROUND_ROWS }
+        let s = SolState { local: Browser { path: "/archives/2026" } }
+        s.local.items.reserve(n)
+        for i in 0..n { s.local.items.push(RemoteEntry { name: "project-${1000000+i}", is_dir: true }) }
+        count_items(mut s.local)
+        populate_tree(mut s.local_tree, s.local, true)
+        let before = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        for _ in 0..4 { new_tab(mut s) }
+        let open = std.perf.now_ns()
+        for i in 0..50 {
+            switch_tab(mut s, i%5)
+            assert s.local_tree.nodes.len() == n+3
+            assert s.local_tree.nodes[n+2].path == "/archives/2026/project-${999999+n}"
+        }
+        let switches = std.perf.now_ns()
+        for _ in 0..4 { close_tab(mut s, s.tab) }
+        let end = std.perf.now_ns()
+        let bytes = std.perf.heap_bytes()-before
+        assert s.tabs.is_empty() && s.local_tree.nodes.len() == n+3
+        std.sys.Stdio.eprintln("Tabs entries=$n opening_us=${(open-start)/1000} switching_us=${(switches-open)/1000} closing_us=${(end-switches)/1000} bytes=$bytes")
+        assert bytes < 1048576
+    }
+}

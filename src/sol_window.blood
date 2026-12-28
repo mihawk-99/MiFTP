@@ -22,8 +22,17 @@ priv struct Desktop {
     resume_poll: bool = false
     release_login: bool = false
     tip: HoverTip = HoverTip {}
+    local_frame: FileFrame = FileFrame {}
+    remote_frame: FileFrame = FileFrame {}
+    transfer_frame: TransferFrame = TransferFrame {}
+    tab_strip: Rect = box(0.0, 0.0, 0.0, 0.0)
+    tab_strip_shown: u64 = 0
+    prompt_frame: PromptFrame = PromptFrame {}
+    shortcut_tab: u64 = 0
+    shortcut_ns: u64 = 0
     pressed_row: str = ""
     pressed_control: Option<Rect> = .None
+    drawn_queue_area: Rect = box(0.0, 0.0, 0.0, 0.0)
     drawn_queue_revision: u64 = 0
     drawn_queue_ns: u64 = 0
     drawn_queue_top: u64 = 0
@@ -292,12 +301,18 @@ priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
     }
     let seconds = (std.perf.now_ns() - d.start).to_f64()/1000000000.0
     let .Some(frame) = compose_frame(mut d, s, scale, seconds) else { return false }
-    let moved = d.dirty && (d.drawn_queue_revision != s.queue_view_revision ||
+    let redrawn = d.dirty
+    let moved = d.dirty && (d.local_frame.scale != v.scale || moved_rows(d.drawn_queue_area, v.queue) ||
+                             d.drawn_queue_revision != s.queue_view_revision ||
                              d.drawn_tab != s.chosen_tab || d.drawn_queue_top != s.queue_top)
     d.dirty = false
     let shown = upload_frame(d.texture, frame) &&
                 Sol.blit(d.renderer, d.texture, 0, 0) && Sol.present(d.renderer)
+    if shown && redrawn {
+        record_file_frames(mut d, s, Sol.ticks_ns())
+    }
     if shown && moved {
+        d.drawn_queue_area = v.queue
         d.drawn_queue_revision = s.queue_view_revision
         d.drawn_queue_top = s.queue_top
         d.drawn_tab = s.chosen_tab
@@ -402,8 +417,191 @@ priv fn drag_text(mut d: Desktop, mut s: SolState, x: f64) needs { Sol } {
     d.dirty = true
 }
 
+// File order and transfer destination can change independently. A
+// double-click on the left must not upload to a newly opened site on
+// the right until that destination has actually been presented.
+priv struct TransferFrame {
+    tab: u64 = 0
+    tab_count: u64 = 0
+    next_tab: u64 = 0
+    shown: u64 = 0
+    local: str = ""
+    remote: str = ""
+    connected: bool = false
+    host: str = ""
+    port: u16 = 0
+    user: str = ""
+    protocol: str = ""
+    encoding: str = ""
+}
+
+priv fn same_transfer_frame(frame: TransferFrame, s: SolState) -> bool {
+    frame.tab == s.tab_id && frame.tab_count == s.tabs.len() && frame.next_tab == s.next_tab &&
+        frame.local == s.local.path && frame.connected == s.connected &&
+        (!s.connected || (frame.remote == s.remote.path && frame.host == s.cfg.host && frame.port == s.cfg.port &&
+         frame.user == s.cfg.user && frame.protocol == s.cfg.protocol && frame.encoding == s.cfg.encoding))
+}
+
+priv fn stale_transfer(d: Desktop, s: SolState, stamp: u64) -> bool {
+    d.transfer_frame.tab != 0 && ((stamp != 0 && stamp < d.transfer_frame.shown) ||
+                                  !same_transfer_frame(d.transfer_frame, s))
+}
+
+priv fn transfer_command(a: Action) -> bool {
+    a is .Transfer(_) | .PasteItems | .Schedule(.Files) | .MenuBar(.Transfer)
+}
+
+priv fn stale_transfer_key(d: Desktop, s: SolState, ev: SdlEvent) -> bool {
+    if !interactive(s) || !stale_transfer(d, s, ev.timestamp) { return false }
+    let enter = ev.b == 13 || ev.b == 0x40000058
+    if (ev.c & 0xc0) != 0 && ev.b == 'w' {
+        // Ctrl+T, Ctrl+W can arrive in one poll. Allow the second
+        // shortcut to undo just that creation, even across a repaint.
+        // It cannot close another tab or a tab that has been edited.
+        return d.shortcut_tab != s.tab_id || ev.timestamp < d.shortcut_ns ||
+               s.connected || !s.cfg.host.is_empty() || !s.input.is_empty()
+    }
+    if s.menu is .Some(_) { return enter && transfer_command(s.hover) }
+    if s.queue_focus || !lists_have_keyboard_focus(s) { return false }
+    if ev.b == KEY_F10 && (ev.c & 3) != 0 { return true }
+    if (ev.c & 0xc0) != 0 { return ev.b == 'v' || ev.b == 'j' }
+    if !enter || !s.connected { return false }
+    // Enter on a directory only navigates within the current pane.
+    let pane: view Browser = if s.active is .Local { s.local } else { s.remote }
+    if sole_selection(pane) is .Some(index) && pane.items[index].is_dir { return false }
+    !pane.marked.is_empty()
+}
+
+// SDL can queue several clicks during a sort or refresh. Check both
+// sides of a paint. Before it, old hits describe a different order.
+// After it, events stamped before the new frame still target old rows.
+priv struct FileFrame {
+    tab: u64 = 0
+    listing: u64 = 0
+    top: u64 = 0
+    shown: u64 = 0
+    tree: u64 = 0
+    branch: u64 = 0
+    tree_shown: u64 = 0
+    area: Rect = box(0.0, 0.0, 0.0, 0.0)
+    branches: Rect = box(0.0, 0.0, 0.0, 0.0)
+    scale: f64 = 0.0
+}
+
+// Moving a divider can put another file under the cursor even though
+// the first visible item and the order of the listing are unchanged.
+priv fn moved_rows(a: Rect, b: Rect) -> bool {
+    a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h
+}
+
+priv fn record_file_frame(mut frame: FileFrame, tab: u64, pane: Browser, tree: FolderTree,
+                          area: Rect, branches: Rect, scale: f64, now: u64) {
+    let moved = frame.tab != tab || frame.scale != scale
+    if moved || frame.listing != pane.revision || frame.top != pane.top || moved_rows(frame.area, area) {
+        frame.area = area
+        frame.listing = pane.revision
+        frame.top = pane.top
+        frame.shown = now
+    }
+    if moved || frame.tree != tree.revision || frame.branch != tree.top || moved_rows(frame.branches, branches) {
+        frame.branches = branches
+        frame.tree = tree.revision
+        frame.branch = tree.top
+        frame.tree_shown = now
+    }
+    frame.tab = tab
+    frame.scale = scale
+}
+
+// A transfer can interrupt another tab with a destructive prompt. Keep
+// queued presses from changing focus, typing into a mode or confirming
+// before the user has seen the new buttons. Hover and Tab repaints keep
+// the original timestamp so fast, deliberate input still works.
+priv struct PromptFrame {
+    revision: u64 = 0
+    shown: u64 = 0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    scale: f64 = 0.0
+}
+
+priv fn file_prompt(s: SolState) -> bool {
+    s.page is .Delete | .Permissions || !(s.confirm is .Idle)
+}
+
+priv fn same_prompt(d: Desktop, s: SolState) -> bool {
+    d.prompt_frame.revision == s.prompt_revision &&
+        d.prompt_frame.width == d.layout.w && d.prompt_frame.height == d.layout.h &&
+        d.prompt_frame.scale == d.layout.scale
+}
+
+priv fn record_file_frames(mut d: Desktop, s: SolState, now: u64) {
+    if !file_prompt(s) || !s.queue_notice.is_empty() { d.prompt_frame = PromptFrame {} }
+    else if !same_prompt(d, s) {
+        d.prompt_frame = PromptFrame { revision: s.prompt_revision, shown: now,
+            width: d.layout.w, height: d.layout.h, scale: d.layout.scale }
+    }
+    if !same_transfer_frame(d.transfer_frame, s) {
+        d.pressed_row = ""
+        d.transfer_frame = TransferFrame {
+            tab: s.tab_id, tab_count: s.tabs.len(), next_tab: s.next_tab, shown: now,
+            local: s.local.path.clone(), remote: s.remote.path.clone(),
+            connected: s.connected, host: s.cfg.host.clone(), port: s.cfg.port, user: s.cfg.user.clone(),
+            protocol: s.cfg.protocol.clone(), encoding: s.cfg.encoding.clone(),
+        }
+    }
+    let v = d.layout
+    // Changing the visible page size can put a different tab under
+    // the same button without changing the active tab or tab count.
+    if d.local_frame.scale != v.scale || moved_rows(d.tab_strip, v.tabs) {
+        d.tab_strip = v.tabs
+        d.tab_strip_shown = now
+    }
+    record_file_frame(mut d.local_frame, s.tab_id, s.local, s.local_tree, v.local, v.local_tree, v.scale, now)
+    record_file_frame(mut d.remote_frame, s.tab_id, s.remote, s.remote_tree, v.remote, v.remote_tree, v.scale, now)
+}
+
+priv fn stale_file_frame(d: Desktop, s: SolState, side: ActivePane, stamp: u64, branch: bool) -> bool {
+    let local = side is .Local
+    let frame: view FileFrame = if local { d.local_frame } else { d.remote_frame }
+    if frame.tab == 0 { return false }
+    if frame.tab != s.tab_id || frame.scale != d.layout.scale { return true }
+    if branch {
+        let tree: view FolderTree = if local { s.local_tree } else { s.remote_tree }
+        return frame.tree != tree.revision || frame.branch != tree.top || (stamp != 0 && stamp < frame.tree_shown) ||
+               moved_rows(frame.branches, if local { d.layout.local_tree } else { d.layout.remote_tree })
+    }
+    let pane: view Browser = if local { s.local } else { s.remote }
+    frame.listing != pane.revision || frame.top != pane.top || (stamp != 0 && stamp < frame.shown) ||
+        moved_rows(frame.area, if local { d.layout.local } else { d.layout.remote })
+}
+
+priv fn stale_press(d: Desktop, s: SolState, action: Action, stamp: u64) -> bool {
+    match action {
+        // Closing a background tab can reassign the same index while
+        // the active tab and both folder paths remain unchanged.
+        .CloseTab(_) | .SwitchTab(_) | .NewTab | .NextTab(_) =>
+            stale_transfer(d, s, stamp) || (d.local_frame.tab != 0 &&
+                (d.local_frame.scale != d.layout.scale || moved_rows(d.tab_strip, d.layout.tabs) ||
+                 (stamp != 0 && stamp < d.tab_strip_shown))),
+        .Row { pane, .. } => stale_file_frame(d, s, pane, stamp, false),
+        .Pane(pane) | .Parent(pane) => stale_file_frame(d, s, pane, stamp, false),
+        .Tree { pane, .. } => stale_file_frame(d, s, pane, stamp, true),
+        _ => false,
+    }
+}
+
+priv fn stale_drop(d: Desktop, s: SolState, drag: Drag, stamp: u64) -> bool {
+    let .Some(side) = drag.target else { return false }
+    stale_file_frame(d, s, side, stamp, drag.slot is .Tree(_)) || stale_transfer(d, s, stamp)
+}
+
 priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
-    if ev.kind == 0x401 { d.selecting = .None; s.typeahead = TypeAhead {}; s.dialog_focus = .None }
+    if ev.kind == 0x401 {
+        d.selecting = .None
+        s.typeahead = TypeAhead {}
+        if !file_prompt(s) { s.dialog_focus = .None }
+    }
     let v = d.layout
     let x = std.f32.from_bits(ev.b).to_f64()/v.scale
     let y = std.f32.from_bits(ev.c).to_f64()/v.scale
@@ -423,6 +621,7 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
             if s.drag is .Some(drag) && !drag.external {
                 update_drag(mut s, v, x, y)
                 if s.drag is .Some(held) && held.moving { d.pressed_row = ""; s.hover = .None }
+                if s.drag is .Some(held) && stale_drop(d, s, held, ev.timestamp) { s.drag = .None }
                 finish_drag(mut s)
                 d.dirty = true
             }
@@ -457,6 +656,16 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
         return
     }
     let target = hit(d.hits, x, y)
+    if ev.kind == 0x401 && (stale_press(d, s, target.action, ev.timestamp) ||
+       ((transfer_command(target.action) || (button == 3 && (target.action is .Row { .. } | .Pane(_) | .Tree { .. }))) &&
+        stale_transfer(d, s, ev.timestamp))) {
+        d.pressed_row = ""
+        d.pressed_control = .None
+        s.drag = .None
+        s.menu = .None
+        d.dirty = true
+        return
+    }
     // A wheel or keyboard event can scroll the list before the next
     // paint. Resolve the visible row against the current scroll position.
     if target.action is .Row { pane, .. } {
@@ -464,6 +673,7 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
         target.action = if row is .Some(index) { .Row { pane, index } } else { .None }
     }
     let a = target.action
+    if ev.kind == 0x401 && button == 1 && !(a is .None) { s.dialog_focus = .None }
     if ev.kind == 0x400 && ev.a == 0 { track_tip(mut d, s, target, x, y, std.perf.now_ns()) }
     if a != s.hover {
         s.hover = a
@@ -490,10 +700,11 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
         if ((ev.a >> 16) & 255) > 1 && d.pressed_control is .Some(r) && inside(r, x, y) { return }
         d.pressed_control = if queue_control(a) { .Some(target.bounds) } else { .None }
     }
-    // A worker can finish while a click is already queued for the old
-    // frame. The row under that button may now be a different file.
-    if ev.kind == 0x401 && ev.timestamp != 0 && ev.timestamp < d.drawn_queue_ns &&
-       (queue_control(a) || a is .QueueItem(_)) { return }
+    // A worker finishing or a divider moving can put another file under
+    // this button. Remember the first press above even if we discard it.
+    if ev.kind == 0x401 && (queue_control(a) || a is .QueueItem(_)) &&
+       ((ev.timestamp != 0 && ev.timestamp < d.drawn_queue_ns) || (d.local_frame.tab != 0 &&
+        (d.local_frame.scale != v.scale || moved_rows(d.drawn_queue_area, v.queue)))) { return }
     if ev.kind == 0x401 && button == 2 && a is .SwitchTab(index) && interactive(s) {
         close_tab(mut s, index)
         d.dirty = true
@@ -565,7 +776,11 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
             let mods = d.modifiers
             // SDL counts nearby clicks across adjacent rows. Only two
             // ordinary clicks on the same item should ever transfer a file.
-            let id = if (mods & 0xc3) == 0 { clicked_file(s, pane, index) } else { "" }
+            let folder = if pane is .Local { index < s.local.items.len() && s.local.items[index].is_dir }
+                         else { index < s.remote.items.len() && s.remote.items[index].is_dir }
+            let id = if (mods & 0xc3) == 0 && (folder || !stale_transfer(d, s, ev.timestamp)) {
+                clicked_file(s, pane, index)
+            } else { "" }
             if double && !id.is_empty() && id == d.pressed_row {
                 d.pressed_row = ""
                 activate(mut s, a, true)
@@ -618,6 +833,12 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         if ev.kind == 0x300 && ev.b == 'q' && (ev.c & 0xc0) != 0 { s.quit = true }
         return
     }
+    if (ev.kind == 0x300 || ev.kind == 0x303 || ev.kind == 0x401) && file_prompt(s) &&
+       d.local_frame.tab != 0 && (!same_prompt(d, s) || (ev.timestamp != 0 && ev.timestamp < d.prompt_frame.shown)) {
+        if ev.kind == 0x300 { d.modifiers = (ev.c & 65535).to_u16() }
+        return
+    }
+    if ev.kind == 0x401 || ev.kind == 0x303 || ev.kind == 0x20f { d.shortcut_tab = 0 }
     let queue_revision = s.queue_revision
     let tab = s.chosen_tab
     let top = s.queue_top
@@ -658,7 +879,15 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
                 }
                 return
             }
+            if stale_transfer_key(d, s, ev) {
+                s.menu = .None
+                s.hover = .None
+                d.dirty = true
+                return
+            }
             let repeated = (ev.d & 0xff00) != 0
+            // Pressing Control again between shortcuts is normal.
+            if ev.b != 0x400000e0 && ev.b != 0x400000e4 { d.shortcut_tab = 0 }
             if !dialog_key(mut s, d.hits, ev.b, ev.c & 65535, repeated) &&
                !keyboard_menu(mut s, d.hits, ev.b, ev.c & 65535, repeated) {
                 // SDL normalizes key events for shortcuts (e.g. French é to 2).
@@ -669,7 +898,12 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
                     let typed = Sol.layout_key(ev.a, d.modifiers, false)
                     if typed >= 32 && typed <= 0x10ffff && typed != 127 { key = typed }
                 }
+                let next = s.next_tab
                 handle_key(mut s, key, ev.c & 65535, repeated)
+                if key == 't' && (ev.c & 0xc0) != 0 && s.tab_id == next && s.next_tab != next {
+                    d.shortcut_tab = next
+                    d.shortcut_ns = ev.timestamp
+                }
             }
             d.dirty = true
         },
@@ -804,10 +1038,10 @@ priv fn scroll_file_drag(mut d: Desktop, mut s: SolState, now: u64) {
 priv fn refresh_desktop_queue(mut d: Desktop, mut s: SolState) needs { Sol } {
     if s.next_start != 0 && release_due(mut s, schedule_now()) { d.dirty = true }
     let searching = s.queue_search.scanning
-    let previous = s.queue_search.lines.len()
+    let previous = filtered_count(s.queue_search)
     refresh_matches(mut s)
     if searching && (!s.queue_search.scanning ||
-       (previous < s.queue_top+s.queue_visible && previous != s.queue_search.lines.len())) { d.dirty = true }
+       (previous < s.queue_top+s.queue_visible && previous != filtered_count(s.queue_search))) { d.dirty = true }
 }
 
 // Return to the owner of a newly requested action before taking more
@@ -906,6 +1140,7 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false, fi
     let animate = !s.still && shows_motion(d.layout, s) && (flags & 0x200) != 0 && (flags & 0x40) == 0
     if d.dirty || animate {
         let unloaded = d.art.sky == 0
+        if d.dirty { prepare_comparison(mut s) }
         if !present(mut d, s) {
             std.sys.Stdio.eprintln("Cannot draw MiFTP: ${native_string(Sol.error())}")
             s.quit = true
@@ -1096,12 +1331,16 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob, login: Op
     defer { let _ = std.sync.Mutex.into_inner(move notices) }
     let connection_file = d.connection_file.clone()
     let keyring = job.op is .Connect && use_keyring(s.last_connection, job.cfg)
+    let synced = s.synced
+    let local_order = (s.local.column, s.local.reverse)
+    let remote_order = (s.remote.column, s.remote.reverse)
     let ready = std.sync.Atomic.new<bool>(false)
     let start = std.perf.now_ns()
     scope {
         let task = fork {
             let result = if job.op is .Connect { open_connection(job, connection_file, keyring, login) }
                          else { ConnectionResult { reply: execute_job(job, meter, slots, notices, login) } }
+            prepare_refresh(mut result.reply, job.op, synced, local_order, remote_order)
             ready.store(true, .Release)
             wake_desktop()
             result
@@ -1312,7 +1551,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
         if std.mem.replace(mut s.secret_pending, .None) is .Some(secret) {
             if !store_profile_secrets(secret) { problem(mut s, tr(s, "Site saved. The keyring could not store the password.")) }
         }
-        let prompt = s.after_cut is .Some(_) && interactive(s) && s.busy is .Idle
+        let prompt = cut_prompt_ready(s)
         let dispatch = !prompt && !s.optimize && s.pending is .None && !s.paused && ready_job(s) is .Some(_) &&
                        s.confirm is .Idle && s.naming is .Idle && s.page is .None
         // A short pause between clicks need not start another FTP login.

@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Stop the first row during a date or data command. The single slot must
+// serve row one before Resume and keep any spent retries charged.
+priv fn control_selected_date(root: str, port: u16, name: str, pause: bool)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let upload = name == "retry-stor"
+    let job = new_job(fixture(), if upload { .Upload } else { .Download })
+    job.cfg = ServerConfig { host: "127.0.0.1", port, user: "client", pass: "loopback-test", timeout: 8 }
+    job.feat = ServerFeatures { probed: true, size: true, mlsd: true, mlst: true, mdtm: true, epsv: true }
+    let retries = if upload { 2u64 } else if name.starts_with("retry-") { 1 } else { 0 }
+    job.opts = EngineOptions { conflict: .Overwrite, max_workers: 1, prefer_turbo: false, max_retries: retries, show_progress: false }
+    job.remote = "/"
+    job.paths = if upload { ["$root/$name", "$root/next-$name"] } else { ["/$name", "/next-$name"] }
+    job.origins = [.Some(QueueOrigin { dir: false }), .Some(QueueOrigin { dir: false })]
+    job.destination = if upload { "/" } else { root.clone() }
+    let meter = TransferMeter { stage_id: "12-53" }
+    watch_rows(mut meter, transfer_rows(job), 0)
+    let slots = transfer_slots(1)
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    scope {
+        let reading = fork { stream_selection(job, slots, meter, notices) }
+        let begin = std.perf.now_ns()
+        while (try std.sys.Fs.lstat("$root/$name.held")).is_err() && std.perf.now_ns()-begin < 4000000000 {
+            let _ = try std.tasks.sleep(std.time.millis(5))
+        }
+        let began = (try std.sys.Fs.lstat("$root/$name.held")).is_ok()
+        let row = transfer_row(job, 0)
+        row.paused = pause
+        row.cancelled = !pause
+        set_control(meter.rows[0], row)
+        let _ = meter.reorder.fetch_add(1, .Release)
+        let signalled = (try std.sys.Fs.create_dir("$root/$name.stopped")).is_ok()
+        let stop = std.perf.now_ns()
+        while read_meter(meter.rows[1]).outcome == 0 && std.perf.now_ns()-stop < 4000000000 {
+            let _ = try std.tasks.sleep(std.time.millis(5))
+        }
+        let advanced = read_meter(meter.rows[1]).outcome == FILE_OK &&
+                       (upload || (try std.sys.Fs.lstat("$root/$name")).is_err())
+        row.paused = false
+        set_control(meter.rows[0], row)
+        let _ = meter.reorder.fetch_add(1, .Release)
+        let result = std.tasks.Task.join_ok(move reading)
+        assert began && signalled && advanced
+        let transferred = pause && retries == 0
+        assert result.total_files == 2 && result.completed_files == (if transferred { 2 } else { 1 })
+        assert result.failed_files == (if transferred { 0 } else { 1 })
+        assert slots.active.load(.Acquire) == 0 && slots.streams.load(.Acquire) == 0
+    }
+    let _ = std.sync.Mutex.into_inner(move notices)
+}
+
+test "Selected date controls keep stopped files out of RETR" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let .Some(value) = std.sys.Env.var("MIFTP_SELECTED_DATES_PORT") else {
+            assert std.sys.Env.var("MIFTP_SELECTED_DATES_ROOT") is .None
+            std.test.skip("Requires tests/network_test.py --date-controls")
+            return
+        }
+        let root = std.sys.Env.var("MIFTP_SELECTED_DATES_ROOT") ?? ""
+        let port = ((try std.num.parse_u64(value)).ok() ?? 0).to_u16()
+        assert root.starts_with("/tmp/miftp-selected-dates-") && port > 0
+        control_selected_date(root, port, "pause", true)
+        control_selected_date(root, port, "cancel", false)
+        control_selected_date(root, port, "hold-pause", true)
+        control_selected_date(root, port, "hold-cancel", false)
+        for name in ["retry-date", "retry-retr", "retry-stor"] { control_selected_date(root, port, name, true) }
+    }
+}

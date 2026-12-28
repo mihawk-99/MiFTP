@@ -204,3 +204,29 @@ test "Complete inventories do not stat an entire untyped selection before inspec
         }
     }
 }
+
+test "Wide uploads can release the scanner only with a complete destination inventory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for state in ["complete", "unsized", "disputed", "restored", "absent"] {
+            let ready = ReadyFiles {}
+            if state == "restored" { ready.restored_stage = "checkpoint" }
+            let index = NameIndex { unsized: state == "unsized" }
+            if state == "disputed" { let _ = index.check.disputed.insert("other") }
+            index.entries.insert("name", RemoteEntry { name: "name", size: 3, stamp: .Remote("kept") })
+            if state != "absent" { ready.listings.insert("/folder", move index) }
+            let queue = std.sync.Mutex.new(move ready)
+            defer { let _ = std.sync.Mutex.into_inner(move queue) }
+            if state == "complete" {
+                let .Found { entry: .Some(file), sibling: .None } = inventoried_name(queue, "/folder/name") else {
+                    assert false
+                    return
+                }
+                assert file.size == 3 && file.stamp == .Remote("kept")
+                assert inventoried_name(queue, "/folder/new") is .Found { entry: .None, sibling: .None }
+            } else {
+                assert inventoried_name(queue, "/folder/name") is .Rejected
+                assert inventoried_name(queue, "/folder/new") is .Rejected
+            }
+        }
+    }
+}

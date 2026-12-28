@@ -131,3 +131,49 @@ test "Idle browser drops a connection with changed settings before sending a com
         check_browser_login(IdleControl { first: "" }, .Changed)
     }
 }
+
+priv fn check_failed_trust(probe: IdleControl, closed: std.sync.WaitFlag)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Stdio, SecureIO, std.tasks.Tasks }
+{
+    let meter = TransferMeter {}
+    let cfg = ServerConfig { protocol: "ftps" }
+    let denial = DeniedTrust { stamp: .None, message: "TLS certificate verification failed for 127.0.0.1" }
+    let blocked = ReadyFiles { denied: .Some(move denial) }
+    blocked.files.push_back(FileJob { local_path: "/x", remote_path: "/x", size: 1 })
+    let queue = std.sync.Mutex.new(move blocked)
+    let other = std.sync.Mutex.new(ReadyFiles {})
+    defer { let _ = std.sync.Mutex.into_inner(move queue); let _ = std.sync.Mutex.into_inner(move other) }
+    provide { Net.IdleControl(probe, closed) } {
+        for step in 0..3 {
+            if step == 0 {
+                meter.batch.paused.store(true, .Release)
+                assert claim_file(queue, meter) is .None
+            }
+            if step == 2 {
+                meter.batch.paused.store(false, .Release)
+                let _ = meter.reorder.fetch_add(1, .Release)
+                assert claim_file(queue, meter) is .Some(_)
+            }
+            let pending: Vec<std.tasks.Task<Result<FtpClient, FtpError>, std.tasks.NoError>> = Vec.new_linear()
+            let login = if step == 1 { try worker_login(cfg, ServerFeatures {}, other, mut pending) }
+                        else { try worker_login(cfg, ServerFeatures {}, queue, mut pending) }
+            match move login {
+                .Ok(cli) => { FtpClient.close(move cli); assert false },
+                .Err(FtpError { msg }) => assert msg.starts_with(TLS_VERIFY_FAILED) == (step == 0),
+            }
+            for item in move pending {
+                if move std.tasks.Task.join_ok(move item) is .Ok(cli) { FtpClient.close(move cli) }
+            }
+            assert probe.opened.load(.Acquire) == step
+        }
+    }
+}
+
+test "FTPS worker certificate failure stays in one queue and expires on Resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        let probe = IdleControl { first: "" }
+        let closed = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move closed)
+        check_failed_trust(probe, closed)
+    }
+}
