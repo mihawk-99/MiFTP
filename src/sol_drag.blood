@@ -8,18 +8,64 @@ priv fn inside(r: Rect, x: f64, y: f64) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 
-priv fn row_at(pane: Browser, v: Layout, r: Rect, y: f64) -> Option<u64> {
+// A visible slot can become a different folder when a concurrent copy
+// refreshes the destination, even if it was originally blank.
+@derive(Copy)
+priv enum DropSlot { None, List { row: u64 }, Tree { row: u64 } }
+
+priv fn file_row_offset(v: Layout, r: Rect, y: f64) -> Option<u64> {
     let offset = y - r.y - LIST_TOP
     if offset < 0.0 || offset >= list_rows(r).to_f64()*v.row_h { return .None }
-    let row = pane.top + (offset/v.row_h).to_u64()
+    .Some((offset/v.row_h).to_u64())
+}
+
+priv fn row_at(pane: Browser, v: Layout, r: Rect, y: f64) -> Option<u64> {
+    let .Some(offset) = file_row_offset(v, r, y) else { return .None }
+    let row = pane.top + offset
     if row < pane.items.len() { .Some(row) } else { .None }
 }
 
-priv fn folder_at(pane: Browser, v: Layout, r: Rect, y: f64) -> Option<u64> {
-    if row_at(pane, v, r, y) is .Some(i) && pane.items[i].is_dir && !pane.items[i].is_symlink {
-        return .Some(i)
+priv fn drop_slot(v: Layout, r: Rect, tree: Rect, x: f64, y: f64) -> DropSlot {
+    if inside(tree, x, y) {
+        let row = ((y - tree.y)/TREE_LINE).to_u64()
+        if row < tree_rows(tree) { return .Tree(row) }
     }
-    .None
+    if file_row_offset(v, r, y) is .Some(row) { .List(row) } else { .None }
+}
+
+priv fn resolve_slot(mut drag: Drag, pane: Browser, tree: FolderTree) {
+    drag.folder = .None
+    drag.tree = .None
+    if drag.slot is .Tree(row) {
+        let i = tree.top + row
+        if i < tree.nodes.len() { drag.tree = .Some(i) }
+    } else if drag.slot is .List(row) {
+        let i = pane.top + row
+        if i < pane.items.len() && pane.items[i].is_dir && !pane.items[i].is_symlink {
+            drag.folder = .Some(i)
+        }
+    }
+}
+
+priv fn refresh_file_pane(mut s: SolState, side: ActivePane, move pane: Browser) {
+    // Source row indices, including deferred multi-selection collapse,
+    // belong to the old listing. Never reuse them for a different file.
+    if s.drag is .Some(drag) && !drag.external && drag.source == side { s.drag = .None }
+    let path = if s.drag is .Some(drag) && !drag.external && drag.target == .Some(side) {
+        drop_path(s, side, drag)
+    } else { "" }
+    if side is .Local {
+        replace_listing(mut s.local, move pane, s.local_rows)
+        populate_tree(mut s.local_tree, s.local, true)
+    } else {
+        replace_listing(mut s.remote, move pane, s.remote_rows)
+        populate_tree(mut s.remote_tree, s.remote, true)
+    }
+    if path.is_empty() { return }
+    let .Some(drag) = std.mem.replace(mut s.drag, .None) else { return }
+    if side is .Local { resolve_slot(mut drag, s.local, s.local_tree) }
+    else { resolve_slot(mut drag, s.remote, s.remote_tree) }
+    if path == drop_path(s, side, drag) { s.drag = .Some(move drag) }
 }
 
 // Drag from detail columns or empty list space to select. The filename,
@@ -101,15 +147,9 @@ priv fn update_drag(mut s: SolState, v: Layout, x: f64, y: f64) {
         let r = if local { v.local } else { v.remote }
         let tree = if local { v.local_tree } else { v.remote_tree }
         drag.parent = inside(parent_row(r), x, y)
-        if inside(tree, x, y) {
-            let j = ((y - tree.y)/TREE_LINE).to_u64()
-            let folders = if local { s.local_tree } else { s.remote_tree }
-            if j < tree_rows(tree) && j + folders.top < folders.nodes.len() {
-                drag.tree = .Some(j + folders.top)
-            }
-        } else {
-            drag.folder = if local { folder_at(s.local, v, r, y) } else { folder_at(s.remote, v, r, y) }
-        }
+        drag.slot = drop_slot(v, r, tree, x, y)
+        if local { resolve_slot(mut drag, s.local, s.local_tree) }
+        else { resolve_slot(mut drag, s.remote, s.remote_tree) }
         if !drag.external && side == drag.source {
             let destination = drop_path(s, side, drag)
             let valid = if local { move_target(s.local, destination) } else { move_target(s.remote, destination) }

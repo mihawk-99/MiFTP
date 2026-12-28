@@ -68,3 +68,39 @@ test "File pane input needs two uninterrupted plain clicks to transfer" {
         }
     }
 }
+
+test "File pane input uses the scrolled row when SDL delivers a second click before repaint" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        for side in [ActivePane.Local, .Remote] {
+            let s = fixture()
+            s.connected = true
+            s.paused = true
+            for i in 0..20 { s.local.items.push(RemoteEntry { name: "extra-$i" }) }
+            s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+            sync_rows(mut s, d.layout)
+            draw_dashboard(c, d.layout, s, mut d.hits)
+            let r = fit_target(d.hits, .Row { pane: side, index: 4 })
+            let x = r.x + 55.0
+            let y = r.y + 10.0
+            mouse_event(mut d, mut s, 0x401, 0x010101, x, y)
+            mouse_event(mut d, mut s, 0x402, 1, x, y)
+            let wheel: SdlEvent = std.Default.default()
+            wheel.kind = 0x403
+            wheel.b = std.f32.to_bits(-1.0)
+            wheel.d = std.f32.to_bits((x*d.layout.scale).to_f32())
+            wheel.e = std.f32.to_bits((y*d.layout.scale).to_f32())
+            event(mut d, mut s, wheel)
+            mouse_event(mut d, mut s, 0x401, 0x020101, x, y)
+            mouse_event(mut d, mut s, 0x402, 1, x, y)
+            assert s.pending is .None && s.queue.is_empty()
+            assert selected_count(s, side) == 1 && active_paths(s)[0].ends_with("/test.bin")
+        }
+    }
+}

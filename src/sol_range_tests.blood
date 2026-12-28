@@ -136,3 +136,61 @@ test "File pane range ends before a refreshed listing can replace its rows" {
     finish_job(mut s, SolReply { local: .Some(move next) })
     assert s.drag is .None && s.local.marked.is_empty()
 }
+
+test "File pane input cannot collapse a held selection onto an unrelated refreshed row" {
+    for side in [ActivePane.Local, .Remote] {
+        let s = fixture()
+        s.connected = true
+        s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+        if side is .Local { mark(mut s.local, 4) }
+        else { mark(mut s.remote, 0); mark(mut s.remote, 4) }
+        begin_drag(mut s, side, 4, 50.0, 400.0, 0)
+        assert s.drag is .Some(drag) && drag.collapse
+        let local = side is .Local
+        s.busy = if local { .Download } else { .Upload }
+        let path = if local { s.local.path.clone() } else { s.remote.path.clone() }
+        let next = Browser { path, items: [RemoteEntry { name: "Desktop", is_dir: true }, RemoteEntry { name: "unrelated" }] }
+        let reply = SolReply {}
+        if local { reply.local = .Some(move next) } else { reply.remote = .Some(move next) }
+        finish_job(mut s, move reply)
+        finish_drag(mut s)
+        assert active_paths(s).len() == 1 && active_paths(s)[0].ends_with("/Desktop")
+    }
+}
+
+test "File pane input cannot redirect an active drag into a refreshed folder" {
+    for side in [ActivePane.Local, .Remote] {
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+        let v = layout_for(1280, 760)
+        sync_rows(mut s, v)
+        let local = side is .Local
+        let r = if local { v.remote } else { v.local }
+        let x = r.x + 45.0
+        let y = r.y + LIST_TOP + 12.0
+        begin_drag(mut s, side, 4, 0.0, 0.0, 0)
+        update_drag(mut s, v, x, y)
+        assert s.drag is .Some(drag) && drag.folder == .Some(0)
+        s.busy = if local { .Upload } else { .Download }
+        let path = if local { s.remote.path.clone() } else { s.local.path.clone() }
+        let next = Browser { path: path.clone(), items: [RemoteEntry { name: "other", is_dir: true }] }
+        let reply = SolReply {}
+        if local { reply.remote = .Some(move next) } else { reply.local = .Some(move next) }
+        finish_job(mut s, move reply)
+        update_drag(mut s, v, x, y)
+        finish_drag(mut s)
+        assert s.pending is .None && s.queue.is_empty()
+
+        // A refresh elsewhere in the listing keeps a valid drop live.
+        begin_drag(mut s, side, 4, 0.0, 0.0, 0)
+        update_drag(mut s, v, x, y)
+        let same = Browser { path: path.clone(), items: [
+            RemoteEntry { name: "other", is_dir: true }, RemoteEntry { name: "new" },
+        ] }
+        refresh_file_pane(mut s, if local { .Remote } else { .Local }, move same)
+        finish_drag(mut s)
+        assert s.queue.get(0) is .Some(job) && job.destination == std.path.join(path, "other")
+    }
+}
