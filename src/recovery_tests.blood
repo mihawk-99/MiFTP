@@ -94,6 +94,63 @@ priv fn desktop_pause_test(s: SolState, root: str)
     assert events.len() == 5 && events[0].page is .Some(_) && events[2].suspended && events[3].suspended && events[4].outcome == FILE_OK
 }
 
+test "Interrupted backpressure counts the next source exactly once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        // The queue is full before discovery starts the next source.
+        // Interrupt its wait without opening a socket or sending a file.
+        let job = new_job(fixture(), .Download)
+        job.paths = ["/tree", "/next"]
+        let meter = TransferMeter {}
+        let ready = ReadyFiles {}
+        for _ in 0..READY_LIMIT {
+            ready.files.push_back(FileJob { local_path: "item", remote_path: "/tree/item", size: 1 })
+        }
+        let queue = std.sync.Mutex.new(move ready)
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        let startup = UploadStart {}
+        defer close_startup(move startup)
+        let .Ok(peer) = try std.sys.SocketAddr.parse_ip("127.0.0.1", 21) else { assert false; return }
+        let .Ok(fd) = try std.sys.Fs.open("package.blood", .Read) else { assert false; return }
+        let scanner: Vec<FtpClient> = Vec.new_linear()
+        scanner.push_linear(FtpClient { cfg: job.cfg.clone(), feat: job.feat, peer, ctrl_fd: move fd,
+            rx_buf: std.bytes.Bytes.new(), rx_pos: 0, io_buf: std.bytes.Bytes.new() })
+        defer {
+            for cli in move scanner {
+                let FtpClient { ctrl_fd, .. } = move cli
+                std.sys.Fs.close_quiet(move ctrl_fd)
+            }
+        }
+        let report = ScanReport { full: true }
+        scope {
+            std.tasks.scope_token().cancel()
+            let entries = std.Map.new<str, ListedSource>()
+            let result = try scan_source(mut scanner, job, 1, entries, queue, meter, transfer_slots(1), startup, notices, mut report)
+            assert result is .Err(FtpError { msg }) && msg == "Scan interrupted"
+        }
+        assert report.unqueued == 1 && meter.scan_results.load(.Acquire) == 1
+        assert std.sync.Mutex.into_inner(move queue).files.len() == READY_LIMIT
+        let _ = std.sync.Mutex.into_inner(move notices)
+    }
+}
+
+test "A scanner reconnect accounts for every unfinished row in a mixed selection" {
+    let meter = TransferMeter { rows: [FileMeter {}, FileMeter {}, FileMeter {}] }
+    let row = TransferRow { op: .Download, local: "test", remote: "/test", host: "", port: 21, paused: true }
+    set_control(meter.rows[0], row)
+    assert (try scan_paused(meter)).ok() == .Some(false)
+    row.cancelled = true
+    set_control(meter.rows[0], row)
+    assert (try scan_paused(meter)).ok() == .Some(false)
+    expect_file(meter.rows[1], 1)
+    finish_file(meter.rows[1], true, false)
+    row.cancelled = false
+    set_control(meter.rows[2], row)
+    assert (try scan_paused(meter)).ok() == .Some(true)
+    row.cancelled = true
+    set_control(meter.rows[2], row)
+    assert (try scan_paused(meter)).is_err()
+}
+
 test "Pausing or cancelling discovery releases unused logins and slots in both directions" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
         // Exercise an immediate local refusal offline. The recovery

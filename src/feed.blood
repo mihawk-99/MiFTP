@@ -134,6 +134,20 @@ priv fn feed_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, move 
     }
 }
 
+// The lost socket can belong to any row. A stopped first row must
+// neither cancel nor hold up discovery for other selected sources.
+priv fn scan_paused(meter: TransferMeter) -> bool fails { FtpError } {
+    let paused = false
+    for i in 0..std.num.max(1, meter.rows.len()) {
+        let row: view FileMeter = row_meter(meter, i)
+        if file_settled(row) { continue }
+        if deferred_file(row) { paused = true }
+        else if !file_cancelled(row) { return false }
+    }
+    if !paused { fail FtpError { msg: "Cancelled" } }
+    true
+}
+
 // The server may have room for only the discovery session. Lend it
 // only when the queue is full and a real login refusal blocks progress.
 // The producer owns the session again before listing another directory.
@@ -159,11 +173,9 @@ priv fn drain_scan(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles
             else {
                 // A cancelled or failed transfer may have lost the socket.
                 // Never reconnect for a stopped row.
-                let row = row_meter(meter, 0)
-                while deferred_file(row) {
+                while scan_paused(meter)? {
                     if (try std.tasks.sleep(std.time.millis(20))).is_err() { fail FtpError { msg: "Scan interrupted" } }
                 }
-                if file_cancelled(row) { fail FtpError { msg: "Cancelled" } }
                 scanner.push_linear(move scan_connection(job.cfg, job.feat, job.opts.max_retries)?)
             }
             continue
@@ -176,6 +188,8 @@ priv fn drain_scan(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles
 }
 
 priv struct ScanReport {
+    loan_paths: bool = false
+    full: bool = false
     observed: Option<std.Map<str, Replacement>> = .None
     capacity: Option<Capacity> = .None
     accounted: u64 = 0
@@ -276,7 +290,7 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
 {
     let slot = row_meter(meter, row)
     let upload = job.op is .Upload
-    let lend = !saved && can_lend_scanner(scanner[0], job, meter) && scanner[0].rx_pos == scanner[0].rx_buf.len()
+    let lend = !saved && can_lend_scanner(scanner[0], job, meter, report)
     if !lend && startup.loan.load(.Acquire) == SCAN_HELD { startup.loan.store(SCAN_IDLE, .Release) }
     for n in 0..files.len() {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
@@ -435,12 +449,19 @@ priv fn reusable_scan(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool
     job.paths.len() == 1 && reusable_session(cli, job, meter)
 }
 
-// Once an upload folder and its inventory have been checked, its files
-// can drain through the scanner too. Keep relative upload paths on their
-// existing worker sessions and never borrow a reserved startup slot.
-priv fn can_lend_scanner(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
-    (!(job.op is .Upload) || job.destination.starts_with("/")) &&
-        meter.preparing.load(.Acquire) == 0 && reusable_scan(cli, job, meter)
+// A single download tree already has one root on the scanner session.
+// For mixed selections every remote path must be independent of the
+// working directory left by a previous source.
+priv fn loan_paths(job: SolJob) -> bool {
+    if job.op is .Upload { return job.destination.starts_with("/") }
+    if job.paths.len() == 1 { return true }
+    for path in job.paths { if !path.starts_with("/") { return false } }
+    true
+}
+
+priv fn can_lend_scanner(cli: FtpClient, job: SolJob, meter: TransferMeter, report: ScanReport) -> bool {
+    report.loan_paths && meter.preparing.load(.Acquire) == 0 && cli.rx_pos == cli.rx_buf.len() &&
+        reusable_session(cli, job, meter)
 }
 
 priv fn reusable_session(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
@@ -663,6 +684,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
     let upload = job.op is .Upload
+    report.loan_paths = loan_paths(job)
     let cli = match move initial {
         .Some(session) => move session,
         .None => move scan_connection(job.cfg, job.feat, job.opts.max_retries)?,
@@ -738,7 +760,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
         return
     }
     let loaned = startup.loan.load(.Acquire) == SCAN_HELD ||
-        (can_lend_scanner(cli, job, meter) && (queue.with { mut ready => needs_scanner(ready) }))
+        (can_lend_scanner(cli, job, meter, report) && (queue.with { mut ready => needs_scanner(ready) }))
     if (loaned || meter.preparing.load(.Acquire) > 0) && report.issues.is_empty() &&
        cli.feat == job.feat && !cli.list_unsupported && cli.rx_pos == cli.rx_buf.len() {
         save_scanner(startup, .Some(move cli), if loaned { SCAN_FINAL } else { SCAN_IDLE })
@@ -753,6 +775,20 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
                     notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
 {
+    // A top-level file belongs to its worker once enqueued. Attribute
+    // a failed reconnect to the next unscanned source, never count the
+    // submitted file twice or dereference a lost scanner on later rows.
+    if scanner.is_empty() {
+        scan_result(meter, mut report, FILE_FAILED)
+        fail FtpError { msg: "Discovery connection lost" }
+    }
+    if report.full {
+        report.full = false
+        if (try drain_scan(mut scanner, queue, job, meter, startup)) is .Err(error) {
+            scan_result(meter, mut report, FILE_FAILED)
+            fail error
+        }
+    }
     let upload = job.op is .Upload
     let path = job.paths[i]
     let name = transfer_name(job, path)
@@ -907,7 +943,12 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
         if item.remote_path.starts_with("/") && reusable_scan(scanner[0], job, meter) {
             prepare_scan(meter, slots, upload, 1)
         }
-        feed_file(queue, meter, move item)?
+        if job.paths.len() > 1 && can_lend_scanner(scanner[0], job, meter, report) {
+            report.full = queue_file(queue, meter, move item, true)
+        } else {
+            if startup.loan.load(.Acquire) == SCAN_HELD { startup.loan.store(SCAN_IDLE, .Release) }
+            feed_file(queue, meter, move item)?
+        }
     }
 }
 

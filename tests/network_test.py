@@ -764,6 +764,54 @@ def busy_large_tree(tmp, upload=False):
     print("PASS a full queue borrows and returns the only session before the next listing for", start)
 
 
+def busy_desktop_selection(home, upload, folder):
+    # Keep one login available for the browser and one for discovery.
+    # Exercise the boundary both between rows and within a mixed drag.
+    from restart_test import stop, wait_for
+    from scale_test import finished, read_queue
+
+    local, root = home / "local", home / "server"
+    journal = home / "config/miftp/queue.json"
+    for directory in (local, root, journal.parent):
+        directory.mkdir(parents=True)
+    source, dest = (local, root) if upload else (root, local)
+    if folder:
+        (source / "tree").mkdir()
+    names = [f"data-{i}" for i in range(4100)]
+    paths = [Path("tree") / name for name in names] + [Path("tail")] if folder else [Path(name) for name in names]
+    for path in paths:
+        (source / path).write_bytes(path.name.encode())
+    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
+               XDG_CACHE_HOME=str(home / "cache"), XDG_DATA_HOME=str(home / "data"),
+               SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software", DBUS_SESSION_BUS_ADDRESS="disabled:")
+    host = "127.0.0.1"
+    with ftp(root, host, features=True, login_limit=(2, "421 No session available")) as (port, events):
+        rows = [dict(host=host, port=port, protocol="ftp", user="client", upload=upload,
+                     local=str(local / name), remote="/" + name, size=0 if name == "tree" else len(name),
+                     origin=dict(dir=name == "tree"), priority=2, started=False, outcome=0, paused=False,
+                     verify=False, policy="overwrite") for name in (["tree", "tail"] if folder else names)]
+        journal.write_text(json.dumps(dict(version=1, paused=False, rows=rows)))
+        child = subprocess.Popen([BINARY, "-H", host, "-P", str(port), "-u", "client", "-p", "loopback-test",
+                                  "-j", "2", "--retries", "1", "gui", "/"], env=env)
+        try:
+            def complete():
+                assert events.count("USER") <= 5, events[-10:]
+                if events.count("RNTO" if upload else "RETR") != len(paths):
+                    return False
+                try:
+                    return finished(journal, len(rows))
+                except FileNotFoundError:
+                    # A newer manifest can retire a page as it is read.
+                    return False
+            wait_for(child, complete, "large selection with one transfer login", timeout=45)
+        finally:
+            stop(child)
+    saved = read_queue(journal)
+    assert len(saved) == len(rows) and all(row["outcome"] == 1 for row in saved)
+    assert all((dest / path).read_bytes() == path.name.encode() for path in paths)
+    print("PASS single-login desktop queue", "upload" if upload else "download", "mixed" if folder else "flat")
+
+
 def main():
     config_logging(level=logging.ERROR)
     with tempfile.TemporaryDirectory() as folder:
@@ -807,6 +855,8 @@ def main():
         if "--large-admission" in sys.argv:
             busy_large_tree(tmp / "large-busy")
             busy_large_tree(tmp / "large-upload", upload=True)
+            busy_desktop_selection(tmp / "large-files", upload=True, folder=False)
+            busy_desktop_selection(tmp / "large-mixed", upload=False, folder=True)
             busy_lost_peer(tmp / "lost-peer")
         if "--slow-greeting" in sys.argv:
             slow_login(tmp, root)
