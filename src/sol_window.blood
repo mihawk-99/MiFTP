@@ -470,6 +470,8 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         },
         0x301 => d.modifiers = (ev.c & 65535).to_u16(),
         0x300 => {
+            // SDL still counts a second click after Escape or arrow navigation.
+            d.pressed_row = ""
             d.selecting = .None
             d.modifiers = (ev.c & 65535).to_u16()
             if std.os.target() is .Linux && d.outgoing is .Some(_) {
@@ -662,10 +664,12 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs,
     } else { Sol.wait(mut ev, tip_wait(d.tip, wait_ms, std.perf.now_ns())) }
     if received {
         loop {
+            let menu = s.menu
+            let modal = modal_open(s)
             event(mut d, mut s, ev)
-            // Modal actions can change the available controls. Paint their
-            // new targets before dispatching the next Tab or activation.
-            if modal_open(s) && (ev.kind == 0x300 || ev.kind == 0x401) { break }
+            // Repaint before the next activation. A single SDL event drain
+            // can contain Escape and a click over the former Upload command.
+            if menu != s.menu || ((modal || modal_open(s)) && (ev.kind == 0x300 || ev.kind == 0x401)) { break }
             if s.quit || s.cancel || s.stop_test || s.optimize || s.pending is .Some(_) || !Sol.poll(mut ev) { break }
         }
     }

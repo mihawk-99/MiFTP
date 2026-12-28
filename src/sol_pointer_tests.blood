@@ -194,3 +194,60 @@ test "Retry all in the Transfer menu cannot focus a hidden queue" {
         assert !s.queue_focus
     }
 }
+
+test "File pane input after Escape cannot activate a dismissed transfer menu" {
+    provide { Sol, SolTest, TestEvents, std.sys.Host, std.tasks.PoolTasks } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"MiFTP menu test", 1280, 760, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        let d = Desktop { window: win, renderer, art: load_art(), hand: 0, beam: 0, start: 0 }
+        defer drop_art(d.art)
+        defer destroy_layers(d)
+        let s = fixture()
+        s.connected = true
+        s.paused = true
+        s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+        s.prefs.log = false
+        assert resize(mut d, mut s)
+        for side in [ActivePane.Local, .Remote] {
+            let local = side is .Local
+            let r = if local { d.layout.local } else { d.layout.remote }
+            let folder = if local { "/home/mihawk/Desktop" } else { "/remote/Desktop" }
+            let op = if local { Operation.Upload } else { Operation.Download }
+            context_menu(mut s, .Row { pane: side, index: 4 }, r.x + 12.0, r.y + LIST_TOP)
+            d.dirty = true
+            assert present(mut d, s)
+            let item = fit_target(d.hits, .Transfer(op))
+            let x = item.x + 10.0
+            let y = item.y + 10.0
+
+            // Queue Escape and a single click on the first folder together.
+            // The old Upload/Download action covers that exact point.
+            let ev: SdlEvent = std.Default.default()
+            while Sol.poll(mut ev) {}
+            ev = std.Default.default()
+            ev.kind = 0x300
+            ev.b = 27
+            assert TestEvents.push(mut ev)
+            ev.kind = 0x401
+            ev.a = 0x010101
+            ev.b = std.f32.to_bits((x*d.layout.scale).to_f32())
+            ev.c = std.f32.to_bits((y*d.layout.scale).to_f32())
+            assert TestEvents.push(mut ev)
+            ev.kind = 0x402
+            assert TestEvents.push(mut ev)
+            for _ in 0..3 {
+                paint_and_wait(mut d, mut s)
+                assert s.pending is .None && s.queue.is_empty()
+                if s.menu is .None && s.drag is .None && active_paths(s) == [folder.clone()] { break }
+            }
+            assert s.menu is .None && s.drag is .None && active_paths(s) == [folder.clone()]
+        }
+    }
+}

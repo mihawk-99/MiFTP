@@ -34,3 +34,37 @@ test "Keyboard commands cannot change the files in a drag or dispatch a second t
         }
     }
 }
+
+test "File pane input needs two uninterrupted plain clicks to transfer" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        for side in [ActivePane.Local, .Remote] {
+            let r = if side is .Local { d.layout.local } else { d.layout.remote }
+            let x = r.x + 48.0
+            let y = r.y + LIST_TOP + 4.5*LINE_H
+            target(mut d.hits, box(x-4.0, y-4.0, 8.0, 8.0), .Row { pane: side, index: 4 })
+            for key in [27u32, KEY_UP, 'd', 0] {
+                let s = fixture()
+                s.connected = true
+                s.paused = true
+                s.remote = Browser { path: "/remote", items: s.local.items.clone() }
+                mouse_event(mut d, mut s, 0x401, 0x010101, x, y)
+                mouse_event(mut d, mut s, 0x402, 1, x, y)
+                if key != 0 {
+                    let ev: SdlEvent = std.Default.default()
+                    ev.kind = 0x300
+                    ev.b = key
+                    event(mut d, mut s, ev)
+                }
+                mouse_event(mut d, mut s, 0x401, 0x020101, x, y)
+                mouse_event(mut d, mut s, 0x402, 1, x, y)
+                assert s.pending is .None && selected_count(s, side) == 1
+                assert active_paths(s)[0].ends_with("/archive.bin")
+                if key == 0 { assert s.queue.len() == 1 }
+                else { assert s.queue.is_empty() }
+            }
+        }
+    }
+}
