@@ -7,6 +7,7 @@ namespace miftp
 priv enum RowCommand { Pause, Cancel, First, Last, High, Normal, Low }
 
 priv struct RowChoice {
+    revision: u64
     index: u64
     owner: str
     op: Operation
@@ -17,19 +18,19 @@ priv struct RowChoice {
     priority: u8
 }
 
-priv fn row_choice(row: TransferRow, index: u64) -> RowChoice {
-    RowChoice { index, op: row.op, owner: "${row.protocol}/${row.host}:${row.port}/${row.user}", selected: row.selected, local: row.local.clone(), remote: row.remote.clone(), paused: row.paused, priority: row.priority }
+priv fn row_choice(row: TransferRow, index: u64, revision: u64) -> RowChoice {
+    RowChoice { revision, index, op: row.op, owner: "${row.protocol}/${row.host}:${row.port}/${row.user}", selected: row.selected, local: row.local.clone(), remote: row.remote.clone(), paused: row.paused, priority: row.priority }
 }
 
 priv fn choose_waiting(s: SolState, index: u64) -> Option<RowChoice> {
-    if index < s.pending_rows.len() { return .Some(row_choice(s.running[s.pending_rows[index]], index)) }
+    if index < s.pending_rows.len() { return .Some(row_choice(s.running[s.pending_rows[index]], index, s.queue_revision)) }
     let offset = s.pending_rows.len()
     for j in 0..s.queue.len() {
         let .Some(job) = s.queue.get(j) else { break }
-        if index < offset + job.paths.len() { return .Some(row_choice(transfer_header(job, index - offset), index)) }
+        if index < offset + job.paths.len() { return .Some(row_choice(transfer_header(job, index - offset), index, s.queue_revision)) }
         offset += job.paths.len()
     }
-    if index - offset < s.offline.len() { return .Some(row_choice(s.offline[index - offset], index)) }
+    if index - offset < s.offline.len() { return .Some(row_choice(s.offline[index - offset], index, s.queue_revision)) }
     .None
 }
 
@@ -135,11 +136,13 @@ priv fn adjust_waiting(mut s: SolState, index: u64, command: RowCommand) {
 
 priv fn adjust_chosen(mut s: SolState, command: RowCommand) {
     let .Some(choice) = std.mem.replace(mut s.queue_choice, .None) else { return }
-    // A row may complete while its menu is open. Never apply an action to
-    // the file that has since taken its place.
+    // Keep surviving selections, but retire hidden rows. An unselected
+    // slot may have been replaced by another transfer of the same path.
+    refresh_matches(mut s)
     if choice.selected && queue_marked(s) > 0 {
         adjust_selected(mut s, command, choice.paused)
-    } else if !choice.selected && choose_waiting(s, choice.index) is .Some(now) && now.op == choice.op && now.owner == choice.owner &&
+    } else if !choice.selected && choice.revision == s.queue_revision && s.chosen_tab is .Waiting &&
+              choose_waiting(s, choice.index) is .Some(now) && now.op == choice.op && now.owner == choice.owner &&
               now.local == choice.local && now.remote == choice.remote {
         adjust_waiting(mut s, choice.index, command)
     } else { s.status = tr(s, "The queue changed. Select the transfer again.") }

@@ -92,3 +92,49 @@ test "Duplicate queue paths keep focus after an offline reorder and reconnect" {
     queue_key(mut s, 32, true, false, false)
     assert queue_selected(s, 1) && !queue_selected(s, 3)
 }
+
+test "Duplicate queue paths cannot inherit an unselected menu command after a completion" {
+    let s = fixture()
+    let job = queue_test_job(s, .Upload, "/src/same", "/dest", 2)
+    job.paths.push("/src/same")
+    s.running = transfer_rows(job)
+    sync_queue_rows(mut s)
+    s.queue_choice = choose_waiting(s, 0)
+    s.running[0].outcome = FILE_OK
+    sync_queue_rows(mut s)
+    adjust_chosen(mut s, .Cancel)
+    assert waiting_count(s) == 1 && !s.running[1].cancelled
+}
+
+test "Queue menu commands leave rows that no longer match the filter alone" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/src/first", "/src/second"], "/dest")
+    adjust_waiting(mut s, 0, .Pause)
+    adjust_waiting(mut s, 1, .Pause)
+    apply_query(mut s, "", .Paused)
+    queue_key(mut s, 'a', true, false, false)
+    s.queue_choice = choose_waiting(s, 0)
+    adjust_waiting(mut s, 0, .Pause)
+    adjust_chosen(mut s, .Cancel)
+    assert !s.running[0].cancelled && s.running[1].cancelled
+}
+
+test "A stale queue row target cannot open a menu for a hidden transfer" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.connected = true
+        enqueue(mut s, .Upload, ["/src/first", "/src/second"], "/dest")
+        adjust_waiting(mut s, 0, .Pause)
+        apply_query(mut s, "", .Paused)
+        let art = load_art()
+        defer drop_art(art)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let q = d.layout.queue
+        target(mut d.hits, q, .QueueItem(0))
+        adjust_waiting(mut s, 0, .Pause)
+        mouse_event(mut d, mut s, 0x401, 0x010103, q.x+18.0, q.y+8.0)
+        assert s.menu is .Some(menu) && menu.menu is .Queue
+        assert s.queue_choice is .None && !queue_selected(s, 0)
+    }
+}
