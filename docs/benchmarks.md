@@ -61,6 +61,32 @@ Client order rotates across runs. All clients use passive FTP, binary files, equ
 
 The delay models command overhead only. It does not model packet loss, congestion or a particular WAN. The bandwidth limiter allows bursts, so a short sample may exceed the nominal cap.
 
+## Large files and concurrent uploads
+
+On Linux a verified plain FTP download can check each full 2 MiB buffer while writing it. The write still checks that the temporary file belongs to this transfer. MiFTP waits for both operations before reusing the buffer. This runs on a fresh transfer with spare CPU capacity and a single active transfer. A resumed file still needs verification of the earlier bytes.
+
+For large, simultaneous Linux FTP uploads, a worker starting with at least four active uploads uses 512 KiB reads. A file that fits into one 2 MiB buffer keeps that buffer. Encrypted connections and segmented transfers retain their existing I/O sizes. The client keeps the same temporary-file, timestamp, size and destination checks for each file.
+
+These are medians from paired Linux CLI runs on December 27, 2026. Each pair alternated which build went first. Wall time includes startup, the requested transfers and exit. CPU time covers the client. The upload comparison starts with the verified-download change already applied.
+
+| Workload | Pairs | Earlier wall | Updated wall | Earlier CPU | Updated CPU |
+|---|---:|---:|---:|---:|---:|
+| One verified download, 128 MiB + 11 bytes | 6 | 327 ms | 292 ms | 312 ms | 318 ms |
+| 16 uploads, 8 MiB + 13 bytes each | 10 | 106 ms | 101 ms | 100 ms | 72 ms |
+| 32 uploads, 4 MiB + 17 bytes each | 10 | 151 ms | 144 ms | 146 ms | 104 ms |
+
+The verified download finished sooner in six of six pairs and used slightly more CPU. The two upload batches finished sooner in seven and nine pairs respectively. Both used less CPU in every pair. Small-file timing varied in separate checks. These numbers describe a private loopback server with pyftpdlib 2.0.1. Network latency, server limits and storage can dominate on another connection.
+
+Use Blood 0.0.23 with `--opt 3`. SHA-256 prefixes for the earlier binaries were `70da148ec2e6` for downloads and `e9a558e412fb` for uploads. The combined build was `7dcf82dea463`. To compare two binaries with unique names, run the updated harness from this checkout.
+
+~~~sh
+python3 tests/performance_test.py ./before ./after --cli --verify --case large --direction download --workers 8 --runs 6
+python3 tests/performance_test.py ./before ./after --cli --case parallel --direction upload --workers 16 --runs 10
+python3 tests/performance_test.py ./before ./after --cli --case burst --direction upload --workers 32 --runs 10
+~~~
+
+The fixture has no server-side hash command. With `--verify`, the harness requires one additional read per file. The `seconds` field includes the verification reads. The `payload_s` field ends at the last first pass, which may overlap earlier readbacks from other workers. Reported throughput counts each file once. Use `--cli` or `--no-filezilla` for verification or more than ten simultaneous transfers. Desktop comparisons with FileZilla retain a shared limit of ten.
+
 ## Desktop comparison with connection reuse
 
 On December 27, 2026, MiFTP `76b121b` (optimized binary `bd4710a55fa7`) and FileZilla 3.72.1 completed 60 more loopback trials using pyftpdlib 2.2.0. The harness checked 7,596 files. Each number is the median elapsed time in seconds over three trials per client. Upload time includes the final timestamp or rename. Download time ends when the last data channel completes.

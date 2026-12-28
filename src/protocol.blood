@@ -918,8 +918,14 @@ priv fn pump_payload(
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
     buf.clear()
     if p.upload {
+        // Use a smaller working set for concurrent large FTP uploads.
+        // Keep single-buffer files intact as evidence for stage cleanup.
+        let block = if p.length > DATA_CHUNK_BYTES && std.os.target() is .Linux && h == 0 && tls == 0 &&
+                       !p.ranged && slots.outgoing.active.load(.Relaxed) >= 4 {
+            512u64 * 1024
+        } else { DATA_CHUNK_BYTES }
         while progress < p.length {
-            let want = io_chunk(slots.send, std.num.min(DATA_CHUNK_BYTES, p.length - progress))
+            let want = io_chunk(slots.send, std.num.min(block, p.length - progress))
             buf.clear()
             let got = try { std.sys.Fs.read_at(local, p.offset + progress, want, mut buf)? }
                       catch { e => fail FtpError { msg: "Local read error: $e" } }

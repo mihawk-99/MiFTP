@@ -28,6 +28,9 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 # Number of files, bytes each, delay for each control command, per-connection bytes/s.
 CASES = {"small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
+         # Each large workload has a short final chunk after full buffers.
+         "large": (1, 128 * MIB + 11, 0, 0), "parallel": (16, 8 * MIB + 13, 0, 0),
+         "burst": (32, 4 * MIB + 17, 0, 0),
          "mixed": (12, 0, .04, 0),  # Sizes vary by file in trial().
          "ftps": (300, 8192, 0, 0),
          "listonly": (16, 8192, .04, 0),
@@ -141,6 +144,10 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False):
             with lock:
                 stats["last"] = time.perf_counter()
                 stats["finished"] += 1
+                if "copies" in stats:
+                    stats["copies"][filename] += 1
+                    if stats["copies"][filename] == 1:
+                        stats["payload_last"] = stats["last"]
 
         on_file_received = on_file_sent = done
 
@@ -185,24 +192,26 @@ def start_folder(child, stats, upload):
     run("xdotool", "mousemove", "180" if upload else "765", "525", "click", "1", "key", "End", "Return")
 
 
-def miftp(client, home, local, port, workers, upload, cli, ftps):
+def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False):
     args = [f"/clients/{client}", "-H", "127.0.0.1", "-P", str(port), "-u", "bench", "-p", "temporary",
             "-j", str(workers), "--fixed-workers", "--no-turbo", "--retries", "0"]
     if ftps:
         args += ["--ftps", "--ca-file", str(home.parent / "loopback.pem")]
     if cli:
+        if verify:
+            args.append("--verify")
         return args + ["-q"] + (["upload", str(local / "payload"), "/"] if upload else
                                ["download", "/payload", str(local)])
     config = home / ".config/miftp"
     config.mkdir(parents=True)
     row = dict(host="127.0.0.1", port=port, protocol="ftps" if ftps else "ftp", user="bench", local=str(local / "payload"),
                remote="/payload", upload=upload, size=0, priority=2, started=False, outcome=0,
-               paused=False, verify=False, policy="overwrite")
+               paused=False, verify=verify, policy="overwrite")
     (config / "queue.json").write_text(json.dumps(dict(version=1, paused=False, rows=[row])))
     return args + ["gui", "/"]
 
 
-def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False):
+def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -230,11 +239,16 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False):
             existing.write_bytes(b"old")
             existing.chmod(0o600)
     stats = dict(commands=Counter(), finished=0, connections=set())
+    # This endpoint has no XSHA256. Verification reads every file back
+    # over FTP, including uploads before their temporary names are published.
+    transfers = count * (2 if verify else 1)
+    if verify:
+        stats["copies"] = Counter()
     timing = {}
     with endpoint(remote, stats, delay, rate, case, wait_refresh) as port:
         fz = client == "FileZilla"
         cmd = (filezilla(home, local, port, workers) if fz else
-               miftp(client, home, local, port, workers, upload, cli, case == "ftps"))
+               miftp(client, home, local, port, workers, upload, cli, case == "ftps", verify))
         if policy != "overwrite":
             cmd.insert(1, "--" + policy)
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -255,13 +269,13 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False):
             if cli:
                 output, _ = child.communicate(timeout=45)
                 finished = time.perf_counter()
-                if child.returncode or not complete() or stats["finished"] != count:
+                if child.returncode or not complete() or stats["finished"] != transfers:
                     raise AssertionError(f"CLI exit {child.returncode}, incomplete transfer: {output[-1000:]!r}")
                 timing["wall_s"] = round(finished - started, 6)
             else:
                 if fz:
                     start_folder(child, stats, upload)
-                wait(child, lambda: stats["finished"] >= count, 30)
+                wait(child, lambda: stats["finished"] >= transfers, 30)
                 wait(child, complete, 5)
             if not cli and not fz:
                 def outcome():
@@ -299,8 +313,15 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False):
         if not fz:
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
             timing["cpu_s"] = round(after.ru_utime - usage.ru_utime + after.ru_stime - usage.ru_stime, 6)
-    if stats["finished"] != count or stats["commands"]["RETR"] + stats["commands"]["STOR"] != count:
-        raise AssertionError(f"Expected exactly one data transfer per file: {stats}")
+    stores = count if upload else 0
+    if (stats["finished"] != transfers or stats["commands"]["STOR"] != stores or
+            stats["commands"]["RETR"] != transfers - stores):
+        raise AssertionError(f"Unexpected transfer counts: {stats}")
+    if verify:
+        if len(stats["copies"]) != count or any(n != 2 for n in stats["copies"].values()):
+            raise AssertionError(f"Expected one transfer and one verification read per file: {stats}")
+        timing["verify"] = True
+        timing["payload_s"] = round(stats["payload_last"] - stats["first"], 6)
     if len(stats["connections"]) > workers:
         raise AssertionError(f"Unexpected number of transfer sessions: {stats}")
     expected = set(names)
@@ -338,7 +359,7 @@ def inside(opts):
                 for client in clients[offset:] + clients[:offset]:
                     with tempfile.TemporaryDirectory(dir="/bench") as tmp:
                         record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
-                                       opts["policy"], opts["wait_refresh"])
+                                       opts["policy"], opts["wait_refresh"], opts["verify"])
                         results.append(record)
                         print(json.dumps(record), flush=True)
     for client in opts["clients"]:
@@ -347,7 +368,7 @@ def inside(opts):
                 samples = [r for r in results if (r["client"], r["case"], r["direction"]) ==
                            (client, case, direction)]
                 medians = [f"{key}={statistics.median(r[key] for r in samples):.6f}"
-                           for key in ("seconds", "publish_s", "wall_s", "queue_s", "refresh_s", "cpu_s") if key in samples[0]]
+                           for key in ("seconds", "payload_s", "publish_s", "wall_s", "queue_s", "refresh_s", "cpu_s") if key in samples[0]]
                 print(f"{client:20} {case:10} {direction:10} median", *medians)
 
 
@@ -355,7 +376,9 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("binaries", type=Path, nargs="*", default=[ROOT / "miftp"])
     args.add_argument("--runs", type=int, choices=range(1, 11), default=3)
-    args.add_argument("--workers", type=int, choices=range(1, 11), default=2)
+    args.add_argument("--workers", type=int, default=2, help="1–128 for MiFTP, up to 10 with FileZilla")
+    args.add_argument("--verify", action="store_true",
+                      help="Enable MiFTP SHA-256 verification and include readback in transfer times")
     args.add_argument("--case", choices=CASES, action="append")
     args.add_argument("--direction", choices=("download", "upload"), action="append")
     args.add_argument("--no-filezilla", action="store_true")
@@ -365,6 +388,12 @@ def main():
     args.add_argument("--policy", choices=("overwrite", "skip", "resume"), default="overwrite",
                       help="MiFTP conflict policy for CLI trials")
     opts = args.parse_args()
+    miftp_only = opts.cli or opts.no_filezilla
+    if opts.verify and not miftp_only:
+        args.error("--verify requires --cli or --no-filezilla")
+    limit = 128 if miftp_only else 10
+    if not 1 <= opts.workers <= limit:
+        args.error(f"--workers must be between 1 and {limit}")
     if opts.wait_refresh and (opts.cli or not opts.no_filezilla or opts.direction != ["upload"] or
                               not opts.case or not set(opts.case) <= {"smoke", "small", "delay", "mixed"}):
         args.error("--wait-refresh requires --no-filezilla --direction upload and --case smoke, small, delay or mixed")
@@ -397,7 +426,7 @@ def main():
         clients.append(path.name)
         binds += ["--ro-bind", path.resolve(), "/clients/" + path.name]
     data = dict(clients=clients, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
-                wait_refresh=opts.wait_refresh,
+                wait_refresh=opts.wait_refresh, verify=opts.verify,
                 case=opts.case or ["small", "delay", "limited"], direction=opts.direction or ["download", "upload"])
     # Do not inherit any sockets, processes, saved sites, credentials, home or
     # desktop from the host. The tested binaries have only loopback networking.
