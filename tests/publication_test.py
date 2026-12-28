@@ -2406,6 +2406,59 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result)
 
 
+    def test_late_conflict_checks_only_the_next_upload_name(self):
+        # The first file gets a real conflict. That makes its worker
+        # recheck the next name before opening another upload.
+        for change in ("sibling", "target", "malformed"):
+            with self.subTest(change=change):
+                source = self.local / change
+                source.mkdir()
+                for name in ("a", "b"):
+                    write(source / name, b"new", MIDDLE)
+                folder = self.remote / change
+                peer = folder / "in-progress"
+                first = []
+                second = []
+                checked = []
+
+                class Handler(FTPHandler):
+                    def ftp_MLST(self, path):
+                        target = Path(path)
+                        if target.name in ("a", "b"):
+                            if not first:
+                                first.append(target)
+                                write(target, b"appeared", LATE)
+                                write(peer, b"copy", EARLY)
+                            elif target != first[0] and not second:
+                                second.append(target)
+                                return self.respond("550 Cannot determine file status.")
+                        return super().ftp_MLST(path)
+
+                    def ftp_LIST(self, path):
+                        if second and not checked and Path(path) == folder:
+                            checked.append(path)
+                            if change == "malformed":
+                                return self.push_dtp_data(b"invalid listing\r\n", cmd="LIST")
+                            if change == "target":
+                                write(second[0], b"other", LATE)
+                            else:
+                                peer.rename(folder / "finished")
+                        return super().ftp_LIST(path)
+
+                with server(self.remote, Handler) as run:
+                    result = run("-j", "1", "--fixed-workers", "--no-turbo", "upload", source, "/")
+                self.assertEqual(result.returncode, 1, result)
+                self.assertTrue(checked, result)
+                self.assertEqual(first[0].read_bytes(), b"appeared")
+                if change == "sibling":
+                    self.assertEqual((folder / "finished").read_bytes(), b"copy")
+                    self.assertIn("ok=1/2", result.stdout)
+                    self.assertEqual(second[0].read_bytes(), b"new", result)
+                elif change == "target":
+                    self.assertEqual(second[0].read_bytes(), b"other", result)
+                else:
+                    self.assertFalse(second[0].exists(), result)
+
     def test_publication_checks_agreement_for_both_names_during_other_writes(self):
         target = self.target
         sibling = self.remote / "other"

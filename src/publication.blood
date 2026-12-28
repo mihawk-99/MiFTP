@@ -136,18 +136,18 @@ priv fn mlst_absent(feat: ServerFeatures, reply: FtpReply) -> bool {
     feat.mlst && ftp_reports_missing(feat, reply)
 }
 
-priv fn require_remote_absent(mut cli: FtpClient, path: str)
+priv fn require_remote_absent(mut cli: FtpClient, path: str, pending: Option<view FileJob> = .None)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let ignored = false
-    require_new_destination(mut cli, path, "", 0, .Ready, mut ignored)?
+    require_new_destination(mut cli, path, "", 0, .Ready, mut ignored, 0o777, pending)?
 }
 
 // A fresh upload has already passed its length check. When a server
 // also requires a fallback listing, inspect the sibling in that same
 // response. Never publish a shorter replacement or delete it as a prefix.
 priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size: u64, proof: UploadCheck,
-                                mut owned: bool, limit: u32 = 0o777)
+                                mut owned: bool, limit: u32 = 0o777, pending: Option<view FileJob> = .None)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if cli.sftp != 0 {
@@ -185,7 +185,15 @@ priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size:
                 return
             }
             let leaf = basename_of(path)
-            for entry in cli.list_dir(parent_remote_dir(path))? {
+            // A late-conflict probe runs before STOR. Compare the next
+            // destination and any journaled sibling across both views.
+            // Directory, move and sync operations retain a full inventory.
+            let entries = if pending is .Some(job) {
+                let sibling = if job.stage_id.is_empty() { "" }
+                              else { journal_leaf(job.stage_id, true, job.local_path, path) }
+                publication_entries(mut cli, path, sibling)?
+            } else { cli.list_dir(parent_remote_dir(path))? }
+            for entry in entries {
                 if entry.name == leaf {
                     fail FtpError { msg: "Remote file appeared since listing: $path" }
                 }

@@ -81,7 +81,10 @@ class DesktopQueue(unittest.TestCase):
 
             def process_command(self, cmd, *args, **kwargs):
                 if fixture.on_file_command and cmd in ("MLST", "SIZE", "STOR", "RETR", "DELE", "MDTM", "RNTO"):
-                    if fixture.on_file_command(cmd, Path(args[0])):
+                    reply = fixture.on_file_command(cmd, Path(args[0]))
+                    if isinstance(reply, str):
+                        return self.respond(reply)
+                    if reply:
                         return self.respond("451 Retry later.")
                 return super().process_command(cmd, *args, **kwargs)
 
@@ -736,6 +739,50 @@ class DesktopQueue(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"earlier")
         else:
             self.assertEqual(target.read_bytes(), b"source")
+
+    def test_late_upload_probe_rejects_new_journaled_sibling(self):
+        # A conflict on the first child forces its worker to probe the
+        # second destination before it can write the second stage.
+        self.workers = 1
+        self.retry_limit = 0
+        source = self.local / "folder"
+        source.mkdir()
+        for name in ("a", "b"):
+            self.put(source / name, b"source")
+        folder = self.remote / "folder"
+        targets = []
+        stages = []
+        commands = []
+
+        def on_command(cmd, path):
+            commands.append((cmd, path))
+            if cmd != "MLST" or path.parent != folder or path.name not in ("a", "b") or path in targets:
+                return
+            targets.append(path)
+            if len(targets) == 1:
+                self.put(path, b"appeared")
+            else:
+                return "550 Cannot determine file status."
+
+        def change(path):
+            if path == folder and len(targets) == 2 and not stages:
+                name = targets[1].name
+                saved = self.saved()["folder"]["stage_id"]
+                key = f"{saved}/true\0{source / name}\0/folder/{name}"
+                stages.append(folder / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part"))
+                self.put(stages[0], b"existing")
+
+        self.on_file_command = on_command
+        self.before_list = change
+        self.save(self.item("folder", upload=True, policy="newer", verify=False))
+        self.finish()
+        self.assertEqual(len(stages), 1, commands)
+        self.assertEqual(targets[0].read_bytes(), b"appeared")
+        self.assertFalse(targets[1].exists())
+        self.assertEqual(stages[0].read_bytes(), b"existing")
+        self.assertNotIn(("STOR", stages[0]), commands)
+        self.assertNotIn(("DELE", stages[0]), commands)
+        self.assertEqual(self.saved()["folder"]["outcome"], 4)
 
     def test_recovered_upload_with_sibling_rename_at_preflight(self):
         self.recovered_upload_during_publish(2)
