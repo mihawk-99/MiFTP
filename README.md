@@ -43,7 +43,7 @@ MiFTP puts **your local files on the left** and **the server’s files on the ri
 
 Follow the [Linux setup guide](docs/linux.md#build-and-install), then open **MiFTP** from your applications menu.
 
-1. **Connect.** For FTP, enter the server address in **Host**, fill in your login details and port, then click **Quickconnect**. For [FTPS or SFTP](docs/desktop.md#connect), choose the connection type in **Site Manager**.
+1. **Connect.** Choose **FTP**, **FTPS** or **SFTP** from the protocol menu to the right of **Quickconnect**. Enter the host, login details and port your provider gave you, then click **Quickconnect**. [Connection help](docs/desktop.md#connect)
 2. **Open a folder on each side.** Double-click a folder under **Local site** on your computer and another under **Remote site** on the server.
 3. **Drag a file or folder.** Drag left to right to **upload**, or right to left to **download**. Finished copies appear under **Successful transfers**.
 
@@ -57,13 +57,16 @@ Keep browsing while files copy. The queue at the bottom shows [progress and spee
 | Task | What to do |
 |---|---|
 | Copy several files | <kbd>Ctrl</kbd> + click to pick files or <kbd>Shift</kbd> + click for a range. Drag the selection. |
+| Select a range with the mouse | Drag down the **Filesize** column. Then drag a selected **filename** to the other side. |
 | Find a file | Click inside a file list and type the first letters of its name. Repeat one letter to cycle through matches. |
 | Find a transfer | Type part of its name in [Search transfers](docs/queue-filter.png). |
-| Pause one file | [Expand the folder](docs/child-controls.png) and click pause beside the file. The others keep going. |
+| Pause one file | Click pause on its row. If you started a folder transfer, [expand the folder](docs/child-controls.png) first. Other files keep moving. |
 | Resume after closing | Reopen MiFTP and reconnect to the same account. |
 | Retry failed files | Open **Failed transfers** and choose **Retry all**. |
 
 **Copying thousands of small files?** MiFTP copies up to 16 files at once by default. Before starting, connect and open **Transfer → [Transfer settings](docs/settings.png)**. Choose **[Find optimized settings](docs/desktop.md#find-optimized-settings)** or set **Maximum simultaneous transfers** to a number from 1 to 128.
+
+**Need more room for long names?** Drag the middle divider. Double-click it to give both sides the same width. Hover over a shortened name to read it in full.
 
 ## Schedule a copy
 

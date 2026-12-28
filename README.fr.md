@@ -42,12 +42,12 @@ MiFTP affiche **votre ordinateur à gauche** et **le serveur à droite**. Faites
 
 Suivez le [guide d’installation sous Linux](docs/linux.md#build-and-install) en anglais, puis ouvrez **MiFTP** dans le menu des applications. Pour passer au français, choisissez **View → Français** ou appuyez sur <kbd>Ctrl</kbd> + <kbd>Maj</kbd> + <kbd>L</kbd>.
 
-1. **Connectez-vous.** En FTP, saisissez l’adresse du serveur dans **Hôte**, indiquez vos identifiants et le port, puis cliquez sur **Connexion rapide**. Pour [FTPS ou SFTP](docs/desktop.md#connect), choisissez le type de connexion dans **Gestionnaire de sites**.
+1. **Connectez-vous.** Sélectionnez **FTP**, **FTPS** ou **SFTP** dans le menu à droite de **Connexion**. Entrez l’adresse du serveur, vos identifiants et le port fournis par votre hébergeur. Cliquez sur **Connexion**. [Aide à la connexion](docs/desktop.md#connect)
 2. **Ouvrez un dossier de chaque côté.** Double-cliquez sur un dossier sous **Site local** pour parcourir votre ordinateur et sous **Site distant** pour parcourir le serveur.
 3. **Faites glisser un fichier ou un dossier.** De gauche à droite, vous l’envoyez au serveur. De droite à gauche, vous le téléchargez sur votre ordinateur. Les copies terminées figurent sous **Transferts réussis**.
 
 > [!TIP]
-> MiFTP mémorise votre dernière connexion. Cliquez sur **Connexion rapide** et saisissez votre mot de passe si MiFTP vous le demande. Pour enregistrer plusieurs serveurs, ouvrez [Gestionnaire de sites](docs/manager-fr.png) avec <kbd>Ctrl</kbd> + <kbd>S</kbd>.
+> MiFTP mémorise votre dernière connexion. Cliquez sur **Connexion** et saisissez votre mot de passe si MiFTP vous le demande. Pour enregistrer plusieurs serveurs, ouvrez [Gestionnaire de sites](docs/manager-fr.png) avec <kbd>Ctrl</kbd> + <kbd>S</kbd>.
 
 ## La file de transfert
 
@@ -56,13 +56,16 @@ Vous pouvez continuer à parcourir vos dossiers pendant la copie. En bas de la f
 | Action | Marche à suivre |
 |---|---|
 | Copier plusieurs fichiers | Cliquez en maintenant <kbd>Ctrl</kbd> pour choisir des fichiers ou <kbd>Maj</kbd> pour sélectionner une série. Faites glisser la sélection. |
+| Sélectionner une série à la souris | Faites glisser la souris vers le bas dans la colonne **Taille**. Ensuite, faites glisser un des **noms de fichier** sélectionnés vers l’autre volet. |
 | Trouver un fichier | Cliquez dans la liste puis tapez les premières lettres du nom. Répétez la même lettre pour passer au résultat suivant. |
 | Retrouver un transfert | Tapez une partie du nom dans [Rechercher](docs/queue-filter-fr.png). |
-| Suspendre un seul fichier | [Dépliez le dossier](docs/child-controls-fr.png) et cliquez sur le bouton pause à côté du fichier. Les autres copies continuent. |
+| Suspendre un seul fichier | Cliquez sur le bouton pause de sa ligne. Si vous transférez un dossier, [dépliez-le](docs/child-controls-fr.png) d’abord. Les autres copies continuent. |
 | Reprendre après la fermeture | Rouvrez MiFTP et reconnectez-vous au même compte. |
 | Relancer les transferts échoués | Dans **Échecs**, cliquez sur **Réessayer**. |
 
 **Des milliers de petits fichiers à copier ?** Par défaut, MiFTP copie jusqu’à 16 fichiers à la fois. Avant de lancer la copie, connectez-vous et ouvrez **Transfert → [Paramètres de transfert](docs/settings-fr.png)**. Choisissez **[Optimiser les réglages](docs/desktop.md#find-optimized-settings)** ou réglez **Nombre maximal de transferts simultanés** entre 1 et 128.
+
+**Les noms sont trop longs ?** Faites glisser la barre centrale pour élargir un volet. Double-cliquez sur la barre pour égaliser les deux volets. Survolez un nom abrégé pour le lire en entier.
 
 ## Planifier une copie
 

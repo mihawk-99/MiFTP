@@ -7,6 +7,19 @@ The local starting point is `9567b9c`. A checked item has supporting tests or a 
 
 Evidence and reproduction steps are in [compatibility checks](compatibility.md), [desktop measurements](benchmarks.md), [scale testing](scale.md) and [Linux packages](packaging.md). GitHub's [hosted Linux job](https://github.com/mihawk-99/MiFTP/actions/runs/52054442179) passed on `36c9d9b`. Production signing and native Windows and macOS links remain unverified.
 
+## Current desktop and transfer milestones
+
+The checkpoint for the resumed work is `ca63909`. The [desktop guide](desktop.md) covers the new controls. All listed changes are local until approved for publication.
+
+- [x] **Visual design** — Distinguish uploads, downloads, file types and links in both themes. Keep per-file percentages readable when space is tight.
+- [x] **Desktop controls** — Add range selection by dragging in the details columns, help for clipped names and toolbar buttons, and equal pane widths. Exercise double-click and persistence on a virtual display.
+- [x] **Download speed** — Overlap hashing and writes on eligible verified downloads. Reuse the listing connection during FTP discovery.
+- [x] **Upload speed** — Measure CPU cost with larger write buffers and avoid a duplicate directory listing on servers with incomplete file information.
+- [x] **Simultaneous transfers** — Test connection limits during recursive discovery, including stalled greetings and refused logins.
+- [x] **Massive transfers** — Load saved history two validated pages at a time and test a million-file interrupted folder in both directions.
+- [x] **Transfer queue** — Keep selections on the correct files through conflicts and background work. Scroll to expanded folders without walking every preceding row. Reject damaged inventories before retry.
+- [ ] Repeat the final build, independent review, complete local test matrix and paired desktop measurements after integration.
+
 ## 1. File integrity
 
 - [x] Reproduce incomplete folder downloads and incorrect replacements on a disposable server.
@@ -58,7 +71,7 @@ Evidence and reproduction steps are in [compatibility checks](compatibility.md),
 
 - [x] Add CI, build instructions, Linux packages, verified updates and platform checks.
 - [x] Exercise the optimized CLI and terminal, large-queue startup and desktop services in the Linux workflow.
-- [ ] Review the English and French introductions and desktop documentation.
+- [x] Review the English and French introductions and desktop documentation.
 - [x] Check Win64 SSH and socket layouts, exclude Linux-only imports from other builds and exercise a Windows Blood settings program under Wine.
 - [ ] Record release and reproduction steps, including platform limits.
 

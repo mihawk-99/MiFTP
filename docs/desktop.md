@@ -12,7 +12,11 @@
 
 ## Connect
 
-Open **MiFTP** from your applications menu or run `./miftp`. For FTP, enter the server address in **Host**, fill in **Username**, **Password** and **Port**, then click **Quickconnect**. A blank port uses `21` for FTP. Enter the port your server uses if it differs. Leave the remote folder blank to open your account’s login folder. For a specific starting folder, save its path in **Site Manager**. Existing profiles keep their ports and paths.
+Open **MiFTP** from your applications menu or run `./miftp`.
+
+1. Choose **FTP**, **FTPS (explicit TLS)**, **FTPS (implicit TLS)** or **SFTP (SSH)** from the protocol menu to the right of **Quickconnect**. The small arrow attached to Quickconnect opens your saved sites.
+2. Enter **Host**, **Username**, **Password** and **Port**. A blank port uses `21` for FTP. Enter your server’s port if it differs.
+3. Click **Quickconnect**. A new account opens in its login folder. To specify a different starting folder, save its path in **Site Manager**. Existing profiles keep their ports and paths.
 
 MiFTP remembers the last successful connection. The next launch fills in the protocol, host, port, username and starting folder and waits for **Quickconnect**. To connect on launch, use `./miftp -H ftp.example.org -P 21 gui /`.
 
@@ -49,7 +53,12 @@ Under [Proxy settings](proxy.png) in Site Manager, choose Direct, SOCKS5 or HTTP
 
 ## Work with files
 
-The FileZilla-style layout puts the message log above the local and remote file browsers and the queue below. Drag splitters or column edges to resize them. Click **Last modified** in either list to sort by date. Local timestamps and remote MLSD dates use the desktop time zone. Downloads preserve the modification time when the server provides a reliable UTC timestamp through MLSD, MDTM or SFTP. The blue butterflies stay in the log. **View** offers panel toggles, [Classic light](classic.png) and **Reduce motion**.
+The message log sits above the two file lists. The transfer queue runs along the bottom. The blue butterflies stay in the log. Use **View** to hide panels, switch to [Classic light](classic.png) or turn on **Reduce motion**.
+
+- Drag a divider to resize a panel. Double-click the center divider or choose **View → Equal pane widths** to split the space evenly. Double-click a horizontal divider to restore just that panel’s height.
+- Drag a column edge to adjust its width. Double-click the edge to reset it. Rest the pointer over a shortened name or path to read it in full.
+- To select a block without holding a key, drag up or down in the **Filesize** column. Drag one of the selected names to the other side to copy them.
+- Click **Last modified** in either list to sort by date. Local timestamps and remote MLSD dates use the desktop time zone. Downloads preserve modification times when the server supplies a reliable UTC timestamp through MLSD, MDTM or SFTP.
 
 | Action | Desktop controls |
 |---|---|
@@ -161,17 +170,48 @@ The account’s **Download** field shows the higher of the two limits. MiFTP use
 
 ![Three simultaneous uploads showing different progress and speeds, and the aggregate queue status](progress.png)
 
-The desktop starts transfers while it scans a tree. A bounded work queue feeds reusable connections. If a path is busy or a site or direction reaches its limit, an independent transfer can use the next free slot. Transfers that depend on a pending write wait for it. Each row shows its own progress and average speed. Expand a folder to see its files. Enable **View → Live transfer speeds** to display the recent rate instead. The status column shows a time estimate where it fits. Widen it by dragging the divider if needed. Resumed bytes count towards completion and are excluded from transfer rates. The status bar reports the combined rate, active transfers, file count, files per second, bytes remaining and estimated time. While scanning, more files can still join the total.
+A transfer can start while MiFTP is still finding files in a folder. If a site is busy or at its connection limit, an independent transfer can use the next free slot. Transfers that depend on a pending write wait for it.
+
+Each active row shows its own progress and average speed. **View → Live transfer speeds** shows the recent rate. Widen the Status column for an estimate of the remaining time. Resumed bytes count toward completion and are excluded from transfer rates.
+
+The bottom bar combines all active transfers. It shows the rate, file count, files per second, bytes remaining and estimated time when space allows. The total can grow during a folder scan.
 
 ### Find and manage transfers
 
 Press **F6** until the active queue tab has a focus outline. Use **Left** and **Right** to switch between queued, failed and successful transfers. **Alt+Down** opens the filter menu. Select transfers with the arrow keys, then press **Shift+F10** for actions on that selection. **Shift+F6** moves back to the previous panel.
 
-Use [**Search transfers**](queue-filter.png) or Ctrl+F with the queue focused. Search by path, account or server, including filenames inside a folder. Use `*` and `?` for glob patterns. The adjacent menu filters by direction, status or priority. **Offline** shows transfers waiting for their site to reconnect. In history, **Show failed files** and **Show skipped files** reveal matching files inside folders. Clear both filters with **×**. Ctrl+A selects the matching rows. A matching file can appear inside a collapsed folder. Clearing the filter returns that folder to its previous state. Selecting a folder applies commands to the whole folder, including files hidden by the filter.
+Open [**Search transfers**](queue-filter.png) or press **Ctrl+F** with the queue focused. Search by path, account or server, including filenames inside folders. Use `*` to match any number of characters and `?` for one character.
 
-With queued rows selected, press Ctrl+1 for high priority, Ctrl+2 for normal or Ctrl+3 for low. Press Ctrl+C or right-click and choose **Copy transfer details** for a report with filenames, protocol, port, direction, size, priority and status. The report includes short failure categories and omits full paths, account details and raw server messages. It stops at 200 lines or 64 KiB. Review filenames before sharing.
+- Use the adjacent menu to filter by direction, status or priority. **Offline** shows transfers waiting for their site to reconnect.
+- In history, **Show failed files** and **Show skipped files** reveal matching files inside folders.
+- A match can appear inside a collapsed folder. Use **×** to clear both filters and restore the previous view.
 
-Click a queue row, Ctrl-click to toggle other rows, Shift-click for a range or Ctrl+A to select all. Use the arrow keys with Shift to extend a range. Ctrl+Space toggles the focused row. Delete cancels selected transfers or removes history entries. Enter retries selected failures. Right-click a queued item to pause, resume, cancel, change priority or move it to the top or bottom. A paused item frees its slot after any final check of the temporary file. Expand [a transferring folder](child-controls.png) and use the pause, resume and × controls at the end of each file row to manage it independently. Paused files remain paused on restart. A standard transfer can reuse a checked partial copy. A Turbo file can restart from the beginning. **Transfer → Process queue** pauses and resumes the whole queue. Under **Failed transfers**, use the circular arrow to retry one item or **Retry all** for every failure. Open sites use their own connections. Other sites wait until the matching account reconnects. If the folder scan finished, retry includes the failed files and any unfinished siblings. Completed files stay out of that retry. If discovery was interrupted, MiFTP continues from its saved list of folders. Paused files stay paused and cancelled files stay cancelled. Older history entries without a saved scan require a fresh scan. A retry of a cut always keeps the originals.
+**Selecting a folder applies commands to the entire folder, including files hidden by the filter.**
+
+| Queue action | Control |
+|---|---|
+| Select several transfers | Ctrl+click toggles a row. Shift+click or Shift+arrows extends the selection. |
+| Toggle the focused transfer | Ctrl+Space |
+| Select all matching rows | Ctrl+A |
+| Set high, normal or low priority | Ctrl+1, Ctrl+2, Ctrl+3 |
+| Move a transfer to the top or bottom | Right-click the row and choose a position. |
+| Cancel selected transfers or remove history entries | Delete |
+| Retry selected failures | Enter |
+| Copy a short report | Ctrl+C or **Copy transfer details** |
+
+The report includes filenames, protocol, port, direction, size, priority, status and short failure categories. It omits full paths, account details and raw server messages. It stops at 200 lines or 64 KiB. Check the filenames before sharing.
+
+### Pause, resume and retry
+
+- **One transfer** — Click pause or resume at the end of the row, or right-click the transfer for more actions. A paused item frees its slot after any final check of the temporary file.
+- **One file inside a folder** — Expand [the transferring folder](child-controls.png). Use its file’s pause, resume or × control. The other files can keep going.
+- **All transfers** — Choose **Transfer → Process queue** to pause or resume the queue.
+
+Paused files stay paused after a restart. A standard transfer can reuse a checked partial copy. A Turbo file may start again from the beginning.
+
+Under **Failed transfers**, click the circular arrow to retry one item or **Retry all** for every failure. Open sites use their own connections. Other sites wait until the matching account reconnects.
+
+If the folder scan finished, MiFTP retries failed files and unfinished siblings. Completed files stay out of that retry. If discovery was interrupted, MiFTP continues from its saved list of folders. Paused files stay paused and cancelled files stay cancelled. Older history entries without a saved scan require a fresh scan. Retrying a cut always keeps the originals.
 
 ### When a file already exists
 
