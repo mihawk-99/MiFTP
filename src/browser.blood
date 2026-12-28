@@ -416,15 +416,16 @@ priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply)
 
 // Use a fresh listing at execution time. A queued batch or an upload into
 // a subfolder may have a different destination than either visible pane.
-priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply) -> Option<FtpClient>
+priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply, reuse_stage: bool = false) -> Option<FtpClient>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio } fails { FtpError }
 {
     if job.op is .Upload {
         let cli = scan_connection(job.cfg, job.feat, job.opts.max_retries)?
         errdefer FtpClient.close(move cli)
-        let check = ListingCheck { by_name: named_destinations(job) || restored_lookups(job) }
+        let restored = restored_lookups(job, reuse_stage)
+        let check = ListingCheck { by_name: named_destinations(job, reuse_stage) || restored }
         let listing = scan_with_check(mut cli, .List, job.destination, job.opts.max_retries, slots, mut check)?
-        if job.recovering && !check.disputed.is_empty() {
+        if restored && !check.disputed.is_empty() {
             // A peer may publish between MLSD and LIST. A recovery must
             // check its own journaled sibling as well as its final name.
             for path in job.paths {
@@ -435,7 +436,7 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply) -> Opt
                 check_name(check, job.destination, journal_leaf(job.stage_id, true, path, target))?
             }
         }
-        preflight_sizes(mut cli, job, mut listing, check)?
+        preflight_sizes(mut cli, job, mut listing, check, restored)?
         inspect_checked_destinations(job, listing, check, mut reply)?
         // Reuse only the authenticated connection. The producer still
         // checks each destination against a fresh directory snapshot.
@@ -451,20 +452,25 @@ priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: 
     inspect_checked_destinations(job, listing, ListingCheck {}, mut reply)?
 }
 
-priv fn named_destinations(job: SolJob) -> bool {
-    job.op is .Upload && !job.cut && !job.recovering && job.guards.is_empty()
+priv fn named_destinations(job: SolJob, reuse_stage: bool = false) -> bool {
+    job.op is .Upload && !job.cut && !job.recovering && !reuse_stage && job.guards.is_empty()
 }
 
-// A saved tree, a cut or a sync plan always requires a full inventory.
-priv fn restored_lookups(job: SolJob) -> bool {
-    job.op is .Upload && job.recovering && !job.cut && job.guards.is_empty() &&
-    job.resume_tree is .None && !job.stage_id.is_empty()
+// A journaled stage can predate the first progress sample. Only regular
+// files have a single known sibling. Keep full inventories for trees.
+priv fn restored_lookups(job: SolJob, reuse_stage: bool) -> bool needs { std.sys.Fs } {
+    if !(job.op is .Upload) || !(job.recovering || reuse_stage) || job.cut || !job.guards.is_empty() ||
+       job.resume_tree is .Some(_) || job.stage_id.is_empty() { return false }
+    for path in job.paths {
+        if !((try std.sys.Fs.lstat(path)).ok() is .Some(st) && st.kind is .File) { return false }
+    }
+    true
 }
 
 // Match the two parsed views before issuing SIZE. One worker's
 // disappearing temporary file cannot make us forget another target's
 // conflict, even if the server would reply with a transient error.
-priv fn preflight_sizes(mut cli: FtpClient, job: SolJob, mut listing: Vec<RemoteEntry>, check: ListingCheck)
+priv fn preflight_sizes(mut cli: FtpClient, job: SolJob, mut listing: Vec<RemoteEntry>, check: ListingCheck, restored: bool)
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if !check.by_name || cli.sftp != 0 { return }
@@ -472,7 +478,14 @@ priv fn preflight_sizes(mut cli: FtpClient, job: SolJob, mut listing: Vec<Remote
     for i in 0..listing.len() {
         if listing[i].size_known || listing[i].is_dir || listing[i].is_symlink { continue }
         if wanted.is_empty() {
-            for path in job.paths { let _ = wanted.insert(transfer_name(job, path)) }
+            for path in job.paths {
+                let name = transfer_name(job, path)
+                if restored {
+                    let target = join_remote_path(job.destination, name)
+                    let _ = wanted.insert(journal_leaf(job.stage_id, true, path, target))
+                }
+                let _ = wanted.insert(move name)
+            }
         }
         if !wanted.contains_str(listing[i].name) { continue }
         check_name(check, job.destination, listing[i].name)?
@@ -679,7 +692,7 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
         if job.op is .FindTree | .CompareTree { reply.report = tree_report(job)?; return reply }
         if !job.guards.is_empty() { check_sync_plan(job)? }
         if copying(job.op) {
-            let initial: Option<FtpClient> = if job.guards.is_empty() { move preflight(job, slots, mut reply)? } else { .None }
+            let initial: Option<FtpClient> = if job.guards.is_empty() { move preflight(job, slots, mut reply, meter.reuse_stage)? } else { .None }
             if !reply.conflicts.is_empty() {
                 if move initial is .Some(cli) { FtpClient.close(move cli) }
                 return reply

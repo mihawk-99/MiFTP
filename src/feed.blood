@@ -235,13 +235,32 @@ priv fn remember_local_target(mut job: FileJob) needs { std.sys.Fs } fails { Ftp
     bind_local_target(mut job, download_target(st))
 }
 
+// A reused single-file stage needs the paired inventory as well as the
+// usual direct Turbo check. Neither observation can override the other.
+priv fn confirm_direct_upload(mut cli: FtpClient, path: str, move listed: Option<RemoteEntry>) -> Option<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let current = upload_info(mut cli, path)?
+    if move listed is .Some(entry) {
+        // Keep the machine timestamp when LIST supplied only a local date.
+        if move current is .Some(live) {
+            if merge_entry(mut live, entry) { return .Some(move live) }
+        }
+    } else if current is .None { return .None }
+    fail FtpError { msg: "Destination changed since listing: $path" }
+}
+
 priv fn inspect_upload(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, mut job: FileJob, direct: bool,
-                       retries: u64, slots: TransferSlots, expected: Option<Replacement>)
+                       retries: u64, slots: TransferSlots, expected: Option<Replacement>, reuse_stage: bool)
     needs { std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if !direct {
-        remember_target(mut job, cached_entry(mut cli, queue, job.remote_path)?, expected)?
-    } else if cli.sftp != 0 || (cli.feat.turbo && cli.feat.mlst && cli.cfg.encoding == "UTF-8") {
+    let turbo = cli.feat.turbo && cli.feat.mlst && cli.cfg.encoding == "UTF-8"
+    if !direct || (reuse_stage && cli.sftp == 0) {
+        let listed = cached_entry(mut cli, queue, job.remote_path, job.local_path)?
+        if direct && turbo {
+            remember_target(mut job, confirm_direct_upload(mut cli, job.remote_path, move listed)?, expected)?
+        } else { remember_target(mut job, listed, expected)? }
+    } else if cli.sftp != 0 || turbo {
         remember_target(mut job, upload_info(mut cli, job.remote_path)?, expected)?
     } else {
         let result = scan_directory(mut cli, .CheckUpload, job.remote_path, retries, slots)?
@@ -780,7 +799,8 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
             row: i, must_create,
         }
         if upload && !job.recovering && job.guards.is_empty() {
-            inspect_upload(mut scanner[0], queue, mut item, job.paths.len() == 1, job.opts.max_retries, slots, approved)?
+            inspect_upload(mut scanner[0], queue, mut item, job.paths.len() == 1, job.opts.max_retries, slots,
+                           approved, meter.reuse_stage)?
             if approved is .Some(target) && (item.must_create || item.target_size != .Some(target.size) ||
                item.target_ns != target.modified || item.target_mode != target.mode) {
                 fail FtpError { msg: "Destination changed since confirmation: $name" }

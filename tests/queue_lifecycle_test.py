@@ -47,6 +47,7 @@ class DesktopQueue(unittest.TestCase):
         self.legacy_modes = False
         self.no_list = False
         self.no_mlst = False
+        self.turbo = False
         self.folder_list_only = False
         self.omit_sizes = False
         self.before_list = None
@@ -84,6 +85,9 @@ class DesktopQueue(unittest.TestCase):
                 return super().process_command(cmd, *args, **kwargs)
 
             def ftp_FEAT(self, line):
+                if fixture.turbo:
+                    return self.respond("211-Features\r\n TURBO\r\n MLST type*;size*;modify*;unique*;\r\n"
+                                        " SIZE\r\n MDTM\r\n EPSV\r\n211 End")
                 if fixture.no_mlst:
                     return self.respond("211-Features\r\n SIZE\r\n REST STREAM\r\n211 End")
                 if fixture.legacy_modes:
@@ -95,8 +99,8 @@ class DesktopQueue(unittest.TestCase):
                     Path(path).chmod(0o644)
 
             def ftp_MLSD(self, path):
-                if fixture.before_mlsd:
-                    fixture.before_mlsd(Path(path))
+                if fixture.before_mlsd and fixture.before_mlsd(Path(path)) is True:
+                    return self.respond("502 MLSD unavailable.")
                 if not fixture.omit_sizes:
                     return super().ftp_MLSD(path)
                 facts = self._current_facts
@@ -589,15 +593,107 @@ class DesktopQueue(unittest.TestCase):
                 self.assertEqual(self.reads.count(self.remote / name), 2)
         return rows
 
-    def recovered_upload_during_publish(self, pair, disputed=None):
-        row = self.item("report", upload=True, size=6, started=True, stage_id="123-456")
+    def check_recovered_joined_size(self, pair, directory=False, policy="resume"):
+        row = self.item("report", upload=True, size=0 if directory else 6,
+                        started=policy == "resume", stage_id="123-456", policy=policy)
+        if directory:
+            (self.local / "report").mkdir()
+            entry = self.remote / "existing"
+        else:
+            self.put(self.local / "report", b"source")
+            key = f"123-456/true\0{row['local']}\0{row['remote']}"
+            entry = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        self.put(entry, b"sour")
+        entry.chmod(0o644)
+        calls = []
+        commands = []
+
+        def change(path):
+            if path == self.remote:
+                calls.append(path)
+                if len(calls) == pair:
+                    # MLSD and a joined LIST field suggest 4 bytes, but the
+                    # current file is larger. Only SIZE can confirm the row.
+                    self.put(entry, b"unrelated")
+                    return f"-rw-r--r-- user group4 Jun 6 12:34 {entry.name}\r\n".encode()
+
+        self.before_list = change
+        self.on_file_command = lambda cmd, path: commands.append((cmd, path))
+        self.save(row)
+        self.finish()
+        self.assertGreaterEqual(len(calls), pair)
+        self.assertIn(("SIZE", entry), commands)
+        self.assertNotIn(("DELE", entry), commands)
+        self.assertNotIn(("STOR", entry), commands)
+        self.assertEqual(entry.read_bytes(), b"unrelated")
+        self.assertFalse((self.remote / "report").exists())
+        self.assertEqual(self.saved()["report"]["outcome"], 4)
+
+    def test_recovered_upload_confirms_joined_stage_size_at_preflight(self):
+        self.check_recovered_joined_size(2)
+
+    def test_recovered_upload_confirms_joined_stage_size_at_cache_load(self):
+        self.check_recovered_joined_size(3)
+
+    def test_recovered_directory_confirms_complete_inventory_at_preflight(self):
+        self.check_recovered_joined_size(2, directory=True)
+
+    def check_reused_turbo_timestamp(self, changed):
+        self.turbo = True
+        self.retry_limit = 0
+        target = self.remote / "report"
+        self.put(self.local / "report", b"source", 1_750_000_000)
+        self.put(target, b"past", 1_600_000_000)
+        target.chmod(0o644)
+        scans = []
+        commands = []
+
+        def fallback(path):
+            if path == self.remote:
+                scans.append(path)
+                # Keep the preflight machine time. The next inventory
+                # must rely on the human date from LIST and a live MLST.
+                return len(scans) == 3
+
+        def on_command(cmd, path):
+            commands.append((cmd, path))
+            if changed and cmd == "MLST" and path == target and len(scans) >= 3:
+                os.utime(target, (1_650_000_000, 1_650_000_000))
+
+        self.before_mlsd = fallback
+        self.on_file_command = on_command
+        self.save(self.item("report", upload=True, policy="newer", size=6, stage_id="123-456", verify=False))
+        self.finish()
+        self.assertGreaterEqual(len(scans), 3)
+        self.assertIn(("MLST", target), commands)
+        self.assertEqual(self.saved()["report"]["outcome"], 4 if changed else 1)
+        self.assertEqual(target.read_bytes(), b"past" if changed else b"source")
+        if changed:
+            self.assertFalse(any(cmd == "STOR" for cmd, _ in commands), commands)
+
+    def test_reused_turbo_upload_keeps_machine_time_after_human_list(self):
+        self.check_reused_turbo_timestamp(False)
+
+    def test_reused_turbo_upload_rejects_direct_time_change(self):
+        self.check_reused_turbo_timestamp(True)
+
+    def test_unstarted_overwrite_confirms_joined_stage_size_at_preflight(self):
+        self.check_recovered_joined_size(2, policy="overwrite")
+
+    def test_unstarted_newer_confirms_joined_stage_size_at_cache_load(self):
+        self.check_recovered_joined_size(3, policy="newer")
+
+    def recovered_upload_during_publish(self, pair, disputed=None, joined=False, policy="resume"):
+        row = self.item("report", upload=True, size=6, started=policy == "resume", stage_id="123-456", policy=policy)
         self.put(self.local / "report", b"source")
         key = f"123-456/true\0{row['local']}\0{row['remote']}"
         own = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
         target = self.remote / "report"
         peer = self.remote / (".miftp-" + "e" * 32 + ".part")
         self.put(peer, b"copy")
+        peer.chmod(0o644)
         calls = []
+        sizes = []
 
         def change(path):
             if path != self.remote:
@@ -606,14 +702,20 @@ class DesktopQueue(unittest.TestCase):
             # First the visible pane, then preflight, then the batch cache.
             if len(calls) == pair:
                 peer.rename(self.remote / "finished")
+                if joined:
+                    # LIST was generated before publication. SIZE on the
+                    # old name would fail an unrelated recovery.
+                    return f"-rw-r--r-- user group4 Jun 6 12:34 {peer.name}\r\n".encode()
                 if disputed is not None:
                     self.put(own if disputed == "stage" else target, b"earlier")
 
+        self.on_file_command = lambda cmd, path: sizes.append(path) if cmd == "SIZE" else None
         self.before_list = change
         self.save(row)
         self.finish()
         self.assertGreaterEqual(len(calls), pair)
         self.assertEqual((self.remote / "finished").read_bytes(), b"copy")
+        self.assertNotIn(peer, sizes)
         result = self.saved()["report"]
         self.assertEqual(result["outcome"], 4 if disputed else 1, result)
         if disputed == "stage":
@@ -629,6 +731,15 @@ class DesktopQueue(unittest.TestCase):
 
     def test_recovered_upload_with_sibling_rename_at_cache_load(self):
         self.recovered_upload_during_publish(3)
+
+    def test_recovered_upload_ignores_joined_peer_at_preflight(self):
+        self.recovered_upload_during_publish(2, joined=True)
+
+    def test_recovered_upload_ignores_joined_peer_at_cache_load(self):
+        self.recovered_upload_during_publish(3, joined=True)
+
+    def test_unstarted_newer_checks_own_stage_at_preflight(self):
+        self.recovered_upload_during_publish(2, "stage", policy="newer")
 
     def test_recovered_upload_checks_own_target_at_preflight(self):
         self.recovered_upload_during_publish(2, "target")
