@@ -72,7 +72,7 @@ priv fn large_search(s: SolState) -> bool {
         }
         return false
     }
-    count = s.pending_rows.len() + s.offline.len()
+    count = waiting_count(s)
     if count >= INTERACTIVE_SEARCH_ROWS { return true }
     for i in s.pending_rows {
         count += s.running[i].children.len()
@@ -84,7 +84,6 @@ priv fn large_search(s: SolState) -> bool {
     }
     for i in 0..s.queue.len() {
         if s.queue.get(i) is .Some(job) {
-            count += job.paths.len()
             if job.resume_tree is .Some(tree) { count += tree.files.len() }
             if count >= INTERACTIVE_SEARCH_ROWS { return true }
         }
@@ -431,6 +430,20 @@ priv fn warm_waiting_row(mut row: TransferRow, term: QueuePattern, revision: u64
     true
 }
 
+priv fn warm_waiting_job(mut job: SolJob, term: QueuePattern, revision: u64, mode: QueueScope,
+                         mut slice: NameSlice, paused: bool) -> bool {
+    let before = slice.examined
+    let in_scope = scoped(mode, job.op, false, paused || job.paused, job.priority, false, job.start_utc)
+    if mode is .Paused || in_scope {
+        if job.resume_tree is .Some(tree) && !tree.files.is_empty() {
+            if !inventory_parent(mut job, term, revision) &&
+               !scan_names(mut slice, mut job.search, term, tree.files) { return false }
+        } else if in_scope && !cache_waiting_paths(mut job, term, revision, mut slice) { return false }
+    }
+    if before == slice.examined { slice.examined += 1 }
+    true
+}
+
 priv fn waiting_names_ready(mut s: SolState) -> bool {
     let slice = NameSlice { start: std.perf.now_ns() }
     let term = waiting_pattern(s)
@@ -450,22 +463,15 @@ priv fn waiting_names_ready(mut s: SolState) -> bool {
         s.queue_search.examined += 1
     }
     if mode is .Active | .Offline { return true }
-    let ready = true
-    let n = s.queue.len()
-    // Always restore dispatch order, including after a partial scan.
-    for _ in 0..n {
-        let .Some(job) = s.queue.pop_front() else { break }
-        let in_scope = scoped(mode, job.op, false, s.paused || job.paused, job.priority, false, job.start_utc)
-        if ready && (mode is .Paused || in_scope) {
-            if job.resume_tree is .Some(tree) && !tree.files.is_empty() {
-                if !inventory_parent(mut job, term, revision) {
-                    ready = scan_names(mut slice, mut job.search, term, tree.files)
-                }
-            } else if in_scope { ready = cache_waiting_paths(mut job, term, revision, mut slice) }
-        }
-        s.queue.push_back(move job)
+    // Warm one job at a time. The cursor is only a hint, just like
+    // examined above. A final projection rechecks every current batch.
+    while s.queue_search.cursor < s.queue.len() {
+        if yield_search(slice.start, slice.examined) { return false }
+        let .Some(slot) = batch_slot(s.queue, s.queue_search.cursor) else { break }
+        if !warm_waiting_job(mut s.queue.slots[slot], term, revision, mode, mut slice, s.paused) { return false }
+        s.queue_search.cursor += 1
     }
-    ready
+    true
 }
 
 priv fn match_waiting(mut out: QueueSearch, term: QueuePattern, mut job: SolJob, j: u64, base: u64, paused: bool) {
@@ -570,12 +576,10 @@ priv fn queue_projection(mut s: SolState) -> QueueSearch {
         let row = s.pending_rows[i]
         match_transfer(mut out, term, mut s.running[row], i, s.paused)
     }
-    let n = s.queue.len()
-    for j in 0..n {
-        let .Some(job) = s.queue.pop_front() else { break }
-        match_waiting(mut out, term, mut job, j, base, s.paused)
-        base += job.paths.len()
-        s.queue.push_back(move job)
+    for j in 0..s.queue.len() {
+        let .Some(slot) = batch_slot(s.queue, j) else { break }
+        match_waiting(mut out, term, mut s.queue.slots[slot], j, base, s.paused)
+        base += s.queue.slots[slot].paths.len()
     }
     for i in 0..s.offline.len() {
         let in_scope = scoped(out.mode, s.offline[i].op, false, s.paused || s.offline[i].paused, s.offline[i].priority, true, s.offline[i].start_utc)
@@ -651,7 +655,7 @@ priv fn apply_query(mut s: SolState, text: str, mode: QueueScope) {
     let revision = s.queue_search.revision + if s.queue_search.phrase == text { 0 } else { 1 }
     s.queue_revision += 1
     // The edit invalidates old hit targets but we just cleared all marks.
-    if s.chosen_tab is .Waiting && s.queue.is_empty() {
+    if s.chosen_tab is .Waiting {
         s.waiting_mark = .Some(WaitingMark { revision: s.queue_revision, rows: waiting_count(s) })
     }
     let next = QueueSearch { revision, phrase: text.clone(), mode, dirty: true }

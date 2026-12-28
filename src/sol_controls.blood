@@ -24,11 +24,10 @@ priv fn row_choice(row: TransferRow, index: u64, revision: u64) -> RowChoice {
 
 priv fn choose_waiting(s: SolState, index: u64) -> Option<RowChoice> {
     if index < s.pending_rows.len() { return .Some(row_choice(s.running[s.pending_rows[index]], index, s.queue_revision)) }
-    let offset = s.pending_rows.len()
-    for j in 0..s.queue.len() {
-        let .Some(job) = s.queue.get(j) else { break }
-        if index < offset + job.paths.len() { return .Some(row_choice(transfer_header(job, index - offset), index, s.queue_revision)) }
-        offset += job.paths.len()
+    let (batch, base, _) = batch_position(s.queue, index - s.pending_rows.len())
+    let offset = s.pending_rows.len() + base
+    if s.queue.get(batch) is .Some(job) {
+        return .Some(row_choice(transfer_header(job, index-offset), index, s.queue_revision))
     }
     if index - offset < s.offline.len() { return .Some(row_choice(s.offline[index - offset], index, s.queue_revision)) }
     .None
@@ -96,35 +95,23 @@ priv fn adjust_waiting(mut s: SolState, index: u64, command: RowCommand) {
     }
     let offset = s.pending_rows.len()
     if command is .Cancel { remove_waiting(mut s, index - offset); return }
-    let moved: Option<SolJob> = .None
+    let (batch, row, _) = batch_position(s.queue, index-offset)
+    let i = index-offset-row
     let n = s.queue.len()
-    for _ in 0..n {
-        let .Some(job) = s.queue.pop_front() else { break }
-        let end = offset + job.paths.len()
-        if index >= offset && index < end {
-            let i = index - offset
-            // Keep the endpoint, policy, guards and quota from the original
-            // tab without cloning every other path in a large selection.
-            if job.paths.len() == 1 {
-                job.priority = new_priority(job.priority, command)
-                if command is .Pause { job.paused = !job.paused }
-                moved = .Some(move job)
-                offset = end
-                continue
-            }
-            let one = detach_path(mut job, i)
-            one.priority = new_priority(one.priority, command)
-            if command is .Pause { one.paused = !job.paused }
-            moved = .Some(move one)
+    if batch < n {
+        rotate_batches(mut s.queue, batch)
+        let .Some(job) = s.queue.pop_front() else { return }
+        let one = if job.paths.len() == 1 { move job } else {
+            let part = detach_path(mut job, i)
+            s.queue.push_back(move job)
+            move part
         }
-        if !job.paths.is_empty() { s.queue.push_back(move job) }
-        offset = end
-    }
-    if move moved is .Some(job) {
-        if command is .Last | .Low || job.paused { s.queue.push_back(move job) }
-        else { s.queue.push_front(move job) }
-    } else if index >= offset && index - offset < s.offline.len() {
-        let i = index - offset
+        rotate_batches(mut s.queue, n-batch-1)
+        one.priority = new_priority(one.priority, command)
+        if command is .Pause { one.paused = !one.paused }
+        if command is .Last | .Low || one.paused { s.queue.push_back(move one) }
+        else { s.queue.push_front(move one) }
+    } else if i < s.offline.len() {
         update_live_row(mut s.offline[i], command)
         if command is .First | .Last && (try s.offline.remove(i)).ok() is .Some(row) {
             if command is .First { let _ = try s.offline.insert(0, move row) }
@@ -173,14 +160,11 @@ priv fn next_ready(mut s: SolState) -> Option<SolJob> {
 }
 
 priv fn take_batch(mut s: SolState, index: u64) -> Option<SolJob> {
-    if index == 0 { return s.queue.pop_front() }
     let n = s.queue.len()
-    let chosen: Option<SolJob> = .None
-    for i in 0..n {
-        let .Some(job) = s.queue.pop_front() else { break }
-        if i == index { chosen = .Some(move job) }
-        else { s.queue.push_back(move job) }
-    }
+    if index >= n { return .None }
+    rotate_batches(mut s.queue, index)
+    let chosen = s.queue.pop_front()
+    rotate_batches(mut s.queue, n-index-1)
     move chosen
 }
 
@@ -228,27 +212,21 @@ priv fn expansion_changed(mut s: SolState, index: u64, children: u64) {
 }
 
 priv fn expand_saved(mut s: SolState, index: u64) {
-    let base = s.pending_rows.len()
-    let n = s.queue.len()
-    for j in 0..n {
-        let .Some(job) = s.queue.get(j) else { return }
-        if index < base + job.paths.len() {
-            if !(job.resume_tree is .Some(tree) && !tree.files.is_empty()) { return }
-            let opening = !job.expanded
-            let children = if opening && job.resume_tree is .Some(tree) { tree.files.len() } else { 0u64 }
-            // VecDeque.get borrows the job. Rotate to update it in place
-            // without cloning its file list or changing dispatch order.
-            for k in 0..n {
-                let .Some(item) = s.queue.pop_front() else { break }
-                if k == j { item.expanded = opening }
-                s.queue.push_back(move item)
-            }
-            expansion_changed(mut s, index, children)
-            return
-        }
-        base += job.paths.len()
+    let at = index-s.pending_rows.len()
+    let (batch, row, _) = batch_position(s.queue, at)
+    if s.queue.get(batch) is .Some(job) {
+        if !(job.resume_tree is .Some(tree) && !tree.files.is_empty()) { return }
+        let n = s.queue.len()
+        rotate_batches(mut s.queue, batch)
+        let .Some(slot) = unlink_front(mut s.queue) else { return }
+        s.queue.slots[slot].expanded = !s.queue.slots[slot].expanded
+        let children = expanded_files(s.queue.slots[slot])
+        link_batch(mut s.queue, slot)
+        rotate_batches(mut s.queue, n-batch-1)
+        expansion_changed(mut s, index, children)
+        return
     }
-    let i = index - base
+    let i = at-row
     if i >= s.offline.len() || s.offline[i].children.is_empty() { return }
     let opening = !s.offline[i].expanded
     s.offline[i].expanded = opening

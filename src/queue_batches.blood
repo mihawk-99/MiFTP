@@ -1,0 +1,134 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Only the small position records rotate. A job can hold a large path
+// list. Its slot stays stable until it leaves the queue, so a click can
+// change two selection bits without moving unrelated jobs.
+@derive(Copy)
+priv struct BatchStart {
+    slot: u64
+    row: i64
+    line: i64
+}
+
+pub struct WaitingJobs {
+    priv order: std.VecDeque<BatchStart> = std.VecDeque.new<BatchStart>()
+    priv slots: Vec<SolJob> = []
+    priv free: Vec<u64> = []
+    priv rows: u64 = 0
+    priv lines: u64 = 0
+}
+
+pub fn WaitingJobs.len(q: WaitingJobs) -> u64 { q.order.len() }
+
+pub fn WaitingJobs.is_empty(q: WaitingJobs) -> bool { q.order.is_empty() }
+
+pub fn WaitingJobs.get(q: WaitingJobs, index: u64) -> Option<view SolJob> {
+    let .Some(pos) = q.order.get(index) else { return .None }
+    .Some(q.slots[pos.slot])
+}
+
+// The order contains only occupied slots. In-place edits must leave
+// path and expanded child counts unchanged.
+priv fn batch_slot(q: WaitingJobs, index: u64) -> Option<u64> {
+    let .Some(pos) = q.order.get(index) else { return .None }
+    .Some(pos.slot)
+}
+
+pub fn WaitingJobs.front(q: WaitingJobs) -> Option<view SolJob> { q.get(0) }
+
+// A detached slot remains occupied until it is linked again or released.
+// Reordering thousands of batches therefore only needs a list of slot IDs.
+priv fn hold_batch(mut q: WaitingJobs, move job: SolJob) -> u64 {
+    let slot = (try q.free.pop()).ok() ?? q.slots.len()
+    if slot == q.slots.len() { q.slots.push(move job) }
+    else { q.slots[slot] = move job }
+    slot
+}
+
+priv fn link_batch(mut q: WaitingJobs, slot: u64, front: bool = false) {
+    let rows = q.slots[slot].paths.len()
+    let lines = rows + expanded_files(q.slots[slot])
+    let pos = BatchStart { slot, row: 0, line: 0 }
+    if q.order.front() is .Some(first) {
+        pos.row = first.row + if front { -rows.to_i64() } else { q.rows.to_i64() }
+        pos.line = first.line + if front { -lines.to_i64() } else { q.lines.to_i64() }
+    }
+    if front { q.order.push_front(pos) } else { q.order.push_back(pos) }
+    q.rows += rows
+    q.lines += lines
+}
+
+priv fn unlink_front(mut q: WaitingJobs) -> Option<u64> {
+    let .Some(first) = q.order.pop_front() else { return .None }
+    let rows = q.slots[first.slot].paths.len()
+    q.rows -= rows
+    q.lines -= rows + expanded_files(q.slots[first.slot])
+    .Some(first.slot)
+}
+
+priv fn release_batch(mut q: WaitingJobs, slot: u64) -> SolJob {
+    let vacant = SolJob { op: .Idle, cfg: ServerConfig {}, feat: ServerFeatures {}, opts: EngineOptions {}, local: "", remote: "" }
+    q.free.push(slot)
+    std.mem.replace(mut q.slots[slot], move vacant)
+}
+
+pub fn WaitingJobs.push_back(mut q: WaitingJobs, move job: SolJob) {
+    let slot = hold_batch(mut q, move job)
+    link_batch(mut q, slot)
+}
+
+pub fn WaitingJobs.push_front(mut q: WaitingJobs, move job: SolJob) {
+    let slot = hold_batch(mut q, move job)
+    link_batch(mut q, slot, true)
+}
+
+pub fn WaitingJobs.pop_front(mut q: WaitingJobs) -> Option<SolJob> {
+    let .Some(slot) = unlink_front(mut q) else { return .None }
+    .Some(release_batch(mut q, slot))
+}
+
+// Leave unaffected jobs in their slots when editing a different batch.
+// A moved header starts exactly one current queue length after its old
+// position, including after a split, cancellation or expansion.
+priv fn rotate_batches(mut q: WaitingJobs, count: u64 = 1) {
+    if count == q.len() { return }
+    for _ in 0..count {
+        let .Some(pos) = q.order.pop_front() else { return }
+        pos.row += q.rows.to_i64()
+        pos.line += q.lines.to_i64()
+        q.order.push_back(pos)
+    }
+}
+
+// Select a batch by parent row or by rendered line, counting open children.
+// Coordinates are relative to the deque head. Removing the first batch or
+// inserting an urgent job never requires rewriting the other positions.
+priv fn batch_position(q: WaitingJobs, at: u64, by_line: bool = false) -> (u64, u64, u64) {
+    let end = (q.len(), q.rows, q.lines)
+    if at >= (if by_line { q.lines } else { q.rows }) { return end }
+    let .Some(first) = q.order.front() else { return end }
+    let lo = 0u64
+    let hi = q.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi-lo)/2
+        let .Some(p) = q.order.get(mid) else { return end }
+        let start = if by_line { p.line-first.line } else { p.row-first.row }
+        if start.to_u64() <= at { lo = mid } else { hi = mid }
+    }
+    let .Some(start) = q.order.get(lo) else { return end }
+    (lo, (start.row-first.row).to_u64(), (start.line-first.line).to_u64())
+}
+
+priv fn mark_batch_slot(mut q: WaitingJobs, offset: u64, at: u64, selected: bool, next: Option<QueueEndpoints>) {
+    let (i, row, _) = batch_position(q, at-offset)
+    let .Some(slot) = batch_slot(q, i) else { return }
+    let base = offset+row
+    q.slots[slot].picks.set(at-base, selected)
+    if next is .Some(cursor) {
+        let end = base+q.slots[slot].paths.len()
+        q.slots[slot].endpoints = QueueEndpoints { anchor: job_position(cursor.anchor, base, end), caret: job_position(cursor.caret, base, end) }
+    }
+}

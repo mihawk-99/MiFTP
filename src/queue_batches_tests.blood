@@ -1,0 +1,151 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Differential check against an ordinary vector. Include duplicate paths,
+// both ends of the deque and expanded, restored folders between flat jobs.
+test "Indexed batches resolve every parent and visible line through slot reuse" {
+    let s = fixture()
+    let ref_ids: Vec<u64> = []
+    let seed = 13u64
+    for step in 1..520 {
+        seed = (seed*48271)%2147483647
+        if !ref_ids.is_empty() && (seed%7 < 3 || ref_ids.len() > 37) {
+            let .Some(first) = s.queue.pop_front() else { assert false; return }
+            assert (try ref_ids.remove_copy(0)).ok() == .Some(first.tab_id)
+        } else {
+            let job = if step%4 == 0 { row_job(s, recovered_inventory(s)) }
+                      else { queue_test_job(s, .Upload, "/src/a", "/dst", 2) }
+            job.tab_id = step
+            if step%4 == 0 { job.expanded = true }
+            else {
+                for _ in 0..step%3 { job.paths.push("/src/a") }
+            }
+            if seed%2 == 0 {
+                s.queue.push_back(move job)
+                ref_ids.push(step)
+            } else {
+                s.queue.push_front(move job)
+                assert (try ref_ids.insert_copy(0, step)).is_ok()
+            }
+        }
+        let rows = 0u64
+        let lines = 0u64
+        assert s.queue.len() == ref_ids.len()
+        for j in 0..ref_ids.len() {
+            let id = ref_ids[j]
+            let .Some(job) = s.queue.get(j) else { assert false; return }
+            assert job.tab_id == id
+            let n = if id%4 == 0 { 1u64 } else { 1+id%3 }
+            let drawn = n+if id%4 == 0 { 3 } else { 0 }
+            for i in 0..n {
+                assert batch_position(s.queue, rows+i) == (j, rows, lines)
+                assert unfiltered_parent_line(s, rows+i) == lines+i
+            }
+            for i in 0..drawn { assert batch_position(s.queue, lines+i, true) == (j, rows, lines) }
+            rows += n
+            lines += drawn
+        }
+        assert waiting_count(s) == rows && waiting_count(s, true) == lines
+        assert batch_position(s.queue, rows) == (ref_ids.len(), rows, lines)
+        assert batch_position(s.queue, lines, true) == (ref_ids.len(), rows, lines)
+        assert s.queue.get(ref_ids.len()) is .None
+    }
+    while !ref_ids.is_empty() {
+        let .Some(first) = s.queue.pop_front() else { assert false; return }
+        assert (try ref_ids.remove_copy(0)).ok() == .Some(first.tab_id)
+    }
+    assert s.queue.is_empty() && s.queue.pop_front() is .None
+    assert queue_lines(s) == 0 && waiting_count(s) == 0
+}
+
+test "Indexed batches keep a single cursor and no extra marks across identical jobs" {
+    let s = fixture()
+    for _ in 0..17 {
+        let job = queue_test_job(s, .Upload, "/src/same", "/dst", 2)
+        for _ in 1..5 { job.paths.push("/src/same") }
+        s.queue.push_back(move job)
+    }
+    for target in [84u64, 81, 80, 12, 24, 7, 0, 66, 1, 65, 80] {
+        select_queue(mut s, target, false, false)
+        assert queue_marked(s) == 1
+        for j in 0..17 {
+            let .Some(job) = s.queue.get(j) else { assert false; return }
+            let cursor: Option<u64> = if target/5 == j { .Some(target%5) } else { .None }
+            assert job.endpoints.anchor == cursor && job.endpoints.caret == cursor
+            for k in 0..5 { assert job.picks.contains(k) == (j*5+k == target) }
+        }
+    }
+    select_queue(mut s, 62, false, true)
+    assert queue_marked(s) == 19
+    clear_queue_marks(mut s)
+    assert queue_marked(s) == 0
+    for j in 0..17 {
+        let .Some(job) = s.queue.get(j) else { assert false; return }
+        assert job.endpoints.anchor is .None && job.endpoints.caret is .None && job.picks.is_empty()
+    }
+}
+
+test "Indexed batches resume interactive search and reconcile moved and inserted rows" {
+    let s = fixture()
+    for _ in 0..513 {
+        s.queue.push_back(queue_test_job(s, .Upload, "/src/plain.bin", "/dest", 2))
+    }
+    let big = queue_test_job(s, .Upload, "/src/found.txt", "/dest", 2)
+    for _ in 1..65536 { big.paths.push("/src/plain.bin") }
+    s.queue.push_back(move big)
+    s.field = .QueueSearch
+    s.input = "*.txt"
+    apply_query(mut s, "*.txt", .All)
+    refresh_matches(mut s)
+    assert s.queue_search.scanning && s.queue_search.cursor > 0 && queue_lines(s) == 0
+    // The cursor only budgets name checks. The projection must still
+    // account for new work inserted ahead of the completed prefix.
+    let _ = s.queue.pop_front()
+    s.queue.push_front(queue_test_job(s, .Upload, "/src/extra.txt", "/dest", 2))
+    s.queue.push_front(row_job(s, recovered_inventory(s)))
+    queue_changed(mut s)
+    while s.queue_search.scanning { refresh_matches(mut s) }
+    assert s.queue_search.order == [0u64, 1, 514]
+    assert queue_lines(s) == 4
+    queue_key(mut s, KEY_END, false, false, false)
+    queue_key(mut s, KEY_UP, false, true, false)
+    assert queue_marked(s) == 2 && queue_selected(s, 1) && queue_selected(s, 514)
+    queue_key(mut s, 127, false, false, false)
+    refresh_matches(mut s)
+    assert s.queue_search.order == [0u64] && queue_lines(s) == 2
+}
+
+test "Indexed batches reorder only slot numbers when moving a whole selection" {
+    provide { std.sys.Host } {
+        let s = fixture()
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 128u64 }
+        for i in 0..n {
+            let job = queue_test_job(s, .Upload, "/src/dup", "/dest", 2)
+            job.tab_id = i
+            s.queue.push_back(move job)
+        }
+        select_queue(mut s, 1, false, false)
+        select_queue(mut s, n-2, false, true)
+        let before = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        adjust_selected(mut s, .First, false)
+        refresh_matches(mut s)
+        if n > 10000 {
+            std.sys.Stdio.eprintln("Move ${n-2} batches: ${(std.perf.now_ns()-start)/1000} us, ${(std.perf.heap_bytes()-before)/1024} KiB")
+        }
+        assert std.perf.heap_bytes()-before < n*128
+        assert s.queue_anchor == .Some(0) && s.queue_caret == .Some(n-3)
+        adjust_selected(mut s, .Last, false)
+        refresh_matches(mut s)
+        assert s.queue_anchor == .Some(2) && s.queue_caret == .Some(n-1)
+        assert schedule_rows(mut s, 12345) && queue_marked(s) == n-2
+        for i in 0..n {
+            let .Some(job) = s.queue.get(i) else { assert false; return }
+            assert job.tab_id == (if i == 0 { 0 } else if i == 1 { n-1 } else { i-1 })
+            assert job.picks.contains(0) == (i >= 2)
+            assert job.start_utc == (if i >= 2 { 12345 } else { 0 })
+        }
+    }
+}

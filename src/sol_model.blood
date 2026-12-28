@@ -330,13 +330,7 @@ priv fn archive_transfer(mut s: SolState, failed: bool, status: str) {
 priv fn waiting_count(s: SolState, include_children: bool = false) -> u64 {
     let n = s.pending_rows.len() + s.offline.len()
     if include_children { n += child_lines(s.queue_folders.live) + child_lines(s.queue_folders.offline) }
-    for i in 0..s.queue.len() {
-        if s.queue.get(i) is .Some(job) {
-            n += job.paths.len()
-            if include_children { n += expanded_files(job) }
-        }
-    }
-    n
+    n + if include_children { s.queue.lines } else { s.queue.rows }
 }
 
 priv fn tab_count(s: SolState, tab: TransferTab) -> u64 {
@@ -475,28 +469,25 @@ priv fn scroll_tree(mut tree: FolderTree, rows: u64, amount: f64) {
 
 priv fn remove_waiting(mut s: SolState, row: u64) {
     queue_changed(mut s)
-    let offset = 0u64
+    let (batch, offset, _) = batch_position(s.queue, row)
+    let index = row-offset
     let n = s.queue.len()
-    for _ in 0..n {
-        let .Some(job) = s.queue.pop_front() else { break }
-        let end = offset + job.paths.len()
-        if row >= offset && row < end {
-            let index = row - offset
-            keep_cut_originals(mut job)
-            reset_path_caches(mut job)
-            drop_cancelled(mut s.delivery, job, 1)
-            let _ = job.picks.detach(index)
-            let _ = detach_endpoints(mut job.endpoints, index)
-            assert (try job.paths.remove(index)).is_ok()
-            if index < job.sizes.len() { assert (try job.sizes.remove(index)).is_ok() }
-            if index < job.origins.len() { assert (try job.origins.remove(index)).is_ok() }
-        }
+    if batch < n {
+        rotate_batches(mut s.queue, batch)
+        let .Some(job) = s.queue.pop_front() else { return }
+        keep_cut_originals(mut job)
+        reset_path_caches(mut job)
+        drop_cancelled(mut s.delivery, job, 1)
+        let _ = job.picks.detach(index)
+        let _ = detach_endpoints(mut job.endpoints, index)
+        assert (try job.paths.remove(index)).is_ok()
+        if index < job.sizes.len() { assert (try job.sizes.remove(index)).is_ok() }
+        if index < job.origins.len() { assert (try job.origins.remove(index)).is_ok() }
         if !job.paths.is_empty() { s.queue.push_back(move job) }
-        offset = end
-    }
-    if row >= offset && row - offset < s.offline.len() {
-        assert (try s.offline.remove(row - offset)).is_ok()
-        remove_parent(mut s.queue_folders.offline, row-offset)
+        rotate_batches(mut s.queue, n-batch-1)
+    } else if index < s.offline.len() {
+        assert (try s.offline.remove(index)).is_ok()
+        remove_parent(mut s.queue_folders.offline, index)
     }
     end_cancelled_run(mut s)
 }

@@ -44,6 +44,16 @@ priv fn split_picked(mut job: SolJob) -> SolJob {
     picked
 }
 
+// Return a detached slot for the selected paths. A partial selection
+// leaves its unselected siblings in their original slot and order.
+priv fn take_picked(mut q: WaitingJobs) -> Option<u64> {
+    let .Some(slot) = unlink_front(mut q) else { return .None }
+    if q.slots[slot].picks.len() == q.slots[slot].paths.len() { return .Some(slot) }
+    let part = split_picked(mut q.slots[slot])
+    link_batch(mut q, slot)
+    .Some(hold_batch(mut q, move part))
+}
+
 priv fn adjust_selected(mut s: SolState, command: RowCommand, resume: bool) {
     if !(s.chosen_tab is .Waiting) { return }
     let reorder = command is .First | .Last
@@ -59,27 +69,23 @@ priv fn adjust_selected(mut s: SolState, command: RowCommand, resume: bool) {
         }
     }
     if reorder { s.queue_sorted = true; s.queue_order_dirty = true }
-    let moved: Vec<SolJob> = []
+    let moved: Vec<u64> = []
     let n = s.queue.len()
     for _ in 0..n {
-        let .Some(job) = s.queue.pop_front() else { break }
-        if job.picks.is_empty() { s.queue.push_back(move job); continue }
-        let chosen = if job.picks.len() == job.paths.len() { move job } else {
-            let part = split_picked(mut job)
-            if !job.paths.is_empty() { s.queue.push_back(move job) }
-            move part
-        }
+        if s.queue.front() is .Some(job) && job.picks.is_empty() { rotate_batches(mut s.queue); continue }
+        let .Some(slot) = take_picked(mut s.queue) else { break }
         if command is .Cancel {
+            let chosen = release_batch(mut s.queue, slot)
             drop_cancelled(mut s.delivery, chosen, chosen.paths.len())
             continue
         }
-        chosen.priority = new_priority(chosen.priority, command)
-        if command is .Pause { chosen.paused = !resume }
-        if reorder { moved.push(move chosen) } else { s.queue.push_back(move chosen) }
+        s.queue.slots[slot].priority = new_priority(s.queue.slots[slot].priority, command)
+        if command is .Pause { s.queue.slots[slot].paused = !resume }
+        if reorder { moved.push(slot) } else { link_batch(mut s.queue, slot) }
     }
     if command is .First {
-        while (try moved.pop()).ok() is .Some(job) { s.queue.push_front(move job) }
-    } else { for job in move moved { s.queue.push_back(move job) } }
+        while (try moved.pop()).ok() is .Some(slot) { link_batch(mut s.queue, slot, true) }
+    } else { for slot in moved { link_batch(mut s.queue, slot) } }
     let offline = std.mem.replace(mut s.offline, [])
     let rest: Vec<TransferRow> = []
     for row in move offline {
