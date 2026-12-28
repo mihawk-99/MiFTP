@@ -305,6 +305,26 @@ def interrupted_download_start(tmp):
     print("PASS download workers wait for a fresh listing after an interrupted scan")
 
 
+def single_upload(tmp):
+    folder = tmp / "folder"
+    folder.mkdir(parents=True)
+    source = folder / "only.bin"
+    source.write_bytes(b"one file")
+    os.utime(source, (1600000000,) * 2)
+    for path in (source, folder):
+        root = tmp / ("standalone" if path == source else "tree")
+        root.mkdir()
+        sessions = {}
+        with ftp(root, "127.0.0.1", features=True, sessions=sessions) as (port, commands):
+            run("127.0.0.1", port, "upload", path, "/")
+        assert commands.count("USER") == len(sessions) == 1, sessions
+        assert commands.index("MLSD") < commands.index("LIST") < commands.index("STOR"), commands
+        assert commands[commands.index("STOR"):] == ["STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"], commands
+        target = root / source.relative_to(path.parent)
+        assert target.read_bytes() == source.read_bytes() and target.stat().st_mtime == source.stat().st_mtime
+    print("PASS ordinary FTP reuses the scanner for a file and a one-file folder")
+
+
 def upload_start(tmp, workers, fault=None, policy=None, fixed=False):
     # Only authentication may overlap discovery. Hold MLSD until the
     # second login arrives, and a rejected login until its peers finish,
@@ -723,6 +743,7 @@ def main():
         reuse_login(tmp, root)
         download_start(tmp, root)
         interrupted_download_start(tmp / "retry-start")
+        single_upload(tmp / "one-file")
         upload_start(tmp / "single", 1)
         for policy in ("--resume", "--skip", "--newer"):
             upload_start(tmp / policy, 2, policy=policy)

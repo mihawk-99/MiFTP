@@ -147,7 +147,7 @@ With two workers the MiFTP desktop took 0.889 s for the small download, 0.725 s 
 
 ## Starting a folder upload
 
-When uploading one flat folder with 2 to 4,095 files on a direct, passive FTP connection, MiFTP can reuse the scanner connection for the first file. It starts other permitted logins while checking the remote folder. No worker writes a file until the checks finish. This applies to ordinary overwrite jobs on servers with MLSD and MLST. Cut, synchronization, recovery, Turbo and encrypted transfers use their existing setup.
+When uploading one flat folder with 1 to 4,095 files on a direct, passive FTP connection, MiFTP can reuse the scanner connection for the first file. It starts other permitted logins while checking the remote folder. No worker writes a file until the checks finish. This applies to ordinary overwrite jobs on servers with MLSD and MLST. Cut, synchronization, recovery, Turbo and encrypted transfers use their existing setup.
 
 Four pairs in each interface compared `9e88cae` (binary `bd36485b108f`) with `76b121b` (`bd4710a55fa7`). The server delayed each command by 40 ms. All 256 files passed the content and timestamp checks. Each run sent 16 files of 8 KiB using two workers.
 
@@ -163,6 +163,22 @@ Each run saved one login. File-by-file size checks, timestamp setting, verificat
 ~~~bash
 python3 tests/performance_test.py before after --direction upload --case delay --workers 2 --runs 4 --cli
 python3 tests/performance_test.py before after --direction upload --case delay --workers 2 --runs 4 --no-filezilla --wait-refresh
+~~~
+
+### One file at a time
+
+A standalone upload and a folder containing one file can now use the same handoff. Both still check the destination before sending data and again before the final rename. The following medians compare `321f7ed` (executable `fa3f9bed53a2`) with the handoff change alone (`1f689d17f69d`) on Linux using Blood 0.0.23 at `--opt 3` and pyftpdlib 2.0.1. Each file was 8 KiB with a 40 ms delay per control command. Both clients allowed two workers.
+
+| Selection | CLI launch to exit, six pairs | Desktop launch to saved result, four pairs |
+| --- | ---: | ---: |
+| File (`single`) | 0.941 → 0.740 s | 2.358 → 2.054 s |
+| One-file folder (`onefolder`) | 0.981 → 0.777 s | 2.245 → 2.039 s |
+
+All 40 trials passed. Each upload saved five setup commands, reducing logins from two to one on the CLI and from three to two on the desktop. The median interval from STOR through RNTO stayed within 3 ms in each comparison. Desktop launch time varied more than CLI time.
+
+~~~sh
+python3 tests/performance_test.py ./before ./after --cli --case single --case onefolder --direction upload --runs 6
+python3 tests/performance_test.py ./before ./after --no-filezilla --case single --case onefolder --direction upload --runs 4
 ~~~
 
 ## Refreshing the remote folder after an upload

@@ -277,8 +277,7 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
     let slot = row_meter(meter, row)
     let upload = job.op is .Upload
     let lend = !upload && !saved && meter.preparing.load(.Acquire) == 0 &&
-        reusable_scan(scanner[0], job, meter) && scanner[0].rx_pos == scanner[0].rx_buf.len() &&
-        !(job.opts.prefer_turbo && scanner[0].feat.pretr)
+        reusable_scan(scanner[0], job, meter) && scanner[0].rx_pos == scanner[0].rx_buf.len()
     if !lend && startup.loan.load(.Acquire) == SCAN_HELD { startup.loan.store(SCAN_IDLE, .Release) }
     for n in 0..files.len() {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
@@ -427,7 +426,8 @@ priv fn reusable_scan(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool
     !job.cut && job.guards.is_empty() &&
     cli.cfg.protocol == "ftp" && cli.cfg.proxy.kind == "direct" && !cli.cfg.active &&
     cli.feat == job.feat && cli.feat.probed && cli.feat.mlsd && cli.feat.mlst &&
-    !cli.feat.turbo && !cli.list_unsupported
+    !cli.feat.turbo && !cli.list_unsupported &&
+    !(job.opts.prefer_turbo && (if job.op is .Upload { cli.feat.pstor && cli.feat.alloc } else { cli.feat.pretr }))
 }
 
 priv fn prepare_scan(meter: TransferMeter, slots: TransferSlots, upload: bool, width: u64) {
@@ -509,8 +509,7 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
         // Only this directory's live comparisons need permissions.
         // Recovered files get them from a fresh listing on reconnect.
         let modes: Vec<Option<u32>> = []
-        let prepare = relative.is_empty() && dir.remote.starts_with("/") && reusable_scan(scanner[0], job, meter) &&
-            !(job.opts.prefer_turbo && (if upload { scanner[0].feat.pstor && scanner[0].feat.alloc } else { scanner[0].feat.pretr }))
+        let prepare = relative.is_empty() && dir.remote.starts_with("/") && reusable_scan(scanner[0], job, meter)
         if upload {
             if !job.recovering && !prepare { identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots)? }
             let entries = try { std.sys.Fs.list(dir.local)? }
@@ -556,8 +555,7 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
             if page.dirs.is_empty() && !page.files.is_empty() && page.files.len() < READY_LIMIT {
                 if !upload {
                     if meter.preparing.load(.Acquire) == 0 { prepare_scan(meter, slots, false, 1) }
-                }
-                else if page.files.len() >= 2 {
+                } else {
                     // Only login overlaps the inventory. Claims wait until
                     // the scanner has checked every listed destination.
                     prepare_scan(meter, slots, true, std.num.min(page.files.len(), flow_limit(slots, meter.quota, true)))
@@ -694,7 +692,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
     }
     let loaned = startup.loan.load(.Acquire) == SCAN_HELD ||
         (!upload && meter.preparing.load(.Acquire) == 0 && reusable_scan(cli, job, meter) &&
-         !(job.opts.prefer_turbo && cli.feat.pretr) && (queue.with { mut ready => needs_scanner(ready) }))
+         (queue.with { mut ready => needs_scanner(ready) }))
     if (loaned || meter.preparing.load(.Acquire) > 0) && report.issues.is_empty() &&
        cli.feat == job.feat && !cli.list_unsupported && cli.rx_pos == cli.rx_buf.len() {
         save_scanner(startup, .Some(move cli), if loaned { SCAN_FINAL } else { SCAN_IDLE })
@@ -858,9 +856,8 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
             if !recovery_pending(mut scanner[0], queue, meter, slots, notices, mut item, file, upload, false,
                                  job.opts, mut report) { return }
         }
-        if !upload && item.remote_path.starts_with("/") && reusable_scan(scanner[0], job, meter) &&
-           !(job.opts.prefer_turbo && scanner[0].feat.pretr) {
-            prepare_scan(meter, slots, false, 1)
+        if item.remote_path.starts_with("/") && reusable_scan(scanner[0], job, meter) {
+            prepare_scan(meter, slots, upload, 1)
         }
         feed_file(queue, meter, move item)?
     }

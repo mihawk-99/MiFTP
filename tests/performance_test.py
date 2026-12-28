@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 # Number of files, bytes each, delay for each control command, per-connection bytes/s.
 CASES = {"wide": (4200, 8192, 0, 0), "small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
+         "single": (1, 8192, .04, 0), "onefolder": (1, 8192, .04, 0),
          # Each large workload has a short final chunk after full buffers.
          "large": (1, 128 * MIB + 11, 0, 0), "parallel": (16, 8 * MIB + 13, 0, 0),
          "burst": (32, 4 * MIB + 17, 0, 0),
@@ -199,7 +200,7 @@ def start_folder(child, stats, upload):
         "windowfocus", window)
     wait(child, lambda: stats["commands"]["MLSD"] or stats["commands"]["LIST"])
     time.sleep(.35)
-    # The source pane contains just the test folder and its parent marker.
+    # The source pane contains just the test item and its parent marker.
     # End selects the last row and the configured default action starts it.
     run("xdotool", "mousemove", "180" if upload else "765", "525", "click", "1", "key", "End", "Return")
 
@@ -232,10 +233,11 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"))
     count, size, delay, rate = CASES[case]
     source, target = (local, remote) if upload else (remote, local)
-    (source / "payload").mkdir()
+    if case != "single":
+        (source / "payload").mkdir()
     if case in ("private", "partial"):
         (target / "payload").mkdir()
-    names = [f"payload/{i:06d}.bin" for i in range(count)]
+    names = ["payload"] if case == "single" else [f"payload/{i:06d}.bin" for i in range(count)]
     sizes = [size] * count
     if case == "mixed":
         names = [f"payload/group-{i//4}/{i:06d}.bin" for i in range(count)]
