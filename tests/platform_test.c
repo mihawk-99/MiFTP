@@ -119,6 +119,15 @@ static void check_timeout(void)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0);
 #endif
+#if defined(__linux__) && defined(TCP_QUICKACK)
+    // A fresh socket cannot race with incoming data resetting this hint.
+    int quick = 0;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &quick, sizeof quick) == 0) {
+        socklen_t length = sizeof quick;
+        miftp_ack_control(fd);
+        assert(getsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &quick, &length) == 0 && quick);
+    }
+#endif
     for (int sending = 0; sending <= 1; ++sending) {
         int option = sending ? SO_SNDTIMEO : SO_RCVTIMEO;
         assert(miftp_data_timeout(fd, sending) == 0);

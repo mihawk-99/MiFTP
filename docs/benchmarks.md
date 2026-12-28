@@ -61,6 +61,26 @@ Client order rotates across runs. All clients use passive FTP, binary files, equ
 
 The delay models command overhead only. It does not model packet loss, congestion or a particular WAN. The bandwidth limiter allows bursts, so a short sample may exceed the nominal cap.
 
+## Small files and delayed acknowledgements
+
+Some FTP servers hold a short completion reply until the client acknowledges the preceding reply. This can add a delay to every small file. On Linux, MiFTP watches for a wait of at least 20 ms while reading a completion or a split reply. It then asks TCP to acknowledge these messages promptly for the rest of that connection. The hint is optional and applies only to direct FTP and FTPS control connections. MiFTP still waits for the final reply and completes all file checks.
+
+On December 27, 2026, two optimized Linux builds ran in alternating order on a private pyftpdlib server. The baseline was `b15d71e` (binary `b938c0f30d0f`). The other build added the adaptive acknowledgement hint (`7a2d55937e91`). Each file was 8 KiB. Times are medians from command launch through exit. The server option `--nagle` enables coalescing on the control socket by switching off TCP_NODELAY.
+
+| Workload | Server | Workers | Pairs | Before | With hint | Client CPU before → after |
+|---|---|---:|---:|---:|---:|---:|
+| Download 300 files | Nagle | 2 | 4 | 6.561 s | 0.267 s | 0.102 → 0.064 s |
+| Upload 300 files | Nagle | 2 | 4 | 6.801 s | 0.545 s | 0.121 → 0.094 s |
+| Upload 4,200 files | Default | 8 | 14 | 3.469 s | 3.408 s | 0.822 → 0.826 s |
+
+With Nagle enabled the new build finished sooner in all eight comparisons. On the default server the results were close. The new build used less CPU in seven of 14 trials. The same commands and session counts were recorded in each pair. All 122,400 transferred files passed the content and timestamp checks. Real-world gains depend on server socket settings and network conditions.
+
+~~~sh
+python3 tests/performance_test.py before after --cli --case small --nagle --workers 2 --runs 4
+python3 tests/performance_test.py before after --cli --case wide --workers 8 --direction upload --runs 6
+python3 tests/performance_test.py after before --cli --case wide --workers 8 --direction upload --runs 8
+~~~
+
 ## Large files and concurrent uploads
 
 On Linux a verified plain FTP download can check each full 2 MiB buffer while writing it. The write still checks that the temporary file belongs to this transfer. MiFTP waits for both operations before reusing the buffer. This runs on a fresh transfer with spare CPU capacity and a single active transfer. A resumed file still needs verification of the earlier bytes.

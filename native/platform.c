@@ -113,6 +113,8 @@ int miftp_open_windows_hosts(const char *name, FILE **input)
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #ifdef __linux__
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #if __has_include(<linux/openat2.h>)
@@ -221,6 +223,19 @@ int miftp_local_space(const char *path, uint64_t *unit, uint64_t *blocks, uint64
 #endif
     return 0;
 }
+
+#ifdef __linux__
+// Best effort only. The next control reply must still be read normally.
+void miftp_ack_control(int fd)
+{
+#ifdef TCP_QUICKACK
+    const int enabled = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &enabled, sizeof enabled);
+#else
+    (void)fd;
+#endif
+}
+#endif
 
 // A blocking FTP data socket gets one 100 ms interval per call.
 int miftp_data_timeout(uint64_t handle, uint8_t sending)

@@ -27,7 +27,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 # Number of files, bytes each, delay for each control command, per-connection bytes/s.
-CASES = {"small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
+CASES = {"wide": (4200, 8192, 0, 0), "small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
          # Each large workload has a short final chunk after full buffers.
          "large": (1, 128 * MIB + 11, 0, 0), "parallel": (16, 8 * MIB + 13, 0, 0),
          "burst": (32, 4 * MIB + 17, 0, 0),
@@ -56,7 +56,7 @@ def wait(child, predicate, timeout=20):
 
 
 @contextmanager
-def endpoint(remote, stats, delay, rate, case, wait_refresh=False):
+def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import ThrottledDTPHandler
     from pyftpdlib.ioloop import IOLoop
@@ -84,6 +84,10 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False):
             dtp_handler = Limited
 
         def on_connect(self):
+            if nagle:
+                # Coalesce short control replies until the previous bytes
+                # are acknowledged. Leave the data sockets unchanged.
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
             if case == "allo":
                 # pyftpdlib implements ALLO with a 202 (unnecessary) reply.
                 self._extra_feats = [*self._extra_feats, "ALLO"]
@@ -219,7 +223,7 @@ def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False):
     return args + ["gui", "/"]
 
 
-def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False):
+def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False, nagle=False):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -253,7 +257,9 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     if verify:
         stats["copies"] = Counter()
     timing = {}
-    with endpoint(remote, stats, delay, rate, case, wait_refresh) as port:
+    if nagle:
+        timing["nagle"] = True
+    with endpoint(remote, stats, delay, rate, case, wait_refresh, nagle) as port:
         fz = client == "FileZilla"
         cmd = (filezilla(home, local, port, workers) if fz else
                miftp(client, home, local, port, workers, upload, cli, case == "ftps", verify))
@@ -369,7 +375,7 @@ def inside(opts):
                 for client in clients[offset:] + clients[:offset]:
                     with tempfile.TemporaryDirectory(dir="/bench") as tmp:
                         record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
-                                       opts["policy"], opts["wait_refresh"], opts["verify"])
+                                       opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"])
                         results.append(record)
                         print(json.dumps(record), flush=True)
     for client in opts["clients"]:
@@ -389,6 +395,8 @@ def main():
     args.add_argument("--workers", type=int, default=2, help="1–128 for MiFTP, up to 10 with FileZilla")
     args.add_argument("--verify", action="store_true",
                       help="Enable MiFTP SHA-256 verification and include readback in transfer times")
+    args.add_argument("--nagle", action="store_true",
+                      help="Enable Nagle's algorithm on the server's FTP control sockets")
     args.add_argument("--case", choices=CASES, action="append")
     args.add_argument("--direction", choices=("download", "upload"), action="append")
     args.add_argument("--no-filezilla", action="store_true")
@@ -438,7 +446,7 @@ def main():
         clients.append(path.name)
         binds += ["--ro-bind", path.resolve(), "/clients/" + path.name]
     data = dict(clients=clients, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
-                wait_refresh=opts.wait_refresh, verify=opts.verify,
+                wait_refresh=opts.wait_refresh, verify=opts.verify, nagle=opts.nagle,
                 case=opts.case or ["small", "delay", "limited"], direction=opts.direction or ["download", "upload"])
     # Do not inherit any sockets, processes, saved sites, credentials, home or
     # desktop from the host. The tested binaries have only loopback networking.

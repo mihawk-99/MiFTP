@@ -107,6 +107,8 @@ def check_imports(sources, target):
             errors.append(f"{name} struct expected ({fields}), got {sorted(records.get(name, []))}")
     if not windows and "miftp_dialog_taskbar" in imports:
         errors.append("unexpected Windows taskbar binding")
+    if "miftp_ack_control" in imports:
+        errors.append("unexpected Linux TCP binding")
     for name in ("renameat2", "statvfs", "fchmodat"):
         if name in imports:
             errors.append(f"unexpected direct binding {name}")
