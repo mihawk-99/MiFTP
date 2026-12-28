@@ -124,6 +124,16 @@ The initial selection still visits every file and varied with load, including on
 BLOOD_NO_VERDICT_CACHE=1 MIFTP_MILLION_TESTS=1 blood --frozen test --release --show-output -k "Shift navigation"
 ```
 
+## Typing a filename prefix
+
+The desktop and terminal search in display order. They compare matching bytes directly and use Unicode case folding when a non-ASCII character differs. This preserves matches such as `K` and `k` even though they occupy different numbers of bytes.
+
+Six alternating pairs on one Linux CPU core compared `2dd4b72` with this change alone in Blood 0.0.23 release tests. Extending `archive-session-` with `z` to reach the last of a million synthetic filenames took a median 119.1 ms before and 13.5 ms after. Under varying load, the runs ranged from 79.2 to 263.6 ms before and 9.5 to 19.8 ms after. An absent single letter took 26.1 and 24.8 ms respectively. These checks measure name matching without rendering, I/O or an auxiliary index.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 MIFTP_MILLION_TESTS=1 blood --frozen test --release --show-output -k "Type to select searches"
+```
+
 ## Preparing large selections
 
 A selection records each file's size and modification time so MiFTP can spot changes before it starts a job. In a large folder, building an index of every name used to delay even a single selection. MiFTP now follows the order in the pane and builds an index only if the order of dropped files requires it.

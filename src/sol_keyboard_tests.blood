@@ -344,3 +344,33 @@ test "Type to select keeps filename punctuation and Shift inside a prefix" {
         }
     }
 }
+
+test "Type to select searches a shared filename prefix in display order" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 } else { 1024u64 }
+        let items = Vec.with_capacity<RemoteEntry>(n)
+        for i in 0..n-1 { items.push(RemoteEntry { name: "archive-session-$i" }) }
+        items.push(RemoteEntry { name: "Archive-Session-Zéro" })
+        let find = TypeAhead { prefix: "archive-session-", last: 1 }
+        let allocated = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        assert type_to_find(mut find, items, .Some(0), 'z', 2) == .Some(n-1)
+        let elapsed = (std.perf.now_ns()-start)/1000
+        let miss = std.perf.now_ns()
+        assert type_to_find(mut find, items, .Some(n-1), 'w', 1000000000) is .None
+        let absent = (std.perf.now_ns()-miss)/1000
+        let bytes = std.perf.heap_bytes()-allocated
+        if n > 1024 { std.sys.Stdio.eprintln("Prefix $n shared=$elapsed us miss=$absent us bytes=$bytes") }
+    }
+}
+
+test "Type to select respects Unicode case folding at ASCII boundaries" {
+    for (name, prefix) in [("aKilo.txt", "AKi"), ("aKilo.txt", "AKi"),
+                           ("Long ſ.txt", "long S"), ("AS", "aſ"),
+                           ("CAFÉ", "café"), ("résumé", "RÉ"), ("Σς", "σΣ")] {
+        assert name_starts_with(name, prefix)
+        assert !name_starts_with(name, "${prefix}!")
+    }
+    assert !name_starts_with("Ś", "s") && !name_starts_with("ß", "ss")
+    assert !name_starts_with("test", "tests") && !name_starts_with("_test", "-")
+}

@@ -171,7 +171,7 @@ priv struct TypeAhead {
     last: u64 = 0
 }
 
-priv fn name_starts_with(name: str, prefix: str) -> bool {
+priv fn unicode_name_starts_with(name: str, prefix: str) -> bool {
     let chars = name.chars()
     for want in prefix.chars() {
         let .Some(c) = chars.next() else { return false }
@@ -180,9 +180,28 @@ priv fn name_starts_with(name: str, prefix: str) -> bool {
     true
 }
 
+priv fn name_starts_with(name: str, prefix: str) -> bool {
+    let bytes: [u8] = name
+    let wanted: [u8] = prefix
+    for i in 0..std.num.min(bytes.len, wanted.len) {
+        let a = bytes[i]
+        let b = wanted[i]
+        if a == b { continue }
+        // Simple Unicode folding can change byte length, even between
+        // an ASCII letter and a non-ASCII scalar. Restart at a boundary.
+        if (a | b) >= 128 { return unicode_name_starts_with(name, prefix) }
+        if std.text.ascii_lower(a) != std.text.ascii_lower(b) { return false }
+    }
+    bytes.len >= wanted.len
+}
+
 priv fn find_prefix(items: Vec<RemoteEntry>, start: u64, prefix: str) -> Option<u64> {
-    for offset in 0..items.len() {
-        let i = (start + offset)%items.len()
+    if items.is_empty() { return .None }
+    let first = start%items.len()
+    for i in first..items.len() {
+        if name_starts_with(items[i].name, prefix) { return .Some(i) }
+    }
+    for i in 0..first {
         if name_starts_with(items[i].name, prefix) { return .Some(i) }
     }
     .None
