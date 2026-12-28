@@ -23,6 +23,10 @@ priv struct Desktop {
     tip: HoverTip = HoverTip {}
     pressed_row: str = ""
     pressed_control: Option<Rect> = .None
+    drawn_queue_revision: u64 = 0
+    drawn_queue_ns: u64 = 0
+    drawn_queue_top: u64 = 0
+    drawn_tab: TransferTab = .Waiting
     drag_handle: u64 = 0
     outgoing: Option<Drag> = .None
     outgoing_key: str = ""
@@ -190,14 +194,23 @@ priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
     let seconds = (std.perf.now_ns() - d.start).to_f64()/1000000000.0
     let frame = compose_frame(mut d, s, scale, seconds, mut area)
     if frame == 0 { return false }
+    let moved = d.dirty && (d.drawn_queue_revision != s.queue_view_revision ||
+                             d.drawn_tab != s.chosen_tab || d.drawn_queue_top != s.queue_top)
     d.dirty = false
     Sol.flush(frame)
     let pitch = Sol.stride(frame)
     // SDL accepts a pointer to the first updated ARGB32 pixel and the
     // original row stride. The update rectangle is in device pixels.
     let offset = area.y.to_u64()*pitch.to_u64() + 4*area.x.to_u64()
-    Sol.update(d.texture, mut area, Sol.pixels(frame) + offset, pitch) &&
-        Sol.blit(d.renderer, d.texture, 0, 0) && Sol.present(d.renderer)
+    let shown = Sol.update(d.texture, mut area, Sol.pixels(frame) + offset, pitch) &&
+                Sol.blit(d.renderer, d.texture, 0, 0) && Sol.present(d.renderer)
+    if shown && moved {
+        d.drawn_queue_revision = s.queue_view_revision
+        d.drawn_queue_top = s.queue_top
+        d.drawn_tab = s.chosen_tab
+        d.drawn_queue_ns = Sol.ticks_ns()
+    }
+    shown
 }
 
 priv fn scroll_pane(mut pane: Browser, rows: u64, amount: f64) {
@@ -384,6 +397,10 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
         if ((ev.a >> 16) & 255) > 1 && d.pressed_control is .Some(r) && inside(r, x, y) { return }
         d.pressed_control = if queue_control(a) { .Some(target.bounds) } else { .None }
     }
+    // A worker can finish while a click is already queued for the old
+    // frame. The row under that button may now be a different file.
+    if ev.kind == 0x401 && ev.timestamp != 0 && ev.timestamp < d.drawn_queue_ns &&
+       (queue_control(a) || a is .QueueItem(_)) { return }
     if ev.kind == 0x401 && button == 2 && a is .SwitchTab(index) && interactive(s) {
         close_tab(mut s, index)
         d.dirty = true

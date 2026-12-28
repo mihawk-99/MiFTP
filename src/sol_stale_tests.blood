@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "A queued Cancel click cannot move to another file after a worker finishes" {
+    provide { Sol, SolTest, DesktopEvents, std.sys.Host, std.tasks.PoolTasks } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"Queue controls", 1280, 760, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        let d = Desktop { window: win, renderer, art: load_art(), hand: 0, beam: 0, start: 0 }
+        defer drop_art(d.art)
+        defer destroy_layers(d)
+        let s = fixture()
+        s.connected = true
+        s.prefs.light = true
+        let job = queue_test_job(s, .Upload, "/source/a", "/target", 2)
+        job.paths.push("/source/b")
+        begin_job(mut s, move job)
+        s.pending = .None
+        assert resize(mut d, mut s) && present(mut d, s)
+        let r = fit_target(d.hits, .RemoveItem(0))
+        let ev: SdlEvent = std.Default.default()
+        while Sol.poll(mut ev) {}
+        ev = std.Default.default()
+        ev.kind = 0x401
+        ev.a = 0x010101
+        ev.b = std.f32.to_bits(((r.x+5.0)*d.layout.scale).to_f32())
+        ev.c = std.f32.to_bits(((r.y+5.0)*d.layout.scale).to_f32())
+        assert DesktopEvents.push(mut ev)
+        // Before the desktop drains the click, a progress sample archives A.
+        s.running[0].outcome = FILE_OK
+        sync_queue_rows(mut s)
+        d.dirty = true
+        paint_and_wait(mut d, mut s, false, true)
+        assert s.running[0].archived && s.pending_rows == [1u64]
+        assert !s.running[1].cancelled
+        // A fresh click can still stop B at the same coordinates,
+        // even if a progress redraw intervenes.
+        ev.timestamp = 0
+        assert DesktopEvents.push(mut ev)
+        s.running[1].progress = 0.5
+        s.running[1].size = 1024
+        update_pending_rows(mut s, RowChanges { touched: [1u64] })
+        d.dirty = true
+        paint_and_wait(mut d, mut s, false, true)
+        assert s.running[1].cancelled
+    }
+}
