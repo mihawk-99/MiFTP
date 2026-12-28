@@ -522,11 +522,12 @@ def busy_logins(tmp):
     print("PASS adaptive transfers keep healthy sessions after login limits")
 
 
-def busy_retry_listing(tmp, limit, nested=False):
+def busy_retry_listing(tmp, limit, nested=False, upload=False):
     # On 425 the scanner is still logged in beside its pending peer.
     # On 421 a late peer can claim the scanner's only login during backoff.
     root = tmp / "server"
-    source = root / "batch" / ("sub" if nested else "")
+    root.mkdir(parents=True)
+    source = (tmp if upload else root) / "batch" / ("sub" if nested else "")
     source.mkdir(parents=True)
     for i in range(3):
         (source / str(i)).write_bytes(str(i).encode())
@@ -556,7 +557,11 @@ def busy_retry_listing(tmp, limit, nested=False):
                 active.add(self)
             if nested and line == "LIST /batch/sub" and events.count("LIST") == 3:
                 return self.respond("425 Cannot open nested data channel")
-            if not nested and line == "LIST /batch" and events.count("LIST") == 2:
+            # An interrupted MKD can free the only server slot for a
+            # speculative login just as an interrupted download LIST can.
+            retry = (line == "MKD /batch" and events.count("MKD") == 1 if upload else
+                     line == "LIST /batch" and events.count("LIST") == 2)
+            if not nested and retry:
                 if not peer.wait(2):
                     return self.respond("451 Expected a concurrent login")
                 if limit == 2:
@@ -571,16 +576,23 @@ def busy_retry_listing(tmp, limit, nested=False):
     thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
     thread.start()
     try:
+        args = ("upload", source, "/") if upload else ("download", "/batch", tmp)
         run("127.0.0.1", server.socket.getsockname()[1], "--retries", "1",
-            "-j", "1" if nested else "2", "download", "/batch", tmp)
+            "-j", "1" if nested else "2", *args)
     finally:
         server.close_all()
         thread.join(timeout=2)
         assert not thread.is_alive()
-    assert events.count("LIST") == (4 if nested else 3) and events.count("RETR") == 3, events
-    assert events.index("RETR") > max(i for i, cmd in enumerate(events) if cmd == "LIST"), events
-    assert all(p.read_bytes() == (tmp / p.relative_to(root)).read_bytes() for p in source.iterdir())
-    print("PASS a retried listing can reclaim its login with a server limit of", limit)
+    if upload:
+        assert events.count("MKD") == 2 and events.count("LIST") == 1, events
+    else:
+        assert events.count("LIST") == (4 if nested else 3), events
+    transfer = "STOR" if upload else "RETR"
+    assert events.count(transfer) == 3, events
+    assert events.index(transfer) > max(i for i, cmd in enumerate(events) if cmd == "LIST"), events
+    copies = (root if upload else tmp) / "batch" / ("sub" if nested else "")
+    assert all(p.read_bytes() == (copies / p.name).read_bytes() for p in source.iterdir())
+    print("PASS retried", "upload" if upload else "download", "reclaims its login with a server limit of", limit)
 
 
 def scan_retry_budget(tmp):
@@ -758,6 +770,7 @@ def main():
         for limit in (1, 2):
             busy_retry_listing(tmp / f"retry-{limit}", limit)
         busy_retry_listing(tmp / "retry-nested", 1, nested=True)
+        busy_retry_listing(tmp / "retry-upload", 1, upload=True)
         scan_retry_budget(tmp / "retry-budget")
         busy_download_start(tmp / "warm-busy")
         busy_download_start(tmp / "late-busy", staggered=True)

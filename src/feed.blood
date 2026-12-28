@@ -366,11 +366,11 @@ priv fn scan_folder(root: ScanDir, relative: str, upload: bool) -> ScanDir
 // an individual file. Do this even for empty directories and even if
 // login overlapped local discovery. Never recreate a missing original.
 priv fn enter_upload_folder(mut cli: FtpClient, folder: str, required: bool, target: Option<Replacement>,
-                            retries: u64, slots: TransferSlots) -> str
+                            retries: u64, slots: TransferSlots, peers: std.sync.WaitFlag) -> str
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if target is .Some(expected) {
-        let entries = scan_directory(mut cli, .ExistingFolder, folder, retries, slots)?
+        let entries = scan_upload_folder(mut cli, .ExistingFolder, folder, retries, slots, peers)?
         let entry: view RemoteEntry = entries[0]
         if (!expected.identity.is_empty() && expected.identity != listing_unique(entry)) ||
            (expected.mode is .Some(_) && expected.mode != access_bits(entry.mode)) ||
@@ -380,15 +380,26 @@ priv fn enter_upload_folder(mut cli: FtpClient, folder: str, required: bool, tar
         return listing_unique(entry)
     }
     let kind: ScanRequest = if required { .NewFolder } else { .CreateChild }
-    let entries = scan_directory(mut cli, kind, folder, retries, slots)?
+    let entries = scan_upload_folder(mut cli, kind, folder, retries, slots, peers)?
     if entries.is_empty() { "" } else { listing_unique(entries[0]) }
 }
 
-priv fn confirm_upload_folder(mut cli: FtpClient, path: str, identity: str, retries: u64, slots: TransferSlots)
+priv fn confirm_upload_folder(mut cli: FtpClient, path: str, identity: str, retries: u64,
+                              slots: TransferSlots, peers: std.sync.WaitFlag)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    let current = scan_directory(mut cli, .ConfirmFolder, path, retries, slots)?
+    let current = scan_upload_folder(mut cli, .ConfirmFolder, path, retries, slots, peers)?
     if listing_unique(current[0]) != identity { fail FtpError { msg: "Destination changed since listing: $path" } }
+}
+
+// A speculative login can take the scanner's only account slot during
+// reconnect. Release those logins before retrying any upload folder step.
+priv fn scan_upload_folder(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64,
+                           slots: TransferSlots, peers: std.sync.WaitFlag) -> Vec<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let check = ListingCheck {}
+    scan_notified(mut cli, kind, path, retries, slots, mut check, { => peers.notify_all() }) { _ => }?
 }
 
 // A selected directory grants replacement rights for its children only
@@ -528,7 +539,9 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
         let modes: Vec<Option<u32>> = []
         let prepare = relative.is_empty() && dir.remote.starts_with("/") && reusable_scan(scanner[0], job, meter)
         if upload {
-            if !job.recovering && !prepare { identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots)? }
+            if !job.recovering && !prepare {
+                identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots, startup.peers)?
+            }
             let entries = try { std.sys.Fs.list(dir.local)? }
                           catch { e => fail FtpError { msg: "Cannot list ${dir.local} ($e)" } }
             for ent in entries {
@@ -578,7 +591,9 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
                     prepare_scan(meter, slots, true, std.num.min(page.files.len(), flow_limit(slots, meter.quota, true)))
                 }
             }
-            if upload { identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots)? }
+            if upload {
+                identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots, startup.peers)?
+            }
         }
         if upload && !job.recovering {
             if relative.is_empty() { root_identity = identity.clone() }
@@ -588,9 +603,11 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
             if !page.files.is_empty() && (!identity.is_empty() || !root_identity.is_empty()) {
                 let first_path = join_remote_path(root.remote, page.files[0].name)
                 let _ = cached_candidate(mut scanner[0], queue, first_path, "")?
-                if !identity.is_empty() { confirm_upload_folder(mut scanner[0], dir.remote, identity, retries, slots)? }
+                if !identity.is_empty() {
+                    confirm_upload_folder(mut scanner[0], dir.remote, identity, retries, slots, startup.peers)?
+                }
                 if !relative.is_empty() && !root_identity.is_empty() {
-                    confirm_upload_folder(mut scanner[0], root.remote, root_identity, retries, slots)?
+                    confirm_upload_folder(mut scanner[0], root.remote, root_identity, retries, slots, startup.peers)?
                 }
             }
         }
@@ -814,7 +831,9 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
                 fail FtpError { msg: "$path changed since comparison. Compare again." }
             }
         }
-        if upload { let _ = enter_upload_folder(mut scanner[0], remote, must_create, approved, job.opts.max_retries, slots)? }
+        if upload {
+            let _ = enter_upload_folder(mut scanner[0], remote, must_create, approved, job.opts.max_retries, slots, startup.peers)?
+        }
         else { ensure_download_dir(local)? }
         if !meter.rows.is_empty() {
             expect_file(row_meter(meter, i), 0)
