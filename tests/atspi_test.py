@@ -494,14 +494,25 @@ class AnnouncementTest(DesktopTest):
             for key in (state.SHOWING, state.ACTIVE, state.SELECTED):
                 self.assertFalse(child.get_state_set().contains(key))
         self.check_cache()
+        # SDL 3.2 can reclaim focus on remap under Xvfb. Establish both
+        # focus transitions explicitly, including the restore announcement.
         self.tool("windowmap", "--sync", self.window)
+        self.tool("windowfocus", "--sync", self.window)
+        self.expect("Site local")
+        self.assertTrue(source.get_state_set().contains(state.SHOWING))
+        self.assertTrue(source.get_state_set().contains(state.FOCUSED))
+        self.assertEqual(self.active("local_item").get_name(), "BBB")
+
         # A mapped but unfocused window is visible without sharing its selection.
+        root = self.tool("search", "--maxdepth", "0", "--name", "^$")
+        self.tool("windowfocus", "--sync", root)
         for _ in range(50):
             time.sleep(.02)
             source.clear_cache()
-            if source.get_state_set().contains(self.spi.StateType.SHOWING):
+            if not source.get_state_set().contains(state.FOCUSED):
                 break
-        self.assertTrue(source.get_state_set().contains(self.spi.StateType.SHOWING))
+        self.assertFalse(source.get_state_set().contains(state.FOCUSED))
+        self.assertTrue(source.get_state_set().contains(state.SHOWING))
         self.assertEqual(source.get_name(), "")
         for child in self.nodes.values():
             child.clear_cache()
