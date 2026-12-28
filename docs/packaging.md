@@ -25,6 +25,8 @@ The plain Linux executable works without FUSE. The AppImage is an alternative fo
 
 The Linux jobs use the locked Blood toolchain and Debian 13. Windows and Mac builds compile the Blood modules into native objects, then link the system adapters and package the libraries on matching runners. Each runner copies the finished download into an empty folder and tests a verified FTP upload and download. Linux also exercises the desktop. Only the publishing job can write releases. It checks the seven filenames, executable formats and architectures, uploads a draft, verifies the assets and publishes a prerelease tagged `preview-<full commit SHA>`. Rerunning the job can finish a matching draft and leaves an existing published release alone.
 
+To rebuild a failed preview after a packaging fix, use **Actions → MiFTP prereleases → Run workflow** and enter the full source commit SHA. The workflow checks that it belongs to the selected branch and uses that revision’s application, resources, dependency lock and tests with the current packaging tools.
+
 To test the release gates locally, run `python3 packaging/prerelease_test.py`. To test a finished file, install pyftpdlib and run `python3 packaging/portable_test.py /path/to/MiFTP-linux-x86_64`. The test uses loopback and a disposable profile.
 
 ## Local Linux packages

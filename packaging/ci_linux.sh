@@ -17,7 +17,7 @@ case "$arch" in
 esac
 work=$(mktemp -d "$RUNNER_TEMP/miftp.XXXXXXXX")
 export BLOOD_CPU=generic BLOOD_NO_VERDICT_CACHE=1 XDG_CACHE_HOME="$work/cache"
-SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+SOURCE_DATE_EPOCH=$(git -c safe.directory="$PWD" log -1 --format=%ct "$MIFTP_REVISION")
 export SOURCE_DATE_EPOCH
 mkdir "$work/compiler" out
 curl -fsSL --retry 4 "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-$suffix.tar.gz" -o "$work/blood.tar.gz"

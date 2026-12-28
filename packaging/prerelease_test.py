@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from portable import manifest
-from prerelease import ASSETS, publish, pushed, release_files
+from prerelease import ASSETS, prepare, publish, pushed, release_files
 
 
 class Prerelease(unittest.TestCase):
@@ -63,6 +63,41 @@ class Prerelease(unittest.TestCase):
         self.assertEqual(pushed(event, self.head), [self.other, self.head])
         self.assertEqual(pushed({"deleted": True}, self.head), [])
         self.assertEqual(pushed({}, self.head), [self.head])
+        self.assertEqual(pushed({"inputs": {"revision": self.other}}, self.head), [self.other])
+
+    def test_rebuild_keeps_current_tooling_and_trusts_only_the_container_checkout(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c",
+                                            "user.email=fixture@example.invalid", *args],
+                                           cwd=self.root, text=True).strip()
+
+        git("init", "-q")
+        for directory in ("src", "native", "tests", "assets", "packaging"):
+            (self.root / directory).mkdir()
+            (self.root / directory / "file").write_text("source")
+        for path in ("package.blood", "package.lock", "LICENSE"):
+            (self.root / path).write_text("source")
+        git("add", ".")
+        git("commit", "-qm", "fixture")
+        source = git("rev-parse", "HEAD")
+        (self.root / "packaging/file").write_text("current")
+        (self.root / "src/file").write_text("current")
+        git("commit", "-qam", "fixture update")
+        head = git("rev-parse", "HEAD")
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with patch.dict(os.environ, GITHUB_ACTIONS="true", GITHUB_WORKSPACE=str(self.root),
+                            GIT_TEST_ASSUME_DIFFERENT_OWNER="1", GIT_CONFIG_GLOBAL=os.devnull):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL)
+                prepare(source, head)
+                self.assertEqual((self.root / "src/file").read_text(), "source")
+                self.assertEqual((self.root / "packaging/file").read_text(), "current")
+                with self.assertRaises(ValueError):
+                    prepare(source, self.other)
+        finally:
+            os.chdir(previous)
 
     def test_reject_malformed_input_and_unsafe_bundle_names(self):
         with self.assertRaises(ValueError):

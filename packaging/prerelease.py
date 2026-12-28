@@ -34,13 +34,35 @@ def revision(value):
     return value
 
 
+def git(*args):
+    # In a job container the checkout belongs to the host runner UID.
+    # Limit the exception to this checkout for this invocation only.
+    return ["git", "-c", "safe.directory=" + Path.cwd().as_posix(), *args]
+
+
+def prepare(sha, head):
+    revision(sha)
+    revision(head)
+    if os.environ.get("GITHUB_ACTIONS") != "true" or Path(os.environ["GITHUB_WORKSPACE"]).resolve() != Path.cwd():
+        raise ValueError("Source selection requires the disposable Actions workspace")
+    if command(*git("rev-parse", "HEAD")) != head:
+        raise ValueError("Unexpected workflow checkout")
+    if sha != head:
+        # A later packaging fix can rebuild an earlier source revision.
+        # Never execute packaging scripts from the requested old commit.
+        subprocess.run(git("merge-base", "--is-ancestor", sha, head), check=True)
+        subprocess.run(git("restore", "--source", sha, "--worktree", "--", "src", "native", "assets",
+                           "package.blood", "package.lock", "LICENSE", "tests"), check=True)
+    print("MiFTP source", sha, "packaging", head)
+
+
 def pushed(event, head):
     revision(head)
     if event.get("deleted"):
         return []
     before = event.get("before")
     if not before:  # workflow_dispatch
-        return [head]
+        return [revision(event.get("inputs", {}).get("revision") or head)]
     revision(before)
     if before != "0" * 40 and not subprocess.run(
             ["git", "cat-file", "-e", before + "^{commit}"], stderr=subprocess.DEVNULL).returncode:
@@ -136,10 +158,13 @@ def publish(sha, folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--publish", metavar="SHA")
     parser.add_argument("--assets", type=Path, default=Path("downloads"))
     args = parser.parse_args()
-    if args.publish:
+    if args.prepare:
+        prepare(os.environ["MIFTP_REVISION"], os.environ["GITHUB_SHA"])
+    elif args.publish:
         publish(args.publish, args.assets)
     else:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
