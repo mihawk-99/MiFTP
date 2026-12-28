@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Queue preflight keeps the latest selection through an overwrite prompt" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    job.paths = ["/src/a", "/src/b"]
+    s.queue.push_back(move job)
+    select_queue(mut s, 0, false, false)
+    let .Some(batch) = next_ready(mut s) else { assert false; return }
+    begin_job(mut s, batch.clone())
+    s.pending = .None
+    select_queue(mut s, 1, false, false)
+    let reply = SolReply { conflicts: ["a"] }
+    assert finish_batch(mut s, BatchResult { id: 0, job: move batch, reply: move reply }, false)
+    resolve_conflict(mut s, .Confirm)
+    refresh_matches(mut s)
+    assert s.queue_caret == .Some(1) && !queue_selected(s, 0) && queue_selected(s, 1)
+    queue_key(mut s, 127, false, false, false)
+    assert !s.running[0].cancelled && s.running[1].cancelled
+}
+
+test "Queue preflight never restores old selections when a parallel conflict is deferred" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    job.paths = ["/src/a", "/src/b"]
+    s.queue.push_back(move job)
+    select_queue(mut s, 0, false, false)
+    let .Some(batch) = next_ready(mut s) else { assert false; return }
+    begin_job(mut s, batch.clone())
+    s.pending = .None
+    clear_queue_marks(mut s)
+    let reply = SolReply { conflicts: ["a"] }
+    assert finish_batch(mut s, BatchResult { id: 0, job: move batch, reply: move reply }, true)
+    assert s.queue.get(0) is .Some(held) && held.picks.is_empty()
+}
+
+test "Queue preflight follows remaining selected files after skipping a conflict" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    job.paths = ["/src/a", "/src/b", "/src/c"]
+    s.queue.push_back(move job)
+    select_queue(mut s, 1, false, false)
+    let .Some(batch) = next_ready(mut s) else { assert false; return }
+    begin_job(mut s, batch.clone())
+    s.pending = .None
+    let reply = SolReply { conflicts: ["a"] }
+    assert finish_batch(mut s, BatchResult { id: 0, job: move batch, reply: move reply }, false)
+    resolve_conflict(mut s, .Skip)
+    refresh_matches(mut s)
+    assert waiting_count(s) == 2 && s.queue_caret == .Some(0)
+    assert queue_marked(s) == 1 && queue_selected(s, 0)
+}

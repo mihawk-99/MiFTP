@@ -144,41 +144,34 @@ priv fn resolve_conflict(mut s: SolState, action: Action) {
     if !s.apply_all && clashes.len() > 1 {
         // Recheck the rest against a fresh listing after this item. Keep
         // the original selection order and the same destination.
-        let other = job.clone()
-        other.replacements = std.Map.new<str, Replacement>()
-        other.picks.clear()
-        job.picks.clear()
-        other.paths.clear()
-        other.sizes.clear()
-        other.origins.clear()
         let chosen = 0u64
         for i in 0..job.paths.len() {
-            if transfer_name(job, job.paths[i]) == clashes[0] { chosen = i; continue }
-            other.paths.push(job.paths[i].clone())
-            if i < job.sizes.len() { other.sizes.push(job.sizes[i]) }
-            if i < job.origins.len() { other.origins.push(job.origins[i]) }
+            if transfer_name(job, job.paths[i]) == clashes[0] { chosen = i; break }
         }
-        s.queue.push_front(move other)
-        job.paths = [job.paths[chosen].clone()]
-        if chosen < job.sizes.len() { job.sizes = [job.sizes[chosen]] }
-        else { job.sizes.clear() }
-        if chosen < job.origins.len() { job.origins = [job.origins[chosen]] }
-        else { job.origins.clear() }
+        let one = detach_path(mut job, chosen)
+        let other = std.mem.replace(mut job, move one)
+        other.replacements = std.Map.new<str, Replacement>()
+        if !other.paths.is_empty() { s.queue.push_front(move other) }
     }
     if action is .Skip {
         let skip = std.Set.new<str>()
         for item in clashes { let _ = skip.insert(item.clone()) }
         let kept: Vec<str> = []
+        let picks = QueuePicks {}
+        let endpoints = QueueEndpoints {}
         let sizes: Vec<u64> = []
         let origins: Vec<Option<QueueOrigin>> = []
         for i in 0..job.paths.len() {
             if !skip.contains_str(transfer_name(job, job.paths[i])) {
+                if job.picks.contains(i) { picks.set(kept.len(), true) }
+                copy_endpoints(mut endpoints, job.endpoints, i, kept.len())
                 kept.push(job.paths[i].clone())
                 if i < job.sizes.len() { sizes.push(job.sizes[i]) }
                 if i < job.origins.len() { origins.push(job.origins[i]) }
             }
         }
-        job.picks.clear()
+        job.picks = move picks
+        job.endpoints = endpoints
         job.paths = move kept
         job.sizes = move sizes
         job.origins = move origins
@@ -238,6 +231,7 @@ priv fn defer_edited_conflict(mut s: SolState, move job: SolJob) {
     let aliases = std.mem.replace(mut job.aliases, std.Map.new<str, str>())
     let change = std.mem.replace(mut job.change, FileChange {})
     job.picks.clear()
+    job.endpoints = QueueEndpoints {}
     job.sizes.clear()
     job.origins.clear()
     // Preserve the original tab, site limits and destination. Split only
@@ -257,6 +251,7 @@ priv fn defer_edited_conflict(mut s: SolState, move job: SolJob) {
         let n = batches.len()-1
         let name = basename_of(paths[i])
         if aliases.get_cloned_str(name) is .Some(alias) { batches[n].aliases.insert_str_view(name, move alias) }
+        restore_endpoints(mut batches[n], row)
         if row.selected { batches[n].picks.set(batches[n].paths.len(), true) }
         batches[n].paths.push(paths[i].clone())
         batches[n].sizes.push(row.size)

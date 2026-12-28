@@ -73,16 +73,6 @@ priv fn queue_selected(s: SolState, index: u64) -> bool {
     n < s.offline.len() && s.offline[n].selected
 }
 
-// Offline rows follow the live and waiting parents in the same selection.
-priv fn mark_rows(mut rows: Vec<TransferRow>, search: QueueSearch, range: QueueRange, base: u64, before: u64) -> u64 {
-    let extra = 0u64
-    for i in 0..rows.len() {
-        rows[i].selected = in_selection(search, range, rows[i].selected, base + i)
-        if i < before && rows[i].expanded { extra += rows[i].children.len() }
-    }
-    extra
-}
-
 // Arrow keys and single clicks replace at most one mark in the common
 // case. Keep row flags authoritative for Ctrl toggles, ranges and retries.
 priv fn mark_history(mut rows: Vec<TransferRow>, search: QueueSearch, range: QueueRange, before: u64,
@@ -110,18 +100,55 @@ priv fn mark_queue(mut s: SolState, range: QueueRange) {
     let _ = mark_queue_rows(mut s, range, 0)
 }
 
-// Shift and Select all can include a Ctrl+Space endpoint again. Its
-// identity stays the same, but its selection flag must follow the row
-// before the next worker completion moves it to another index.
-priv fn include_endpoint(mut choice: Option<RowChoice>, index: Option<u64>, range: QueueRange) {
-    if index is .Some(i) && i >= range.start && i < range.end &&
-       std.mem.replace(mut choice, .None) is .Some(row) {
-        row.selected = true
-        choice = .Some(move row)
+// The anchor and caret belong to source slots, even when two selected
+// transfers have identical paths and accounts. Store only these two
+// offsets on a waiting batch and move the flags with live or offline rows.
+@derive(Copy)
+priv struct QueueEndpoints {
+    anchor: Option<u64> = .None
+    caret: Option<u64> = .None
+}
+
+priv fn copy_endpoints(mut to: QueueEndpoints, from: QueueEndpoints, i: u64, offset: u64) {
+    if from.anchor == .Some(i) { to.anchor = .Some(offset) }
+    if from.caret == .Some(i) { to.caret = .Some(offset) }
+}
+
+priv fn restore_endpoints(mut job: SolJob, row: TransferRow) {
+    if row.anchored { job.endpoints.anchor = .Some(job.paths.len()) }
+    if row.focused { job.endpoints.caret = .Some(job.paths.len()) }
+}
+
+priv fn after_detach(position: Option<u64>, index: u64) -> Option<u64> {
+    let .Some(i) = position else { return .None }
+    if i == index { return .None }
+    .Some(if i > index { i-1 } else { i })
+}
+
+priv fn detach_endpoints(mut endpoints: QueueEndpoints, index: u64) -> QueueEndpoints {
+    let one = QueueEndpoints {}
+    copy_endpoints(mut one, endpoints, index, 0)
+    endpoints.anchor = after_detach(endpoints.anchor, index)
+    endpoints.caret = after_detach(endpoints.caret, index)
+    one
+}
+
+priv fn mark_endpoint(mut row: TransferRow, next: Option<QueueEndpoints>, index: u64) {
+    if next is .Some(cursor) {
+        row.anchored = cursor.anchor == .Some(index)
+        row.focused = cursor.caret == .Some(index)
     }
 }
 
-priv fn mark_job(mut job: SolJob, search: QueueSearch, range: QueueRange, base: u64, end: u64) {
+priv fn job_position(index: Option<u64>, base: u64, end: u64) -> Option<u64> {
+    if index is .Some(i) && i >= base && i < end { return .Some(i-base) }
+    .None
+}
+
+priv fn mark_job(mut job: SolJob, search: QueueSearch, range: QueueRange, base: u64, end: u64, next: Option<QueueEndpoints>) {
+    if next is .Some(cursor) {
+        job.endpoints = QueueEndpoints { anchor: job_position(cursor.anchor, base, end), caret: job_position(cursor.caret, base, end) }
+    }
     let filtered = filtering(search)
     let whole = !range.toggle && range.start <= base && end <= range.end
     let visible = if filtered && (whole || (range.keep && !job.picks.is_empty())) {
@@ -151,14 +178,19 @@ priv fn mark_job(mut job: SolJob, search: QueueSearch, range: QueueRange, base: 
     }
 }
 
-priv fn set_waiting_mark(mut s: SolState, i: u64, selected: bool) {
-    if i < s.pending_rows.len() { s.running[s.pending_rows[i]].selected = selected }
-    else { s.offline[i-s.pending_rows.len()].selected = selected }
+priv fn set_waiting_mark(mut s: SolState, i: u64, selected: bool, cursor: Option<QueueEndpoints>) {
+    if i < s.pending_rows.len() {
+        s.running[s.pending_rows[i]].selected = selected
+        mark_endpoint(mut s.running[s.pending_rows[i]], cursor, i)
+    } else {
+        s.offline[i-s.pending_rows.len()].selected = selected
+        mark_endpoint(mut s.offline[i-s.pending_rows.len()], cursor, i)
+    }
 }
 
 // Arrows, clicks and typing usually replace at most one mark. Fall back
 // to a complete walk for ranges, toggles and expanded line accounting.
-priv fn replace_waiting_mark(mut s: SolState, range: QueueRange, before: u64) -> bool {
+priv fn replace_waiting_mark(mut s: SolState, range: QueueRange, before: u64, cursor: Option<QueueEndpoints>) -> bool {
     let previous = std.mem.replace(mut s.waiting_mark, .None)
     if !s.queue.is_empty() || range.keep || range.toggle || (before > 0 && s.queue_expanded) ||
        range.end > range.start+1 || range.end > waiting_count(s) { return false }
@@ -166,29 +198,41 @@ priv fn replace_waiting_mark(mut s: SolState, range: QueueRange, before: u64) ->
     if in_selection(s.queue_search, range, false, range.start) { next.row = .Some(range.start) }
     let fast = false
     if previous is .Some(old) && current_mark(s, old) {
-        if old.row is .Some(i) { set_waiting_mark(mut s, i, false) }
-        if next.row is .Some(i) { set_waiting_mark(mut s, i, true) }
+        if old.row is .Some(i) { set_waiting_mark(mut s, i, false, cursor) }
+        if next.row is .Some(i) { set_waiting_mark(mut s, i, true, cursor) }
         fast = true
     }
     s.waiting_mark = .Some(move next)
     fast
 }
 
-priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 {
+priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64, cursor: Option<QueueEndpoints> = .None) -> u64 {
     if !(s.chosen_tab is .Waiting) {
         let above = if s.queue_expanded { before } else { 0u64 }
         if s.chosen_tab is .Failed { return mark_history(mut s.failed, s.queue_search, range, above, .Failed, mut s.history_marks) }
         return mark_history(mut s.succeeded, s.queue_search, range, above, .Successful, mut s.history_marks)
     }
-    if !range.toggle && range.start < range.end {
-        include_endpoint(mut s.anchor_row, s.queue_anchor, range)
-        include_endpoint(mut s.caret_row, s.queue_caret, range)
-    }
-    if replace_waiting_mark(mut s, range, before) { return 0 }
+    if replace_waiting_mark(mut s, range, before, cursor) { return 0 }
+    // Select all and filter refreshes leave focus intact. Decode explicit
+    // changes once, outside the loops over live and offline transfers.
+    let endpoints = cursor ?? QueueEndpoints {}
+    let anchor = endpoints.anchor ?? std.u64.MAX
+    let caret = endpoints.caret ?? std.u64.MAX
+    let update = cursor is .Some(_)
+    // A complete flat selection and Escape need no per-row membership checks.
+    let clear = range.end == 0 && !range.keep
+    let all = !update && !range.toggle && !range.keep && range.start == 0 && s.queue.is_empty() &&
+              range.end == waiting_count(s) && (!filtering(s.queue_search) || s.queue_search.order.len() == range.end)
+
     let extra = 0u64
     for i in 0..s.pending_rows.len() {
         let row = s.pending_rows[i]
-        s.running[row].selected = in_selection(s.queue_search, range, s.running[row].selected, i)
+        if update {
+            s.running[row].anchored = i == anchor
+            s.running[row].focused = i == caret
+        }
+        s.running[row].selected = if clear || all { all }
+                                  else { in_selection(s.queue_search, range, s.running[row].selected, i) }
         if i < before && s.running[row].expanded { extra += s.running[row].children.len() }
     }
     let base = s.pending_rows.len()
@@ -197,74 +241,71 @@ priv fn mark_queue_rows(mut s: SolState, range: QueueRange, before: u64) -> u64 
         let .Some(job) = s.queue.pop_front() else { break }
         if base < before { extra += expanded_files(job) }
         let end = base + job.paths.len()
-        mark_job(mut job, s.queue_search, range, base, end)
+        mark_job(mut job, s.queue_search, range, base, end, cursor)
         base = end
         s.queue.push_back(move job)
     }
-    extra + mark_rows(mut s.offline, s.queue_search, range, base, before - std.num.min(before, base))
+    for i in 0..s.offline.len() {
+        if update {
+            s.offline[i].anchored = base+i == anchor
+            s.offline[i].focused = base+i == caret
+        }
+        s.offline[i].selected = if clear || all { all }
+                                else { in_selection(s.queue_search, range, s.offline[i].selected, base+i) }
+        if base+i < before && s.offline[i].expanded { extra += s.offline[i].children.len() }
+    }
+    extra
 }
 
 priv fn clear_queue_cursor(mut s: SolState) {
     s.history_marks = HistoryMarks { tab: s.chosen_tab }
     s.queue_caret = .None
     s.queue_anchor = .None
-    s.caret_row = .None
-    s.anchor_row = .None
 }
 
-// A waiting position can move while a key is held down. Remember just
-// the two endpoints, independently of the size of the highlighted range.
-priv fn same_position(row: TransferRow, old: RowChoice) -> bool {
-    row.selected == old.selected && row.op == old.op && row.local == old.local && row.remote == old.remote &&
-    "${row.protocol}/${row.host}:${row.port}/${row.user}" == old.owner
+// A row can move while a key is held down. Check the previous position
+// first so ordinary navigation still takes constant time on flat lists.
+priv fn endpoint_row(row: TransferRow, anchor: bool) -> bool {
+    if anchor { row.anchored } else { row.focused }
 }
 
-priv fn waiting_position(s: SolState, old: RowChoice, index: u64) -> Option<u64> {
-    if (!filtering(s.queue_search) || includes_parent(s.queue_search, index)) &&
-       choose_waiting(s, index) is .Some(now) && now.selected == old.selected && now.op == old.op &&
-       now.owner == old.owner && now.local == old.local && now.remote == old.remote { return .Some(index) }
-    // Ctrl+Space can leave focus on an unselected file. Do not move that
-    // focus to another, possibly unrelated, unselected copy of the path.
-    if !old.selected { return .None }
-    // A completed active file cannot move into the waiting or offline jobs.
+priv fn waiting_position(s: SolState, index: u64, anchor: bool) -> Option<u64> {
+    if index < s.pending_rows.len() && endpoint_row(s.running[s.pending_rows[index]], anchor) { return .Some(index) }
     if s.queue_search.mode is .Active {
         for i in s.queue_search.order {
-            if same_position(s.running[s.pending_rows[i]], old) { return .Some(i) }
+            if endpoint_row(s.running[s.pending_rows[i]], anchor) { return .Some(i) }
         }
         return .None
     }
-    for i in 0..s.pending_rows.len() {
-        if same_position(s.running[s.pending_rows[i]], old) { return .Some(i) }
-    }
     let base = s.pending_rows.len()
-    let path = if old.op is .Upload { old.local } else { old.remote }
     for j in 0..s.queue.len() {
         let .Some(job) = s.queue.get(j) else { break }
-        if job.op == old.op && !job.picks.is_empty() {
-            for i in 0..job.paths.len() {
-                if job.picks.contains(i) && job.paths[i] == path && same_position(transfer_header(job, i), old) { return .Some(base + i) }
-            }
-        }
+        let at = if anchor { job.endpoints.anchor } else { job.endpoints.caret }
+        if at is .Some(i) && i < job.paths.len() { return .Some(base+i) }
         base += job.paths.len()
     }
+    if index >= base && index-base < s.offline.len() && endpoint_row(s.offline[index-base], anchor) { return .Some(index) }
+    for i in 0..s.pending_rows.len() {
+        if endpoint_row(s.running[s.pending_rows[i]], anchor) { return .Some(i) }
+    }
     for i in 0..s.offline.len() {
-        if same_position(s.offline[i], old) { return .Some(base + i) }
+        if endpoint_row(s.offline[i], anchor) { return .Some(base+i) }
     }
     .None
+}
+
+priv fn visible_endpoint(s: SolState, index: u64, anchor: bool) -> Option<u64> {
+    let .Some(i) = waiting_position(s, index, anchor) else { return .None }
+    if filtering(s.queue_search) && !includes_parent(s.queue_search, i) { return .None }
+    .Some(i)
 }
 
 priv fn refresh_queue_cursor(mut s: SolState) {
     if !(s.chosen_tab is .Waiting) { return }
     let together = s.queue_anchor == s.queue_caret
-    if s.queue_caret is .Some(i) && s.caret_row is .Some(old) {
-        s.queue_caret = waiting_position(s, old, i)
-    }
+    if s.queue_caret is .Some(i) { s.queue_caret = visible_endpoint(s, i, false) }
     if together { s.queue_anchor = s.queue_caret }
-    else if s.queue_anchor is .Some(i) && s.anchor_row is .Some(old) {
-        s.queue_anchor = waiting_position(s, old, i)
-    }
-    if s.queue_caret is .None { s.caret_row = .None }
-    if s.queue_anchor is .None { s.anchor_row = .None }
+    else if s.queue_anchor is .Some(i) { s.queue_anchor = visible_endpoint(s, i, true) }
 }
 
 priv fn show_waiting(mut s: SolState) {
@@ -274,7 +315,7 @@ priv fn show_waiting(mut s: SolState) {
 }
 
 priv fn clear_queue_marks(mut s: SolState) {
-    mark_queue(mut s, QueueRange { start: 0, end: 0 })
+    let _ = mark_queue_rows(mut s, QueueRange { start: 0, end: 0 }, 0, .Some(QueueEndpoints {}))
     clear_queue_cursor(mut s)
 }
 
@@ -288,17 +329,13 @@ priv fn select_queue_row(mut s: SolState, index: u64, ctrl: bool, shift: bool) -
     let count = tab_count(s, s.chosen_tab)
     if index >= count { return 0 }
     s.queue_focus = true
-    let anchor = !shift || s.queue_anchor is .None
-    if anchor { s.queue_anchor = .Some(index) }
+    if !shift || s.queue_anchor is .None { s.queue_anchor = .Some(index) }
+    s.queue_caret = .Some(index)
     let from = if shift { std.num.min(s.queue_anchor ?? index, count-1) } else { index }
+    let cursor = QueueEndpoints { anchor: s.queue_anchor, caret: s.queue_caret }
     let extra = mark_queue_rows(mut s, QueueRange {
         start: std.num.min(from, index), end: std.num.max(from, index)+1, keep: ctrl, toggle: ctrl && !shift,
-    }, if filtering(s.queue_search) { 0 } else { index })
-    s.queue_caret = .Some(index)
-    if s.chosen_tab is .Waiting {
-        s.caret_row = choose_waiting(s, index)
-        if anchor { s.anchor_row = s.caret_row.clone() }
-    }
+    }, if filtering(s.queue_search) { 0 } else { index }, .Some(cursor))
     index + extra
 }
 

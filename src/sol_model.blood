@@ -72,6 +72,8 @@ priv struct TransferRow {
     protocol: str = "ftp"
     encoding: str = "UTF-8"
     policy: ConflictPolicy = .Overwrite
+    anchored: bool = false
+    focused: bool = false
     priority: u8 = 2
     paused: bool = false
     cancelled: bool = false
@@ -108,6 +110,7 @@ priv fn transfer_header(job: SolJob, i: u64) -> TransferRow {
         verify: job.opts.verify_sha256 || job.cut, verify_existing: job.opts.verify_existing,
         plan: transfer_guard(job, path), stage_id: job.stage_id.clone(),
         start_utc: job.start_utc, policy: job.opts.conflict, priority: job.priority, paused: job.paused, recovering: job.recovering,
+        anchored: job.endpoints.anchor == .Some(i), focused: job.endpoints.caret == .Some(i),
         local: move local, remote: move remote,
         size: if i < job.sizes.len() { job.sizes[i] } else { 0 },
     }
@@ -215,6 +218,8 @@ priv fn archive_details(mut copy: DesktopCopy, mut row: TransferRow, failed: boo
     // use the worker's terminal result for history and Retry all.
     if row.outcome == FILE_OK || row.outcome == FILE_SKIPPED { row.cancelled = false }
     row.selected = false
+    row.anchored = false
+    row.focused = false
     // A reconnect can fail before the scanner runs. Keep the traversal
     // stack in failed history so Retry can resume the folder.
     if !row.remaining_dirs.is_empty() { row.incomplete_scan = true }
@@ -451,6 +456,7 @@ priv fn remove_waiting(mut s: SolState, row: u64) {
             reset_path_caches(mut job)
             drop_cancelled(mut s.delivery, job, 1)
             let _ = job.picks.detach(index)
+            let _ = detach_endpoints(mut job.endpoints, index)
             assert (try job.paths.remove(index)).is_ok()
             if index < job.sizes.len() { assert (try job.sizes.remove(index)).is_ok() }
             if index < job.origins.len() { assert (try job.origins.remove(index)).is_ok() }

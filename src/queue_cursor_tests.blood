@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Duplicate queue paths keep both ends of a filtered range after an earlier completion" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    job.paths = ["/src/lead", "/src/same", "/src/same", "/src/tail"]
+    s.running = transfer_rows(job)
+    sync_queue_rows(mut s)
+    apply_query(mut s, "/src", .All)
+    select_queue(mut s, 1, false, false)
+    select_queue(mut s, 2, false, true)
+    s.running[0].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [0u64] })
+    refresh_matches(mut s)
+    assert s.queue_anchor == .Some(0) && s.queue_caret == .Some(1)
+    queue_key(mut s, KEY_DOWN, false, true, false)
+    assert queue_marked(s) == 3 && s.running[3].selected
+}
+
+test "Duplicate queue paths keep Ctrl Space on the transfer paused inline" {
+    provide { Sol } {
+        let s = fixture()
+        let job = new_job(s, .Upload)
+        job.destination = "/dest"
+        job.paths = ["/src/same", "/src/same", "/src/tail"]
+        s.queue.push_back(move job)
+        select_queue(mut s, 0, false, false)
+        queue_key(mut s, 'a', true, false, false)
+        activate(mut s, .PauseItem { index: 0, resume: false }, false)
+        queue_key(mut s, 32, true, false, false)
+        assert queue_marked(s) == 2 && queue_selected(s, 0) && !queue_selected(s, 2)
+        assert s.queue.get(1) is .Some(one) && one.paused && one.picks.is_empty()
+    }
+}
+
+test "Duplicate queue paths release an anchor when its transfer finishes" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    job.paths = ["/src/same", "/src/same", "/src/tail"]
+    s.running = transfer_rows(job)
+    sync_queue_rows(mut s)
+    select_queue(mut s, 0, false, false)
+    queue_key(mut s, 'a', true, false, false)
+    s.running[0].outcome = FILE_OK
+    sync_queue_rows(mut s)
+    queue_key(mut s, KEY_END, false, true, false)
+    assert queue_marked(s) == 1 && !s.running[1].selected && s.running[2].selected
+}
+
+test "Duplicate queue paths retain their source slots through splits and dispatch" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    job.paths = ["/src/lead", "/src/same", "/src/same", "/src/tail"]
+    s.queue.push_back(move job)
+    apply_query(mut s, "/src", .All)
+    select_queue(mut s, 1, false, false)
+    select_queue(mut s, 2, false, true)
+    queue_key(mut s, '1', true, false, false)
+    assert s.queue_anchor == .Some(2) && s.queue_caret == .Some(3)
+    remove_waiting(mut s, 0)
+    refresh_matches(mut s)
+    assert s.queue_anchor == .Some(1) && s.queue_caret == .Some(2)
+    let .Some(batch) = next_ready(mut s) else { assert false; return }
+    begin_job(mut s, move batch)
+    refresh_matches(mut s)
+    assert s.queue_anchor == .Some(0) && s.queue_caret == .Some(1)
+    queue_key(mut s, KEY_DOWN, false, true, false)
+    assert queue_marked(s) == 3
+}
+
+test "Duplicate queue paths keep focus after an offline reorder and reconnect" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    job.paths = ["/src/lead", "/src/same", "/src/same", "/src/tail"]
+    s.offline = transfer_rows(job)
+    select_queue(mut s, 1, false, false)
+    queue_key(mut s, 'a', true, false, false)
+    adjust_waiting(mut s, 1, .Last)
+    refresh_matches(mut s)
+    assert s.queue_caret == .Some(3)
+    s.connected = true
+    restore_connected_queue(mut s)
+    refresh_matches(mut s)
+    assert s.queue.len() == 2 && queue_marked(s) == 4
+    queue_key(mut s, 32, true, false, false)
+    assert queue_selected(s, 1) && !queue_selected(s, 3)
+}
