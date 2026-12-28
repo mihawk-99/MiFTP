@@ -140,6 +140,64 @@ test "Compact size cells keep units on files from KiB through TiB" {
     }
 }
 
+test "A link to a folder cannot look like a normal folder or take its extension icon" {
+    let directory = RemoteEntry { name: "backup.pdf", is_dir: true }
+    let link = RemoteEntry { name: "backup.pdf", is_dir: true, is_symlink: true }
+    assert file_icon(directory, "pdf") is .Folder
+    assert file_icon(link, "pdf") is .Link
+    assert file_icon(RemoteEntry { name: "code.json", is_symlink: true }, "json") is .Link
+}
+
+test "File icons distinguish common formats independent of case, theme and extension length" {
+    let s = SolState {}
+    let cases = [("Mp4", Icon.Movie), ("m4a", .Audio), ("AVIF", .Picture), ("tgz", .Archive),
+                 ("docx", .Document), ("PdF", .Document), ("CSV", .Sheet), ("json", .Code),
+                 ("blood", .Code), ("data", .File), ("", .File)]
+    for light in [false, true] {
+        s.prefs.light = light
+        let p = palette(s)
+        for (suffix, expected) in cases {
+            let item = RemoteEntry { name: "Example.$suffix" }
+            let glyph = file_icon(item, suffix)
+            assert glyph == expected
+            assert file_color(p, glyph, light, false) != p.body
+            assert file_color(p, glyph, light, true) == WHITE
+        }
+    }
+}
+
+test "File glyphs render in both panes with named types and the selection intact" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        preview_server(mut s)
+        s.local = Browser { path: "/home/mihawk/Projects" }
+        s.remote = Browser { path: "/shared/projects" }
+        for name in ["projects", "Project link", "map.avif", "mix.flac", "notes.pdf", "prices.csv",
+                     "sample.mp4", "settings.json", "source.tar.gz", "welcome.txt", "worker.blood"] {
+            let dir = name == "projects" || name == "Project link"
+            let item = RemoteEntry { name: name.clone(), is_dir: dir, is_symlink: name == "Project link",
+                                     modify: "20261222160000", size: if dir { 0 } else { 13504 } }
+            s.local.items.push(item.clone())
+            s.remote.items.push(move item)
+        }
+        count_items(mut s.local)
+        populate_tree(mut s.local_tree, s.local, true)
+        preview_listing(mut s)
+        s.active = .Remote
+        select_row(mut s.remote, 6, 16)
+        for light in [false, true] {
+            s.prefs.light = light
+            let hits = sample_frame(art, 1440, 1000, s, if light { "types-light" } else { "types" })
+            for side in [ActivePane.Local, .Remote] {
+                let r = fit_target(hits, .Row { pane: side, index: 6 })
+                assert r.h == LINE_H && r.w > 200.0
+            }
+        }
+    }
+}
+
 test "A narrow queue always keeps the file percent during a rate change" {
     provide { Sol, std.sys.Host } {
         let art = load_art()
