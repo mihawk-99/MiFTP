@@ -21,9 +21,13 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = "io.github.mihawk99.MiFTP"
 PLATFORM = "org.kde.Platform"
 BRANCH = "6.11"
-ARCH = "x86_64"
-RUNTIME = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
-RUNTIME_SHA256 = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+ARCH = platform.machine()
+RUNTIME = f"https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-{ARCH}"
+RUNTIMES = {
+    "x86_64": "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d",
+    "aarch64": "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444",
+}
+RUNTIME_SHA256 = RUNTIMES.get(ARCH)
 WAYLAND_CLIENT = "libwayland-client.so.0"
 WAYLAND_SHA256 = "18d739c70810b52abc38e98f1820348d6649c108d037775c2a80da268b58a2c2"
 VERSION = re.search(r'version: "([0-9.]+)"', (ROOT / "package.blood").read_text())[1]
@@ -74,7 +78,7 @@ def libraries(binary, env=None):
             raise RuntimeError(f"Unresolved library: {line.strip()}")
         name, _, path = entry[1].partition(" => ")
         if name == "linux-vdso.so.1" or re.fullmatch(
-                r"(?:/usr)?/lib(?:64|/x86_64-linux-gnu)?/ld-linux-x86-64\.so\.2", name):
+                r"(?:/usr)?/lib(?:64|/(?:x86_64|aarch64)-linux-gnu)?/ld-linux-(?:x86-64\.so\.2|aarch64\.so\.1)", name):
             continue
         if not re.fullmatch(r"[\w.+-]+", name) or name in (".", "..") or not path.startswith("/"):
             raise RuntimeError(f"Cannot relocate dependency: {entry[1]}")
@@ -141,7 +145,7 @@ def build_wayland_client(work, archive):
     return output / "src" / WAYLAND_CLIENT, tree / "COPYING"
 
 
-def appimage(work, binary, epoch, runtime, wayland_source=None):
+def appimage(work, binary, epoch, runtime, wayland_source=None, standalone=None):
     if not runtime.is_file() or sha256(runtime) != RUNTIME_SHA256:
         raise SystemExit(f"Expected {runtime} with SHA-256 {RUNTIME_SHA256}\nDownload from {RUNTIME}")
     app = work / "MiFTP.AppDir"
@@ -158,6 +162,11 @@ def appimage(work, binary, epoch, runtime, wayland_source=None):
     # applications launched by MiFTP keep their original library search path.
     subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/../lib",
                     prefix / "bin/miftp"], check=True)
+    if standalone:
+        from portable import package
+        package(prefix, standalone, "linux")
+        check_help(subprocess.check_output([standalone, "--help"], cwd=work, text=True, timeout=60,
+                                           env=dict(os.environ, TMPDIR=str(work), LD_BIND_NOW="1")))
     (app / "AppRun").symlink_to("usr/bin/miftp")
     (app / f"{APP}.desktop").symlink_to(f"usr/share/applications/{APP}.desktop")
     (app / f"{APP}.png").symlink_to(f"usr/share/icons/hicolor/256x256/apps/{APP}.png")
@@ -258,12 +267,17 @@ def main():
     parser.add_argument("format", choices=("appimage", "flatpak", "both"))
     parser.add_argument("--binary", type=Path, default=ROOT / "miftp")
     parser.add_argument("--output", type=Path, default=ROOT / "build/packaging")
-    parser.add_argument("--runtime", type=Path, default=ROOT / "build/packaging/runtime-x86_64")
+    parser.add_argument("--runtime", type=Path, default=ROOT / f"build/packaging/runtime-{ARCH}")
+    parser.add_argument("--standalone", action="store_true", help="Also link a one-file Linux executable without FUSE")
     parser.add_argument("--wayland-source", type=Path,
                         help="Build the AppImage client from the pinned Wayland 1.24.0 git archive")
     args = parser.parse_args()
-    if platform.system() != "Linux" or platform.machine() != ARCH:
-        parser.error("Packaging currently targets x86-64 Linux")
+    if platform.system() != "Linux" or ARCH not in RUNTIMES:
+        parser.error("Packaging requires x86-64 or ARM64 Linux")
+    if args.format != "appimage" and ARCH != "x86_64":
+        parser.error("The Flatpak build requires x86-64")
+    if args.format == "flatpak" and args.standalone:
+        parser.error("--standalone requires the AppImage runtime tree")
     epoch = os.getenv("SOURCE_DATE_EPOCH", "1767225600")
     if not epoch.isdecimal() or int(epoch) > 0xffffffff:
         parser.error("SOURCE_DATE_EPOCH must be an unsigned 32-bit Unix timestamp")
@@ -280,7 +294,10 @@ def main():
         work = Path(tmp)
         artifacts = []
         if args.format in ("appimage", "both"):
-            artifacts.append(appimage(work, binary, epoch, args.runtime, args.wayland_source))
+            standalone = work / NAME if args.standalone else None
+            artifacts.append(appimage(work, binary, epoch, args.runtime, args.wayland_source, standalone))
+            if standalone:
+                artifacts.append(standalone)
         if args.format in ("flatpak", "both"):
             artifacts.append(flatpak(work, binary, epoch))
         for artifact in artifacts:

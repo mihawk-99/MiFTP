@@ -9,7 +9,7 @@ Evidence and reproduction steps are in [compatibility checks](compatibility.md),
 
 ## Current desktop and transfer milestones
 
-The [desktop guide](desktop.md) covers the controls and recovery choices. Run the test matrix locally while GitHub Actions is disabled.
+The [desktop guide](desktop.md) covers the controls and recovery choices. Each branch push runs the [preview build checks](packaging.md#preview-builds). Run the full regression matrix separately.
 
 - [x] **Visual design** — Distinguish uploads, downloads, file types and links in both themes. Keep per-file percentages readable when space is tight.
 - [x] **Desktop controls** — Add range selection by dragging in the details columns, help for clipped names and toolbar buttons, and equal pane widths. Exercise double-click and persistence on a virtual display.

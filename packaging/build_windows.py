@@ -16,7 +16,8 @@ import tempfile
 from check_targets import ROOT, check_imports, check_native_sources
 
 TARGET = "x86_64-pc-windows-msvc"
-GCC = "x86_64-w64-mingw32-gcc"
+TOOLS = "" if os.name == "nt" else "x86_64-w64-mingw32-"
+GCC = TOOLS + "gcc"
 LIBRARIES = ("SDL3", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "gio-2.0",
              "fontconfig", "ssl", "crypto", "ssh2", "xml2", "iconv")
 # Fail on unresolved imports. Never substitute libraries from the host PATH.
@@ -33,7 +34,7 @@ def copy_dependencies(exe, prefix):
     pending = [exe]
     while pending:
         file = pending.pop()
-        imports = subprocess.check_output(["x86_64-w64-mingw32-objdump", "-p", file],
+        imports = subprocess.check_output([TOOLS + "objdump", "-p", file],
                                           env=dict(os.environ, LC_ALL="C"))
         if b"file format pei-x86-64" not in imports:
             raise ValueError(f"Expected Windows AMD64 image in {file}")
@@ -65,7 +66,7 @@ def compile_resources(work):
     header = struct.pack("<HHHBBBBHHII", 0, 1, 1, 0, 0, 0, 0, 1, 32, len(png), 22)
     (work / "miftp.ico").write_bytes(header + png)
     shutil.copyfile(ROOT / "packaging/windows.rc", work / "miftp.rc")
-    subprocess.run(["x86_64-w64-mingw32-windres", "-O", "coff", "miftp.rc", "resources.o"],
+    subprocess.run([TOOLS + "windres", "-O", "coff", "miftp.rc", "resources.o"],
                    cwd=work, check=True)
 
 
@@ -78,7 +79,7 @@ def compile_ir(source):
                     "-c", source, "-o", source.with_suffix(".o")], check=True)
 
 
-def build(prefix, output):
+def build(prefix, output, blood_object=None):
     libraries = [prefix / "lib" / f"lib{name}.dll.a" for name in LIBRARIES]
     for library in libraries:
         if not library.is_file():
@@ -91,20 +92,28 @@ def build(prefix, output):
         stage = Path(tmp) / "stage"
         stage.mkdir()
         exe = stage / "miftp.exe"
-        subprocess.run(["blood", "--frozen", "build", "--target", TARGET,
-                        "--emit", "ir", "-o", ir], cwd=ROOT, check=True,
-                       env=dict(os.environ, BLOOD_CPU="generic", BLOOD_OFFLINE="1"))
-        files = sorted(ir.glob("*.ll"))
-        check_native_sources(ir, TARGET)
-        check_imports(files, TARGET)
+        if blood_object:
+            ir.mkdir()
+            shutil.copyfile(blood_object, ir / "blood.o")
+            native = [ROOT / "native" / (name + ".c") for name in
+                      ("certificate", "dialog", "encoding", "platform", "trust")]
+        else:
+            subprocess.run(["blood", "--frozen", "build", "--target", TARGET,
+                            "--emit", "ir", "-o", ir], cwd=ROOT, check=True,
+                           env=dict(os.environ, BLOOD_CPU="generic", BLOOD_OFFLINE="1"))
+            files = sorted(ir.glob("*.ll"))
+            check_native_sources(ir, TARGET)
+            check_imports(files, TARGET)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(compile_ir, files))
+            native = sorted((ir / "native").rglob("*.c"))
         compile_resources(ir)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(compile_ir, files))
-        for source in [*sorted((ir / "native").rglob("*.c")), ROOT / "packaging/windows_entry.c"]:
+        for source in [*native, ROOT / "packaging/windows_entry.c"]:
             subprocess.run([GCC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                             "-I", prefix / "include", "-c", source,
                             "-o", ir / f"native-{source.stem}.o"], check=True)
-        subprocess.run([GCC, "-municode", "-fuse-ld=lld", "-o", exe, *sorted(ir.glob("*.o")),
+        subprocess.run([GCC, "-municode", "-fuse-ld=lld", "-Wl,--no-insert-timestamp", "-s",
+                        "-o", exe, *sorted(ir.glob("*.o")),
                         *libraries, "-lws2_32", "-lbcrypt", "-lsynchronization"], check=True)
         count = copy_dependencies(exe, prefix)
         shutil.copytree(ROOT / "assets/sol", stage / "assets/sol")
@@ -115,7 +124,8 @@ def build(prefix, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path, required=True, help="Verified MSYS2 ucrt64 directory")
+    parser.add_argument("--blood-object", type=Path, help="Precompiled Windows object from cross_object.py")
     parser.add_argument("--output", type=Path, default=ROOT / "build/windows-x86_64",
                         help="New local directory for testing only")
     args = parser.parse_args()
-    build(args.prefix.resolve(), args.output.absolute())
+    build(args.prefix.resolve(), args.output.absolute(), args.blood_object)

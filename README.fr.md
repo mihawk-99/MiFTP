@@ -18,7 +18,8 @@
 </p>
 
 <p align="center">
-  <a href="docs/linux.md#build-and-install"><strong>Installer&nbsp;MiFTP</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/mihawk-99/MiFTP/releases"><strong>Télécharger&nbsp;MiFTP</strong></a> &nbsp;·&nbsp;
+  <a href="docs/packaging.md#choose-your-download">Choisir&nbsp;son&nbsp;fichier&nbsp;(EN)</a> &nbsp;·&nbsp;
   <a href="#votre-premier-transfert">Démarrage&nbsp;rapide</a> &nbsp;·&nbsp;
   <a href="docs/desktop.md">Guide&nbsp;(EN)</a> &nbsp;·&nbsp;
   <a href="docs/benchmarks.md">Performances</a> &nbsp;·&nbsp;

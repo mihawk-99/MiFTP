@@ -9,7 +9,7 @@
 
 If you already have a working copy, open **MiFTP** from your applications menu or run `./miftp` from its folder. [Connect and copy your first file](../README.md#your-first-transfer).
 
-For a new installation, build the app on your Linux PC. You only need to do this once per version.
+For a ready-to-run preview, [choose the Linux download for your computer](packaging.md#choose-your-download). To build MiFTP from source, follow these steps once per version.
 
 1. In the [MiFTP repository](https://github.com/mihawk-99/MiFTP), select **Code → Download ZIP**. Extract the ZIP into a folder you want to keep. If you already have a Git checkout, use that folder.
 2. Install [Blood](https://github.com/anomalyco/blood), a C compiler and the libraries below. MiFTP has been tested on 64-bit Linux with Blood v0.0.23.

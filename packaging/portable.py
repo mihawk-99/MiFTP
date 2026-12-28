@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""Link an offline MiFTP distribution into a single native executable."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zlib
+
+from build import ROOT, sha256
+from build_windows import GCC, compile_resources, copy_dependencies
+
+
+def manifest(work, files):
+    """Generate trusted, bounded paths, never parse paths from an external archive."""
+    dirs, names = set(), set()
+    items = []
+    with (work / "payload.bin").open("wb") as data:
+        for name, source in sorted(files.items()):
+            parts = name.split("/")
+            if (len(name) > 380 or len(parts) < 2 or
+                    any(not re.fullmatch(r"[A-Za-z0-9_+@.~-]+", part) or part.startswith(".")
+                        or part.endswith(".") for part in parts) or
+                    name.lower() in names or source.is_symlink() or not source.is_file()):
+                raise ValueError(f"Invalid portable component {name!r}")
+            names.add(name.lower())
+            dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
+            content = source.read_bytes()
+            block = zlib.compress(content, level=9)
+            items.append(f'    {{ "{name}", {data.tell()}, {len(block)}, {len(content)} }},\n')
+            data.write(block)
+            if len(content) > 256 << 20 or data.tell() > 512 << 20:
+                raise ValueError(f"Oversize portable component {name!r}")
+    text = "static const char *const folders[] = {\n"
+    text += "".join(f'    "{folder}",\n' for folder in sorted(dirs))
+    text += "};\nstatic const struct component components[] = {\n"
+    (work / "manifest.h").write_text(text + "".join(items) + "};\n", encoding="ascii")
+
+
+def components(stage, system):
+    exe = "miftp.exe" if system == "windows" else "miftp"
+    result = {f"bin/{exe}": stage / "bin" / exe}
+    for asset in ("butterfly.png", "miftp.png", "tide.png"):
+        result[f"bin/assets/sol/{asset}"] = ROOT / "assets/sol" / asset
+    result["licenses/miftp/LICENSE"] = ROOT / "LICENSE"
+    result["licenses/miftp/Artwork.md"] = ROOT / "assets/sol/README.md"
+    pattern = {"windows": "bin/*.dll", "linux": "lib/*.so*", "macos": "lib/*.dylib"}[system]
+    libs = list(stage.glob(pattern))
+    if not libs:
+        raise ValueError("Missing runtime libraries")
+    for lib in libs:
+        result[lib.relative_to(stage).as_posix()] = lib
+    for item in (stage / "share/licenses").rglob("*"):
+        if item.is_file() and not item.is_symlink():
+            name = item.relative_to(stage / "share/licenses").as_posix()
+            result["licenses/" + re.sub(r"[^A-Za-z0-9_+@.~/-]", "_", name)] = item
+    return result
+
+
+def package(stage, target, system, prefix=None):
+    files = components(stage, system)
+    target = target.absolute()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="miftp-link-") as tmp:
+        work = Path(tmp)
+        manifest(work, files)
+        symbol = "_miftp_payload" if system == "macos" else "miftp_payload"
+        header = {"linux": '.section .rodata\n', "macos": '.const\n',
+                  "windows": '.section .rdata,"dr"\n'}[system]
+        (work / "payload.S").write_text(
+            f'{header}.globl {symbol}\n{symbol}:\n.incbin "payload.bin"\n'
+            + ('.section .note.GNU-stack,"",@progbits\n' if system == "linux" else ""))
+        cc = os.environ.get("CC", "cc")
+        flags, link = [], []
+        if system == "windows":
+            compile_resources(work)
+            cc = GCC
+            flags = ["-I", prefix / "include", "-municode", "-mwindows"]
+            link = ["resources.o", prefix / "lib/libz.a", "-lbcrypt", "-ladvapi32",
+                    "-static", "-s", "-Wl,--no-insert-timestamp"]
+        elif system == "linux":
+            link = ["-Wl,-Bstatic", "-lz", "-Wl,-Bdynamic", "-Wl,-z,relro,-z,now", "-s"]
+        else:
+            link = ["-lz"]
+        exe = work / target.name
+        subprocess.run([cc, "-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-I.", *flags,
+                        ROOT / "packaging/portable.c", "payload.S", *link, "-o", exe], cwd=work, check=True)
+        if system == "windows":
+            if copy_dependencies(exe, prefix):
+                raise ValueError("Portable launcher has external DLL dependencies")
+        elif system == "macos":
+            sign(exe)
+        with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
+            temp = Path(scratch) / target.name
+            shutil.copy2(exe, temp)
+            temp.chmod(0o755)
+            temp.replace(target)
+    print(f"{sha256(target)}  {target.name} ({target.stat().st_size:,} bytes, {len(files)} components)")
+
+
+def sign(path):
+    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", path], check=True)
+    subprocess.run(["codesign", "--verify", "--strict", path], check=True)
+
+
+def windows(stage, prefix, target):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "bin").mkdir()
+        exe = root / "bin/miftp.exe"
+        shutil.copy2(stage / "miftp.exe", exe)
+        copy_dependencies(exe, prefix)
+        # Only include notices from the dependency packages, never other
+        # executables from the compiler's installation.
+        notices = root / "share/licenses"
+        for notice in sorted((prefix / "share/licenses").glob("*/*")):
+            if notice.is_file() and not notice.is_symlink() and notice.stat().st_size < 2 ** 20:
+                out = notices / notice.parent.name / notice.name
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(notice, out)
+        package(root, target, "windows", prefix)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("system", choices=("linux", "windows", "macos"))
+    parser.add_argument("stage", type=Path)
+    parser.add_argument("target", type=Path)
+    parser.add_argument("--prefix", type=Path)
+    args = parser.parse_args()
+    if args.system == "windows":
+        if not args.prefix:
+            parser.error("The Windows launcher needs a UCRT64 --prefix")
+        windows(args.stage.resolve(), args.prefix.resolve(), args.target)
+    elif args.system == "linux" and sys.platform.startswith("linux") or args.system == "macos" and sys.platform == "darwin":
+        package(args.stage.resolve(), args.target, args.system)
+    else:
+        parser.error("Build this launcher on the target OS")

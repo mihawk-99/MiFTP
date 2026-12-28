@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static int missing_path(const char *path)
 {
     struct stat st;
@@ -24,8 +24,8 @@ static int missing_path(const char *path)
 
 int32_t miftp_certificate_defaults(SSL_CTX *ctx)
 {
-#ifdef __linux__
-    // An AppImage's OpenSSL can point at the build distribution's trust
+#if defined(__linux__) || defined(__APPLE__)
+    // Bundled OpenSSL can point at the build machine's trust
     // paths. OpenSSL reports success even when neither location exists.
     if (!getenv(X509_get_default_cert_file_env()) && !getenv(X509_get_default_cert_dir_env()) &&
         missing_path(X509_get_default_cert_file()) && missing_path(X509_get_default_cert_dir())) {

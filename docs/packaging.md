@@ -1,9 +1,37 @@
 <!-- SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99> -->
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 
-# Local Linux packages
+# MiFTP downloads and packaging
+
+## Choose your download
+
+Open [Releases](https://github.com/mihawk-99/MiFTP/releases), choose a preview and download **one file**. Each includes the app, artwork and its runtime libraries. You can keep the file anywhere you have permission to run it.
+
+| Computer | Download |
+| --- | --- |
+| Windows, 64-bit Intel or AMD | `MiFTP-windows-x86_64.exe` |
+| Mac with Apple silicon, macOS 15 or newer | `MiFTP-macos-arm64` |
+| Mac with Intel processor, macOS 15 or newer | `MiFTP-macos-x86_64` |
+| Linux, 64-bit Intel or AMD | `MiFTP-linux-x86_64` or `MiFTP-linux-x86_64.AppImage` |
+| Linux, 64-bit ARM | `MiFTP-linux-arm64` or `MiFTP-linux-arm64.AppImage` |
+
+On Windows, open the downloaded program. On Linux and macOS, mark it executable first. For example, in a terminal in the download folder, run `chmod +x MiFTP-macos-arm64` and then `./MiFTP-macos-arm64` on an Apple silicon Mac. Previews have no publisher signature or Apple notarization. Your system may block them. Check **SHA256SUMS** to confirm the download matches the release.
+
+The plain Linux executable works without FUSE. The AppImage is an alternative for desktops that support it. Both target recent glibc-based systems. You still need the operating system, a graphical session for the desktop, system fonts and trusted certificates. The portable launcher creates a private temporary folder for the current run and removes it on normal exit. Allow space for the unpacked app and use temporary storage that permits execution. Preferences and queues stay in your user profile.
+
+## Preview builds
+
+[MiFTP prereleases](../.github/workflows/prerelease.yml) runs on branch pushes. Each new commit in the push gets its own [build and test jobs](../.github/workflows/build-preview.yml). Releasing a tag does not start another build. The separate Linux regression suite is manual.
+
+The Linux jobs use the locked Blood toolchain and Debian 13. Windows and Mac builds compile the Blood modules into native objects, then link the system adapters and package the libraries on matching runners. Each runner copies the finished download into an empty folder and tests a verified FTP upload and download. Linux also exercises the desktop. Only the publishing job can write releases. It checks the seven filenames, executable formats and architectures, uploads a draft, verifies the assets and publishes a prerelease tagged `preview-<full commit SHA>`. Rerunning the job can finish a matching draft and leaves an existing published release alone.
+
+To test the release gates locally, run `python3 packaging/prerelease_test.py`. To test a finished file, install pyftpdlib and run `python3 packaging/portable_test.py /path/to/MiFTP-linux-x86_64`. The test uses loopback and a disposable profile.
+
+## Local Linux packages
 
 These commands build and check unsigned x86-64 Linux packages. They leave the desktop, installed applications and Flatpak remotes alone. Run them from a trusted MiFTP checkout. The tools inspect and execute the local binary.
+
+For the standard executable and AppImage in the same build, install the zlib development package and add `--standalone` to the AppImage build command. The AppImage builder also supports ARM64 on a native ARM64 Linux host with the corresponding compiler and `runtime-aarch64` from the pinned release.
 
 ## Compile once
 
@@ -160,13 +188,13 @@ The release directory contains `update.json`, `update.json.sig` and `MiFTP-<vers
 
 ## Continuous integration and release checks
 
-GitHub Actions is disabled for this project. The [Linux workflow](../.github/workflows/linux.yml) documents the build on Debian 13 with a checksum-pinned compiler. It checks the lockfile, runs debug and release Blood tests and lint, tests the optimized CLI and terminal, exercises desktop recovery and loopback FTP, FTPS and SFTP servers, and checks the installer and packaged desktop. It builds the AppImage twice and compares the files byte for byte. The FileZilla replay runs only when the optional source archive is present. Run the Flatpak checks on a host with the runtime and user namespaces available.
+The manual [Linux regression suite](../.github/workflows/linux.yml) documents the build on Debian 13 with a checksum-pinned compiler. It checks the lockfile, runs debug and release Blood tests and lint, tests the optimized CLI and terminal, exercises desktop recovery and loopback FTP, FTPS and SFTP servers, and checks the installer and packaged desktop. It builds the AppImage twice and compares the files byte for byte. The FileZilla replay runs only when the optional source archive is present. Run the Flatpak checks on a host with the runtime and user namespaces available.
 
-The workflow publishes nothing. Before distribution, review the bundled library inventory and license notices, provide corresponding sources where required, check desktop interactions and real transfers on clean target systems, sign the release and verify the published checksums. Rebuild bundles when included libraries receive security fixes.
+The regression suite publishes nothing. Before a stable release, review the bundled library inventory and license notices, provide corresponding sources where required, check desktop interactions and real transfers on clean target systems, sign the release and verify the published checksums. Rebuild bundles when included libraries receive security fixes.
 
 ## Windows and macOS readiness
 
-Linux is the only supported desktop target. After the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It checks socket, file, libssh2 and OpenSSL declarations in the generated LLVM modules, compiles every module for both targets and checks object headers. These checks confirm that Blood includes the portable C sources for certificates, filenames, SSH host keys and file dialogs. They stop before compiling C or linking.
+Windows and macOS are preview targets. The hosted builds link and exercise the programs on native runners. For a local compiler check after the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It checks socket, file, libssh2 and OpenSSL declarations in the generated LLVM modules, compiles every module for both targets and checks object headers. These checks confirm that Blood includes the portable C sources for certificates, filenames, SSH host keys and file dialogs. They stop before compiling C or linking.
 
 With no arguments, both targets try to open the native SDL desktop without requiring a Linux display variable. The target check requires the SDL window, event loop and file dialog calls. The check rejects references to Linux’s AT-SPI bridge and outgoing X11, Wayland and KDE drag adapters. Neither target has a native accessibility or outgoing drag adapter yet.
 
@@ -187,7 +215,7 @@ For a separate Windows Blood runtime check, run `python3 tests/platform_test.py 
 | Target | Verified on the Linux build host | Remaining work |
 |---|---|---|
 | Windows x86-64 | Cross-linked PE, CLI, Unicode FTP, explicit FTPS and SFTP round trips and desktop Quickconnect, range transfers and local copy/move under Wine | Native Windows tests, ACLs, shell integration, signing and installer |
-| macOS Apple silicon | arm64 Mach-O objects | Apple SDK, native adapter compilation and testing, desktop link, Finder integration, app bundle, signing and notarization |
+| macOS Apple silicon and Intel | arm64 and x86-64 Mach-O objects, native linking and packaging jobs | Native desktop testing, Finder integration, Developer ID signing and notarization |
 
 The Windows adapter reports unsupported POSIX permission changes. Both ports still need native validation of the desktop libraries and file dialogs, plus secure storage, notifications and drag integration. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
 
