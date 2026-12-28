@@ -149,25 +149,39 @@ priv fn size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32, french: bool = false)
     scaled_size_cell(c, r, bytes, fg, "", french)
 }
 
-priv fn scaled_size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32, prefix: str, french: bool) needs { Sol } {
-    let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+priv fn scaled_amount(bytes: u64) -> (u64, u64) {
     let i = 0u64
     let n = bytes
     while n >= 1048576 { n /= 1024; i += 1 }
-    let unit = units[i]
-    let text = if i < 3 { fmt_bytes(bytes) } else { "${fmt_fixed2(n, 1024)} $unit" }
-    text = pane_units(move text, french)
+    (n, i)
+}
+
+priv fn binary_unit(i: u64) -> str {
+    match i { 0 => "KiB", 1 => "MiB", 2 => "GiB", 3 => "TiB", 4 => "PiB", _ => "EiB" }
+}
+
+priv fn scaled_label(bytes: u64, french: bool) -> str {
+    if bytes < 1099511627776 { return pane_units(fmt_bytes(bytes), french) }
+    let (n, i) = scaled_amount(bytes)
+    let unit = binary_unit(i)
+    pane_units("${fmt_fixed2(n, 1024)} $unit", french)
+}
+
+priv fn scaled_size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32, prefix: str, french: bool) needs { Sol } {
+    let text = scaled_label(bytes, french)
     if !prefix.is_empty() { text = "$prefix$text" }
     let room = box(r.x + 4.0, r.y, r.w - 9.0, r.h)
     let width = ui_width(c, text)
     if width > room.w {
+        let (n, i) = scaled_amount(bytes)
+        let unit = binary_unit(i)
         let tenths = (n*10 + 512)/1024
         text = pane_units("$prefix${tenths/10}.${tenths%10} $unit", french)
         width = ui_width(c, text)
         if width > room.w {
             let rounded = (n+512)/1024
-            text = if rounded == 1024 && i+1 < units.len() {
-                pane_units("${prefix}1 ${units[i+1]}", french)
+            text = if rounded == 1024 && i < 5 {
+                pane_units("${prefix}1 ${binary_unit(i+1)}", french)
             } else { pane_units("$prefix$rounded $unit", french) }
             width = ui_width(c, text)
         }
@@ -311,8 +325,13 @@ priv fn has_peer(pane: Browser, item: RemoteEntry) -> bool {
     false
 }
 
-priv fn pane_bytes(bytes: u64) -> str {
-    if bytes == 1 { "1 byte" } else { "${grouped(bytes, false)} bytes" }
+priv fn pane_bytes(bytes: u64, french: bool, overflow: bool, compact: bool = false) -> str {
+    // The first byte count beyond u64.MAX is exactly 16 EiB.
+    if compact && overflow { return pane_units("≥16 EiB", french) }
+    let amount = if compact { scaled_label(bytes, french) }
+                 else if french { "${grouped(bytes, true)} o" }
+                 else if bytes == 1 { "1 byte" } else { "${grouped(bytes, false)} bytes" }
+    if overflow { ">$amount" } else { amount }
 }
 
 priv fn pane_summary(s: SolState, pane: Browser) -> str {
@@ -323,12 +342,14 @@ priv fn pane_summary(s: SolState, pane: Browser) -> str {
             let selected = if s.prefs.french { "Sélection : ${grouped(count, true)} $unit" } else { "$count $unit selected" }
             return "$selected · ${tr(s, "Size unknown")}"
         }
-        return if s.prefs.french { "Sélection : ${grouped(count, true)} $unit · ${grouped(pane.bytes, true)} o" } else { "$count $unit selected. Total size: ${pane_bytes(pane.bytes)}" }
+        let size = pane_bytes(pane.bytes, s.prefs.french, pane.marked_carry.high != 0)
+        return if s.prefs.french { "Sélection : ${grouped(count, true)} $unit · $size" } else { "$count $unit selected. Total size: $size" }
     }
     let files = if pane.file_count == 1 { tr(s, "1 file") } else { if s.prefs.french { "${grouped(pane.file_count, true)} fichiers" } else { "${pane.file_count} files" } }
     let dirs = if pane.dir_count == 1 { tr(s, "1 directory") } else { if s.prefs.french { "${grouped(pane.dir_count, true)} dossiers" } else { "${pane.dir_count} directories" } }
     if pane.total_unknown { return "$files, $dirs · ${tr(s, "Size unknown")}" }
-    if s.prefs.french { "$files et $dirs · ${grouped(pane.total_bytes, true)} o" } else { "$files and $dirs. Total size: ${pane_bytes(pane.total_bytes)}" }
+    let size = pane_bytes(pane.total_bytes, s.prefs.french, pane.total_overflow)
+    if s.prefs.french { "$files et $dirs · $size" } else { "$files and $dirs. Total size: $size" }
 }
 
 priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane: Browser, side: ActivePane) needs { Sol } {
@@ -386,15 +407,16 @@ priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane
     if online && ui_width(c, note) > r.w - 6.0 {
         let n = pane.marked.len()
         if n > 0 {
-            let size = if pane.marked_unknown > 0 { tr(s, "Size unknown") } else { pane_units(fmt_bytes(pane.bytes), s.prefs.french) }
+            let size = if pane.marked_unknown > 0 { tr(s, "Size unknown") } else { pane_bytes(pane.bytes, s.prefs.french, pane.marked_carry.high != 0, true) }
             note = if s.prefs.french { "Sélection : ${grouped(n, true)}  ·  $size" } else { "$n selected  ·  $size" }
         } else {
             let f = if pane.file_count == 1 { tr(s, "1 file") } else { if s.prefs.french { "${grouped(pane.file_count, true)} fichiers" } else { "${pane.file_count} files" } }
             let d = if pane.dir_count == 1 { tr(s, "1 folder") } else { if s.prefs.french { "${grouped(pane.dir_count, true)} dossiers" } else { "${pane.dir_count} folders" } }
-            let size = if pane.total_unknown { tr(s, "Size unknown") } else { pane_units(fmt_bytes(pane.total_bytes), s.prefs.french) }
+            let size = if pane.total_unknown { tr(s, "Size unknown") } else { pane_bytes(pane.total_bytes, s.prefs.french, pane.total_overflow, true) }
             note = "$f, $d  ·  $size"
-            if s.prefs.french && ui_width(c, note) > r.w - 6.0 {
-                note = "${grouped(pane.file_count + pane.dir_count, true)} éléments · $size"
+            if ui_width(c, note) > r.w - 6.0 {
+                let count = grouped(pane.file_count + pane.dir_count, s.prefs.french)
+                note = "$count ${tr(s, "items")} · $size"
             }
         }
     }

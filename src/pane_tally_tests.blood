@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn large_pane() -> Browser {
+    let mode = ""
+    let wire = "type=file;size=18446744073709551615; first\r\ntype=file;size=1; tail\r\n"
+    let .Ok(items) = try parse_directory_listing(wire, true, mut mode) else { assert false; return Browser {} }
+    Browser { items: move items }
+}
+
+test "Pane tally never wraps a valid MLSD listing down to zero bytes" {
+    let s = SolState {}
+    s.remote = large_pane()
+    count_items(mut s.remote)
+    assert s.remote.total_bytes == std.u64.MAX
+    s.connected = true
+    assert pane_label(s, s.remote, false).contains("15.99 EiB")
+    assert pane_bytes(s.remote.total_bytes, false, s.remote.total_overflow, true) == "≥16 EiB"
+    assert pane_summary(s, s.remote) == "2 files and 0 directories. Total size: >18,446,744,073,709,551,615 bytes"
+    s.prefs.french = true
+    assert pane_summary(s, s.remote) == "2 fichiers et 0 dossiers · >18 446 744 073 709 551 615 o"
+    assert pane_label(s, s.remote, false).contains("15,99 Eio")
+    assert pane_bytes(s.remote.total_bytes, true, s.remote.total_overflow, true) == "≥16 Eio"
+    s.remote.items = [RemoteEntry { name: "small", size: 15 }]
+    count_items(mut s.remote)
+    assert pane_summary(s, s.remote) == "1 fichier et 0 dossiers · 15 o"
+}
+
+test "Pane tally returns to an exact selection after removing an oversized file" {
+    let s = SolState {}
+    s.remote = large_pane()
+    select_all(mut s.remote)
+    assert s.remote.bytes == std.u64.MAX
+    assert pane_summary(s, s.remote) == "2 items selected. Total size: >18,446,744,073,709,551,615 bytes"
+    s.prefs.french = true
+    assert pane_summary(s, s.remote) == "Sélection : 2 éléments · >18 446 744 073 709 551 615 o"
+    s.remote.items.push(RemoteEntry { name: "unknown", size_known: false })
+    toggle_mark(mut s.remote, 2)
+    assert pane_summary(s, s.remote).contains(tr(s, "Size unknown"))
+    toggle_mark(mut s.remote, 2)
+    toggle_mark(mut s.remote, 1)
+    assert pane_summary(s, s.remote) == "Sélection : 1 élément · 18 446 744 073 709 551 615 o"
+    toggle_mark(mut s.remote, 1)
+    toggle_mark(mut s.remote, 0)
+    assert pane_summary(s, s.remote) == "Sélection : 1 élément · 1 o"
+    toggle_mark(mut s.remote, 0)
+    clear_marks(mut s.remote)
+    mark(mut s.remote, 1)
+    assert pane_summary(s, s.remote) == "Sélection : 1 élément · 1 o"
+}
+
+test "Pane tally retains the size on narrow footers with very large file counts" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = SolState {}
+        s.prefs.left = 1
+        let v = layout_custom(960, 636, s.prefs)
+        let surface = Sol.surface(0, 1920, 1272)
+        defer Sol.drop_surface(surface)
+        let hits: Vec<Target> = []
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for french in [false, true] {
+                s.prefs.french = french
+                s.local = Browser { file_count: 1000000, dir_count: 10000, total_bytes: std.u64.MAX }
+                site_grid(c, v, s, mut hits, s.local, .Local)
+                assert Sol.ellipsized(c.layout) == 0
+            }
+        }
+    }
+}
+
+test "Pane tally tracks large selections without repeated listing scans" {
+    provide { std.sys.Host } {
+        let count = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                    else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1024u64 }
+        let pane = Browser {}
+        pane.items.reserve(count)
+        for i in 0..count { pane.items.push(RemoteEntry { name: "item-$i", size: 2048 }) }
+        pane.items[0].size = std.u64.MAX
+        let before = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        count_items(mut pane)
+        let counted = std.perf.now_ns()
+        assert std.perf.heap_allocs()-before < 4
+        select_all(mut pane)
+        let marked = std.perf.now_ns()
+        assert pane.bytes == std.u64.MAX && pane.total_overflow
+        for i in 0..count {
+            toggle_mark(mut pane, i)
+            assert pane.bytes == (count-i-1)*2048
+        }
+        if count > 10000 {
+            let end = std.perf.now_ns()
+            std.sys.Stdio.eprintln("File pane $count count ${counted-start} ns, select ${marked-counted} ns, deselect ${end-marked} ns")
+        }
+    }
+}

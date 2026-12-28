@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Sync tally survives removing files after byte totals saturated in either direction" {
+    let panel = ScanPanel {}
+    for (name, n) in [("full", std.u64.MAX), ("other", std.u64.MAX), ("third", std.u64.MAX), ("tail", 21u64)] {
+        let item = TreeItem { path: name.clone(), dir: false, size: n, modified: "" }
+        panel.report.differences.push(Difference { path: name.clone(), local: .Some(item.clone()), suggested: .Upload })
+        panel.report.differences.push(Difference { path: name.clone(), remote: .Some(item.clone()), suggested: .Download })
+    }
+    sync_choices(mut panel, .Reset)
+    assert panel.selected == 8 && panel.totals.bytes_up == std.u64.MAX && panel.totals.bytes_down == std.u64.MAX
+    for first in [0u64, 2] {
+        toggle_sync(mut panel, first)
+        toggle_sync(mut panel, first+1)
+        assert panel.totals.bytes_up == std.u64.MAX && panel.totals.bytes_down == std.u64.MAX
+    }
+    toggle_sync(mut panel, 4)
+    toggle_sync(mut panel, 5)
+    assert panel.selected == 2 && panel.totals.bytes_up == 21 && panel.totals.bytes_down == 21
+    toggle_sync(mut panel, 6)
+    toggle_sync(mut panel, 7)
+    assert panel.selected == 0 && panel.totals.bytes_up == 0 && panel.totals.bytes_down == 0
+}
+
+test "Sync tally marks only inexact totals and clears the overflow after deselection" {
+    let carry = ByteCarry {}
+    let n = tally_bytes(0, mut carry, std.u64.MAX, true)
+    assert carry.high == 0 && n == std.u64.MAX
+    assert !sync_bytes(n, false, carry.high != 0).starts_with(">")
+    n = tally_bytes(n, mut carry, 1, true)
+    assert carry.high == 1 && n == std.u64.MAX
+    assert sync_bytes(n, true, carry.high != 0) == ">18 446 744 073 709 551 615 o"
+    n = tally_bytes(n, mut carry, 1, false)
+    assert carry.high == 0 && n == std.u64.MAX
+    n = tally_bytes(n, mut carry, 10, true)
+    n = tally_bytes(n, mut carry, std.u64.MAX, false)
+    assert carry.high == 0 && n == 10
+}
