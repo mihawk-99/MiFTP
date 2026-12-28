@@ -10,6 +10,7 @@ Open [Releases](https://github.com/mihawk-99/MiFTP/releases), choose a preview a
 | Computer | Download |
 | --- | --- |
 | Windows, 64-bit Intel or AMD | `MiFTP-windows-x86_64.exe` |
+| Windows on Arm | `MiFTP-windows-arm64.exe` |
 | Mac with Apple silicon, macOS 15 or newer | `MiFTP-macos-arm64` |
 | Mac with Intel processor, macOS 15 or newer | `MiFTP-macos-x86_64` |
 | Linux, 64-bit Intel or AMD | `MiFTP-linux-x86_64` or `MiFTP-linux-x86_64.AppImage` |
@@ -25,7 +26,7 @@ The plain Linux executable works without FUSE. The AppImage is an alternative fo
 
 The Linux jobs use the locked Blood toolchain and Debian 13. Windows and Mac builds compile the Blood modules into native objects, then link the system adapters and package the libraries on their respective operating systems. Both Mac executables are built on Apple silicon. The Intel version uses the Apple SDK and [pinned Intel libraries](../packaging/macos-x86_64.lock). It runs under Rosetta during testing. Intel Mac users receive an x86_64 executable.
 
-Each runner copies the finished download into an empty folder and tests a verified FTP upload and download. Linux also exercises the desktop. Only the publishing job can write releases. It checks the seven filenames, executable formats and architectures, uploads a draft, verifies the assets and publishes a prerelease tagged `preview-<full commit SHA>`. Rerunning the job can finish a matching draft and leaves an existing published release alone.
+Each runner copies its finished download into an empty folder, renders the desktop with the bundled artwork and tests a verified FTP upload and download. Linux also exercises the menus on a virtual display. Only the publishing job can write releases. It checks the eight filenames, executable formats and architectures, uploads a draft, verifies the assets and publishes a prerelease tagged `preview-<full commit SHA>`. Rerunning the job can finish a matching draft and leaves an existing published release alone.
 
 To rebuild a failed preview after a packaging fix, use **Actions → MiFTP prereleases → Run workflow** and enter the full source commit SHA. The workflow checks that it belongs to the selected branch and uses that revision’s application, resources, dependency lock and tests with the current packaging tools.
 
@@ -198,7 +199,7 @@ The regression suite publishes nothing. Before a stable release, review the bund
 
 ## Windows and macOS readiness
 
-Windows and macOS are preview targets. The hosted builds link and exercise the programs on native runners. For a local compiler check after the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It checks socket, file, libssh2 and OpenSSL declarations in the generated LLVM modules, compiles every module for both targets and checks object headers. These checks confirm that Blood includes the portable C sources for certificates, filenames, SSH host keys and file dialogs. They stop before compiling C or linking.
+Windows and macOS are preview targets. Windows builds use UCRT64 for x86_64 and CLANGARM64 for Arm. The Mac jobs use the Apple SDK and run the Intel executable under Rosetta. For a local compiler check after the initial Blood check, run `python3 packaging/check_targets.py` with Clang installed. It checks socket, file, libssh2 and OpenSSL declarations in the generated LLVM modules for Windows x86_64 and macOS arm64. The release workflow repeats these checks for all four targets with `packaging/cross_object.py`. The compiler checks confirm that Blood includes the portable C sources for certificates, filenames, SSH host keys and file dialogs. They stop before compiling C or linking.
 
 With no arguments, both targets try to open the native SDL desktop without requiring a Linux display variable. The target check requires the SDL window, event loop and file dialog calls. The check rejects references to Linux’s AT-SPI bridge and outgoing X11, Wayland and KDE drag adapters. Neither target has a native accessibility or outgoing drag adapter yet.
 
@@ -216,10 +217,10 @@ Run `python3 tests/platform_test.py` to exercise the native file and socket func
 
 For a separate Windows Blood runtime check, run `python3 tests/platform_test.py --wine-paths`. This also needs Blood 0.0.23, Clang and LLD. It builds a small program with MiFTP’s [local path functions](../src/local_paths.blood) and no desktop libraries. Clang compiles Blood’s Windows LLVM modules for MinGW and LLD links the executable. In a disposable Wine profile it checks profile lookup, Unicode paths, atomic settings replacement, directory listing, bounded reads and lock contention. This checks the standalone program only.
 
-| Target | Verified on the Linux build host | Remaining work |
+| Target | Release checks | Remaining work |
 |---|---|---|
-| Windows x86-64 | Cross-linked PE, CLI, Unicode FTP, explicit FTPS and SFTP round trips and desktop Quickconnect, range transfers and local copy/move under Wine | Native Windows tests, ACLs, shell integration, signing and installer |
-| macOS Apple silicon and Intel | arm64 and x86-64 Mach-O objects, native linking and packaging jobs | Native desktop testing, Finder integration, Developer ID signing and notarization |
+| Windows x86_64 and ARM64 | Native Windows builds, PE architecture checks, desktop rendering and Unicode FTP transfers. Extra x86_64 checks cover FTPS, SFTP, Quickconnect and local file operations under Wine. | Interactive desktop tests, ACLs, shell integration and publisher signing |
+| macOS Apple silicon and Intel | Mach-O architecture, ad hoc signing, desktop rendering and Unicode FTP transfers | Interactive desktop testing, dedicated Intel hardware, Finder integration, Developer ID signing and notarization |
 
 The Windows adapter reports unsupported POSIX permission changes. Both ports still need native validation of the desktop libraries and file dialogs, plus secure storage, notifications and drag integration. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
 

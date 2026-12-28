@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A remote text file can already contain a mix of LF and CRLF. In that
+// case neither uniform digest describes the source. Only a binary readback
+// can establish the exact byte count, original digest and normalized text.
+priv fn readback_text(mut cli: FtpClient, path: str, length: u64, expected: str, slot: FileMeter, slots: TransferSlots)
+    -> str needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let data = start_data(mut cli, "RETR $path", "ASCII verification read", false, 0)?
+    let binary = std.crypto.Sha256.new()
+    let compact = std.crypto.Sha256.new()
+    errdefer { cli.control_lost = true }
+    {
+        defer std.sys.Net.close_quiet(move data)
+        let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
+        defer close_tls(tls)
+        let size = 0u64
+        let pending = false
+        let lf = std.bytes.Bytes.with_capacity(65537)
+        let crlf = std.bytes.Bytes.with_capacity(131074)
+        loop {
+            cli.io_buf.clear()
+            let n = read_wire(data, tls, mut cli.io_buf, io_chunk(slots.receive, 65536), slot, cli.cfg.timeout)?
+            if !throttle(slots, slot, slots.receive, n) { fail FtpError { msg: "Cancelled" } }
+            if n > length - size { fail FtpError { msg: "Verification size changed: $path" } }
+            size += n
+            binary.update(cli.io_buf.view_of())
+            text_block(cli.io_buf.view_of(), n == 0, mut pending, mut lf, mut crlf)
+            compact.update(lf.view_of())
+            if n == 0 { break }
+        }
+        if size != length { fail FtpError { msg: "Incomplete verification read: $path" } }
+    }
+    let end = cli.read_reply()?
+    if end.code != 226 && end.code != 250 { fail FtpError { msg: "ASCII verification read failed" } }
+    if hex_of_digest(compact.finish()) != expected { fail FtpError { msg: "SHA-256 mismatch on $path" } }
+    hex_of_digest(binary.finish())
+}
+
+priv fn receive_text(
+    mut cli: FtpClient, stage: FileJob, before: Option<std.sys.Stat>, slot: FileMeter,
+    slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
+    mut saved: Option<std.sys.Stat>,
+) -> TextEvidence needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let path = stage.local_path
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew,
+                                           if before is .Some(_) { 0o600 } else { 0o644 })? }
+             catch { e => fail FtpError { msg: "Open local $path failed: $e" } }
+    saved = (try std.sys.Fs.stat_fd(fd)).ok()
+    if !(saved is .Some(st) && st.kind is .File && st.nlink == 1 && st.len == 0) {
+        std.sys.Fs.close_quiet(move fd)
+        fail FtpError { msg: "Partial download changed before opening. Left unchanged: $path" }
+    }
+    created = true
+    let result = try send_text(mut cli, fd, stage.remote_path, stage.size, false, slot, slots, current,
+                               mut created, mut saved, true)
+    let closed = try finish_download(move fd)
+    let proof = result?
+    if closed is .Err(FtpError { msg }) {
+        undo_bytes(slot, current, stage.size)
+        fail FtpError { msg }
+    }
+    move proof
+}
+
+priv fn transfer_ascii_file(
+    mut cli: FtpClient, job: FileJob, mut stage: FileJob, upload: bool, slot: FileMeter,
+    slots: TransferSlots, current: std.sync.Atomic<u64>, opts: EngineOptions,
+    before: Option<std.sys.Stat>, guard: RemoteGuard, mut first: AttemptGuard,
+) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let writing = false
+    let downloaded: Option<std.sys.Stat> = .None
+    let digest = ""
+    let verify = opts.verify_sha256 || !guard.source_digest.is_empty()
+    errdefer {
+        if writing && !upload { discard_owned_download(cli.cfg, stage.local_path, downloaded) }
+        if writing && upload {
+            // A partly converted upload is not a byte prefix of its source.
+            // Only remove an object matching our complete converted digest.
+            if digest.is_empty() || cli.control_lost || file_stopped(slot) ||
+               (try discard_unpublished(mut cli, stage, before, slots, slot, .Sent(digest.clone()))).ok() != .Some(true) {
+                first.partial_error = "Unverified temporary ASCII upload left unchanged: ${stage.remote_path}"
+            }
+        }
+    }
+    let proof = TextEvidence {}
+    if upload {
+        require_remote_absent(mut cli, stage.remote_path)?
+        let fd = open_hash_input(stage.local_path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        proof = send_text(mut cli, fd, stage.remote_path, job.size, true, slot, slots, current,
+                          mut writing, mut downloaded, verify || job.size <= DATA_CHUNK_BYTES)?
+    } else {
+        proof = receive_text(mut cli, stage, before, slot, slots, current, mut writing, mut downloaded)?
+    }
+    errdefer { undo_bytes(slot, current, job.size) }
+    if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
+    let converted = job.clone()
+    if upload {
+        let observed: Option<UploadSnapshot> = .None
+        let .Some(bytes) = upload_prefix_size(mut cli, stage.remote_path, mut observed)? else {
+            fail FtpError { msg: "Incomplete ASCII upload of ${job.remote_path}" }
+        }
+        if bytes != proof.lf && bytes != proof.crlf {
+            fail FtpError { msg: "Unexpected stored size for ASCII upload: ${job.remote_path}" }
+        }
+        converted.size = bytes
+        stage.size = bytes
+        digest = text_hash(proof, bytes == proof.crlf)
+        let pending = prepare_upload(mut cli, stage, converted, before, guard, opts.preserve_mtime, verify, mut writing)?
+        if verify && hash_remote_size(mut cli, stage.remote_path, .Some(bytes), slots, slot)? != digest {
+            fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
+        }
+        let strict: view str = if opts.verify_existing { digest } else { "" }
+        publish_upload(mut cli, stage, converted, before, guard, mut pending, slots, slot, mut first, strict, mut writing)?
+    } else {
+        // A short response can still fit the range of possible stored
+        // sizes. Resolve that ambiguity in binary mode before replacing
+        // the destination, even without an explicit verification request.
+        if verify || job.size != proof.lf {
+            if job.size == proof.lf || job.size == proof.crlf {
+                digest = text_hash(proof, job.size == proof.crlf)
+                if (guard.source_digest.is_empty() || cli.feat.xsha256) &&
+                   hash_remote_size(mut cli, job.remote_path, .Some(job.size), slots, slot)? != digest {
+                    fail FtpError { msg: "SHA-256 mismatch on ${job.remote_path}" }
+                }
+            } else {
+                digest = readback_text(mut cli, job.remote_path, job.size, proof.lf_hash, slot, slots)?
+            }
+            if (!first.remote.is_empty() && first.remote != digest) ||
+               (!guard.source_digest.is_empty() && guard.source_digest != digest) {
+                fail FtpError { msg: "Remote contents changed during transfer: ${job.remote_path}" }
+            }
+            if first.remote.is_empty() { first.remote = digest.clone() }
+        }
+        if guard.size is .Some(_) || guard.stamp is .Some(_) {
+            check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)?
+        } else if verify || first.retry_download { confirm_download_source(mut cli, job, slots, slot)? }
+        if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
+        let _ = transfer_parent(job.local_path, first.local_parent)?
+        check_local_guard(job.local_path, before)?
+        let windows = std.os.target() is .Windows
+        converted.size = text_size(proof, windows)
+        stage.size = converted.size
+        publish_download(stage, converted, opts.preserve_mtime, before, mut downloaded, text_hash(proof, windows), slot)?
+    }
+}

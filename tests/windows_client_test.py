@@ -311,8 +311,16 @@ def inside(secure):
         else:
             raise RuntimeError("Private X server failed to start")
         subprocess.run(["wineserver", "-p90"], check=True)
-        if "MiFTP v" not in wine("--version") or "Usage:" not in wine("--help"):
+        help_text = wine("--help")
+        if "MiFTP v" not in wine("--version") or "Usage:" not in help_text:
             raise RuntimeError("Unexpected version or help output")
+        if "check-desktop" in help_text:
+            os.environ["SDL_VIDEO_DRIVER"] = "dummy"
+            try:
+                if "MiFTP desktop and artwork OK" not in wine("check-desktop"):
+                    raise RuntimeError("Bundled desktop artwork check failed")
+            finally:
+                del os.environ["SDL_VIDEO_DRIVER"]
         round_trip()
         if secure:
             profile = Path(os.environ["WINEPREFIX"]) / "drive_c/users/fixture"

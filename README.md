@@ -47,6 +47,8 @@ MiFTP puts **your computer on the left** and **the server on the right**. You ca
 
 MiFTP remembers your last successful connection. Use [Site Manager](docs/desktop.md#site-manager) to save more servers, choose a starting folder for each one and open them in [separate tabs](docs/tabs.png).
 
+For FTP and FTPS, **Transfer → [Transfer type](docs/desktop.md#transfer-type)** lets you choose **Binary**, **Auto** or **ASCII**. Binary is the default and keeps every byte unchanged. Choose Auto to adapt line endings for common text files.
+
 ## The transfer queue
 
 Track each file’s progress, speed and time remaining. Finished copies appear under **Successful transfers**.

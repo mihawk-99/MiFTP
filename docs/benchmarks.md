@@ -5,6 +5,26 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 28 · Checking many folders in parallel
+
+MiFTP now uses the same signed-in connections to create sibling folders, upload the files and check the resulting tree. It checks each parent before opening its children. If the checks fail, the temporary folder keeps its temporary name.
+
+The table shows median elapsed time from starting the upload through final publication. Each test used eight simultaneous transfers, a new destination, 1 KiB files, a local FTP server and three runs per client. The delayed test added 2 ms per command in the server process. The larger test used the scale fixture and no added delay.
+
+| Folder layout | Previous MiFTP | MiFTP with parallel checks | FileZilla 3.72.1 |
+| --- | ---: | ---: | ---: |
+| 8,000 files across 400 folders, delayed replies | 21.46 s | **13.11 s** | 17.68 s |
+| 100,000 files across 5,000 folders | 88.91 s | **76.24 s** | No result in this run |
+
+On the delayed server, median preparation time fell from 6.50 s to 1.35 s. The file data phase took 10.92 s, up from 10.11 s. The time savings came from preparing and checking directories. The 5,000-folder test also exceeds the previous limit of 4,096 folders for a single rename. The earlier build made 100,000 renames in that test. The revised build made one. Sparse trees and servers without the required directory information still use individual transfers.
+
+The SHA-256 prefixes of the Linux executables were `fbd83980392a` for the previous build, `d7914618b9c0` for the delayed test and `bd381673bebc` for the large test. The commands below use the [desktop test procedure](#repeat-the-desktop-test).
+
+```sh
+python3 tests/performance_test.py ./previous ./miftp --direction upload --case wide --wide-count 8000 --wide-folders 400 --wide-bytes 1024 --workers 8 --runs 3 --action --process-server --wide-command-ms 2
+python3 tests/performance_test.py ./previous ./miftp --direction upload --case wide --wide-count 100000 --wide-folders 5000 --wide-bytes 1024 --workers 8 --runs 3 --action --no-filezilla
+```
+
 ## December 28 · Restoring uploads from many local folders
 
 When many separate files are waiting for the same FTP destination, MiFTP can now share one set of workers and one view of the destination across local folders. Each row keeps its own source path, size, date, selection and outcome. This test starts with a saved desktop queue, one 2 KiB file per local folder and eight workers. It measures process startup through the final saved history, including sign-in. The server is pyftpdlib 2.0.1 on isolated loopback.

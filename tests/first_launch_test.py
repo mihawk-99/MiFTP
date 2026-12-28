@@ -37,6 +37,25 @@ class FirstLaunchTest(DesktopTest):
         config = json.loads((self.home / "cfg/miftp/desktop.json").read_text())
         self.assertTrue(config["layout"]["french"])
 
+    def test_transfer_type(self):
+        self.start(1090, 720, 1)
+        menu = ("F10", "Right", "Right", "Right", "End", "Up", "Right")
+        self.key(*menu)
+        binary = self.capture("transfer-binary")
+        self.key("Home", "Return", "ctrl+q")
+        self.assertEqual(self.app.wait(5), 0)
+        settings = self.home / "cfg/miftp/desktop.json"
+        self.assertEqual(json.loads(settings.read_text())["layout"]["transfer_type"], "Auto")
+        self.launch()
+        self.key(*menu)
+        auto = self.capture("transfer-auto")
+        self.assertIsNotNone(ImageChops.difference(binary, auto).crop((340, 110, 625, 198)).getbbox())
+        # Choosing the middle row by mouse also persists across a restart.
+        self.tool("mousemove", "--window", self.window, "495", "154", "click", "1")
+        self.key("ctrl+q")
+        self.assertEqual(self.app.wait(5), 0)
+        self.assertEqual(json.loads(settings.read_text())["layout"]["transfer_type"], "Ascii")
+
     def test_remote_welcome(self):
         self.start(1024, 640, 1)
         self.key("Escape", "ctrl+shift+l")

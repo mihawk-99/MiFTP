@@ -124,6 +124,20 @@ MiFTP checks the selection and finishes reading the requested folders before sta
 - [Synchronize folders](synchronize.png) compares the current trees by relative path, size and modification date. Enable SHA-256 to compare contents. Review the suggestions, click rows to change direction or skip, then choose **Queue selected**. A selected folder creates the directory. Its children have independent choices. MiFTP rechecks the plan before copying and never schedules deletions through sync.
 - **View/Edit** uses the system text editor. Local files open directly. Remote files get private working copies. In **Edit → [Files being edited](edited.png)**, reopen the copy, upload manually or enable automatic uploads on save. MiFTP checks for remote changes before replacing the original. A conflict keeps the local copy. Automatic uploads turn off on restart. **Stop watching** keeps the working copy.
 
+## Transfer type
+
+Choose **Transfer → Transfer type** before adding files to the queue. MiFTP remembers your choice the next time it opens. Files already in the queue keep their original setting, even after a restart.
+
+| Setting | When to use it |
+| --- | --- |
+| **Binary** (default) | Keep the file exactly as it is. Use this for backups, pictures, archives, programs and any file you need to match byte for byte. |
+| **Auto** | Copy a mix of files. MiFTP recognizes text by its original filename, including `.txt`, `.html`, `.csv`, `.json`, `README` and `.htaccess`. Other files use Binary. |
+| **ASCII** | Adapt line endings for every selected file. Use this only when all the files are text. |
+
+ASCII changes line endings on FTP and FTPS. It keeps the text encoding. Downloads use the line endings of your computer, so file sizes and checksums can change. An interrupted text file restarts from the beginning. Completed files remain in the queue history.
+
+SFTP, moves, synchronized copies and remote editing always preserve the original bytes.
+
 ## Transfer settings
 
 **Preserve file modification times** starts on. MiFTP uses reliable server dates for downloads and sets dates on staged uploads when supported. If a server advertises timestamp updates and then refuses them, MiFTP leaves the existing file in place. Check permissions or turn the setting off before starting a new transfer.

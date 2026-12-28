@@ -143,6 +143,139 @@ class FolderUpload(unittest.TestCase):
         cover.chmod(0o644)
         os.utime(cover, (1600000000,) * 2)
 
+    def split_siblings(self, nested=False):
+        for i, path in enumerate(sorted(self.source.iterdir())):
+            parent = self.source / f"album-{i // 128}" if nested else self.source
+            folder = parent / f"set-{i // (32 if nested else 16):03d}"
+            folder.mkdir(parents=True, exist_ok=True)
+            path.rename(folder / path.name)
+
+    def test_old_queue_stays_binary_after_changing_the_default(self):
+        self.command[1:1] = ["--transfer-type", "ascii"]
+        self.split_siblings()
+        self.result(1)
+        self.check_tree()
+        self.assertEqual(self.commands["RNTO"], 1)
+
+    def test_restored_auto_tree_converts_only_text(self):
+        self.split_siblings()
+        saved = json.loads(self.queue.read_text())
+        saved["rows"][0]["transfer_type"] = "Auto"
+        self.queue.write_text(json.dumps(saved))
+        self.command[1:1] = ["--transfer-type", "binary"]
+        text = Path("set-005/notes.TXT")
+        binary = Path("set-011/payload.bin")
+        for name in (text, binary):
+            (self.source / name).write_bytes(b"line\r\n")
+        modes = Counter()
+
+        def record(handler, cmd, arg):
+            if cmd == "STOR":
+                modes[handler._current_type] += 1
+
+        self.hook = record
+        self.result(1)
+        self.assertEqual(modes, {"a": 1, "i": 257})
+        self.assertEqual((self.target / text).read_bytes(), b"line\n")
+        self.assertEqual((self.target / binary).read_bytes(), b"line\r\n")
+        self.assertFalse(list(self.target.rglob("*.part")))
+
+    def test_parallel_folder_checks_share_the_transfer_logins(self):
+        self.split_siblings(nested=True)
+        reads = [set(), set()]
+        uploads = set()
+        peak = 0
+        self.command[self.command.index("-j") + 1] = "4"
+
+        def observe(handler, cmd, arg):
+            nonlocal peak
+            if cmd == "STOR":
+                uploads.add(handler)
+            if cmd == "MLSD" and "/set-" in arg:
+                reads[bool(self.stores)].add(handler)
+                peak = max(peak, len(self.logins))
+                # Delay these replies without blocking the other logins.
+                handler.ioloop.call_later(.015, FTPHandler.pre_process_command,
+                                         handler, f"{cmd} {arg}", cmd, arg)
+                return True
+
+        self.hook = observe
+        self.result(1)
+        self.check_tree()
+        self.assertEqual(self.commands["RNTO"], 1, self.commands)
+        self.assertEqual(len(uploads), 4)
+        self.assertGreater(len(reads[0]), 1)
+        self.assertGreater(len(reads[1]), 1)
+        self.assertTrue(reads[0] <= uploads and reads[1] <= uploads)
+        self.assertLessEqual(peak, 4)
+
+    def test_parallel_folder_checks_finish_with_one_fixed_login(self):
+        self.command.insert(self.command.index("gui"), "--fixed-workers")
+        self.check_one_tree_login()
+
+    def test_parallel_folder_checks_finish_with_one_adaptive_login(self):
+        self.check_one_tree_login()
+
+    def check_one_tree_login(self):
+        self.split_siblings()
+        self.one_login = True
+        self.result(1)
+        self.check_tree()
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.assertGreater(self.refused, 0)
+
+    def test_parallel_folder_checks_reject_an_extra_file_before_transfer(self):
+        self.split_siblings()
+        added = []
+
+        def add(handler, cmd, arg):
+            if cmd == "MLSD" and "/set-" in arg and not added:
+                path = Path(handler.fs.ftp2fs(arg)) / "not-ours"
+                path.write_bytes(b"keep")
+                added.append(path)
+
+        self.hook = add
+        self.result(4)
+        self.assertEqual(added[0].read_bytes(), b"keep")
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.commands["STOR"], 0)
+        self.assertEqual(self.commands["RNTO"], 0)
+
+    def test_parallel_folder_checks_reject_replaced_sibling_before_publication(self):
+        self.split_siblings(nested=True)
+        swapped = []
+
+        def switch(handler, cmd, arg):
+            if cmd == "MLSD" and "/set-" in arg and self.stores and not swapped:
+                path = Path(handler.fs.ftp2fs(arg))
+                other = self.site.parent / "moved"
+                path.rename(other)
+                path.symlink_to(other, target_is_directory=True)
+                swapped.append(path)
+
+        self.hook = switch
+        self.result(4)
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertTrue(swapped[0].is_symlink())
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.commands["RNTO"], 0)
+
+    def test_parallel_folder_checks_reject_a_refused_listing(self):
+        self.split_siblings()
+        refused = []
+
+        def deny(handler, cmd, arg):
+            if cmd == "LIST" and Path(arg).name.startswith("set-") and len(self.stores) == 256 and not refused:
+                refused.append(arg)
+                handler.respond("550 Permission denied.")
+                return True
+
+        self.hook = deny
+        self.result(4)
+        self.assertEqual(len(refused), 1)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.commands["RNTO"], 0)
+
     def test_dense_tree_uses_one_directory_publication(self):
         self.make_albums()
         row = self.result(1)

@@ -26,6 +26,11 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
     let idle = s.busy is .Idle
     let p = s.prefs
     match menu {
+        .TransferType => {
+            for kind in [TransferType.Auto, .Ascii, .Binary] {
+                checked(mut items, tr(s, transfer_type_name(kind)), s.opts.transfer_type == kind, .SetTransferType(kind))
+            }
+        },
         .QueueFilter => {
             for scope in [QueueScope.All, QueueScope.Uploads, QueueScope.Downloads, QueueScope.Active, QueueScope.Queued,
                           QueueScope.Paused, QueueScope.Scheduled, QueueScope.Offline, QueueScope.Errors, QueueScope.Skipped, QueueScope.High,
@@ -160,6 +165,10 @@ priv fn menu_entries(s: SolState, menu: Menu) -> Vec<MenuEntry> {
             }
             if !s.queue.is_empty() || !s.offline.is_empty() { menu_item(mut items, tr(s, "Clear waiting transfers"), "", .ClearQueue) }
             if !(s.chosen_tab is .Waiting) { menu_item(mut items, tr(s, "Clear this history"), "", .ClearHistory) }
+            if menu is .Transfer {
+                let name = tr(s, transfer_type_name(s.opts.transfer_type))
+                menu_item(mut items, tr(s, "Transfer type"), "$name  ▸", .PickTransferType)
+            }
             menu_item(mut items, tr(s, "Transfer settings…"), "", .Page(.Settings))
         },
         .Server => {
@@ -209,11 +218,35 @@ priv fn menu_columns(c: Canvas, row: Rect, key: str) -> (Rect, Rect) needs { Sol
     (caption, box(row.x + row.w - width - 9.0, row.y, width, row.h))
 }
 
+priv fn show_type_menu(mut s: SolState, origin: Popup) {
+    s.menu = .Some(Popup { menu: .TransferType, ..origin })
+    s.hover = .SetTransferType(s.opts.transfer_type)
+}
+
 priv fn draw_menu(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, origin: Popup) needs { Sol } {
+    if !(origin.menu is .TransferType) {
+        draw_menu_items(c, v, s, mut hits, origin)
+        return
+    }
+    draw_menu_items(c, v, s, mut hits, Popup { menu: .Transfer, ..origin })
+    let child = origin
+    for h in hits {
+        if !(h.action is .PickTransferType) { continue }
+        let r = h.bounds
+        let right = r.x + r.w + 2.0
+        child.x = if right + 202.0 < v.w { right } else { r.x - 200.0 }
+        child.y = r.y - 4.0
+        break
+    }
+    draw_menu_items(c, v, s, mut hits, child)
+}
+
+priv fn draw_menu_items(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, origin: Popup) needs { Sol } {
     let items = menu_entries(s, origin.menu)
     if items.is_empty() { return }
     let p = palette(s)
-    let w = if origin.menu is .RemotePath | .LocalPath { 415.0 } else if s.prefs.french { 358.0 } else { 300.0 }
+    let w = if origin.menu is .RemotePath | .LocalPath { 415.0 } else if origin.menu is .TransferType { 198.0 }
+            else if s.prefs.french { 358.0 } else { 300.0 }
     // Up to 25 recent folders must fit even in the compact layout.
     let row_h = std.f64.min(27.5, (v.h - 16.0)/items.len().to_f64())
     let h = items.len().to_f64()*row_h + 9.0
@@ -230,7 +263,9 @@ priv fn draw_menu(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, orig
             Sol.atspi_label(c.reader, terminated(menu_label(s, item, i)))
         }
         let row = box(x + 4.0, y + 4.0 + i.to_f64()*row_h, w - 8.0, row_h)
-        if over { fill(c.cr, row, 2.0, p.hovered, 1.0) }
+        if over || (item.action is .PickTransferType && s.menu is .Some(popup) && popup.menu is .TransferType) {
+            fill(c.cr, row, 2.0, p.hovered, 1.0)
+        }
         let (caption, key) = menu_columns(c, row, item.key)
         let align = if origin.menu is .LocalPath | .RemotePath { Align.Path } else { Align.Left }
         ui_text(c, item.caption, caption, p.text, align)

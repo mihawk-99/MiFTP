@@ -1,0 +1,157 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Each phase covers one level of a tree. Only the scanner advances to
+// the next phase, after all replies have arrived and been checked.
+priv enum BranchTask {
+    Make(UploadDirectoryKey)
+    Inspect(UploadDirectoryKey, i64)
+    Confirm(UploadDirectoryKey, i64)
+    Created(UploadDirectoryKey)
+    Listed(Vec<RemoteEntry>)
+    Done
+}
+
+priv struct BranchRequest {
+    path: str
+    task: BranchTask
+}
+
+priv struct BranchWork {
+    running: bool = false
+    keep: bool = false
+    entries: Vec<BranchRequest> = []
+    next: u64 = 0
+    finished: u64 = 0
+    issue: str = ""
+}
+
+priv struct BranchPool {
+    work: std.sync.Mutex<BranchWork> = std.sync.Mutex.new<BranchWork>(BranchWork {})
+    clients: std.sync.Mutex<Vec<FtpClient>> = std.sync.Mutex.new<Vec<FtpClient>>(Vec.new_linear())
+}
+
+priv fn close_branch_pool(move pool: BranchPool) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
+    let BranchPool { work, clients } = move pool
+    let _ = std.sync.Mutex.into_inner(move work)
+    for cli in move std.sync.Mutex.into_inner(move clients) { FtpClient.close(move cli) }
+}
+
+priv fn branch_request(mut cli: FtpClient, path: str, move op: BranchTask, peer: bool) -> BranchTask
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let error = "Cannot verify upload directory: $path"
+    match move op {
+        .Make(parent) => {
+            // Even on the same account a worker must confirm it sees the
+            // same parent before creating any name on another connection.
+            if peer { let _ = directory_stamp(mut cli, parent_remote_dir(path), parent)? }
+            let made = cli.send_command("MKD $path")?
+            if made.code != 257 && made.code != 250 { fail FtpError { msg: error } }
+            let .Found(row) = move probe_mlst(mut cli, path)? else { fail FtpError { msg: error } }
+            let .Some(key) = move upload_folder_key(row) else { fail FtpError { msg: error } }
+            .Created(move key)
+        },
+        .Inspect(key, stamp) => {
+            if peer && directory_stamp(mut cli, path, key)? != stamp { fail FtpError { msg: error } }
+            let .Some(rows) = move upload_folder_views(mut cli, path)? else { fail FtpError { msg: error } }
+            .Listed(move rows)
+        },
+        .Confirm(key, stamp) => {
+            if directory_stamp(mut cli, path, key)? != stamp { fail FtpError { msg: error } }
+            .Done
+        },
+        _ => fail FtpError { msg: error },
+    }
+}
+
+// The scanner always participates, including on a single-login server.
+// A refused login owns no request and can never stall the barrier.
+priv fn serve_branches(mut cli: FtpClient, pool: BranchPool, slot: FileMeter, peer: bool)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+{
+    loop {
+        if file_cancelled(slot) || std.tasks.scope_cancelled() { return }
+        let (active, index, path, task) = pool.work.with { mut batch =>
+            let i = batch.next
+            if !batch.running || !batch.issue.is_empty() { (false, i, "", BranchTask.Done) }
+            else if i >= batch.entries.len() { (peer, i, "", BranchTask.Done) }
+            else {
+                batch.next += 1
+                (true, i, batch.entries[i].path.clone(), std.mem.replace(mut batch.entries[i].task, .Done))
+            }
+        }
+        if !active { return }
+        if path.is_empty() {
+            if (try std.tasks.sleep(std.time.millis(2))).is_err() { return }
+            continue
+        }
+        let result = move (try branch_request(mut cli, path, move task, peer))
+        pool.work.with { mut batch =>
+            match move result {
+                .Ok(response) => batch.entries[index].task = move response,
+                .Err(FtpError { msg }) => {
+                    if batch.issue.is_empty() { batch.issue = move msg }
+                },
+            }
+            batch.finished += 1
+        }
+    }
+}
+
+priv fn branch_round(mut cli: FtpClient, pool: BranchPool, slot: FileMeter, move entries: Vec<BranchRequest>)
+    -> Vec<BranchRequest> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    pool.work.with { mut batch =>
+        batch.next = 0
+        batch.finished = 0
+        batch.entries = move entries
+    }
+    serve_branches(mut cli, pool, slot, false)
+    loop {
+        if file_cancelled(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+        let (done, issue) = pool.work.with { mut b => (b.finished == b.entries.len(), b.issue.clone()) }
+        if !issue.is_empty() { fail FtpError { msg: issue } }
+        if done { break }
+        if (try std.tasks.sleep(std.time.millis(2))).is_err() { fail FtpError { msg: "Cancelled" } }
+    }
+    move pool.work.with { mut b => std.mem.replace(mut b.entries, []) }
+}
+
+// Reuse authenticated sessions after all files have finished. No extra
+// login is opened to check a tree. The transfer, direction and site caps
+// apply to these checks too. The lead connection alone can always finish.
+priv fn verify_branches(mut cli: FtpClient, mut upload: FolderUpload, pool: BranchPool, slot: FileMeter,
+                        slots: TransferSlots, quota: SiteQuota)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let count = pool.clients.with { mut all => all.len() }
+    if count == 0 || !take_transfer(slots, quota, true, true) {
+        check_upload_folder(mut cli, upload.folder, upload.files, mut upload.branches, slot)?
+        return
+    }
+    defer { release_transfer(slots, quota, true) }
+    pool.work.with { mut batch => batch = BranchWork { running: true } }
+    let result: Result<(), FtpError> = .Ok(())
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..count {
+            if !take_transfer(slots, quota, true, true) { break }
+            let task = fork {
+                defer { release_transfer(slots, quota, true) }
+                let saved = pool.clients.with { mut all => move (try all.pop_linear()) }
+                if move saved is .Ok(peer) {
+                    defer FtpClient.close(move peer)
+                    serve_branches(mut peer, pool, slot, true)
+                }
+            }
+            tasks.push_linear(move task)
+        }
+        result = try check_upload_folder(mut cli, upload.folder, upload.files, mut upload.branches, slot, .Some(pool))
+        pool.work.with { mut batch => batch.running = false }
+        for task in move tasks { std.tasks.Task.join_ok(move task) }
+    }
+    result?
+}

@@ -1442,7 +1442,7 @@ priv fn apply_worker_overrides(mut s: SolState, launch: Launch) {
     if launch.workers_given { s.opts.max_workers = opts.max_workers }
 }
 
-priv fn run_sol(launch: Launch, remote: str) -> u8
+priv fn run_sol(launch: Launch, remote: str, check: bool = false) -> u8
     needs { Sol, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
     let cfg = launch.cfg
@@ -1501,6 +1501,20 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
         local: Browser { path: home.clone() },
         remote: Browser { path: remote.clone() },
     }
+    // Package checks use a fresh dashboard. Never open the user's queue,
+    // reconnect to a site or write settings while checking a download.
+    if check {
+        defer destroy_layers(d)
+        if !resize(mut d, mut s) || d.texture == 0 || !present(mut d, s) { return desktop_failure() }
+        for image in [d.art.atlas, d.art.app_icon, d.art.sky] {
+            if image == 0 || Sol.status(image) != 0 || Sol.image_width(image) <= 0 || Sol.image_height(image) <= 0 {
+                missing_art()
+                return 2
+            }
+        }
+        println_out("MiFTP desktop and artwork OK")
+        return 0
+    }
     let config = load_settings(mut s, preferences)
     d.settings_file = config.clone()
     d.settings_base = settings_text(s)
@@ -1516,6 +1530,7 @@ priv fn run_sol(launch: Launch, remote: str) -> u8
     if !opts.prefer_turbo { s.opts.prefer_turbo = false }
     if opts.verify_sha256 { s.opts.verify_sha256 = true }
     if !opts.preserve_mtime { s.opts.preserve_mtime = false }
+    if launch.type_given { s.opts.transfer_type = opts.transfer_type }
     if opts.upload_kib > 0 { s.opts.upload_kib = opts.upload_kib }
     if opts.download_kib > 0 { s.opts.download_kib = opts.download_kib }
     d.saved_prefs = s.prefs

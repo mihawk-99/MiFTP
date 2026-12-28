@@ -41,6 +41,9 @@ fi
 
 blood --frozen build --opt 3 -o miftp
 python3 tests/cli_test.py
+if [[ -f tests/transfer_type_test.py ]]; then
+    python3 tests/transfer_type_test.py
+fi
 python3 packaging/release_test.py
 python3 packaging/prerelease_test.py
 runtime="$work/runtime-$arch"
@@ -57,4 +60,8 @@ mv build/packaging/MiFTP-*-"$arch" "$exe"
 mv build/packaging/MiFTP-*-"$arch".AppImage "$exe.AppImage"
 python3 packaging/verify.py --glibc --desktop "$exe.AppImage"
 python3 packaging/portable_test.py "$exe" "$exe.AppImage"
-MIFTP_BIN="$PWD/$exe" python3 tests/first_launch_test.py FirstLaunchTest.test_menus
+desktop_tests=(FirstLaunchTest.test_menus)
+if grep -q 'def test_transfer_type(' tests/first_launch_test.py; then
+    desktop_tests+=(FirstLaunchTest.test_transfer_type)
+fi
+MIFTP_BIN="$PWD/$exe" python3 tests/first_launch_test.py "${desktop_tests[@]}"

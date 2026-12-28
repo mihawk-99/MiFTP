@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Transfer type defaults to binary and Auto uses the original leaf" {
+    assert EngineOptions {}.transfer_type is .Binary
+    assert Preferences {}.transfer_type is .Binary
+    assert parse_options(["--transfer-type", "ASCII", "ls"]).opts.transfer_type is .Ascii
+    assert parse_options(["--transfer-type", "Auto", "ls"]).opts.transfer_type is .Auto
+    assert !parse_options(["--transfer-type"]).error.is_empty()
+    for name in ["file.Txt", "index.HTML", ".htaccess", ".gitignore", "Makefile", "readme", "test.blood", "unit.é.JSon"] {
+        assert ascii_source(.Auto, name)
+        assert !ascii_source(.Binary, name)
+    }
+    for name in ["/docs.txt/firmware", "notes.txt.7z", "image", "image.ts", "music.MP3", "data.part", "a.", ".txt"] {
+        assert !ascii_source(.Auto, name)
+        assert ascii_source(.Ascii, name)
+    }
+    let job = FileJob { local_path: "/path/data.txt", remote_path: "/renamed.bin", size: 3 }
+    assert ascii_file(.Auto, job, true, "ftp")
+    assert !ascii_file(.Auto, job, false, "ftp")
+    assert !ascii_file(.Ascii, job, false, "sftp")
+    assert ascii_file(.Ascii, job, false, "ftps-implicit")
+    job.expected_hash = "pinned"
+    assert !ascii_file(.Ascii, job, true, "ftp")
+}
+
+test "Transfer type conversion handles CRLF at every block boundary" {
+    let original: [u8] = "\r\nA\rB\n水\r\r\n\0last\r"
+    let unix: [u8] = "\nA\rB\n水\r\n\0last\r"
+    let wire: [u8] = "\r\nA\rB\r\n水\r\r\n\0last\r"
+    for split in 0..original.len()+1 {
+        let lf = std.bytes.Bytes.with_capacity(64)
+        let crlf = std.bytes.Bytes.with_capacity(64)
+        let all_lf = std.bytes.Bytes.with_capacity(64)
+        let all_crlf = std.bytes.Bytes.with_capacity(64)
+        let pending = false
+        text_block(original[..split], false, mut pending, mut lf, mut crlf)
+        all_lf.push_bytes(lf.view_of())
+        all_crlf.push_bytes(crlf.view_of())
+        text_block(original[split..], true, mut pending, mut lf, mut crlf)
+        all_lf.push_bytes(lf.view_of())
+        all_crlf.push_bytes(crlf.view_of())
+        assert !pending
+        assert std.bytes.cmp(all_lf.view_of(), unix) == .Equal
+        assert std.bytes.cmp(all_crlf.view_of(), wire) == .Equal
+    }
+}
+
+test "Transfer type submenu supports the keyboard and persists the selected choice" {
+    provide { Sol, std.sys.Host } {
+        let s = fixture()
+        s.menu = .Some(Popup { menu: .Transfer, x: 125.0, y: 26.0 })
+        s.hover = .PickTransferType
+        assert keyboard_menu(mut s, [], KEY_RIGHT, 0, false)
+        assert s.menu is .Some(m) && m.menu is .TransferType
+        assert s.hover == .SetTransferType(.Binary)
+        assert keyboard_menu(mut s, [], KEY_LEFT, 0, false)
+        assert s.menu is .Some(m) && m.menu is .Transfer
+        handle_key(mut s, 13, 0, false)
+        handle_key(mut s, KEY_UP, 0, false)
+        handle_key(mut s, 13, 0, false)
+        assert s.menu is .None && s.opts.transfer_type is .Ascii && s.prefs.transfer_type is .Ascii
+        let t = fixture()
+        assert restore_settings(mut t, settings_text(s))
+        assert t.opts.transfer_type is .Ascii
+        t.prefs.french = true
+        let entries = menu_entries(t, .TransferType)
+        assert entries.len() == 3 && entries[0].caption == "Automatique"
+        assert entries[1].caption == "ASCII" && entries[1].key == "✓"
+        assert entries[2].caption == "Binaire" && entries[2].key.is_empty()
+    }
+}
+
+test "Transfer type is frozen per restored job, including older binary rows" {
+    let s = fixture()
+    s.connected = true
+    s.paused = true
+    enqueue(mut s, .Upload, ["/home/a.txt"], "/data")
+    assert !queue_text(s).contains("transfer_type")
+    s.opts.transfer_type = .Ascii
+    enqueue(mut s, .Upload, ["/home/b.txt"], "/data")
+    s.opts.transfer_type = .Auto
+    enqueue(mut s, .Upload, ["/home/c.txt"], "/data")
+    let snap = queue_text(s)
+    let t = fixture()
+    t.opts.transfer_type = .Auto
+    assert restore_queue(mut t, snap)
+    assert t.offline.len() == 3
+    assert t.offline[0].transfer_type is .Binary && t.offline[1].transfer_type is .Ascii
+    assert t.offline[2].transfer_type is .Auto
+    t.connected = true
+    restore_connected_queue(mut t)
+    assert t.queue.len() == 3
+    assert t.queue.get(0) is .Some(a) && a.opts.transfer_type is .Binary
+    assert t.queue.get(1) is .Some(b) && dispatch_options(t.opts, b.opts).transfer_type is .Ascii
+    assert t.queue.get(2) is .Some(c) && c.opts.transfer_type is .Auto
+    let cut = new_job(t, .Upload)
+    cut.cut = true
+    assert queued_transfer_type(cut) is .Binary
+    cut.cut = false
+    cut.cfg.protocol = "sftp"
+    assert queued_transfer_type(cut) is .Binary
+}

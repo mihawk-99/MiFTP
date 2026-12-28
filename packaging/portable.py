@@ -15,7 +15,7 @@ import tempfile
 import zlib
 
 from build import ROOT, sha256
-from build_windows import GCC, compile_resources, copy_dependencies
+from build_windows import compiler, compile_resources, copy_dependencies
 
 
 def manifest(work, files):
@@ -77,14 +77,16 @@ def package(stage, target, system, prefix=None, *, arch=None):
         (work / "payload.S").write_text(
             f'{header}.globl {symbol}\n{symbol}:\n.incbin "payload.bin"\n'
             + ('.section .note.GNU-stack,"",@progbits\n' if system == "linux" else ""))
-        cc = os.environ.get("CC", "cc")
+        cc = [os.environ.get("CC", "cc")]
         flags, link = [], []
         if system == "windows":
-            compile_resources(work)
-            cc = GCC
+            compile_resources(work, prefix, arch)
+            cc = compiler(prefix, arch)
             flags = ["-I", prefix / "include", "-municode", "-mwindows"]
             link = ["resources.o", prefix / "lib/libz.a", "-lbcrypt", "-ladvapi32",
-                    "-static", "-s", "-Wl,--no-insert-timestamp"]
+                        "-static", "-s", "-Wl,--no-insert-timestamp"]
+            if arch == "arm64":
+                link.extend(["-fuse-ld=lld", "-rtlib=compiler-rt"])
         elif system == "linux":
             link = ["-Wl,-Bstatic", "-lz", "-Wl,-Bdynamic", "-Wl,-z,relro,-z,now", "-s"]
         else:
@@ -92,10 +94,10 @@ def package(stage, target, system, prefix=None, *, arch=None):
                 flags = ["-arch", arch]
             link = ["-lz"]
         exe = work / target.name
-        subprocess.run([cc, "-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-I.", *flags,
+        subprocess.run([*cc, "-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-I.", *flags,
                         ROOT / "packaging/portable.c", "payload.S", *link, "-o", exe], cwd=work, check=True)
         if system == "windows":
-            if copy_dependencies(exe, prefix):
+            if copy_dependencies(exe, prefix, arch):
                 raise ValueError("Portable launcher has external DLL dependencies")
         elif system == "macos":
             sign(exe)
@@ -112,13 +114,13 @@ def sign(path):
     subprocess.run(["codesign", "--verify", "--strict", path], check=True)
 
 
-def windows(stage, prefix, target):
+def windows(stage, prefix, target, arch="x86_64"):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "bin").mkdir()
         exe = root / "bin/miftp.exe"
         shutil.copy2(stage / "miftp.exe", exe)
-        copy_dependencies(exe, prefix)
+        copy_dependencies(exe, prefix, arch)
         # Only include notices from the dependency packages, never other
         # executables from the compiler's installation.
         notices = root / "share/licenses"
@@ -127,7 +129,7 @@ def windows(stage, prefix, target):
                 out = notices / notice.parent.name / notice.name
                 out.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(notice, out)
-        package(root, target, "windows", prefix)
+        package(root, target, "windows", prefix, arch=arch)
 
 
 if __name__ == "__main__":
@@ -136,11 +138,12 @@ if __name__ == "__main__":
     parser.add_argument("stage", type=Path)
     parser.add_argument("target", type=Path)
     parser.add_argument("--prefix", type=Path)
+    parser.add_argument("--arch", choices=("x86_64", "arm64"), default="x86_64")
     args = parser.parse_args()
     if args.system == "windows":
         if not args.prefix:
             parser.error("The Windows launcher needs a UCRT64 --prefix")
-        windows(args.stage.resolve(), args.prefix.resolve(), args.target)
+        windows(args.stage.resolve(), args.prefix.resolve(), args.target, args.arch)
     elif args.system == "linux" and sys.platform.startswith("linux") or args.system == "macos" and sys.platform == "darwin":
         package(args.stage.resolve(), args.target, args.system)
     else:

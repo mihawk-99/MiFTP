@@ -804,6 +804,9 @@ priv fn prepare_connection(cfg: ServerConfig, feat: ServerFeatures,
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let cli = worker_connection(cfg, feat, ca_version(cfg), download)?
+    if !download && (startup.tree.work.with { mut batch => batch.running }) {
+        serve_branches(mut cli, startup.tree, row_meter(meter, 0), true)
+    }
     if download && share_dates(cfg, feat) {
         let _ = startup.dates_ready.wait_cancel(.None)
         if startup.dates_ready.is_set() && !std.tasks.scope_cancelled() {
@@ -954,7 +957,7 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
             group = scanner[0].feat.unix_mode &&
                     collect_upload_tree(root.local, slot, mut page, mut local_files, mut branches)?
         }
-        if group && groupable_sources(page.files, local_files, branches) {
+        if group && groupable_sources(page.files, local_files, branches, queued_transfer_type(job)) {
             if report.capacity is .Some(_) {
                 require_space(report.capacity, add_size(report.accounted, inventory_bytes(page.files)), true)?
             }
@@ -962,12 +965,7 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
             let stage = folder_stage(meter.stage_id, root)
             if move begin_upload_folder(mut scanner[0], root.local, root.remote, stage)? is .Some(folder) {
                 if !branches.is_empty() {
-                    create_upload_branches(mut scanner[0], folder, mut branches, slot)?
-                    let stamp = upload_folder_stamp(mut scanner[0], folder)?
-                    if !upload_tree_rows(mut scanner[0], folder, mut branches, slot)?.is_empty() ||
-                       upload_folder_stamp(mut scanner[0], folder)? != stamp {
-                        fail FtpError { msg: "Upload folder changed: $stage" }
-                    }
+                    prepare_upload_tree(mut scanner[0], folder, mut branches, slot, meter, slots, startup)?
                     page.dirs = []
                 }
                 child_root.remote = stage
@@ -992,7 +990,7 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
             if page.dirs.is_empty() && !page.files.is_empty() && (handoff || page.files.len() < READY_LIMIT) {
                 if !upload {
                     if meter.preparing.load(.Acquire) == 0 { prepare_scan(meter, slots, false, 1) }
-                } else {
+                } else if meter.preparing.load(.Acquire) == 0 {
                     // Only login overlaps the inventory. Claims wait until
                     // the scanner has checked every listed destination.
                     prepare_scan(meter, slots, true, std.num.min(page.files.len(), flow_limit(slots, meter.quota, true)))
@@ -1027,7 +1025,7 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
             let path = join_remote_path(child_root.remote, page.files[0].name)
             if report.folder_upload is .None { let _ = cached_candidate(mut scanner[0], queue, path, "")? }
             if report.folder_upload is .Some(_) || inventoried_name(queue, path) is .Found {
-                prepare_scan(meter, slots, true, 1)
+                if meter.preparing.load(.Acquire) == 0 { prepare_scan(meter, slots, true, 1) }
                 listed_upload = meter.preparing.load(.Acquire) > 0
             }
         }

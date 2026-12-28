@@ -47,6 +47,8 @@ MiFTP affiche **votre ordinateur à gauche** et **le serveur à droite**. Vous p
 
 MiFTP mémorise votre dernière connexion réussie. Dans le [Gestionnaire de sites](docs/desktop.md#site-manager), enregistrez plusieurs serveurs, choisissez leurs dossiers de départ et ouvrez-les dans des [onglets distincts](docs/tabs.png).
 
+Pour FTP et FTPS, ouvrez **Transfert → [Type de transfert](docs/desktop.md#transfer-type)** et choisissez **Binaire**, **Automatique** ou **ASCII**. Le mode Binaire, utilisé par défaut, préserve chaque octet. Le mode Automatique adapte les fins de ligne des fichiers texte courants.
+
 ## La file de transfert
 
 Suivez la progression, la vitesse et le temps restant pour chaque fichier. Les copies terminées apparaissent sous **Transferts réussis**.

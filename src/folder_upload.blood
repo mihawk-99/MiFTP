@@ -56,20 +56,21 @@ priv fn folder_token(folder: UploadFolder, root: ScanDir, id: str, parent: Folde
 priv fn can_group_upload(job: SolJob, meter: TransferMeter, root: ScanDir) -> bool {
     meter.stage_journal && !meter.rows.is_empty() && !meter.stage_id.is_empty() &&
     root.must_create && root.target is .None && job.opts.conflict is .Overwrite &&
-    job.opts.upload_kib == 0 &&
+    job.opts.upload_kib == 0 && !(queued_transfer_type(job) is .Ascii) &&
     !job.opts.verify_sha256 && !job.opts.verify_existing && job.opts.preserve_mtime &&
     job.cfg.protocol == "ftp" && job.cfg.encoding == "UTF-8" && job.feat.mfmt &&
     !has_exclusions(job.filters) && job.folder_token.is_empty()
 }
 
-priv fn groupable_sources(files: Vec<ChildFile>, sources: Vec<std.sys.Stat>, branches: Vec<UploadBranch>) -> bool {
+priv fn groupable_sources(files: Vec<ChildFile>, sources: Vec<std.sys.Stat>, branches: Vec<UploadBranch>,
+                          kind: TransferType = .Binary) -> bool {
     if files.len() < 128 || sources.len() != files.len() { return false }
     let names = std.Set.new<str>()
     for dir in branches { if !names.insert(std.text.lower(dir.name)) { return false } }
     for i in 0..files.len() {
         let name = files[i].name
         if sources[i].len > 65536 || creation_limit(.Some(sources[i])) != 0o777 ||
-           !group_path(name) ||
+           ascii_source(kind, name) || !group_path(name) ||
            !names.insert(std.text.lower(name)) { return false }
     }
     true
@@ -117,7 +118,7 @@ priv fn recover_upload_folder(mut cli: FtpClient, job: SolJob, root: ScanDir, sa
         names.insert_str_view(file.name, i)
     }
     let entries = upload_tree_rows(mut cli, folder, mut branches, slot)?
-    if !groupable_sources(saved.files, sources, branches) ||
+    if !groupable_sources(saved.files, sources, branches, queued_transfer_type(job)) ||
        folder_token(folder, root, job.stage_id, parent, saved.files, sources, branches) != job.folder_token {
         fail FtpError { msg: error }
     }
@@ -323,7 +324,7 @@ priv fn omit_folder_files(mut cli: FtpClient, mut upload: FolderUpload, slot: Fi
 }
 
 priv fn finish_folder_upload(mut cli: FtpClient, mut upload: FolderUpload, slot: FileMeter, slots: TransferSlots,
-                             move omitted: std.Map<u64, str>) -> bool
+                             pool: BranchPool, quota: SiteQuota, move omitted: std.Map<u64, str>) -> bool
     needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if !omitted.is_empty() { omit_folder_files(mut cli, mut upload, slot, slots, move omitted)? }
@@ -343,7 +344,7 @@ priv fn finish_folder_upload(mut cli: FtpClient, mut upload: FolderUpload, slot:
             check_local_guard(std.path.join(dir, upload.files[i].name), .Some(upload.sources[i]))?
         }
         if folder_identity(dir)? != upload.parent { fail FtpError { msg: "Local folder changed: $dir" } }
-        check_upload_folder(mut cli, upload.folder, upload.files, mut upload.branches, slot)?
+        verify_branches(mut cli, mut upload, pool, slot, slots, quota)?
         if deferred_file(slot) || slots.limit.load(.Acquire) == 0 { continue }
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
         return upload.published || publish_upload_folder(mut cli, upload.folder, slot, slots)?
@@ -353,7 +354,7 @@ priv fn finish_folder_upload(mut cli: FtpClient, mut upload: FolderUpload, slot:
 // Take back the last worker connection where possible. Do not return a
 // control session with a failed command to the browser.
 priv fn commit_folder_upload(job: SolJob, move upload: FolderUpload, slot: FileMeter, slots: TransferSlots,
-                             refresh: UploadRefresh, move omitted: std.Map<u64, str>)
+                             refresh: UploadRefresh, pool: BranchPool, quota: SiteQuota, move omitted: std.Map<u64, str>)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let session = refresh.session.with { mut held => std.mem.replace(mut held, .None) }
@@ -363,7 +364,7 @@ priv fn commit_folder_upload(job: SolJob, move upload: FolderUpload, slot: FileM
     }
     loop {
         let left = std.mem.replace(mut omitted, std.Map.new<u64, str>())
-        let result = try finish_folder_upload(mut cli, mut upload, slot, slots, move left)
+        let result = try finish_folder_upload(mut cli, mut upload, slot, slots, pool, quota, move left)
         if result is .Ok(true) { break }
         // Never leave a pending RNFR on a reusable session. A pause
         // at this boundary resumes from a fresh inventory and login.

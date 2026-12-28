@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
-"""Cross-link a Windows x86-64 test directory using a trusted MSYS2 UCRT64 prefix."""
+"""Link a Windows desktop directory with the matching MSYS2 environment."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -28,17 +28,31 @@ SYSTEM_DLLS = {name + ".dll" for name in (
 )}
 
 
-def copy_dependencies(exe, prefix):
+def compiler(prefix, arch):
+    if arch == "arm64":
+        return ["clang", "--target=aarch64-w64-windows-gnu", f"--sysroot={prefix}"]
+    return [GCC]
+
+
+def imports(file, arch):
+    if arch == "arm64":
+        data = subprocess.check_output(["llvm-readobj", "--coff-imports", file])
+        if b"Format: COFF-ARM64" not in data:
+            raise ValueError(f"Expected Windows ARM64 image in {file}")
+        return re.findall(rb"^\s*Name:\s*(\S+)", data, re.MULTILINE)
+    data = subprocess.check_output([TOOLS + "objdump", "-p", file], env=dict(os.environ, LC_ALL="C"))
+    if b"file format pei-x86-64" not in data:
+        raise ValueError(f"Expected Windows AMD64 image in {file}")
+    return re.findall(rb"DLL Name:\s*(\S+)", data)
+
+
+def copy_dependencies(exe, prefix, arch="x86_64"):
     libraries = {path.name.lower(): path for path in (prefix / "bin").glob("*.dll")}
     copied = set()
     pending = [exe]
     while pending:
         file = pending.pop()
-        imports = subprocess.check_output([TOOLS + "objdump", "-p", file],
-                                          env=dict(os.environ, LC_ALL="C"))
-        if b"file format pei-x86-64" not in imports:
-            raise ValueError(f"Expected Windows AMD64 image in {file}")
-        for match in re.findall(rb"DLL Name:\s*(\S+)", imports):
+        for match in imports(file, arch):
             name = match.decode("ascii").lower()
             if name in copied or name in SYSTEM_DLLS or name.startswith("api-ms-win-"):
                 continue
@@ -51,7 +65,7 @@ def copy_dependencies(exe, prefix):
     return len(copied)
 
 
-def compile_resources(work):
+def compile_resources(work, prefix=None, arch="x86_64"):
     version = re.search(r'version: "(\d+\.\d+\.\d+)"', (ROOT / "package.blood").read_text())[1]
     fields = [int(value) for value in version.split(".")]
     if max(fields) > 65535:
@@ -66,7 +80,9 @@ def compile_resources(work):
     header = struct.pack("<HHHBBBBHHII", 0, 1, 1, 0, 0, 0, 0, 1, 32, len(png), 22)
     (work / "miftp.ico").write_bytes(header + png)
     shutil.copyfile(ROOT / "packaging/windows.rc", work / "miftp.rc")
-    subprocess.run([TOOLS + "windres", "-O", "coff", "miftp.rc", "resources.o"],
+    tool = ["llvm-windres", "--target=aarch64-w64-mingw32", "--preprocessor-arg=--target=aarch64-w64-windows-gnu",
+            "-I", prefix / "include"] if arch == "arm64" else [TOOLS + "windres"]
+    subprocess.run([*tool, "-O", "coff", "miftp.rc", "resources.o"],
                    cwd=work, check=True)
 
 
@@ -79,7 +95,10 @@ def compile_ir(source):
                     "-c", source, "-o", source.with_suffix(".o")], check=True)
 
 
-def build(prefix, output, blood_object=None):
+def build(prefix, output, blood_object=None, arch="x86_64"):
+    if arch == "arm64" and not blood_object:
+        raise ValueError("Supply the ARM64 object from cross_object.py")
+    cc = compiler(prefix, arch)
     libraries = [prefix / "lib" / f"lib{name}.dll.a" for name in LIBRARIES]
     for library in libraries:
         if not library.is_file():
@@ -107,15 +126,16 @@ def build(prefix, output, blood_object=None):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 list(pool.map(compile_ir, files))
             native = sorted((ir / "native").rglob("*.c"))
-        compile_resources(ir)
+        compile_resources(ir, prefix, arch)
         for source in [*native, ROOT / "packaging/windows_entry.c"]:
-            subprocess.run([GCC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+            subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                             "-I", prefix / "include", "-c", source,
                             "-o", ir / f"native-{source.stem}.o"], check=True)
-        subprocess.run([GCC, "-municode", "-fuse-ld=lld", "-Wl,--no-insert-timestamp", "-s",
+        runtime = ["-rtlib=compiler-rt"] if arch == "arm64" else []
+        subprocess.run([*cc, *runtime, "-municode", "-fuse-ld=lld", "-Wl,--no-insert-timestamp", "-s",
                         "-o", exe, *sorted(ir.glob("*.o")),
                         *libraries, "-lws2_32", "-lbcrypt", "-lsynchronization"], check=True)
-        count = copy_dependencies(exe, prefix)
+        count = copy_dependencies(exe, prefix, arch)
         shutil.copytree(ROOT / "assets/sol", stage / "assets/sol")
         stage.rename(output)
     print(f"Built {output / 'miftp.exe'} with {count} runtime DLLs and Sol assets")
@@ -123,9 +143,10 @@ def build(prefix, output, blood_object=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prefix", type=Path, required=True, help="Verified MSYS2 ucrt64 directory")
+    parser.add_argument("--prefix", type=Path, required=True, help="MSYS2 ucrt64 or clangarm64 directory")
+    parser.add_argument("--arch", choices=("x86_64", "arm64"), default="x86_64")
     parser.add_argument("--blood-object", type=Path, help="Precompiled Windows object from cross_object.py")
     parser.add_argument("--output", type=Path, default=ROOT / "build/windows-x86_64",
                         help="New local directory for testing only")
     args = parser.parse_args()
-    build(args.prefix.resolve(), args.output.absolute(), args.blood_object)
+    build(args.prefix.resolve(), args.output.absolute(), args.blood_object, args.arch)

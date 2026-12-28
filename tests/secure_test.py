@@ -83,6 +83,16 @@ async def roundtrip(port, args, root):
     for f in source.rglob("*"):
         if f.is_file():
             assert f.read_bytes() == (target / source.name / f.relative_to(source)).read_bytes()
+    # Text representation is an FTP setting. SFTP always preserves bytes.
+    text = source.parent / "line endings.txt"
+    original = b"row 1\r\nrow 2\nlast"
+    text.write_bytes(original)
+    expected = original if "--sftp" in args else original.replace(b"\r\n", b"\n")
+    await client(port, args, "--transfer-type", "auto", "--verify", "upload", text, "/")
+    assert (root / "server" / text.name).read_bytes() == expected
+    await client(port, args, "--transfer-type", "ascii", "--verify", "download", "/" + text.name, target)
+    assert (target / text.name).read_bytes() == expected
+    await client(port, args, "rm", "/" + text.name)
     outside = root / "server" / "kept"
     outside.mkdir()
     (outside / "notes").write_bytes(b"untouched")

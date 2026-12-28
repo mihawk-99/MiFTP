@@ -63,6 +63,8 @@ priv struct SavedTransfer {
     verify: bool = false
     verify_existing: bool = false
     preserve_time: bool = true
+    @std.Json(omit_empty)
+    transfer_type: Option<TransferType> = .None
     stage_id: str = ""
     @std.Json(omit_empty)
     folder_token: str = ""
@@ -202,6 +204,7 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
         incomplete_scan: interrupted, verify: row.verify, verify_existing: row.verify_existing,
         preserve_time: row.preserve_time,
+        transfer_type: if row.transfer_type is .Binary { .None } else { .Some(row.transfer_type) },
         plan: if row_plan(row) is .Some(p) { .Some(p.to_owned()) } else { .None },
         stage_id: if outcome == 0 || keep_tree || partial { row.stage_id.clone() } else { "" },
         folder_token: if staged && keep_tree { row.extras[0].folder_token.clone() } else { "" },
@@ -371,7 +374,7 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os 
             protocol: transport_kind(r.protocol), encoding: encoding_id(r.encoding, r.protocol), host: move r.host, port: r.port, user: move r.user,
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
             incomplete_scan: r.incomplete_scan, verify: r.verify || r.verify_existing, verify_existing: r.verify_existing,
-            preserve_time: r.preserve_time,
+            preserve_time: r.preserve_time, transfer_type: r.transfer_type ?? TransferType.Binary,
             stage_id: move r.stage_id, scanned: r.scanned,
             policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering, outcome: r.outcome,
         }
@@ -462,6 +465,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     job.opts.verify_existing = job.opts.verify_existing || row.verify_existing
     job.opts.verify_sha256 = job.opts.verify_sha256 || row.verify || job.opts.verify_existing
     job.opts.preserve_mtime = row.preserve_time
+    job.opts.transfer_type = row.transfer_type
     job.stage_id = row.stage_id.clone()
     job.source_parent = browser_parent(source)
     if row_plan(row) is .Some(p) {
@@ -545,7 +549,8 @@ priv fn append_restored_path(mut job: SolJob, mut row: TransferRow, options: Eng
        job.paused != row.paused || job.start_utc != row.start_utc || job.stage_id != row.stage_id ||
        job.recovering != row.recovering || job.opts.verify_sha256 != (options.verify_sha256 || row.verify) ||
        job.opts.verify_existing != (options.verify_existing || row.verify_existing) ||
-       job.opts.preserve_mtime != row.preserve_time || !job.target_name.is_empty() ||
+       job.opts.preserve_mtime != row.preserve_time || job.opts.transfer_type != row.transfer_type ||
+       !job.target_name.is_empty() ||
        job.guards.is_empty() != (row_plan(row) is .None) { return false }
     if row_filters(row) is .Some(filters) {
         if job.filters != filters { return false }

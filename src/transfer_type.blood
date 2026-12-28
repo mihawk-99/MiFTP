@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq, std.Json)
+pub enum TransferType { Binary, Auto, Ascii }
+
+priv fn transfer_type_name(kind: TransferType) -> str {
+    match kind { .Auto => "Auto", .Ascii => "ASCII", .Binary => "Binary" }
+}
+
+priv fn parse_transfer_type(value: str) -> Option<TransferType> {
+    match std.text.ascii_lower_str(value) {
+        "auto" => .Some(.Auto), "ascii" => .Some(.Ascii), "binary" => .Some(.Binary), _ => .None,
+    }
+}
+
+// These operations promise an exact copy, including after restoring a
+// queue. An ASCII conversion would invalidate a comparison or a move.
+priv fn queued_transfer_type(job: SolJob) -> TransferType {
+    if job.cfg.protocol == "sftp" || job.cut || !job.guards.is_empty() { .Binary }
+    else { job.opts.transfer_type }
+}
+
+// Use the final extension of the original source. Never infer a format
+// from a generated temporary filename, the parent folder or a rename.
+priv fn text_filename(path: str) -> bool {
+    let name = basename_of(path)
+    let .Ok(dot) = try std.text.rfind(name, ".") else {
+        return match std.text.ascii_lower_str(name) {
+            "readme" | "license" | "copying" | "changelog" | "makefile" | "dockerfile" | "authors" => true,
+            _ => false,
+        }
+    }
+    if dot == 0 {
+        return match std.text.ascii_lower_str(name) {
+            ".htaccess" | ".htpasswd" | ".env" | ".gitignore" | ".gitattributes" | ".editorconfig" |
+            ".dockerignore" | ".bashrc" | ".zshrc" | ".profile" => true,
+            _ => false,
+        }
+    }
+    // Ambiguous extensions like .ts (also MPEG transport streams) stay binary.
+    match std.text.ascii_lower_str(name[dot+1..].clone()) {
+        "txt" | "md" | "markdown" | "rst" | "csv" | "tsv" | "log" | "text" | "ini" | "cfg" | "conf" |
+        "json" | "jsonl" | "yaml" | "yml" | "toml" | "xml" | "xhtml" | "html" | "htm" | "svg" |
+        "shtml" | "css" | "scss" | "less" | "js" | "mjs" | "cjs" | "jsx" | "tsx" | "php" | "asp" |
+        "aspx" | "jsp" | "cgi" | "pl" | "sql" | "sh" | "bash" | "zsh" | "bat" | "cmd" | "ps1" |
+        "py" | "rb" | "java" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "go" | "rs" | "blood" |
+        "lua" | "swift" | "kt" | "properties" | "srt" | "vtt" | "tex" | "diff" | "patch" => true,
+        _ => false,
+    }
+}
+
+priv fn ascii_source(kind: TransferType, source: str) -> bool {
+    kind is .Ascii || (kind is .Auto && text_filename(source))
+}

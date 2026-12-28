@@ -18,6 +18,7 @@ TARGETS = {
     "macos-arm64": ("aarch64-apple-darwin", "arm64-apple-macos15.0", "cffaedfe0c000001"),
     "macos-x86_64": ("x86_64-apple-darwin", "x86_64-apple-macos15.0", "cffaedfe07000001"),
     "windows-x86_64": ("x86_64-pc-windows-msvc", "x86_64-w64-windows-gnu", "6486"),
+    "windows-arm64": ("aarch64-pc-windows-msvc", "aarch64-w64-windows-gnu", "64aa"),
 }
 
 

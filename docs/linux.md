@@ -87,6 +87,8 @@ FTP and both forms of FTPS use passive `EPSV` or `PASV` by default. For a server
 
 FTP uses `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On compatible servers Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. The default transfer buffer is 2 MiB. Use `--no-turbo` to disable ranged transfers.
 
+Use `--transfer-type binary` (the default), `--transfer-type auto` or `--transfer-type ascii` with an FTP or FTPS upload or download. [Auto recognizes common text filenames](desktop.md#transfer-type). ASCII uses one data stream per file and restarts an interrupted file without byte offsets. SFTP always copies bytes unchanged.
+
 ## Uploading large folders from the desktop
 
 Drag a folder from the left pane to a destination where its name is free. On compatible FTP servers, MiFTP uploads small files into a temporary sibling folder ending in `.part-dir`. The queue shows **Staged** for files that have arrived. MiFTP checks the complete list of names, sizes, types and modification dates, then gives the folder its final name with one rename. Wait for the folder to appear under **Successful transfers** before using it.
@@ -96,6 +98,8 @@ MiFTP chooses this automatically for eligible new folders with at least 128 regu
 Keep other writers out of the temporary folder. FTP cannot lock a name between a check and a write or rename. If the app closes, open it again with the same account and resume the queue. MiFTP checks the saved inventory and compares the contents of previously uploaded files before sending missing ones. If a file is incomplete or has changed, MiFTP leaves it in place. Review the path in the error, move the conflicting file aside if appropriate and retry. A cancelled transfer can leave a temporary folder on the server.
 
 When you reconnect or choose **Retry all**, separate files from different local folders can share FTP connections and directory listings if they have the same destination and compatible settings. You can still select, pause or cancel each file separately. A local file that has turned into a folder is flagged for review.
+
+With dense folder trees the same transfer connections can create sibling folders and check their listings in parallel. MiFTP verifies parent folders before opening their children and checks the directory identities again before publication. A server that allows only one login can still complete the checks. A folder that needs ASCII conversion uses individual file transfers.
 
 ## Test
 

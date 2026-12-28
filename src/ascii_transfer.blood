@@ -1,0 +1,161 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// TYPE A sends CRLF. The file on the server may use LF or CRLF.
+// Sizes below describe the whole stream and are never restart offsets.
+priv struct TextEvidence {
+    lf: u64 = 0
+    crlf: u64 = 0
+    lf_hash: str = ""
+    crlf_hash: str = ""
+}
+
+priv fn ascii_file(kind: TransferType, job: FileJob, upload: bool, protocol: str) -> bool {
+    !(kind is .Binary) && protocol != "sftp" && job.comparison.is_empty() &&
+    job.expected_hash.is_empty() && job.previous_hash.is_empty() &&
+    ascii_source(kind, if upload { job.local_path } else { job.remote_path })
+}
+
+// Hold a trailing CR until the next read so a split CRLF stays one
+// newline. Preserve lone CRs, NULs, UTF-8 and an unterminated last line.
+priv fn text_block(input: [u8], done: bool, mut pending: bool, mut lf: std.bytes.Bytes, mut crlf: std.bytes.Bytes) {
+    lf.clear()
+    crlf.clear()
+    let start = 0u64
+    for i in 0..input.len() {
+        let b = input[i]
+        if pending {
+            pending = false
+            if b != '\n' { lf.push_byte('\r'); crlf.push_byte('\r') }
+        }
+        if b != '\r' && b != '\n' { continue }
+        if i > start {
+            lf.push_bytes(input[start..i])
+            crlf.push_bytes(input[start..i])
+        }
+        if b == '\r' { pending = true }
+        else {
+            lf.push_byte('\n')
+            crlf.push_byte('\r')
+            crlf.push_byte('\n')
+        }
+        start = i + 1
+    }
+    if start < input.len() {
+        lf.push_bytes(input[start..])
+        crlf.push_bytes(input[start..])
+    }
+    if done && pending {
+        lf.push_byte('\r')
+        crlf.push_byte('\r')
+        pending = false
+    }
+}
+
+priv fn text_size(proof: TextEvidence, windows: bool) -> u64 {
+    if windows { proof.crlf } else { proof.lf }
+}
+
+priv fn text_hash(proof: TextEvidence, windows: bool) -> str {
+    if windows { proof.crlf_hash.clone() } else { proof.lf_hash.clone() }
+}
+
+priv fn pump_text(
+    mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, upload: bool,
+    length: u64, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, timeout: u64,
+    mut written: Option<std.sys.Stat>, mut progress: u64, verify: bool,
+) -> TextEvidence needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
+    let proof = TextEvidence {}
+    let windows = std.os.target() is .Windows
+    let pending = false
+    let lf = std.bytes.Bytes.with_capacity(65537)
+    let crlf = std.bytes.Bytes.with_capacity(131074)
+    let compact = std.crypto.Sha256.new()
+    let expanded = std.crypto.Sha256.new()
+    let read = 0u64
+    loop {
+        buf.clear()
+        let count = 0u64
+        if upload {
+            if read < length {
+                let want = io_chunk(slots.send, std.num.min(65536u64, length - read))
+                count = try { std.sys.Fs.read_at(local, read, want, mut buf)? }
+                        catch { e => fail FtpError { msg: "Local read error: $e" } }
+                if count == 0 { fail FtpError { msg: "Unexpected EOF reading local file" } }
+            }
+        } else {
+            count = read_wire(data, tls, mut buf, io_chunk(slots.receive, 65536), slot, timeout)?
+            if !throttle(slots, slot, slots.receive, count) { fail FtpError { msg: "Cancelled" } }
+        }
+        read += count
+        let done = if upload { read == length } else { count == 0 }
+        text_block(buf.view_of(), done, mut pending, mut lf, mut crlf)
+        if upload {
+            if crlf.len() > 0 {
+                if !throttle(slots, slot, slots.send, crlf.len()) { fail FtpError { msg: "Cancelled" } }
+                write_wire(data, tls, crlf, slot, timeout)?
+            }
+        } else {
+            if lf.len() > length - proof.lf { fail FtpError { msg: "ASCII download exceeded expected size" } }
+            if windows && crlf.len() > 0 { write_download(local, proof.crlf, crlf.view_of(), mut written)? }
+            if !windows && lf.len() > 0 { write_download(local, proof.lf, lf.view_of(), mut written)? }
+        }
+        proof.lf += lf.len()
+        proof.crlf += crlf.len()
+        if verify {
+            compact.update(lf.view_of())
+            expanded.update(crlf.view_of())
+        }
+        // Meter original bytes. A line-ending change must not overrun
+        // the queue total or leave a complete file at partial progress.
+        let now = if upload { read } else { proof.lf }
+        record_bytes(slot, current, now - progress)
+        progress = now
+        if done { break }
+    }
+    if upload { finish_tls_upload(data, tls, slot, timeout)? }
+    else {
+        if length > proof.crlf { fail FtpError { msg: "Incomplete ASCII download" } }
+        record_bytes(slot, current, length - progress)
+        progress = length
+    }
+    if verify {
+        proof.lf_hash = hex_of_digest(compact.finish())
+        proof.crlf_hash = hex_of_digest(expanded.finish())
+    }
+    proof
+}
+
+// Keep metadata and verification in binary mode. A failed TYPE A
+// transaction must never return a session to the reusable pool.
+priv fn send_text(
+    mut cli: FtpClient, local: std.os.Fd, path: str, length: u64, upload: bool,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
+    mut saved: Option<std.sys.Stat>, verify: bool,
+) -> TextEvidence needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
+    let progress = 0u64
+    errdefer {
+        cli.control_lost = true
+        undo_bytes(slot, current, progress)
+    }
+    let select = cli.send_command("TYPE A")?
+    if select.code != 200 { fail FtpError { msg: "ASCII transfer rejected (TYPE A): ${select.text}" } }
+    let cmd = if upload { "STOR" } else { "RETR" }
+    let proof = TextEvidence {}
+    {
+        let data = start_data(mut cli, "$cmd $path", cmd, upload, 0)?
+        defer std.sys.Net.close_quiet(move data)
+        if upload { created = true }
+        let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
+        defer close_tls(tls)
+        proof = pump_text(mut cli.io_buf, local, data, tls, upload, length, slot, slots, current,
+                          cli.cfg.timeout, mut saved, mut progress, verify)?
+    }
+    let fin = cli.read_reply()?
+    if fin.code != 226 && fin.code != 250 { fail FtpError { msg: "$cmd final reply: ${fin.text}" } }
+    let binary = cli.send_command("TYPE I")?
+    if binary.code != 200 { fail FtpError { msg: "Cannot restore binary mode (TYPE I): ${binary.text}" } }
+    proof
+}

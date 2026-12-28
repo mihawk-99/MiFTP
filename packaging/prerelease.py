@@ -18,7 +18,8 @@ ASSETS = {
     "MiFTP-linux-arm64": "elf-arm64",
     "MiFTP-linux-x86_64.AppImage": "elf-x86_64",
     "MiFTP-linux-arm64.AppImage": "elf-arm64",
-    "MiFTP-windows-x86_64.exe": "windows",
+    "MiFTP-windows-x86_64.exe": "windows-x86_64",
+    "MiFTP-windows-arm64.exe": "windows-arm64",
     "MiFTP-macos-arm64": "macos-arm64",
     "MiFTP-macos-x86_64": "macos-x86_64",
 }
@@ -76,7 +77,7 @@ def pushed(event, head):
 def release_files(folder):
     actual = {file.name for file in folder.iterdir()}
     if actual != ASSETS.keys():
-        raise ValueError(f"Expected exactly seven packages. Missing {sorted(ASSETS.keys() - actual)}, "
+        raise ValueError(f"Expected exactly {len(ASSETS)} packages. Missing {sorted(ASSETS.keys() - actual)}, "
                          f"extra {sorted(actual - ASSETS.keys())}")
     sums = {}
     for name, kind in sorted(ASSETS.items()):
@@ -90,10 +91,11 @@ def release_files(folder):
                 ok = (header[:6] == b"\x7fELF\x02\x01" and int.from_bytes(header[18:20], "little") == arch
                       and int.from_bytes(header[16:18], "little") in (2, 3)
                       and (header[8:11] == b"AI\x02") == name.endswith(".AppImage"))
-            elif kind == "windows":
+            elif kind.startswith("windows-"):
                 f.seek(int.from_bytes(header[60:64], "little"))
                 pe = f.read(26)
-                ok = (header[:2] == b"MZ" and pe[:6] == b"PE\0\0\x64\x86"
+                machine = 0xAA64 if kind == "windows-arm64" else 0x8664
+                ok = (header[:2] == b"MZ" and pe[:4] == b"PE\0\0" and int.from_bytes(pe[4:6], "little") == machine
                       and int.from_bytes(pe[22:24], "little") & 0x2002 == 2 and pe[24:] == b"\x0b\x02")
             else:
                 arch = 12 if kind == "macos-arm64" else 7
@@ -116,7 +118,7 @@ def publish(sha, folder):
         files = [folder / name for name in sums] + [checksums]
         notes = (f"Preview of [{sha[:12]}](https://github.com/{repo}/commit/{sha}).\n\n"
                  "Download **one** file for your computer. Artwork and app libraries are included.\n\n"
-                 "* **Windows** — choose the x86_64 .exe.\n"
+                 "* **Windows** — choose the x86_64 .exe for Intel or AMD, or arm64 for Windows on Arm.\n"
                  "* **macOS 15+** — choose arm64 for Apple silicon or x86_64 for Intel.\n"
                  "* **Linux** — choose the plain executable or the AppImage for your processor.\n\n"
                  "On Linux and macOS, mark the downloaded file executable before opening it. "

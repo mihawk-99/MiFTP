@@ -50,6 +50,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
       --fixed-workers       Disable adaptive backoff during transfers
       --no-turbo            Disable parallel FTP ranges (PSTOR/PRETR)
       --bytes               Print exact byte counts for ls
+      --transfer-type TYPE  FTP/FTPS: binary (default), ascii or auto by filename
       --no-preserve-time    Skip modification time updates
       --verify              Check transferred bytes with SHA-256 (XSHA256 or readback)
       --verify-existing     Include --verify and guard existing files on upload/download.
@@ -64,6 +65,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
 
     Commands:
       gui [remote_dir]                      Open Sol (use -H to connect immediately)
+      check-desktop                         Draw one frame and verify the bundled artwork
       tui [remote_dir]                      Launch interactive dual-pane TUI commander
       upload <local_path> <remote_dir>      Upload file or recursive folder
       download <remote_path> <local_dir>    Download file or recursive folder
@@ -236,6 +238,7 @@ priv struct Launch {
     exact_sizes: bool = false
     timeout_given: bool = false
     retries_given: bool = false
+    type_given: bool = false
     wait_given: bool = false
     filters: TransferFilters = TransferFilters {}
     cfg: ServerConfig
@@ -268,6 +271,7 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     let exact_sizes = false
     let timeout_given = false
     let retries_given = false
+    let type_given = false
     let wait_given = false
     let option_error = ""
     let filters = TransferFilters {}
@@ -427,6 +431,12 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             opts.prefer_turbo = false
         } else if a == "--bytes" {
             exact_sizes = true
+        } else if a == "--transfer-type" {
+            i += 1
+            if i >= args.len() { option_error = "Missing $a value"; break }
+            let .Some(kind) = parse_transfer_type(args[i]) else { option_error = "$a requires binary, ascii or auto"; break }
+            opts.transfer_type = kind
+            type_given = true
         } else if a == "--no-preserve-time" {
             opts.preserve_mtime = false
         } else if a == "--verify" || a == "--verify-existing" {
@@ -466,7 +476,7 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     if !pass_given && (requested_ssh || cfg.user != "anonymous") { cfg.pass = "" }
     let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { option_error }
     if !port_given { cfg.port = protocol_port(cfg.protocol) }
-    Launch { cfg, exact_sizes, filters, timeout_given, retries_given, wait_given, opts, pos, error,
+    Launch { cfg, exact_sizes, filters, timeout_given, retries_given, type_given, wait_given, opts, pos, error,
              host_given, workers_given, upload_workers_given, download_workers_given, streams_given, login_given, help, version }
 }
 
@@ -477,7 +487,9 @@ priv fn parse_command(args: Vec<str>, os: std.os.Os = std.os.target()) -> Launch
     if launch.help || launch.version || !launch.error.is_empty() || pos.is_empty() { return launch }
     let cmd = pos[0]
     let n = pos.len()
-    if cmd == "gui" || cmd == "tui" || cmd == "ls" {
+    if cmd == "check-desktop" {
+        if n != 1 { launch.error = "Usage: miftp check-desktop" }
+    } else if cmd == "gui" || cmd == "tui" || cmd == "ls" {
         if n > 2 { launch.error = "Usage: miftp $cmd [remote_path]" }
     } else if cmd == "mkdir" || cmd == "rm" || cmd == "sha256" {
         if n != 2 || pos[1].is_empty() { launch.error = "Usage: miftp $cmd <remote_path>" }
@@ -650,6 +662,7 @@ pub fn main() -> u8 {
         }
         if launch.pos.is_empty() { print_usage(); return 0 }
         let cmd = launch.pos[0]
+        if cmd == "check-desktop" { return run_sol(launch, "", true) }
         if cmd == "gui" || cmd == "tui" {
             let dir = if launch.pos.len() > 1 { launch.pos[1].clone() } else { "" }
             if cmd == "tui" { return run_tui_with(launch.cfg, launch.opts, dir) }

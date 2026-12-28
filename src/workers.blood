@@ -224,6 +224,7 @@ priv const SCAN_HELD: u64 = 5
 priv const SCAN_FINAL: u64 = 6
 
 priv struct UploadStart {
+    tree: BranchPool = BranchPool {}
     loan: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(SCAN_IDLE)
     // A failed listing can release speculative logins before worker
     // zero may take the scanner. A normal handoff releases ready first.
@@ -254,7 +255,8 @@ priv fn release_session(startup: UploadStart, move session: Option<FtpClient>, b
 }
 
 priv fn close_startup(move startup: UploadStart) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
-    let UploadStart { ready, peers, dates_ready, dates, scanner, .. } = move startup
+    let UploadStart { ready, peers, dates_ready, dates, scanner, tree, .. } = move startup
+    close_branch_pool(move tree)
     std.sync.WaitFlag.close(move dates_ready)
     let _ = std.sync.Mutex.into_inner(move dates)
     std.sync.WaitFlag.close(move peers)
@@ -494,8 +496,9 @@ priv fn file_worker(
             if handoff { let _ = pool.next.fetch_sub(1, .Release) }
             if opening { release_counter(pool.opening) }
         }
-        job.stage_id = meter.stage_id.clone()
-        job.reuse_stage = job.reuse_stage || meter.reuse_stage
+        let text = ascii_file(opts.transfer_type, job, pool.upload, cfg.protocol)
+        job.stage_id = if text { "" } else { meter.stage_id.clone() }
+        job.reuse_stage = !text && (job.reuse_stage || meter.reuse_stage)
         if worker < meter.workers.len() { reset_counter(worker_counter(meter, worker)) }
         let current = worker_counter(meter, worker)
         let child = !job.child.is_empty() && !meter.rows.is_empty()
@@ -516,13 +519,17 @@ priv fn file_worker(
             queue.with { mut ready => ready.paused_attempts.remove("${job.row}/${job.child_index}") }
         } else { .None }
         let resuming = saved is .Some(_)
-        let wanted = if job.folder_upload is .Some(_) || job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
+        let wanted = if text || job.folder_upload is .Some(_) || job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
                      else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
         // Even two cold fixed workers can race for the last permitted
         // login before either is online. Keep a successful session until
         // every peer with a retry has had the chance to hand it a file.
-        opening = extra == 0 && session is .None && !job.suspended && job.login_retries < opts.max_retries
+        // A speculative login may already have been refused during tree
+        // preparation, before any file was offered. Hand this untouched
+        // file to the reserved session even with zero transfer retries.
+        let tree_peer = speculative && job.folder_upload is .Some(_)
+        opening = extra == 0 && session is .None && !job.suspended && (tree_peer || job.login_retries < opts.max_retries)
         if opening { let _ = pool.opening.fetch_add(1, .Release) }
         let _ = pool.next.fetch_add(1, .Release)
         let first = saved ?? AttemptGuard {}
@@ -826,7 +833,7 @@ priv fn file_worker(
             // This file never started. Let a logged-in peer take it, with
             // the same retry budget, without reserving a slot while asleep.
             if child { post_notice(notices, ChildNotice { batch: meter.id, row: job.row, worker, suspended: true }) }
-            job.login_retries += 1
+            if !tree_peer { job.login_retries += 1 }
             queue.with { mut ready =>
                 if meter.scanning.load(.Acquire) { ready.files.push_front(move job) }
                 else { ready.files.push_back(move job) }
@@ -911,7 +918,13 @@ priv fn file_worker(
             errors.with { mut v => v.push("${job.remote_path}: $error") }
         }
     }
-    release_session(startup, move session, borrowed, final_loan)
+    if !borrowed && !meter.scanning.load(.Acquire) && !token.is_cancelled() &&
+       session is .Some(peer) && !peer.control_lost && peer.rx_pos == peer.rx_buf.len() &&
+       reusable_control(peer, true) && (startup.tree.work.with { mut b => b.keep }) {
+        if move session is .Some(retained) {
+            startup.tree.clients.with { mut all => all.push_linear(move retained) }
+        }
+    } else { release_session(startup, move session, borrowed, final_loan) }
 }
 
 priv fn consume_files(
@@ -1030,6 +1043,7 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
     }
     meter.scanning.store(true, .Release)
     let opts = if job.recovering && job.opts.conflict is .Overwrite { EngineOptions { conflict: .Resume, ..job.opts } } else { job.opts }
+    opts.transfer_type = queued_transfer_type(job)
     if job.cut { opts.verify_sha256 = true }
     let summary = TransferSummary {}
     scope {
@@ -1066,7 +1080,7 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
                            summary.completed_files + omitted.len() == flight.files.len() &&
                            flight.files.len() == summary.total_files
             if complete {
-                let result = try commit_folder_upload(job, move flight, row, slots, refresh, move omitted)
+                let result = try commit_folder_upload(job, move flight, row, slots, refresh, startup.tree, meter.quota, move omitted)
                 if result is .Err(FtpError { msg }) {
                     post_notice(notices, ChildNotice {
                         batch: meter.id, row: 0, worker: 0, standalone: true, error: msg.clone(),

@@ -6,7 +6,7 @@ namespace miftp
 // A dense tree has enough files overall to amortize a checked directory
 // inventory. A single small album need not slow down its larger siblings.
 // The ordinary scanner still owns its original stack on any fallback.
-priv const GROUP_BRANCH_LIMIT: u64 = 4096
+priv const GROUP_BRANCH_LIMIT: u64 = 65536
 
 priv struct UploadBranch {
     name: str
@@ -86,57 +86,136 @@ priv fn recover_branches(root: str, files: Vec<ChildFile>, slot: FileMeter) -> V
     move branches
 }
 
-priv fn create_upload_branches(mut cli: FtpClient, folder: UploadFolder, mut branches: Vec<UploadBranch>, slot: FileMeter)
+// Discovery order need not match directory order. Keep the journal in
+// its original order and dispatch only after the parents are confirmed.
+priv fn branch_levels(branches: Vec<UploadBranch>) -> Vec<Vec<u64>> {
+    let levels: Vec<Vec<u64>> = []
+    for i in 0..branches.len() {
+        let depth = 0u64
+        let name: [u8] = branches[i].name
+        for byte in name { if byte == '/' { depth += 1 } }
+        while levels.len() <= depth { levels.push([]) }
+        levels[depth].push(i)
+    }
+    move levels
+}
+
+priv fn create_upload_branches(mut cli: FtpClient, folder: UploadFolder, mut branches: Vec<UploadBranch>, slot: FileMeter,
+                               pool: BranchPool)
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    for i in 0..branches.len() {
-        if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
-        let path = join_remote_path(folder.stage, branches[i].name)
-        let made = cli.send_command("MKD $path")?
-        let error = "Cannot confirm new upload directory: $path"
-        if made.code != 257 && made.code != 250 { fail FtpError { msg: error } }
-        let .Found(row) = move probe_mlst(mut cli, path)? else { fail FtpError { msg: error } }
-        let .Some(key) = move upload_folder_key(row) else { fail FtpError { msg: error } }
+    let ids = std.Map.new<str, u64>()
+    for i in 0..branches.len() { ids.insert_str_view(branches[i].name, i) }
+    for level in branch_levels(branches) {
+        let list = Vec.with_capacity<BranchRequest>(level.len())
+        for i in level {
+            let path = join_remote_path(folder.stage, branches[i].name)
+            let parent = if !branches[i].name.contains("/") { folder.temporary.clone() }
+                         else {
+                             let .Ok(p) = try ids.get(parent_remote_dir(branches[i].name)) else {
+                                 fail FtpError { msg: "Missing upload directory: $path" }
+                             }
+                             branches[p].key.clone()
+                         }
+            list.push(BranchRequest { path: move path, task: .Make(move parent) })
+        }
+        let rows = branch_round(mut cli, pool, slot, move list)?
+        let n = 0u64
+        for row in move rows {
+            let .Created(key) = move row.task else { fail FtpError { msg: "Cannot confirm new upload directory: ${row.path}" } }
+            branches[level[n]].key = move key
+            n += 1
+        }
+    }
+}
+
+priv fn take_tree_rows(path: str, relative: str, move rows: Vec<RemoteEntry>, mut unseen: std.Map<str, u64>,
+                       mut branches: Vec<UploadBranch>, mut files: Vec<RemoteEntry>) fails { FtpError }
+{
+    let error = "Cannot verify upload directory: $path"
+    for entry in move rows {
+        if !listing_name(entry.name) || entry.is_symlink { fail FtpError { msg: error } }
+        if !relative.is_empty() { entry.name = join_remote_path(relative, entry.name) }
+        if !entry.is_dir { files.push(move entry); continue }
+        let .Some(i) = unseen.remove(entry.name) else { fail FtpError { msg: error } }
+        let .Some(key) = upload_folder_key(entry) else { fail FtpError { msg: error } }
+        let .Some(ns) = remote_time_ns(entry.modify) else { fail FtpError { msg: error } }
+        if !branches[i].key.identity.is_empty() && branches[i].key != key { fail FtpError { msg: error } }
         branches[i].key = move key
+        branches[i].modified = ns
     }
 }
 
 // Check each parent before descending. The name index makes this linear
 // even when a single directory contains thousands of subdirectories.
-// Keep only file rows after validating each directory against both views.
-priv fn upload_tree_rows(mut cli: FtpClient, folder: UploadFolder, mut branches: Vec<UploadBranch>, slot: FileMeter)
+priv fn upload_tree_rows(mut cli: FtpClient, folder: UploadFolder, mut branches: Vec<UploadBranch>, slot: FileMeter,
+                         pool: Option<view BranchPool> = .None)
     -> Vec<RemoteEntry> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let error = "Cannot verify upload directory: ${folder.stage}"
+    if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+    let .Some(root) = move upload_folder_views(mut cli, folder.stage)? else { fail FtpError { msg: error } }
+    if branches.is_empty() { return move root }
     let unseen = std.Map.new<str, u64>()
-    for i in 0..branches.len() { unseen.insert(branches[i].name.clone(), i) }
+    for i in 0..branches.len() { unseen.insert_str_view(branches[i].name, i) }
     let files: Vec<RemoteEntry> = []
-    for n in 0..(branches.len()+1) {
-        if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
-        let relative = if n == 0 { "" } else { branches[n-1].name.clone() }
-        if n > 0 && unseen.contains_str(relative) { fail FtpError { msg: error } }
-        let listing = if n == 0 { move upload_folder_views(mut cli, folder.stage)? }
-                      else { move upload_folder_views(mut cli, join_remote_path(folder.stage, relative))? }
-        let .Some(rows) = move listing else { fail FtpError { msg: error } }
-        if branches.is_empty() { return move rows }
-        for entry in move rows {
-            if !listing_name(entry.name) || entry.is_symlink { fail FtpError { msg: error } }
-            if n != 0 { entry.name = join_remote_path(relative, entry.name) }
-            if !entry.is_dir { files.push(move entry); continue }
-            let .Some(i) = unseen.remove(entry.name) else { fail FtpError { msg: error } }
-            let .Some(key) = upload_folder_key(entry) else { fail FtpError { msg: error } }
-            let .Some(ns) = remote_time_ns(entry.modify) else { fail FtpError { msg: error } }
-            if !branches[i].key.identity.is_empty() && branches[i].key != key { fail FtpError { msg: error } }
-            branches[i].key = move key
-            branches[i].modified = ns
+    take_tree_rows(folder.stage, "", move root, mut unseen, mut branches, mut files)?
+    for level in branch_levels(branches) {
+        let list = Vec.with_capacity<BranchRequest>(level.len())
+        for i in level {
+            if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+            let name = branches[i].name.clone()
+            if unseen.contains_str(name) { fail FtpError { msg: error } }
+            let path = join_remote_path(folder.stage, name)
+            if pool is .None {
+                let .Some(rows) = move upload_folder_views(mut cli, path)? else { fail FtpError { msg: error } }
+                take_tree_rows(folder.stage, name, move rows, mut unseen, mut branches, mut files)?
+            } else {
+                list.push(BranchRequest { path: move path, task: .Inspect(branches[i].key.clone(), branches[i].modified) })
+            }
+        }
+        if pool is .Some(shared) {
+            let results = branch_round(mut cli, shared, slot, move list)?
+            let n = 0u64
+            for row in move results {
+                let .Listed(rows) = move row.task else { fail FtpError { msg: error } }
+                let name = branches[level[n]].name.clone()
+                take_tree_rows(folder.stage, name, move rows, mut unseen, mut branches, mut files)?
+                n += 1
+            }
         }
     }
     if !unseen.is_empty() { fail FtpError { msg: error } }
     // Recheck all identities and times after the last slow listing.
+    let verify: Vec<BranchRequest> = []
     for branch in branches {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
         let path = join_remote_path(folder.stage, branch.name)
-        if directory_stamp(mut cli, path, branch.key)? != branch.modified { fail FtpError { msg: error } }
+        if pool is .None {
+            if directory_stamp(mut cli, path, branch.key)? != branch.modified { fail FtpError { msg: error } }
+        } else {
+            verify.push(BranchRequest { path: move path, task: .Confirm(branch.key.clone(), branch.modified) })
+        }
     }
+    if pool is .Some(shared) { let _ = branch_round(mut cli, shared, slot, move verify)? }
     move files
+}
+
+priv fn prepare_upload_tree(mut cli: FtpClient, folder: UploadFolder, mut branches: Vec<UploadBranch>,
+                             slot: FileMeter, meter: TransferMeter, slots: TransferSlots, startup: UploadStart)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    startup.tree.work.with { mut b => b.running = true }
+    defer { startup.tree.work.with { mut b => b.running = false } }
+    if branches.len() >= 8 && !startup.peers.is_set() && !startup.ready.is_set() && meter.preparing.load(.Acquire) == 0 {
+        let width = std.num.min(branches.len(), flow_limit(slots, meter.quota, true))
+        if width > 1 { prepare_scan(meter, slots, true, width) }
+    }
+    create_upload_branches(mut cli, folder, mut branches, slot, startup.tree)?
+    let stamp = upload_folder_stamp(mut cli, folder)?
+    if !upload_tree_rows(mut cli, folder, mut branches, slot, .Some(startup.tree))?.is_empty() ||
+       upload_folder_stamp(mut cli, folder)? != stamp {
+        fail FtpError { msg: "Upload folder changed: ${folder.stage}" }
+    }
+    startup.tree.work.with { mut b => b.keep = branches.len() >= 8 }
 }

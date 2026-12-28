@@ -1190,7 +1190,15 @@ priv fn transfer_checked_file(
         return false
     }
     if !job.comparison.is_empty() { check_sync_file(mut cli, job, upload, false, slots, slot)? }
-    let stage = stage_job(job, upload)
+    let text = ascii_file(opts.transfer_type, job, upload, cli.cfg.protocol)
+    // REST offsets cannot be mapped through line-ending conversion. A
+    // text retry always gets a new, exclusively created temporary name.
+    let stage = if text {
+        let fresh = job.clone()
+        fresh.stage_id = ""
+        fresh.reuse_stage = false
+        stage_job(fresh, upload)
+    } else { stage_job(job, upload) }
     let offset = previous_stage(mut cli, stage, upload, mut first, slots, slot, upload)?
     let wrong_prefix = false
     // Keep every completed source hash across retries. A resumed prefix
@@ -1293,7 +1301,9 @@ priv fn transfer_checked_file(
     }
     // A new destination has no approved bytes to reuse. A late file
     // must fail the live check at publication, even if its size matches.
-    if !job.must_create && (opts.conflict is .Resume | .SkipSameSize) {
+    // Equal byte counts do not mean an interrupted text conversion
+    // finished. Only the explicit size-based skip policy may assume that.
+    if !job.must_create && (opts.conflict is .SkipSameSize || (!text && opts.conflict is .Resume)) {
         let existing: Option<u64> = .None
         if upload {
             let verify = opts.verify_sha256 || opts.conflict is .Resume
@@ -1329,7 +1339,7 @@ priv fn transfer_checked_file(
                     credit_existing(slot, job.size)
                     return true
                 }
-            } else if offset == 0 && opts.conflict is .Resume && bytes > 0 && bytes < job.size {
+            } else if !text && offset == 0 && opts.conflict is .Resume && bytes > 0 && bytes < job.size {
                 if job.size >= 8388608 {
                     let path = if upload { parent_remote_dir(job.remote_path) } else { parent_remote_dir(job.local_path) }
                     require_space(destination_capacity(mut cli, path, upload)?, job.size, upload)?
@@ -1360,6 +1370,10 @@ priv fn transfer_checked_file(
     if !(opts.conflict is .Overwrite) && job.size - offset >= 8388608 {
         let path = if upload { parent_remote_dir(job.remote_path) } else { parent_remote_dir(job.local_path) }
         require_space(destination_capacity(mut cli, path, upload)?, job.size - offset, upload)?
+    }
+    if text {
+        transfer_ascii_file(mut cli, job, mut stage, upload, slot, slots, current, opts, before, guard, mut first)?
+        return false
     }
     if offset > 0 {
         // A space check can run after copying the prefix. Adopt only the

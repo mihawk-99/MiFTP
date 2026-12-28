@@ -43,7 +43,7 @@ class Prerelease(unittest.TestCase):
             else:
                 header[:2] = b"MZ"
                 header[60] = 64
-                header[64:70] = b"PE\0\0\x64\x86"
+                header[64:70] = b"PE\0\0\x64" + (b"\xaa" if kind == "windows-arm64" else b"\x86")
                 header[86] = 2
                 header[88:90] = b"\x0b\x02"
             with (self.root / name).open("wb") as f:
@@ -113,11 +113,12 @@ class Prerelease(unittest.TestCase):
 
     def test_require_exact_assets_correct_format_and_architecture(self):
         self.packages()
-        self.assertEqual(len(release_files(self.root)), 7)
+        self.assertEqual(len(release_files(self.root)), 8)
         for name, replacement in [
                 ("MiFTP-linux-x86_64", "MiFTP-linux-arm64"),
                 ("MiFTP-linux-arm64", "MiFTP-linux-arm64.AppImage"),
                 ("MiFTP-macos-arm64", "MiFTP-macos-x86_64"),
+                ("MiFTP-windows-arm64.exe", "MiFTP-windows-x86_64.exe"),
                 ("MiFTP-windows-x86_64.exe", "MiFTP-linux-x86_64")]:
             with self.subTest(name=name):
                 (self.root / name).write_bytes((self.root / replacement).read_bytes())

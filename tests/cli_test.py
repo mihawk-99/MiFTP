@@ -56,6 +56,7 @@ class CommandLine(unittest.TestCase):
             self.check(args, f"MiFTP v{VERSION}", ok=True, exact=True)
 
     def test_invalid_commands(self):
+        self.check(["check-desktop", "unexpected"], "Usage: miftp check-desktop")
         for args in (["bogus"], ["--", "--help"]):
             self.check(args, "Unknown command")
         for args in (["--bogus"], ["rm", "--bogus"], [f"--pass={MARKER}", "ls"], ["ls", "-qv"]):
@@ -71,6 +72,8 @@ class CommandLine(unittest.TestCase):
         self.check(["rm", ""], "Usage: miftp rm")
 
     def test_options_and_limits(self):
+        self.check(["--transfer-type"], "--transfer-type")
+        self.check(["--transfer-type", "not-a-mode", "ls"], "binary, ascii or auto")
         numbers = ("-j", "--workers", "-s", "--streams", "-c", "--chunk-mb", "--upload-limit",
                    "--download-limit", "--upload-workers", "--download-workers")
         paths = ("--host", "--ca-file", "--identity", "--known-hosts")
