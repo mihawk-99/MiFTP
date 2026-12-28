@@ -94,8 +94,9 @@ class RecurringDesktopTest(DesktopTest):
         self.capture(name, until=lambda im: all(im.getpixel(p) == (12, 33, 81) for p in corners))
 
     def menu(self):
-        # Transfer > Recurring sync, above Process queue and Settings.
-        self.key("F10", "Right", "Right", "Right", "End", "Up", "Up", "Return")
+        # With an empty queue, Process queue, Transfer type and Settings
+        # follow Recurring sync in both languages.
+        self.key("F10", "Right", "Right", "Right", "End", "Up", "Up", "Up", "Return")
 
     def test_save_cancel_and_resume(self):
         self.start(1024, 640, 1)

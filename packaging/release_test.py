@@ -107,6 +107,13 @@ class ReleaseTest(unittest.TestCase):
         system.rename(self.work / "off-line")
         subprocess.run([binary], check=True)
 
+    def test_refuse_unverified_fontconfig_source(self):
+        archive = self.work / "fontconfig-2.18.4.tar.xz"
+        archive.write_bytes(b"unexpected source")
+        with self.assertRaisesRegex(RuntimeError, "Fontconfig 2.18.4"):
+            build.build_fontconfig(self.work, archive)
+        self.assertFalse((self.work / "fontconfig-2.18.4").exists())
+
     def test_refuse_unverified_wayland_source(self):
         archive = self.work / "wayland-1.24.0.tar"
         archive.write_bytes(b"unexpected contents")

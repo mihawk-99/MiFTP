@@ -54,12 +54,15 @@ git init --bare "$repo"
 git -c safe.directory="$repo" -C "$repo" fetch --depth=1 https://gitlab.freedesktop.org/wayland/wayland.git "$wayland" ||
     git -c safe.directory="$repo" -C "$repo" fetch --depth=1 https://github.com/wayland-mirror/wayland.git "$wayland"
 git -c safe.directory="$repo" -C "$repo" -c tar.umask=0002 archive --format=tar --prefix=wayland-1.24.0/ "$wayland" > "$work/wayland.tar"
-python3 packaging/build.py appimage --standalone --runtime "$runtime" --wayland-source "$work/wayland.tar"
+curl -fsSL --retry 4 https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.4/fontconfig-2.18.4.tar.xz -o "$work/fontconfig.tar.xz"
+python3 packaging/build.py appimage --standalone --runtime "$runtime" --wayland-source "$work/wayland.tar" \
+    --fontconfig-source "$work/fontconfig.tar.xz"
 exe="out/MiFTP-linux-$suffix"
 mv build/packaging/MiFTP-*-"$arch" "$exe"
 mv build/packaging/MiFTP-*-"$arch".AppImage "$exe.AppImage"
 python3 packaging/verify.py --glibc --desktop "$exe.AppImage"
-python3 packaging/portable_test.py "$exe" "$exe.AppImage"
+xvfb-run -a -s "-screen 0 1280x960x24 -nolisten tcp" \
+    python3 packaging/portable_test.py --native --secure "$exe" "$exe.AppImage"
 desktop_tests=(FirstLaunchTest.test_menus)
 if grep -q 'def test_transfer_type(' tests/first_launch_test.py; then
     desktop_tests+=(FirstLaunchTest.test_transfer_type)

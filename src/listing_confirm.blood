@@ -1,0 +1,167 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn module_hex(word: str) -> Option<u64> {
+    if word.len() != 6 { return .None }
+    let n = 0u64
+    for i in 0..6 {
+        let c = word.byte(i)
+        if c >= '0' && c <= '9' { n = n*16 + (c-'0').to_u64() }
+        else if c >= 'A' && c <= 'F' { n = n*16 + (c-'A').to_u64() + 10 }
+        else { return .None }
+    }
+    .Some(n)
+}
+
+priv fn module_address(mode: str) -> bool { mode == "24" || mode == "31" || mode == "ANY" }
+
+// A localized month suffix may have been damaged by the server. Accept
+// only one or two non-ASCII characters following a valid numeric month.
+// The row is decoded losslessly in the user's selected encoding first.
+// Never turn this field into a timestamp.
+priv fn opaque_month(word: str) -> u64 {
+    let end = 0u64
+    while end < word.len() && word.byte(end) >= '0' && word.byte(end) <= '9' { end += 1 }
+    if end == 0 || end > 2 || end == word.len() { return 0 }
+    let chars = 0u64
+    for i in end..word.len() {
+        let c = word.byte(i)
+        if c < 128 { return 0 }
+        if c >= 192 { chars += 1 }
+    }
+    if chars > 2 { return 0 }
+    listing_uint(word[0..end]) ?? 0
+}
+
+priv fn corroborated_unix(line: str, cols: ListingColumns) -> Option<RemoteEntry> {
+    let f: [str] = cols.fields[0..cols.count]
+    if f.len() < 6 || f[0].len() != 10 || entry_mode(f[0]).is_empty() ||
+       !(f[0].starts_with("-") || f[0].starts_with("d")) { return .None }
+    let .Some(links) = listing_uint(f[1]) else { return .None }
+    let .Some(size) = listing_uint(f[4]) else { return .None }
+    if links == 0 { return .None }
+    let dir = f[0].starts_with("d")
+    let entry = RemoteEntry { name: "", size, is_dir: dir, multiple_links: !dir && links > 1, mode: f[0].clone() }
+    let date: view str = f[5]
+    if dir && f.len() == 6 {
+        entry.name = listing_tail(line, cols.ends[4], false)
+    } else if f.len() >= 7 && date.len() == 10 && date.byte(4) == '.' && date.byte(7) == '.' &&
+              listing_date(date) && cols.ends[5]+1 < line.len() && listing_space(line.byte(cols.ends[5]+1)) {
+        entry.name = listing_tail(line, cols.ends[5], true)
+        entry.modify = date.to_owned()
+    } else if f.len() >= 9 {
+        let year = listing_uint(date) ?? 0
+        let dated = date.len() == 4 && year >= 1000 && listing_day(year, opaque_month(f[6]), listing_uint(f[7]) ?? 0)
+        let timed = listing_day(0, opaque_month(date), listing_uint(f[6]) ?? 0) && listing_clock(f[7])
+        if !dated && !timed { return .None }
+        entry.name = listing_tail(line, cols.ends[7], false)
+    } else { return .None }
+    .Some(move entry)
+}
+
+// Some servers omit fields or pad a date with spaces. A plausible split
+// is never sufficient. Require an independent, complete set of child names.
+priv fn corroborated_row(line: str) -> Option<RemoteEntry> {
+    let cols = listing_columns(line)
+    let f: [str] = cols.fields[0..cols.count]
+    let n = f.len()
+    if n == 0 { return .None }
+    if f[0].len() == 10 && (line.starts_with("-") || line.starts_with("d")) {
+        let .Some(entry) = corroborated_unix(line, cols) else { return .None }
+        if !listing_name(entry.name) { return .None }
+        return .Some(move entry)
+    }
+    if cols.ends[n-1] != line.len() || !listing_id(f[0], 44, false) { return .None }
+    if n == 1 && f[0] == line {
+        return .Some(RemoteEntry { name: f[0].clone(), size_known: false })
+    }
+    if ((n == 2 && f[0] == "Migrated") || (n == 3 && f[0].len() <= 6 && f[1] == "Tape")) &&
+       listing_id(f[n-1], 44, true) {
+        return .Some(RemoteEntry { name: f[n-1].clone(), size_known: false })
+    }
+    // Load module, size and entry point in hex, attributes and addressing modes.
+    if (n == 7 || (n == 8 && f[5] == "RU")) && f[3] == "00" && f[4] == "FO" &&
+       module_address(f[n-2]) && module_address(f[n-1]) && module_hex(f[2]) is .Some(_) {
+        let .Some(size) = module_hex(f[1]) else { return .None }
+        return .Some(RemoteEntry { name: f[0].clone(), size })
+    }
+    // z/VM reports logical record lengths and counts, not bytes on the wire.
+    if n == 9 && listing_id(f[1], 8, false) && (f[2] == "V" || f[2] == "F") &&
+       listing_uint(f[3]) is .Some(_) && listing_uint(f[4]) is .Some(_) && listing_uint(f[5]) is .Some(_) &&
+       listing_date(f[6]) && listing_clock(f[7]) && f[8].len() == 6 && listing_uint(f[8]) is .Some(_) {
+        return .Some(RemoteEntry { name: "${f[0]}.${f[1]}", size_known: false, modify: "${f[6]} ${f[7]}" })
+    }
+    .None
+}
+
+// Bind every NLST record to exactly one LIST child before filtering.
+// Do not trim, re-order components, or accept another parent's paths.
+priv fn match_listing_names(path: str, text: str, rows: Vec<RemoteEntry>) -> bool {
+    let names = std.Set.new<str>()
+    names.reserve(rows.len())
+    for row in rows { if !names.insert(row.name.clone()) { return false } }
+    let start = 0u64
+    while start < text.len() {
+        let i = std.bytes.find_byte(text, start, text.len(), '\n')
+        if i == text.len() { return false }
+        let end = if i > start && text.byte(i-1) == '\r' { i-1 } else { i }
+        if end <= start || end-start > 65536 { return false }
+        let name: view str = text[start..end]
+        if name.starts_with("/") {
+            if !path.starts_with("/") { return false }
+            let .Some(child) = direct_child_name(path, name) else { return false }
+            if !names.remove(child) { return false }
+        } else if !names.remove(name) { return false }
+        start = i+1
+    }
+    names.is_empty()
+}
+
+// Called only after the entire listing has parsed. Avoid a split and a
+// string allocation per row while checking a large legacy directory.
+priv fn listing_has_bare_member(text: str) -> bool {
+    let start = 0u64
+    while start < text.len() {
+        let i = std.bytes.find_byte(text, start, text.len(), '\n')
+        let end = if i > start && text.byte(i-1) == '\r' { i-1 } else { i }
+        if end-start <= 44 && listing_id(text[start..end], 44, false) { return true }
+        start = i+1
+    }
+    false
+}
+
+priv fn confirm_legacy_listing(mut cli: FtpClient, path: str, text: str, mut folder_mode: str,
+                               name: str, sibling: str, names: Option<view std.Set<str>>) -> Vec<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+    fails { FtpError }
+{
+    let all: Vec<RemoteEntry> = []
+    let mode = ""
+    parse_listing_rows(text, false, mut mode, "", "", mut all, .None, .None, true)?
+    // A bare member can also be a one-word error. Require a matching
+    // mainframe system identifier as well as NLST and SIZE.
+    if listing_has_bare_member(text) {
+        let system = cli.send_command("SYST")?
+        let tokens = to_upper_ascii(system.text).split(" ")
+        if system.code != 215 || tokens.len() < 2 ||
+           !(tokens[1] == "MVS" || tokens[1] == "Z/OS" || tokens[1] == "OS/390") {
+            fail FtpError { msg: "Unsupported or malformed directory listing for $path" }
+        }
+    }
+    let .Some(companion) = move listing_text(mut cli, path, false, .Required, true)? else {
+        fail FtpError { msg: "Cannot confirm ambiguous directory listing for $path with NLST" }
+    }
+    if !match_listing_names(path, companion, all) {
+        fail FtpError { msg: "NLST and LIST disagree about the directory listing for $path" }
+    }
+    folder_mode = move mode
+    if names is .None && name.is_empty() { return move all }
+    let rows: Vec<RemoteEntry> = []
+    for row in move all {
+        if names is .Some(selected) && !selected.contains_str(row.name) { continue }
+        if name.is_empty() || row.name == name || row.name == sibling { rows.push(move row) }
+    }
+    move rows
+}

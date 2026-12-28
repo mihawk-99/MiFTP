@@ -12,6 +12,9 @@ priv struct ReadyFiles {
     // An empty identity never authorizes removal of a remote name.
     omitted: std.Map<u64, str> = std.Map.new<u64, str>()
     files: std.VecDeque<FileJob> = std.VecDeque.new<FileJob>()
+    // Reuse a small scratch buffer while picking a sibling under the
+    // queue lock. It is empty again before the lock is released.
+    skipped: Vec<FileJob> = []
     paused: Vec<FileJob> = []
     draining: bool = false
     // A refusal with no retry leaves no file at the queue head.
@@ -86,12 +89,38 @@ priv fn deferred_file(slot: FileMeter) -> bool {
 
 priv fn file_cancelled(slot: FileMeter) -> bool { slot.cancelled.load(.Acquire) }
 
+// Only look ahead within the same fresh upload row. A paused child, a
+// retry, another row or a restored inventory always keeps its position.
+priv fn sibling_offset(files: std.VecDeque<FileJob>, identity: str) -> u64 {
+    let .Some(head) = files.front() else { return 0 }
+    for i in 0..std.num.min(files.len(), 32) {
+        let .Some(job) = files.get(i) else { break }
+        if job.row != head.row || !job.wide_folder || !job.must_create || job.suspended ||
+           job.reuse_stage || job.login_retries != 0 { break }
+        let .Some(parent) = job.folder_upload else { break }
+        if parent.identity == identity { return i }
+    }
+    0
+}
+
+priv fn pop_ready(mut ready: ReadyFiles, identity: str) -> Option<FileJob> {
+    if identity.is_empty() { return ready.files.pop_front() }
+    let offset = sibling_offset(ready.files, identity)
+    if offset == 0 { return ready.files.pop_front() }
+    for _ in 0..offset {
+        if ready.files.pop_front() is .Some(item) { ready.skipped.push(move item) }
+    }
+    let next = ready.files.pop_front()
+    while (try ready.skipped.pop()).ok() is .Some(item) { ready.files.push_front(move item) }
+    move next
+}
+
 priv fn claim_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
-                   first_only: bool = false, login: bool = false) -> Option<FileJob> {
+                   first_only: bool = false, login: bool = false, identity: str = "") -> Option<FileJob> {
     queue.with { mut ready =>
         reprioritize(mut ready, meter)
         let selected: Option<FileJob> = .None
-        while ready.files.pop_front() is .Some(file) {
+        while pop_ready(mut ready, identity) is .Some(file) {
             let slot = row_meter(meter, file.row)
             if deferred_file(slot) {
                 ready.paused.push(move file)
@@ -360,6 +389,15 @@ priv fn release_final_scan(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Re
     startup.peers.notify_all()
 }
 
+// Start consecutive workers in different parts of a new tree. Each
+// connection can then process siblings on its already checked directory.
+// Files keep their original queue indices and recovery order.
+priv fn upload_index(i: u64, total: u64, lanes: u64) -> u64 {
+    if lanes < 2 { return i }
+    let lane = i % lanes
+    lane*(total/lanes) + std.num.min(lane, total%lanes) + i/lanes
+}
+
 priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, row: u64,
                          root: ScanDir, job: SolJob, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>,
                          files: Vec<ChildFile>, move sources: Vec<ChildSource>, first: u64, saved: bool, startup: UploadStart,
@@ -374,9 +412,13 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
         for i in 0..flight.branches.len() { branches.insert(flight.branches[i].name.clone(), i) }
     }
     if !lend && startup.loan.load(.Acquire) == SCAN_HELD { startup.loan.store(SCAN_IDLE, .Release) }
-    for n in 0..files.len() {
+    let lanes = if !saved && !job.recovering && !report.cut && branches.len() >= 8 {
+        std.num.min(32, std.num.min(branches.len(), flow_limit(slots, meter.quota, true)))
+    } else { 1u64 }
+    for position in 0..files.len() {
+        let n = upload_index(position, files.len(), lanes)
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
-        if handoff && n == READY_LIMIT-1 {
+        if handoff && position == READY_LIMIT-1 {
             release_final_scan(mut scanner, queue, startup, job, meter, report)?
         }
         let file: view ChildFile = files[n]
@@ -457,9 +499,11 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
                 // This complete inventory was already sent to the desktop.
                 // Keep unstarted children pending for Retry without building
                 // a second list of jobs or touching their destinations.
-                let remaining = files.len() - n - 1
+                let remaining = files.len() - position - 1
                 let bytes = 0u64
-                for j in n+1..files.len() { bytes = add_size(bytes, files[j].size) }
+                for j in position+1..files.len() {
+                    bytes = add_size(bytes, files[upload_index(j, files.len(), lanes)].size)
+                }
                 let _ = add_meter_bytes(meter.batch.total, bytes)
                 if !meter.rows.is_empty() { expect_pending(slot, remaining, bytes) }
                 let _ = meter.discovered.fetch_add(remaining, .Release)
@@ -843,13 +887,13 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
     let checked = std.Set.new<str>()
     if !job.folder_token.is_empty() {
         let .Some(saved) = job.resume_tree else { fail FtpError { msg: "Missing upload inventory" } }
-        let flight = recover_upload_folder(mut scanner[0], job, root, saved, slot)?
+        let flight = recover_upload_folder(mut scanner[0], job, root, saved, slot, meter, slots, startup)?
         let resumed = ScanDir { local: root.local.clone(), remote: flight.folder.stage.clone() }
         report.folder_upload = .Some(move flight)
         expect_file(slot, 0)
         // Recovery validated the whole tree. Nothing else needs
         // the scanner, even if the server permits only one connection.
-        prepare_scan(meter, slots, true, 1)
+        if meter.preparing.load(.Acquire) == 0 { prepare_scan(meter, slots, true, 1) }
         release_final_scan(mut scanner, queue, startup, job, meter, report)?
         enqueue_children(mut scanner, queue, meter, row, resumed, job, slots, notices,
                          saved.files, [], 0, true, startup, mut checked, mut report)?

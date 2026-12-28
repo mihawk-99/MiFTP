@@ -9,6 +9,9 @@ on:
       commit:
         required: true
         type: string
+      publisher:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,10 +44,10 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates clang build-essential git curl desktop-file-utils binutils \
-            meson ninja-build pkg-config libexpat1-dev libffi-dev zlib1g-dev \
+            meson ninja-build pkg-config libexpat1-dev libffi-dev zlib1g-dev gperf libfreetype-dev \
             libsdl3-dev libcairo2-dev libpango1.0-dev libglib2.0-dev libfontconfig-dev \
             libxml2-dev libxcb1-dev libwayland-dev libsystemd-dev libssl-dev libssh2-1-dev \
-            fonts-dejavu-core python3 python3-pyftpdlib patchelf squashfs-tools \
+            fonts-dejavu-core python3 python3-pyftpdlib python3-openssl python3-asyncssh patchelf squashfs-tools \
             xvfb xauth xdotool x11-utils x11-xkb-utils python3-pil dbus-daemon
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -135,8 +138,10 @@ jobs:
           architecture: ${{ runner.os == 'Windows' && 'x64' || 'arm64' }}
       - name: Select the requested source revision
         run: python packaging/prerelease.py --prepare
-      - name: Install loopback test dependency
-        run: python -m pip install --no-deps "https://files.pythonhosted.org/packages/source/p/pyftpdlib/pyftpdlib-2.1.0.tar.gz#sha256=5e92e7ba37c3e458ec458e5c201e2deb992cb6011c963e6a8512a634d8d80116"
+      - name: Install isolated FTP, FTPS and SFTP test servers
+        run: |
+          python -m pip install --no-deps "https://files.pythonhosted.org/packages/source/p/pyftpdlib/pyftpdlib-2.1.0.tar.gz#sha256=5e92e7ba37c3e458ec458e5c201e2deb992cb6011c963e6a8512a634d8d80116"
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/test-servers.lock
       - name: Install Windows toolchain and libraries
         if: runner.os == 'Windows'
         id: msys
@@ -168,7 +173,13 @@ jobs:
           $binary = "out/MiFTP-$env:TARGET.exe"
           & $python packaging/build_windows.py --prefix "$prefix" --output stage --arch "$env:ARCH" --blood-object "objects/$env:TARGET.o"
           & $python packaging/portable.py windows stage "$binary" --prefix "$prefix" --arch "$env:ARCH"
-          & $python packaging/portable_test.py "$binary"
+          & $python packaging/portable_test.py --native --secure "$binary"
+      - name: Rehearse Windows signing on a disposable copy
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: ./packaging/sign_windows.ps1 -Binary "out/MiFTP-$env:TARGET.exe" -Rehearse
       - name: Link, ad-hoc sign and test the one-file macOS app
         if: runner.os == 'macOS'
         env:
@@ -186,8 +197,18 @@ jobs:
           else
             brew install pkgconf sdl3 cairo pango glib fontconfig openssl@3 libssh2 libxml2
           fi
-          python packaging/build_macos.py "objects/$TARGET.o" "out/MiFTP-$TARGET" --arch "$ARCH" "${options[@]}"
-          python packaging/portable_test.py "out/MiFTP-$TARGET"
+          python packaging/build_macos.py "objects/$TARGET.o" "out/MiFTP-$TARGET" --arch "$ARCH" --signing-stage staging "${options[@]}"
+          python packaging/portable_test.py --native --secure "out/MiFTP-$TARGET"
+          python packaging/sign_macos.py staging --arch "$ARCH" --rehearse
+      - name: Retain original Mac payload for the protected job only
+        if: inputs.publisher && runner.os == 'macOS'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: payload-${{ inputs.commit }}-${{ matrix.target }}
+          path: staging/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ inputs.commit }}-${{ matrix.target }}
@@ -197,7 +218,76 @@ jobs:
           compression-level: 0
           overwrite: true
 
+  publisher:
+    if: >-
+      inputs.publisher && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && inputs.commit == github.sha &&
+      github.repository == 'mihawk-99/MiFTP' && vars.MIFTP_PUBLISHER_READY == 'true'
+    needs: [linux, native]
+    environment: miftp-publisher
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2025, target: windows-x86_64, arch: x86_64, input: dist}
+          - {runner: windows-11-arm, target: windows-arm64, arch: arm64, input: dist}
+          - {runner: macos-15, target: macos-arm64, arch: arm64, input: payload}
+          - {runner: macos-15, target: macos-x86_64, arch: x86_64, input: payload}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: ${{ matrix.input }}-${{ inputs.commit }}-${{ matrix.target }}
+          path: staging
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+          architecture: ${{ runner.os == 'Windows' && 'x64' || 'arm64' }}
+      - name: Authenticode sign and verify the timestamp
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_CERT_SHA256: ${{ vars.WINDOWS_CERT_SHA256 }}
+        run: ./packaging/sign_windows.ps1 -Binary "staging/MiFTP-$env:TARGET.exe" -PublisherOutput signed
+      - name: Sign embedded code and launcher, require Apple acceptance
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_NOTARY_P8_BASE64: ${{ secrets.APPLE_NOTARY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER }}
+        run: python packaging/sign_macos.py staging --arch "$ARCH" --publisher-output signed
+      - name: Exercise the signed file after removing signing material
+        shell: bash
+        run: |
+          python -m pip install --no-deps "https://files.pythonhosted.org/packages/source/p/pyftpdlib/pyftpdlib-2.1.0.tar.gz#sha256=5e92e7ba37c3e458ec458e5c201e2deb992cb6011c963e6a8512a634d8d80116"
+          python -m pip install --require-hashes --only-binary=:all: -r packaging/test-servers.lock
+          python packaging/portable_test.py --native --secure signed/MiFTP-*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: publisher-${{ inputs.commit }}-${{ matrix.target }}
+          path: signed/MiFTP-*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+
   publish:
+    if: '!inputs.publisher'
     needs: [linux, native]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

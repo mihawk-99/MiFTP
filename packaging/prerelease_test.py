@@ -11,7 +11,9 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
+import sign_macos
 from portable import manifest
 from prerelease import ASSETS, prepare, publish, pushed, release_files
 
@@ -179,6 +181,86 @@ class Prerelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.simulate(corrupt=True)
         self.assertEqual(self.steps, ["view", "create"])
+
+
+class PublisherSigning(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.stage = self.root / "stage"
+        self.target = self.root / "MiFTP-macos-arm64"
+        self.team = "AB12345678"
+        self.hash = "A" * 40
+        for name in ("bin/miftp", "lib/example.dylib"):
+            path = self.stage / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"unsigned")
+
+    def test_rehearsal_signs_every_image_before_archiving_without_credentials(self):
+        order = []
+
+        def sign(path, identity, team):
+            self.assertFalse(team)
+            self.assertEqual(identity, ["-", "--timestamp=none"])
+            order.append(path.name)
+            path.write_bytes(b"rehearsal")
+
+        def package(stage, target, system, arch, mac_signer):
+            self.assertEqual(order, ["example.dylib", "miftp"])
+            mac_signer(target)
+
+        with patch.object(sign_macos, "package", package), patch.object(sign_macos, "sign_code", sign), \
+             patch.object(sign_macos, "private_command", side_effect=AssertionError("contacted a service")), \
+             patch.object(subprocess, "run") as commands:
+            sign_macos.sign_package(self.stage, self.target, "arm64", self.root, ["-", "--timestamp=none"])
+            for call in commands.call_args_list:
+                self.assertNotIn("submit", call.args[0])
+        with ZipFile(self.root / "submission.zip") as archive:
+            self.assertEqual(set(archive.namelist()), {self.target.name, "payload/bin/miftp", "payload/lib/example.dylib"})
+            for item in archive.namelist():
+                self.assertEqual(archive.read(item), b"rehearsal")
+
+    def test_publisher_requires_one_specific_application_identity(self):
+        line = f'1) {self.hash} "Developer ID Application: Example ({self.team})"'
+        self.assertEqual(sign_macos.select_identity(line, self.team), self.hash)
+        for wrong in ["", line.replace(self.team, "ZZ12345678"), line.replace("Application", "Installer"),
+                      line + "\n" + line]:
+            with self.assertRaises(ValueError):
+                sign_macos.select_identity(wrong, self.team)
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(ValueError):
+            with sign_macos.developer_id(self.root):
+                self.fail("No credentials should never open a keychain")
+        with self.assertRaises(ValueError):
+            sign_macos.sign_package(self.stage, self.target, "arm64", self.root, ["-"], self.team, ["--key", "test"])
+
+    def test_keychain_cleanup_even_when_signing_fails(self):
+        env = dict(APPLE_CERT_P12_BASE64="QQ==", APPLE_CERT_PASSWORD="test", APPLE_TEAM_ID=self.team,
+                   APPLE_NOTARY_P8_BASE64="QQ==", APPLE_NOTARY_KEY_ID="B", APPLE_NOTARY_ISSUER="C")
+        line = f'1) {self.hash} "Developer ID Application: Example ({self.team})"'
+        with patch.dict(os.environ, env, clear=True), patch.object(sign_macos, "private_command", return_value=line) as run:
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with sign_macos.developer_id(self.root) as (identity, team, credentials):
+                    self.assertEqual(identity[0], self.hash)
+                    self.assertIn("--timestamp", identity)
+                    self.assertEqual(team, self.team)
+                    self.assertNotIn("APPLE_CERT_PASSWORD", os.environ)
+                    self.assertNotIn("APPLE_NOTARY_P8_BASE64", os.environ)
+                    self.assertIn("--issuer", credentials)
+                    raise RuntimeError("interrupted")
+            self.assertEqual(run.call_args.args[:2], ("security", "delete-keychain"))
+
+    def test_notarization_requires_final_acceptance(self):
+        for response in ["{}", '{"status":"Accepted"}', '{"status":"Invalid","id":"test"}',
+                         '{"status":"In Progress","id":"test"}', "not JSON"]:
+            with patch.object(sign_macos, "private_command", return_value=response), \
+                 self.assertRaises((ValueError, RuntimeError)):
+                sign_macos.notarize("archive.zip", ["--key", "test"])
+        with patch.object(sign_macos, "private_command", return_value='{"status":"Accepted","id":"test"}') as run, \
+                patch("builtins.print"):
+            sign_macos.notarize("archive.zip", ["--key", "test"])
+            self.assertIn("--wait", run.call_args.args)
+            self.assertIn("--timeout", run.call_args.args)
 
 
 if __name__ == "__main__":

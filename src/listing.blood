@@ -24,7 +24,8 @@ priv struct ListingPair {
     seen: std.Map<str, bool> = std.Map.new<str, bool>()
 }
 
-priv fn pair_row(mut rows: Vec<RemoteEntry>, mut pair: ListingPair, row: RemoteEntry, number: u64)
+priv fn pair_row(mut rows: Vec<RemoteEntry>, mut pair: ListingPair, row: RemoteEntry, number: u64,
+                 provisional: bool)
     fails { FtpError }
 {
     let next = pair.count
@@ -45,14 +46,22 @@ priv fn pair_row(mut rows: Vec<RemoteEntry>, mut pair: ListingPair, row: RemoteE
         k
     }
     pair.count += 1
-    if i >= rows.len() || !merge_entry(mut rows[i], row) { pair.different = true }
+    if i >= rows.len() { pair.different = true; return }
+    let needs_size = provisional && !rows[i].size_known && row.size_known && !row.is_dir
+    if !merge_entry(mut rows[i], row) { pair.different = true }
+    // A matching MLSD name alone cannot confirm an ambiguous byte count.
+    if needs_size && !rows[i].is_symlink {
+        rows[i].size_known = false
+        rows[i].joined_size = true
+    }
 }
 
 // A complete second view can merge each row into the validated first
 // view. The caller discards the entire result if either view fails.
 priv fn parse_listing_rows(text: str, use_mlsd: bool, mut folder_mode: str, name: str, sibling: str,
                            mut out: Vec<RemoteEntry>, primary_path: Option<str>,
-                           names: Option<view std.Set<str>> = .None) fails { FtpError }
+                           names: Option<view std.Set<str>> = .None,
+                           confirm_names: bool = false) fails { FtpError }
 {
     let seen = std.Set.new<str>()
     let pair = ListingPair {}
@@ -94,13 +103,18 @@ priv fn parse_listing_rows(text: str, use_mlsd: bool, mut folder_mode: str, name
             }
         }
         // Only a split VMS record needs an owned copy of the line.
+        let continued = !pending.is_empty()
         let parsed = if use_mlsd { mlsd_row(line) }
-                     else if pending.is_empty() { list_row(line) }
+                     else if !continued { list_row(line) }
                      else {
                          let joined = "$pending $line"
                          pending = ""
                          list_row(joined)
                      }
+        let provisional = parsed is .None
+        if provisional && !use_mlsd && !continued && (confirm_names || primary_path is .Some(_)) {
+            parsed = corroborated_row(line)
+        }
         let .Some(entry) = parsed else {
             fail FtpError { msg: "Unsupported or malformed directory listing at line $number" }
         }
@@ -113,8 +127,12 @@ priv fn parse_listing_rows(text: str, use_mlsd: bool, mut folder_mode: str, name
             fail FtpError { msg: "Invalid name in directory listing at line $number" }
         }
         if primary_path is .Some(_) {
-            pair_row(mut out, mut pair, entry, number)?
+            pair_row(mut out, mut pair, entry, number, provisional)?
             continue
+        }
+        if provisional && !entry.is_dir && entry.size_known {
+            entry.joined_size = true
+            entry.size_known = false
         }
         // Validate every row, including duplicate and unrelated names.
         // Keep only the requested siblings for a targeted lookup.

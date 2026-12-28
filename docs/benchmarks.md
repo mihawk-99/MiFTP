@@ -5,6 +5,82 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 28 · Scheduling large uploads
+
+MiFTP spreads a new tree across the available connections. Each connection then looks ahead up to 32 jobs for files in a folder it recently checked. This cuts repeated folder queries while keeping the checks for existing names, changed sources and incomplete uploads. Saved queue entries retain their original indices. A crash test stopped the desktop after 71 of 4,200 files had arrived, reduced the limit from 11 connections to five and verified that each remaining file uploaded exactly once.
+
+The following desktop uploads use the [isolated LAN and WAN setup](#december-28--simulated-lan-and-wan-tests) below. Times include preparation, transfer and publication through the final check of destination names, sizes and dates. The harness then compares every file byte for byte. Each file contains 1 KiB. The lower time is better.
+
+| Link and folder layout | Earlier MiFTP | New MiFTP | FileZilla 3.72.1 |
+| --- | ---: | ---: | ---: |
+| LAN, 3,072 files in 256 folders | 4.02 s | **3.17 s** | 5.16 s |
+| LAN, 100,008 files in 8,334 folders | 129.12 s | **99.12 s** | Untested |
+| LAN, 100,000 files in 5,000 folders | 94.09 s | **88.35 s** | Incomplete |
+| LAN with 4 ms per command, 100,000 files in 5,000 folders | 354.14 s¹ | **331.63 s** | 502.05 s |
+| WAN, 1,600 files in 80 folders | 54.02 s | **52.47 s** | 68.29 s |
+
+These are three-run medians with eight simultaneous transfers. ¹ The earlier MiFTP result with the extra 4 ms is a single trial. The revised scheduler took **33.9% less time** than FileZilla in that test, with median peak resident memory of 153 MiB and 147 MiB respectively. With two simultaneous transfers and no extra processing delay, a separate single trial of the same 100,000 files took **345.34 s** in MiFTP and **373.05 s** in FileZilla. The two-connection trial does not fill in the missing eight-connection result.
+
+On the 8,334-folder layout, MiFTP used a single final rename in place of 100,008 file renames. Throughput rose **30.3%**, from 775 to 1,009 files per second. Median peak resident memory increased from 85 to 137 MiB. The 5,000-folder case already used one rename. Its median number of `MLST` queries fell from 67,709 to 33,622.
+
+The Linux scheduler build had SHA-256 prefix `3c2eabea38e1`. The earlier executable for the 8,334-folder test was `cc7267a38541`. The delayed test used `00e5f98716ec` and the other comparisons used `1641c27e942b`, both with the previous scheduler. FileZilla results come from trials with the matching server and link settings. For smaller transfers and large individual files, see the additional comparisons below.
+
+### Resuming an interrupted upload
+
+MiFTP now uses the available upload connections for the read-only folder checks at restart and again before publication. Each connection checks the identity of the folder it inspects. The queue waits for the full inventory to match the saved record before transferring any data. A single accepted login can finish the checks alone.
+
+The fixture stopped MiFTP after 71 files had reached the server. It then timed a fresh desktop launch through the successful queue checkpoint. Each build read back all 71 files, sent only the remaining files and completed one directory rename. A separate check compared all names, file contents and timestamps. The timer excludes this final comparison.
+
+| Simulated link | Files | Folders | Single connection for folder checks | Parallel checks |
+| --- | ---: | ---: | ---: | ---: |
+| LAN | 6,144 | 512 | 14.93 s | **8.09 s** |
+| LAN | 100,008 | 8,334 | 234.60 s | **123.75 s** |
+| WAN | 576 | 48 | 49.08 s | **25.74 s** |
+
+The 6,144-file figures are medians of three runs per build. Each of the other rows is one paired run. All used eight upload slots, a private pyftpdlib server and Linux builds before (`3c2eabea38e1`) and after (`687d02910aa0`) the recovery change. The large test reached the first resumed transfer in 10.57 s, down from 66.74 s. Both builds uploaded 99,937 files after restart. The first 256 files range from 0 to 765 bytes and the rest contain 1 KiB. To repeat with your own builds, use the Linux test setup below.
+
+```sh
+python3 tests/performance_test.py ./previous ./miftp --case wide --direction upload --no-filezilla \
+  --link lan --workers 8 --runs 3 --wide-count 6144 --wide-folders 512 --restart-after 71
+python3 tests/performance_test.py ./previous ./miftp --case wide --direction upload --no-filezilla \
+  --link lan --workers 8 --runs 1 --wide-count 100008 --wide-folders 8334 --restart-after 71
+python3 tests/performance_test.py ./previous ./miftp --case wide --direction upload --no-filezilla \
+  --link wan --workers 8 --runs 1 --wide-count 576 --wide-folders 48 --restart-after 71
+```
+
+## December 28 · Simulated LAN and WAN tests
+
+These are desktop transfers on an **isolated test network**. Both apps connect to the same private FTP server configuration with eight transfers, binary mode and preserved dates. The LAN profile sets a 1 ms round trip and 1 Gbit/s aggregate capacity. The WAN profile sets 40 ms and 100 Mbit/s. Linux netem applies the delay to packets in both directions, including TCP handshakes. The median of seven TCP echo measurements was 1.0–1.1 ms on LAN and 40.0–40.1 ms on WAN. Physical links, router queues, packet loss and internet servers may behave differently.
+
+Each time starts with the desktop command and ends when the destination shows **all final names, sizes and timestamps** (`ready_s`). The harness then checks content, directories and leftover files, and requires a successful saved queue for MiFTP. The numbers are medians of three trials per app, except the two single 100,000-file trials. All small files are 1 KiB. The tests used FileZilla 3.72.1 and optimized Linux builds of MiFTP during development, before the scheduling changes described above. The small-file trials used a pyftpdlib 2.0.1 process per connection. The bulk trials used its single event loop.
+
+| Link | Transfer | MiFTP | FileZilla |
+| --- | --- | ---: | ---: |
+| LAN | Upload 256 files in 256 folders | 0.61 s | 0.55 s |
+| LAN | Upload 4,200 files in 210 folders | 4.06 s | 5.48 s |
+| LAN | Upload 100,000 files in 5,000 folders | 94.09 s | Incomplete |
+| LAN + 4 ms processing per command | Upload 100,000 files in 5,000 folders | 354.14 s | 503.30 s |
+| WAN | Upload 80 files in four folders | 4.56 s | 4.00 s |
+| WAN | Download 80 files in four folders | 2.28 s | 2.34 s |
+| WAN | Upload 1,600 files in 80 folders | 54.02 s | 68.29 s |
+| WAN | Upload one 128 MiB file | 12.03 s | 11.85 s |
+| WAN | Download one 128 MiB file | 11.73 s | 11.91 s |
+| WAN | Upload sixteen 8 MiB files | 12.16 s | 11.79 s |
+| WAN | Download sixteen 8 MiB files | 11.64 s | 11.65 s |
+
+During the first large test, FileZilla stalled after 28,251 completed files near the local port limit. That provides no end time and no speed comparison. On a fresh network with the **same 4 ms server processing delay for each client**, both completed all 100,000 files. Peak resident memory was 107 MiB for MiFTP and 147 MiB for FileZilla. The server recorded 100,000 file writes and 100,000 timestamp updates per client. MiFTP used one final folder rename. Its data phase alone took 301.90 seconds. Preparation and publication account for most of the other 52 seconds.
+
+To repeat, use the [Linux benchmark setup](#reproduce-the-comparison) with iproute2, netem, unprivileged user namespaces and `setpriv`. The harness requires a fresh loopback-only network namespace and drops setup capabilities before launching either client. The 4 ms delay simulates work in each server process in addition to packet latency. For the other small-file cases, change `--wide-count`, `--wide-folders` and `--link` to the values in the table. Omit `--direction upload` to exercise both directions.
+
+```sh
+python3 tests/performance_test.py ./miftp --action --workers 8 --runs 3 --link wan \
+  --process-server --case wide --wide-count 1600 --wide-folders 80 --wide-bytes 1024 --direction upload
+python3 tests/performance_test.py ./miftp --action --workers 8 --runs 1 --link lan \
+  --process-server --case wide --wide-count 100000 --wide-folders 5000 --wide-bytes 1024 \
+  --wide-command-ms 4 --direction upload
+python3 tests/performance_test.py ./miftp --action --workers 8 --runs 3 --link wan --case parallel --case large
+```
+
 ## December 28 · Checking many folders in parallel
 
 MiFTP now uses the same signed-in connections to create sibling folders, upload the files and check the resulting tree. It checks each parent before opening its children. If the checks fail, the temporary folder keeps its temporary name.
@@ -139,7 +215,7 @@ python3 tests/performance_test.py ./miftp ./previous --case wide --direction upl
 python3 tests/performance_test.py ./miftp --case wide --direction upload --action --workers 8 --runs 1 --wide-count 1000000 --wide-bytes 1024 --no-filezilla
 ```
 
-Use `action_s` for the desktop comparison. The `seconds` and `files_s` fields cover just the first to last data transfer. Use `action_queue_s` to include the MiFTP queue checkpoint. For large runs the output also reports progress at each tenth of the workload, the longest gap between data completions and the client process’s peak resident memory. To model independent command delays, add `--process-server --wide-command-ms 2`. This adds two milliseconds of processing per command on each login. It does not emulate a network round trip.
+The historical desktop comparison above used `action_s`. For the simulated network tests, use `ready_s` to include the last check of the destination names, sizes and dates. The `seconds` and `files_s` fields cover just the first to last data transfer. Use `action_queue_s` to include the MiFTP queue checkpoint. For large runs the output also reports progress at each tenth of the workload, the longest gap between data completions and the client process’s peak resident memory. To model independent command delays, add `--process-server --wide-command-ms 2`. This adds two milliseconds of processing per command on each login. It does not emulate a network round trip.
 
 ## December 28 · Starting a transfer from a connected desktop
 
@@ -362,6 +438,9 @@ Use `--cli` to time whole MiFTP commands with the same private filesystem and lo
 
 | JSON field | Interval |
 | --- | --- |
+| `action_s` | Desktop command through final upload metadata or publication, or the server's last download completion. |
+| `ready_s` | Desktop command until every destination name, byte count and whole-second timestamp is visible. Includes polling and the final metadata scan. |
+| `action_queue_s` | Desktop command through the successful MiFTP queue checkpoint and observed destination state. |
 | `seconds` | First RETR or STOR through the last completed data channel. Includes commands between files. The rates use this interval. |
 | `publish_s` | First STOR through the last successful MFMT or RNTO response. Includes final timestamp and rename work. |
 | `session_spread_s` | Time from the first RETR or STOR until every session that transferred a file has issued its first RETR or STOR. Zero with one session. |

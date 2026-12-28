@@ -60,7 +60,11 @@ priv fn collect_upload_tree(root: str, slot: FileMeter, mut page: FolderResume, 
         branches.push(UploadBranch { name: relative, local })
     }
     branches.sort_by { a, b => std.text.cmp(a.name, b.name) }
-    page.files.len() >= 16*branches.len()
+    // For large inventories the worker pool amortizes staging and final
+    // checks even with fewer files per folder. Short jobs still pay the
+    // full setup cost, so keep their more conservative threshold.
+    let minimum = if page.files.len() >= 512 && branches.len() >= 8 { 12u64 } else { 16u64 }
+    page.files.len() >= minimum*branches.len()
 }
 
 // Every directory has at least one descendant file. The journal need
@@ -201,16 +205,20 @@ priv fn upload_tree_rows(mut cli: FtpClient, folder: UploadFolder, mut branches:
     move files
 }
 
+priv fn start_tree_checks(count: u64, meter: TransferMeter, slots: TransferSlots, startup: UploadStart) {
+    startup.tree.work.with { mut b => b.running = true }
+    if count >= 8 && !startup.peers.is_set() && !startup.ready.is_set() && meter.preparing.load(.Acquire) == 0 {
+        let width = std.num.min(count, flow_limit(slots, meter.quota, true))
+        if width > 1 { prepare_scan(meter, slots, true, width) }
+    }
+}
+
 priv fn prepare_upload_tree(mut cli: FtpClient, folder: UploadFolder, mut branches: Vec<UploadBranch>,
                              slot: FileMeter, meter: TransferMeter, slots: TransferSlots, startup: UploadStart)
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    startup.tree.work.with { mut b => b.running = true }
+    start_tree_checks(branches.len(), meter, slots, startup)
     defer { startup.tree.work.with { mut b => b.running = false } }
-    if branches.len() >= 8 && !startup.peers.is_set() && !startup.ready.is_set() && meter.preparing.load(.Acquire) == 0 {
-        let width = std.num.min(branches.len(), flow_limit(slots, meter.quota, true))
-        if width > 1 { prepare_scan(meter, slots, true, width) }
-    }
     create_upload_branches(mut cli, folder, mut branches, slot, startup.tree)?
     let stamp = upload_folder_stamp(mut cli, folder)?
     if !upload_tree_rows(mut cli, folder, mut branches, slot, .Some(startup.tree))?.is_empty() ||

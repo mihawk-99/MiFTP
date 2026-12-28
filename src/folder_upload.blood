@@ -89,7 +89,8 @@ priv fn staged_checkpoint(slot: FileMeter) needs { std.tasks.Tasks } fails { Ftp
 
 // Never recreate a lost draft. RNTO may have succeeded just before a
 // crash or a lost reply. In that case only read the published folder.
-priv fn recover_upload_folder(mut cli: FtpClient, job: SolJob, root: ScanDir, saved: FolderResume, slot: FileMeter)
+priv fn recover_upload_folder(mut cli: FtpClient, job: SolJob, root: ScanDir, saved: FolderResume,
+                              slot: FileMeter, meter: TransferMeter, slots: TransferSlots, startup: UploadStart)
     -> FolderUpload needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let error = "Cannot confirm the interrupted upload. Check ${root.remote} before retrying."
@@ -117,7 +118,11 @@ priv fn recover_upload_folder(mut cli: FtpClient, job: SolJob, root: ScanDir, sa
         sources.push(st)
         names.insert_str_view(file.name, i)
     }
-    let entries = upload_tree_rows(mut cli, folder, mut branches, slot)?
+    let entries = if branches.len() >= 8 {
+        start_tree_checks(branches.len(), meter, slots, startup)
+        defer { startup.tree.work.with { mut b => b.running = false } }
+        upload_tree_rows(mut cli, folder, mut branches, slot, .Some(startup.tree))?
+    } else { upload_tree_rows(mut cli, folder, mut branches, slot)? }
     if !groupable_sources(saved.files, sources, branches, queued_transfer_type(job)) ||
        folder_token(folder, root, job.stage_id, parent, saved.files, sources, branches) != job.folder_token {
         fail FtpError { msg: error }
@@ -134,6 +139,7 @@ priv fn recover_upload_folder(mut cli: FtpClient, job: SolJob, root: ScanDir, sa
         existing.insert(move name, move entry)
     }
     if upload_folder_stamp(mut cli, folder)? != folder.observed { fail FtpError { msg: error } }
+    startup.tree.work.with { mut b => b.keep = branches.len() >= 8 }
     FolderUpload { folder, files: saved.files.clone(), sources, parent, branches: move branches, published, existing: move existing }
 }
 

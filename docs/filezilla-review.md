@@ -59,7 +59,7 @@ MiFTP exchanges common site fields using FileZilla XML for Unix remote paths. Us
 
 ## Directory compatibility
 
-The [fixture runner](../tests/listing_test.py) replays all 88 examples in FileZilla’s `tests/dirparsertest.cpp` against an isolated FTP server. MiFTP can use 59 directly with UTF-8, 18 more if the server supplies the exact byte count, and one additional case with Shift JIS. It refuses the remaining 10. [The case breakdown](compatibility.md) identifies each unsupported or ambiguous input and explains what the comparison measures.
+The [fixture runner](../tests/listing_test.py) replays all 88 examples in FileZilla’s `tests/dirparsertest.cpp` against an isolated FTP server. MiFTP can use 59 directly with UTF-8, 18 more if the server supplies the exact byte count, and one additional case with Shift JIS. The last ten need independent confirmation of directory contents and, in some cases, a matching encoding or server type. MiFTP stops if the evidence is incomplete or inconsistent. [The case breakdown](compatibility.md) describes the extra checks and the limits of these tests.
 
 An FTP directory can change while the client requests MLSD and LIST. A whole-folder operation checks both views for agreement across the entire inventory. A single-file lookup validates both responses and compares the requested name. A second upload can then create a temporary sibling without interrupting a download of a different file.
 

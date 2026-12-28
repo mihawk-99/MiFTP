@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Drive the actual SDL queue, controller and painted hit targets in the
+// portable executable. Never dispatch ambient input or start a worker.
+priv fn check_input(mut d: Desktop, mut s: SolState, ev: SdlEvent) -> bool
+    needs { Sol, DesktopEvents, std.sys.Fs }
+{
+    let sent = ev.clone()
+    sent.device_id = 0x4d694654
+    if !DesktopEvents.push(mut sent) { return false }
+    let received: SdlEvent = std.Default.default()
+    for _ in 0..128 {
+        if !Sol.poll(mut received) { continue }
+        if received.kind != ev.kind || received.device_id != sent.device_id { continue }
+        if received.a != ev.a || received.b != ev.b || received.c != ev.c { return false }
+        event(mut d, mut s, received)
+        return !s.quit && s.pending is .None && s.queue.is_empty()
+    }
+    false
+}
+
+priv fn check_key(mut d: Desktop, mut s: SolState, key: u32, mods: u32 = 0) -> bool
+    needs { Sol, DesktopEvents, std.sys.Fs }
+{
+    let ev: SdlEvent = std.Default.default()
+    ev.kind = 0x300
+    ev.b = key
+    ev.c = mods
+    ev.d = 1
+    check_input(mut d, mut s, ev)
+}
+
+priv fn check_click(mut d: Desktop, mut s: SolState, action: Action, drag: bool = false) -> bool
+    needs { Sol, DesktopEvents, std.sys.Fs }
+{
+    let r = box(0.0, 0.0, 0.0, 0.0)
+    for item in d.hits {
+        if item.action == action { r = item.bounds; break }
+    }
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let ev: SdlEvent = std.Default.default()
+    ev.kind = 0x401
+    ev.a = 0x010101
+    let center = if drag { r.x + 38.0 } else { r.x + r.w*0.5 }
+    ev.b = std.f32.to_bits((center*d.layout.scale).to_f32())
+    ev.c = std.f32.to_bits(((r.y + r.h*0.5)*d.layout.scale).to_f32())
+    if !check_input(mut d, mut s, ev) { return false }
+    if drag {
+        // Cross the pane divider, render the drop target and cancel the
+        // gesture before release. No real path or server is needed.
+        ev.kind = 0x400
+        ev.a = 1
+        ev.b = std.f32.to_bits(((d.layout.remote.x + 40.0)*d.layout.scale).to_f32())
+        if !check_input(mut d, mut s, ev) ||
+           !(s.drag is .Some(held) && held.moving && held.target == .Some(.Remote)) ||
+           !present(mut d, s) || !check_key(mut d, mut s, 27) || s.drag is .Some(_) { return false }
+    }
+    ev.kind = 0x402
+    ev.a = 1
+    check_input(mut d, mut s, ev)
+}
+
+// A fresh in-memory pane is sufficient to test both Latin and Unicode
+// input. No reads of saved connections, directory contents or queue files.
+priv fn check_interactions(mut d: Desktop, mut s: SolState) -> str
+    needs { Sol, DesktopEvents, std.sys.Fs }
+{
+    s.paused = true
+    s.still = true
+    s.local.items = [
+        RemoteEntry { name: "Album", is_dir: true },
+        RemoteEntry { name: "Data.bin", size: 10 },
+        RemoteEntry { name: "Draft.txt", size: 20 },
+        RemoteEntry { name: "水.txt", size: 30 },
+    ]
+    count_items(mut s.local)
+    d.dirty = true
+    if !present(mut d, s) || !check_click(mut d, mut s, .Row { pane: .Local, index: 0 }) ||
+       selected_count(s, .Local) != 1 { return "file selection" }
+    if !check_key(mut d, mut s, 'd') || s.local.selected != 1 || selected_count(s, .Local) != 1 ||
+       !check_key(mut d, mut s, 'd') || s.local.selected != 2 { return "type to select" }
+    if !check_key(mut d, mut s, KEY_UP, 1) || selected_count(s, .Local) != 2 ||
+       !present(mut d, s) { return "Shift selection" }
+    if !check_key(mut d, mut s, 0x6c34) || s.local.selected != 3 ||
+       selected_count(s, .Local) != 1 { return "Unicode selection" }
+    if !check_key(mut d, mut s, 'a', 0x40) || selected_count(s, .Local) != 4 ||
+       !present(mut d, s) { return "select all" }
+    s.connected = true
+    s.remote.path = "/"
+    if !check_key(mut d, mut s, KEY_UP) || !present(mut d, s) ||
+       !check_click(mut d, mut s, .Row { pane: .Local, index: 1 }, true) { return "drag and cancel" }
+    s.connected = false
+    if !present(mut d, s) || !check_click(mut d, mut s, .Page(.Settings)) ||
+       !(s.page is .Settings) || !present(mut d, s) { return "transfer settings" }
+    if !check_key(mut d, mut s, 27) || !(s.page is .None) || !present(mut d, s) ||
+       !check_click(mut d, mut s, .QueueTab(.Failed)) || !(s.chosen_tab is .Failed) ||
+       !present(mut d, s) { return "transfer queue" }
+    ""
+}

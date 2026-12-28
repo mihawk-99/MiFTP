@@ -83,6 +83,8 @@ class ListingTest(unittest.TestCase):
         self.mlsd_rows = {}
         self.sizes = {}
         self.mlsd = False
+        self.nlst = None
+        self.system = "UNIX Type: L8"
         self.events = []
         test = self
 
@@ -104,6 +106,18 @@ class ListingTest(unittest.TestCase):
                 self.respond("502 Metadata unavailable")
 
             ftp_MLST = ftp_MDTM
+
+            def ftp_SYST(self, line):
+                test.events.append(("SYST", self.fs.cwd))
+                self.respond("215 " + test.system)
+
+            def ftp_NLST(self, path):
+                test.events.append(("NLST", Path(path)))
+                if test.nlst is True:
+                    return super().ftp_NLST(path)
+                if test.nlst is None:
+                    return self.respond("502 NLST unavailable")
+                self.push_dtp_data(test.nlst, cmd="NLST")
 
             def ftp_LIST(self, path):
                 folder = Path(path)
@@ -328,6 +342,20 @@ class ListingTest(unittest.TestCase):
         self.assertIn(("LIST", folder), self.events)
         self.assertEqual(result.returncode, 1, result)
         self.assertEqual(contents(folder), TREE, result)
+
+    def test_delete_requires_complete_and_consistent_names(self):
+        folder = self.reports("mixed")
+        candidate = b"-rw-r--r-- 1 owner group 7 2024.02.29   plain.txt\r\n"
+        self.listings[folder] = self.listings[folder].replace(UNIX, candidate)
+        self.sizes[folder / "plain.txt"] = 7
+        for names in (b"plain.txt\r\n", b"plain.txt\r\nsubfolder\r\nwrong.csv\r\n",
+                      b"/elsewhere/plain.txt\r\nsubfolder\r\ntotal.csv\r\n"):
+            with self.subTest(names=names):
+                self.nlst = names
+                result = self.cli("rm", "/reports")
+                self.assertIn(("NLST", folder), self.events)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(contents(folder), TREE, result)
 
     def listing(self, command, data):
         self.mlsd = command == "MLSD"
@@ -678,6 +706,79 @@ class ListingTest(unittest.TestCase):
                     result, _ = self.listing(command, data)
                     self.assertEqual(result.returncode, 1, result)
 
+    def test_padded_name_must_be_corroborated(self):
+        row = b"-rw-r--r-- 1 owner group 7 2024.02.29   report draft\r\n"
+        self.sizes[self.remote / "report draft"] = 7
+        for evidence in (None, b"", b" report draft\r\n", b"report draft\r\nreport draft\r\n",
+                         b"../report draft\r\n", b"report draft", b"/other/report draft\r\n",
+                         b"report draft\r\nextra\r\n", b"report draft\0\r\n"):
+            with self.subTest(evidence=evidence):
+                self.nlst = evidence
+                self.assertEqual(self.listing("LIST", row)[0].returncode, 1)
+        self.nlst = b"/report draft\r\n"
+        self.assertEqual(self.classify("LIST", row, ("FILE", 7, "report draft")), ("matched", ""))
+        self.assertIn(("SIZE", self.remote / "report draft"), self.events)
+        self.sizes[self.remote / "report draft"] = 8
+        self.assertEqual(self.listing("LIST", row)[0].returncode, 1)
+        self.nlst = b"report draft\r\nplain.txt\r\n"
+        self.assertEqual(self.listing("LIST", UNIX + row)[0].returncode, 1)
+        self.sizes[self.remote / "report draft"] = 7
+        self.assertEqual(len(self.listing("LIST", UNIX + row)[1]), 2)
+        self.assertEqual(self.events.count(("NLST", self.remote)), 1)
+        self.assertEqual(self.listing("LIST", UNIX)[0].returncode, 0)
+        self.assertNotIn(("NLST", self.remote), self.events)
+
+    def test_obscure_rows_are_never_guessed(self):
+        for wire, name, size in (
+                (b"INVOICE", "INVOICE", 98),
+                (b"U45678 Tape                      JOB.DATA", "JOB.DATA", 720),
+                (b"Migrated\t\tABC.TEXT", "ABC.TEXT", 53),
+                (b"ITEM 000A00 000200 00 FO RU ANY 24", "ITEM", 2560),
+                (b"LOGS TEXT V 40 10 2 2005-10-04 15:28:42 060191", "LOGS.TEXT", 292)):
+            with self.subTest(wire=wire):
+                self.nlst = (name + "\r\n").encode()
+                self.sizes[self.remote / name] = size
+                data = wire + b"\r\n"
+                if wire == b"INVOICE":
+                    self.assertEqual(self.listing("LIST", data)[0].returncode, 1)
+                self.system = "MVS is the operating system of this server"
+                self.assertEqual(self.classify("LIST", data, ("FILE", size, name)), ("matched", ""))
+                self.sizes.clear()
+                self.assertEqual(self.listing("LIST", data)[0].returncode, 1)
+                self.sizes[self.remote / name] = size
+                self.nlst = b"different\r\n"
+                self.assertEqual(self.listing("LIST", data)[0].returncode, 1)
+                self.sizes.clear()
+        self.nlst = b"ITEM\r\n"
+        self.sizes[self.remote / "ITEM"] = 2561
+        self.assertEqual(self.listing("LIST", b"ITEM 000A00 000200 00 FO RU ANY 24\r\n")[0].returncode, 1)
+        for damaged in (b"ITEM 000G00 000200 00 FO RU ANY 24", b"ITEM 000A01 000200 00 FO RU ANY 24 extra",
+                        b"-rw-r--r-- 1 u g 2561 2023.02.29   ITEM", b"../ITEM", b"ITEM garbage"):
+            self.assertEqual(self.listing("LIST", damaged + b"\r\n")[0].returncode, 1)
+
+    def test_ambiguous_listing_with_machine_companion(self):
+        self.mlsd = True
+        self.listings[self.remote] = b"-rw-r--r-- 1 u g 7 2024.12.01   entry\r\n"
+        for facts, success in ((b"type=file;size=7; entry", True), (b"type=dir; entry", False),
+                               (b"type=file;size=6; entry", False), (b"type=file;size=7;  entry", False)):
+            self.mlsd_rows[self.remote] = facts + b"\r\n"
+            result = self.cli("ls", "/", "--bytes")
+            self.assertEqual(result.returncode, int(not success), result)
+            self.assertNotIn(("NLST", self.remote), self.events)
+            self.assertNotIn(("SIZE", self.remote / "entry"), self.events)
+        self.mlsd_rows[self.remote] = b"type=file; entry\r\n"
+        for size in (None, 9, 7):
+            with self.subTest(size=size):
+                path = self.remote / "entry"
+                if size is not None:
+                    self.sizes[path] = size
+                result = self.cli("ls", "/", "--bytes")
+                self.assertEqual(result.returncode, int(size != 7), result)
+                self.assertIn(("SIZE", path), self.events)
+                self.assertNotIn(("NLST", self.remote), self.events)
+                if size != 7:
+                    self.assertNotIn("FILE ", result.stdout)
+
     @unittest.skipUnless(ARCHIVE.is_file(), "Optional FileZilla 3.72.1 archive not present")
     def test_filezilla(self):
         cases = list(filezilla_rows())
@@ -685,14 +786,14 @@ class ListingTest(unittest.TestCase):
         # Pin the outcome of every fixture. A new safe refusal is still a
         # compatibility regression. Also exercise a server with precise SIZE.
         needs_size = {8, *range(38, 45), 47, 57, 61, 65, 67, 75, 76, 80, 83, 84}
-        unsupported = {33, 34, 35, 36, 66, *range(68, 73), 74}
+        needs_names = {34, 35, 36, 66, *range(68, 73), 74}
         counts = Counter()
         for number, (command, data, expected) in enumerate(cases, 1):
             with self.subTest(number=number, expected=expected):
                 status, detail = self.classify(command, data, expected)
                 counts[command, status] += 1
                 print(f"{number:02} {command} {expected!r}: {status} {detail}".rstrip())
-                refused = number in needs_size or number in unsupported
+                refused = number in needs_size or number in needs_names or number == 33
                 self.assertEqual(status, "rejected" if refused else "matched", detail)
                 if number in needs_size:
                     tag, size, name = expected
@@ -713,6 +814,34 @@ class ListingTest(unittest.TestCase):
         for number in (34, 35):
             with self.subTest(number=number, encoding=self.cmd[-1]):
                 self.assertEqual(self.classify(*cases[number - 1])[0], "rejected")
+        # Re-run the remaining ten rows against real files and directories.
+        # pyftpdlib obtains the independent NLST from the temporary tree.
+        self.nlst = True
+        for number in sorted(needs_names):
+            command, data, expected = cases[number - 1]
+            tag, size, name = expected
+            with self.subTest(confirmed=number, expected=expected):
+                self.system = "z/OS V2R5" if number == 66 else "UNIX Type: L8"
+                path = self.remote / name
+                if tag == "DIR":
+                    path.mkdir()
+                else:
+                    path.write_bytes(b"x" * (size if size >= 0 else 417))
+                    self.sizes[path] = path.stat().st_size
+                try:
+                    checked = (tag, size if tag == "DIR" else path.stat().st_size, name)
+                    self.assertEqual(self.classify(command, data, checked), ("matched", ""))
+                    self.assertEqual(self.events.count(("NLST", self.remote)), 1)
+                    if tag == "FILE":
+                        self.assertIn(("SIZE", path), self.events)
+                    counts[command, "verified with NLST"] += 1
+                finally:
+                    self.sizes.clear()
+                    if tag == "DIR":
+                        path.rmdir()
+                    else:
+                        path.unlink()
+        self.assertEqual(counts["LIST", "verified with NLST"], 10)
         print("FileZilla 3.72.1:", dict(counts))
 
 

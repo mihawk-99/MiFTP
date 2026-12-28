@@ -64,7 +64,7 @@ def components(stage, system):
     return result
 
 
-def package(stage, target, system, prefix=None, *, arch=None):
+def package(stage, target, system, prefix=None, *, arch=None, mac_signer=None):
     files = components(stage, system)
     target = target.absolute()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -100,7 +100,7 @@ def package(stage, target, system, prefix=None, *, arch=None):
             if copy_dependencies(exe, prefix, arch):
                 raise ValueError("Portable launcher has external DLL dependencies")
         elif system == "macos":
-            sign(exe)
+            (mac_signer or sign)(exe)
         with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
             temp = Path(scratch) / target.name
             shutil.copy2(exe, temp)

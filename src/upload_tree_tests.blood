@@ -1,0 +1,62 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Upload schedule retains every original checkpoint index exactly once" {
+    for count in [1u64, 31u64, 128u64, 513u64, 4095u64, 4096u64, 4097u64, 9003u64] {
+        for lanes in [0u64, 1u64, 3u64, 8u64, 13u64, 32u64] {
+            let seen = std.Set.new<u64>()
+            seen.reserve(count)
+            for position in 0..count {
+                let index = upload_index(position, count, lanes)
+                assert index < count && seen.insert(index)
+                if lanes <= 1 { assert index == position }
+            }
+            assert seen.len() == count
+        }
+    }
+    assert upload_index(1, 1024, 8) == 128
+    assert upload_index(8, 1024, 8) == 1
+}
+
+priv fn scheduled_sibling(index: u64, identity: str) -> FileJob {
+    FileJob { local_path: "file", remote_path: "/file", size: index, row: 1, child_index: index,
+              must_create: true, wide_folder: true,
+              folder_upload: .Some(UploadDirectoryKey { identity: identity.clone(), mode: 0o755 }) }
+}
+
+test "Upload schedule prefers a verified sibling without reordering other work" {
+    let ready = ReadyFiles {}
+    for i in 0..35 { ready.files.push_back(scheduled_sibling(i, "group$i")) }
+    assert pop_ready(mut ready, "group32") is .Some(first) && first.child_index == 0
+    assert pop_ready(mut ready, "group32") is .Some(sibling) && sibling.child_index == 32
+    assert pop_ready(mut ready, "group3") is .Some(next) && next.child_index == 3
+    assert ready.skipped.is_empty()
+    for i in 1..35 {
+        if i == 3 || i == 32 { continue }
+        assert pop_ready(mut ready, "") is .Some(file) && file.child_index == i
+    }
+    assert ready.files.is_empty() && pop_ready(mut ready, "group0") is .None
+}
+
+test "Upload schedule respects other rows and suspended, restored or retried children" {
+    for barrier in 0..7 {
+        let ready = ReadyFiles {}
+        ready.files.push_back(scheduled_sibling(0, "first"))
+        let item = scheduled_sibling(1, "other")
+        if barrier == 0 { item.row = 2 }
+        if barrier == 1 { item.login_retries = 1 }
+        if barrier == 2 { item.suspended = true }
+        if barrier == 3 { item.reuse_stage = true }
+        if barrier == 4 { item.wide_folder = false }
+        if barrier == 5 { item.must_create = false }
+        if barrier == 6 { item.folder_upload = .None }
+        ready.files.push_back(move item)
+        ready.files.push_back(scheduled_sibling(2, "desired"))
+        assert pop_ready(mut ready, "desired") is .Some(first) && first.child_index == 0
+        assert pop_ready(mut ready, "") is .Some(next) && next.child_index == 1
+        assert pop_ready(mut ready, "desired") is .Some(last) && last.child_index == 2
+        assert ready.files.is_empty() && ready.skipped.is_empty()
+    }
+}

@@ -13,13 +13,16 @@ The test reads the 88 cases in `tests/dirparsertest.cpp`, sends each over a fres
 | --- | ---: | ---: | ---: | ---: |
 | UTF-8, no exact size lookup | 52 | 7 | 59 | 29 |
 | UTF-8, server provides exact sizes | 67 | 10 | 77 | 11 |
-| Same, plus Shift JIS for the Japanese case | 68 | 10 | **78** | **10** |
+| Same, plus Shift JIS for the Japanese case | 68 | 10 | 78 | 10 |
+| Matching encoding and independently confirmed legacy listings | 78 | 10 | **88** | **0** |
 
-The test pins each case individually. The first pass disables the server’s `SIZE` command. The second repeats the 18 size-dependent cases with exact byte counts and checks the precise filename used for each request. A final pass retries the Japanese row with its matching encoding. These are controlled replies from the fixture server. A real server must supply a reliable byte count. Case numbers start at 1 in archive order.
+The test pins each case individually. The first pass disables the server’s `SIZE` command. The second repeats the 18 size-dependent cases with exact byte counts and checks the precise filename used for each request. After the Japanese case, the test creates the ten remaining files and folders in a temporary server tree and asks the server for a second listing of their names. These are controlled fixtures. Real servers may lack the commands or metadata needed for confirmation. Case numbers start at 1 in archive order.
 
 - **18 require an exact size.** Cases 8, 38–44, 47, 57, 61, 65, 67, 75, 76, 80, 83 and 84 include rounded sizes, VMS allocation units, MVS record counts, a joined group and size field and missing facts. MiFTP asks for the file’s size in bytes, including when names begin or end with whitespace.
-- **3 have invalid UTF-8.** Cases 33–35 fail in the default mode. Case 33 works after selecting [Shift JIS](desktop.md#filename-encoding). Cases 34–35 use placeholder bytes for parts of the date. None of the 12 available encodings produced a valid month label for either one.
-- **8 have unsupported or ambiguous fields.** Case 36 has ambiguous padding after the date and case 72 lacks a date. Cases 66, 68–71 and 74 need host-specific context to identify member or dataset names. MiFTP refuses the whole directory when it cannot identify the name and type reliably.
+- **3 have invalid UTF-8.** Cases 33–35 fail in the default mode. Case 33 works after selecting [Shift JIS](desktop.md#filename-encoding). Cases 34–35 use placeholders for localized date suffixes. The test selects ISO-8859-1 for lossless decoding and requires independent confirmation of the names and sizes. MiFTP leaves those dates blank.
+- **8 have ambiguous fields or host-specific layouts.** Case 36 has padding after a dotted date. Case 72 has a Unix directory mode and no date. Cases 66, 68–71 and 74 cover mainframe members, load modules, migrated data, z/VM records and tape entries. A bare member name in a names-only listing also requires a mainframe `SYST` response. Record counts and maximum record lengths cannot establish a transfer size.
+
+MiFTP checks the complete set of names against a matching machine listing (`MLSD`) or, for a legacy server, one additional `NLST`. It requires exact byte counts for files. A duplicate, missing, extra or differently spaced name, an invalid date or a contradictory size stops the operation. Ordinary listings use the original fast path. These fixtures cover directory parsing, with no claim about connecting to a physical mainframe or recalling archived data.
 
 In case 47, a Unix server joins the group name and byte count. MiFTP only accepts this layout for regular files with alphabetic owner and group names, a three-letter month and an unambiguous date boundary. The server must confirm the entire decimal suffix with `SIZE` for the exact filename. A missing reply, a different size or a second possible filename boundary rejects the listing.
 

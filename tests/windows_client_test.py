@@ -315,10 +315,11 @@ def inside(secure):
         if "MiFTP v" not in wine("--version") or "Usage:" not in help_text:
             raise RuntimeError("Unexpected version or help output")
         if "check-desktop" in help_text:
-            os.environ["SDL_VIDEO_DRIVER"] = "dummy"
             try:
-                if "MiFTP desktop and artwork OK" not in wine("check-desktop"):
-                    raise RuntimeError("Bundled desktop artwork check failed")
+                for driver in ("dummy", "windows"):
+                    os.environ["SDL_VIDEO_DRIVER"] = driver
+                    if "MiFTP desktop and artwork OK" not in wine("check-desktop"):
+                        raise RuntimeError(f"Bundled desktop artwork check failed on {driver}")
             finally:
                 del os.environ["SDL_VIDEO_DRIVER"]
         round_trip()

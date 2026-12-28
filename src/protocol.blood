@@ -958,13 +958,15 @@ priv enum ListingPolicy { Required, Optional, ExistingCheckpoint, MissingCheckpo
 
 // An explicit refusal of a command is distinct from a successful empty
 // listing. Transport, completion, decoding and parser errors always fail.
-priv fn listing_text(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy)
+priv fn listing_text(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy, names_only: bool = false)
     -> Option<str> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     cli.listing_denied = false
     if !use_mlsd && cli.list_unsupported { return .None }
     if use_mlsd { request_listing_facts(mut cli)? }
-    let cmd: str = if use_mlsd {
+    let cmd: str = if names_only {
+        if path.is_empty() { "NLST" } else { "NLST $path" }
+    } else if use_mlsd {
         if path.is_empty() { "MLSD" } else { "MLSD $path" }
     } else {
         if path.is_empty() { "LIST" } else { "LIST $path" }
@@ -1045,10 +1047,10 @@ priv fn listing_text(mut cli: FtpClient, path: str, use_mlsd: bool, policy: List
         }
         std.sys.Net.close_quiet(move pending)
         if r.code == 500 || r.code == 502 || r.code == 504 {
-            if use_mlsd { cli.feat.mlsd = false } else { cli.list_unsupported = true }
+            if use_mlsd { cli.feat.mlsd = false } else if !names_only { cli.list_unsupported = true }
             return .None
         }
-        if r.code == 550 && policy is .Required { cli.listing_denied = true }
+        if r.code == 550 && policy is .Required && !names_only { cli.listing_denied = true }
         if r.code == 550 && !(policy is .Required) {
             // Only for a single checkpoint already reported absent. A
             // generic 550 may mean LIST only accepts directory names.
@@ -1112,7 +1114,16 @@ priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: Listi
 {
     let .Some(text) = move listing_text(mut cli, path, use_mlsd, policy)? else { return .None }
     let machine = use_mlsd || (cli.feat.mlsd && machine_listing(text))
-    let rows = parse_directory_listing(text, machine, mut folder_mode, name, sibling, names)?
+    let rows = try {
+        parse_directory_listing(text, machine, mut folder_mode, name, sibling, names)?
+    } catch {
+        FtpError { msg } => {
+            if machine || policy is .ExistingCheckpoint || policy is .MissingCheckpoint(_) {
+                fail FtpError { msg }
+            }
+            confirm_legacy_listing(mut cli, path, text, mut folder_mode, name, sibling, names)?
+        }
+    }
     // A joined group/size field has no trustworthy split on its own.
     // Direct stage and change checks consume these rows immediately.
     // Paired views reconcile names and conflicts first, then confirm

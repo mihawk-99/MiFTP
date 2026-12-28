@@ -26,11 +26,28 @@ The plain Linux executable works without FUSE. The AppImage is an alternative fo
 
 The Linux jobs use the locked Blood toolchain and Debian 13. Windows and Mac builds compile the Blood modules into native objects, then link the system adapters and package the libraries on their respective operating systems. Both Mac executables are built on Apple silicon. The Intel version uses the Apple SDK and [pinned Intel libraries](../packaging/macos-x86_64.lock). It runs under Rosetta during testing. Intel Mac users receive an x86_64 executable.
 
-Each runner copies its finished download into an empty folder, renders the desktop with the bundled artwork and tests a verified FTP upload and download. Linux also exercises the menus on a virtual display. Only the publishing job can write releases. It checks the eight filenames, executable formats and architectures, uploads a draft, verifies the assets and publishes a prerelease tagged `preview-<full commit SHA>`. Rerunning the job can finish a matching draft and leaves an existing published release alone.
+Each runner moves a copy of its finished download into an empty folder, loads the artwork and replays desktop gestures through SDL. After the headless rendering test it opens a platform window using X11 under Xvfb, Windows or Cocoa. The checks cover file selection by letter, Shift, Unicode, dragging and cancelling, settings and queue tabs. Each download must preserve bytes and dates in FTP, handle native line endings in Auto and ASCII, reject untrusted FTPS and SFTP servers before login and complete verified uploads and downloads on loopback. Linux also exercises the menus on a virtual display.
+
+Only the publishing job can write releases. It checks the eight filenames, executable formats and architectures, uploads a draft, verifies the assets and publishes a prerelease tagged `preview-<full commit SHA>`. Rerunning the job can finish a matching draft and leaves an existing published release alone.
 
 To rebuild a failed preview after a packaging fix, use **Actions → MiFTP prereleases → Run workflow** and enter the full source commit SHA. The workflow checks that it belongs to the selected branch and uses that revision’s application, resources, dependency lock and tests with the current packaging tools.
 
-To test the release gates locally, run `python3 packaging/prerelease_test.py`. To test a finished file, install pyftpdlib and run `python3 packaging/portable_test.py /path/to/MiFTP-linux-x86_64`. The test uses loopback and a disposable profile. For builds with the `check-desktop` command it also renders one frame and loads both icons and the backdrop from the standalone file. You can run `./MiFTP-linux-x86_64 check-desktop` without connecting to a server or opening your saved queue.
+To test the release gates locally, run `python3 packaging/prerelease_test.py`. To test a finished file, install pyftpdlib and run `python3 packaging/portable_test.py /path/to/MiFTP-linux-x86_64`. Add `--secure` with AsyncSSH, cryptography and pyOpenSSL installed to exercise encrypted connections. Add `--native` to open and test a window on the current Windows, macOS or X11 desktop. On a headless Linux machine use `xvfb-run -a` before the command. The test uses loopback and a disposable profile. You can run `./MiFTP-linux-x86_64 check-desktop` without connecting to a server or opening your saved queue.
+
+### Publisher signing
+
+Ordinary pushes never load publisher credentials. Windows runners sign a temporary copy with a short-lived test certificate and verify its embedded signature. Mac runners sign separate copies of the libraries, application and launcher with hardened runtime options and an ad hoc identity. They verify each signature and prepare a ZIP containing all the signed images. The rehearsal discards these copies without a timestamp request or an Apple submission. The preview downloads remain unsigned on Windows and ad hoc signed on macOS.
+
+For a future publisher build, configure a protected [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) named `miftp-publisher`. Restrict deployments to `main`, review changes to the workflow and signing code, and require reviewer approval where the repository supports it. Keep secrets in that environment only. Never commit certificates, passwords or keys.
+
+| Platform | Environment secrets | Environment variables |
+| --- | --- | --- |
+| Windows | `WINDOWS_CERT_PFX_BASE64`, `WINDOWS_CERT_PASSWORD` | `WINDOWS_CERT_SHA256` with the 64 hex digits of the certificate fingerprint |
+| macOS | `APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_NOTARY_P8_BASE64` | `APPLE_TEAM_ID`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER` |
+
+The Windows path requires an exportable code-signing identity. [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) checks publisher trust and a SHA-256 timestamp. Hardware or cloud-only keys need their provider's signing integration. The Apple path requires one Developer ID Application identity and an App Store Connect team API key. The signing job uses a temporary keychain and waits for [Apple’s notary service](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/) to accept the launcher and embedded images. The standalone Mac file uses online notarization checks. No ticket is stapled to the raw executable.
+
+After preparing the environment, set the repository variable `MIFTP_PUBLISHER_READY` to `true`. Under **Actions → MiFTP prereleases → Run workflow**, select **main**, leave the revision empty and enable the publisher option. The workflow rebuilds the current commit. Signed files pass the same loopback tests before appearing as seven-day workflow artifacts. The publisher job has read-only repository access. Review all four artifacts before any distribution. This manual run leaves existing previews unchanged.
 
 ## Local Linux packages
 
@@ -79,7 +96,7 @@ The package includes MiFTP’s shared libraries except the system loader and gli
 
 Recent Mesa drivers use Wayland functions that Debian 13’s default client lacks. The AppImage can pass its X11 tests and still fail to open on Wayland. The build and verification steps check for both `wl_fixes_interface` and `wl_display_dispatch_queue_timeout`. A system client with these symbols needs no extra setup.
 
-For Debian 13, install `git meson ninja-build pkg-config libexpat1-dev libffi-dev` on the build host. Prepare the same Wayland 1.24.0 archive used in CI and pass it to the builder. Keep the AppImage runtime downloaded above.
+For Debian 13, install `git meson ninja-build pkg-config libexpat1-dev libffi-dev libfreetype-dev gperf build-essential` on the build host. Prepare the same Wayland 1.24.0 and Fontconfig 2.18.4 archives used in CI. Keep the AppImage runtime downloaded above.
 
 ~~~bash
 mkdir -p build/packaging
@@ -89,11 +106,13 @@ git init --bare "$repo"
 git -C "$repo" fetch --depth=1 https://gitlab.freedesktop.org/wayland/wayland.git "$wayland"
 archive=build/packaging/wayland-1.24.0.tar
 git -C "$repo" -c tar.umask=0002 archive --format=tar --prefix=wayland-1.24.0/ "$wayland" > "$archive"
-python3 packaging/build.py appimage --wayland-source "$archive"
+font=build/packaging/fontconfig.tar.xz
+curl -fsSL --retry 4 https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/2.18.4/fontconfig-2.18.4.tar.xz -o "$font"
+python3 packaging/build.py appimage --wayland-source "$archive" --fontconfig-source "$font"
 python3 packaging/verify.py --glibc build/packaging/*.AppImage
 ~~~
 
-The builder verifies the archive’s SHA-256 digest before extraction and compiles the client in a temporary directory. It bundles the resulting `libwayland-client.so.0` and its license. The system installation, Flatpak runtime and other bundled dependencies stay unchanged.
+The builder verifies both SHA-256 digests before extraction and compiles the libraries in a temporary directory. It includes `libwayland-client.so.0`, `libfontconfig.so.1` and their licenses in both Linux downloads. Fontconfig reads the user's normal font choices and understands newer rules with `genericfamily` and `xsi:nil`. The release check exercises those rules on the build image and fails on parser warnings. The system installation and Flatpak runtime stay unchanged.
 
 ### Check the packaged desktop on a second computer
 
@@ -219,8 +238,8 @@ For a separate Windows Blood runtime check, run `python3 tests/platform_test.py 
 
 | Target | Release checks | Remaining work |
 |---|---|---|
-| Windows x86_64 and ARM64 | Native Windows builds, PE architecture checks, desktop rendering and Unicode FTP transfers. Extra x86_64 checks cover FTPS, SFTP, Quickconnect and local file operations under Wine. | Interactive desktop tests, ACLs, shell integration and publisher signing |
-| macOS Apple silicon and Intel | Mach-O architecture, ad hoc signing, desktop rendering and Unicode FTP transfers | Interactive desktop testing, dedicated Intel hardware, Finder integration, Developer ID signing and notarization |
+| Windows x86_64 and ARM64 | Native builds, PE architecture, SDL input, three transfer modes, FTP, FTPS, SFTP and Authenticode rehearsal | Physical desktop and assistive technology checks, ACLs, shell integration and trusted publisher signing |
+| macOS Apple silicon and Intel | Mach-O architecture, SDL input, three transfer modes, FTP, FTPS, SFTP and offline signing rehearsal | Dedicated Intel hardware, Finder integration, Developer ID signing and Apple notarization |
 
 The Windows adapter reports unsupported POSIX permission changes. Both ports still need native validation of the desktop libraries and file dialogs, plus secure storage, notifications and drag integration. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
 

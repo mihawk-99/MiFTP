@@ -104,14 +104,14 @@ class FolderUpload(unittest.TestCase):
         self.addCleanup(stop, client)
         return client
 
-    def result(self, outcome, client=None):
+    def result(self, outcome, client=None, timeout=15):
         client = client or self.launch()
 
         def settled():
             rows = read_queue(self.queue)
             return len(rows) == 1 and rows[0]["outcome"]
 
-        wait_for(client, settled, "one finished folder")
+        wait_for(client, settled, "one finished folder", timeout=timeout)
         row, = read_queue(self.queue, children=True)
         self.assertEqual(row["outcome"], outcome, (self.commands, row.get("reason")))
         return row
@@ -143,10 +143,10 @@ class FolderUpload(unittest.TestCase):
         cover.chmod(0o644)
         os.utime(cover, (1600000000,) * 2)
 
-    def split_siblings(self, nested=False):
+    def split_siblings(self, nested=False, width=16):
         for i, path in enumerate(sorted(self.source.iterdir())):
             parent = self.source / f"album-{i // 128}" if nested else self.source
-            folder = parent / f"set-{i // (32 if nested else 16):03d}"
+            folder = parent / f"set-{i // (32 if nested else width):03d}"
             folder.mkdir(parents=True, exist_ok=True)
             path.rename(folder / path.name)
 
@@ -212,6 +212,68 @@ class FolderUpload(unittest.TestCase):
     def test_parallel_folder_checks_finish_with_one_fixed_login(self):
         self.command.insert(self.command.index("gui"), "--fixed-workers")
         self.check_one_tree_login()
+
+    def test_parallel_siblings_resume_noncontiguous_files_without_repeating_uploads(self):
+        count = 4200 if os.environ.get("MIFTP_LARGE_TESTS") == "1" else 612
+        self.restart_trial(count, 12, 71, 11, 5, 45)
+
+    def restart_trial(self, count, width, cutoff, initial, resumed, timeout):
+        for i in range(256, count):
+            path = self.source / f"frame {i:06d}.jpg"
+            path.write_bytes(i.to_bytes(4, "little") * 256)
+            path.chmod(0o644)
+            os.utime(path, (1600000000 + i,) * 2)
+        self.split_siblings(width=width)
+        self.command[self.command.index("-j") + 1] = str(initial)
+        # Hold new STOR requests before 150, leaving the event loop free
+        # to commit earlier files and timestamps on all the other logins.
+        admitted = []
+
+        def stop_admitting(handler, cmd, arg):
+            if cmd == "STOR":
+                if len(admitted) == cutoff:
+                    return True
+                admitted.append(arg)
+
+        self.hook = stop_admitting
+        client = self.launch()
+        wait_for(client, lambda: self.commands["MFMT"] == cutoff and self.commands["STOR"] > cutoff,
+                 "concurrent siblings committed", timeout=timeout)
+        stop(client, crash=True)
+        self.assertFalse(self.target.exists())
+        stage, = self.site.iterdir()
+        self.assertEqual(len(list(stage.rglob("*.jpg"))), cutoff)
+        if cutoff > width:
+            self.assertGreater(len({Path(name).parent for name in admitted}), 1)
+        deadline = time.monotonic() + 6
+        while self.logins and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertFalse(self.logins)
+        self.stores.clear()
+        self.commands.clear()
+        reviews, first = set(), []
+
+        def observe(handler, cmd, arg):
+            if not first:
+                if cmd in ("RETR", "STOR"):
+                    first.append(time.perf_counter())
+                elif cmd == "MLSD" and "/set-" in arg:
+                    reviews.add(handler)
+
+        self.hook = observe
+        # The saved indices still refer to the original inventory even
+        # when the resumed worker limit differs from the original limit.
+        self.command[self.command.index("-j") + 1] = str(resumed)
+        started = time.perf_counter()
+        self.result(1, timeout=timeout)
+        elapsed = time.perf_counter() - started
+        self.assertFalse(set(admitted).intersection(self.stores))
+        self.assertEqual(len(self.stores), count - cutoff)
+        self.assertEqual(self.commands["RETR"], cutoff)
+        self.assertEqual(self.commands["RNTO"], 1, self.commands)
+        self.check_tree()
+        return dict(queue_s=round(elapsed, 6), setup_s=round(first[0] - started, 6),
+                    review_sessions=len(reviews), commands=self.commands.copy())
 
     def test_parallel_folder_checks_finish_with_one_adaptive_login(self):
         self.check_one_tree_login()
@@ -293,6 +355,87 @@ class FolderUpload(unittest.TestCase):
         self.result(1)
         self.check_tree()
         self.assertEqual(self.commands["RNTO"], 1, self.commands)
+
+    def restart_siblings(self):
+        self.split_siblings()
+        self.interrupt_mid_upload(after=1)
+        self.command[self.command.index("-j") + 1] = "3"
+
+    def test_restart_checks_siblings_concurrently_before_any_payload(self):
+        self.restart_siblings()
+        reviewers = set()
+        pending = []
+        early = []
+
+        def observe(handler, cmd, arg):
+            if cmd in ("RETR", "STOR", "MFMT", "RNFR") and len(reviewers) < 2:
+                early.append(cmd)
+            if cmd == "MLSD" and "/set-" in arg and not self.commands["RETR"]:
+                reviewers.add(handler)
+                # Hold just the first connection until another starts a
+                # sibling. The pyftpdlib event loop must remain runnable.
+                if len(reviewers) == 1:
+                    pending.append((handler, arg))
+                    return True
+                if pending:
+                    first, path = pending.pop()
+                    FTPHandler.pre_process_command(first, "MLSD " + path, "MLSD", path)
+
+        self.hook = observe
+        self.result(1)
+        self.assertFalse(pending or early, (pending, early))
+        self.assertIn(len(reviewers), (2, 3))
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.check_tree()
+
+    def test_restart_sibling_scan_adapts_to_one_login(self):
+        self.restart_siblings()
+        self.one_login = True
+        self.result(1)
+        self.assertGreater(self.refused, 0)
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.check_tree()
+
+    def test_restart_refused_sibling_does_not_start_any_file(self):
+        self.restart_siblings()
+        denied = []
+
+        def refuse(handler, cmd, arg):
+            if cmd == "LIST" and "/set-" in arg and not denied:
+                denied.append(arg)
+                handler.respond("550 Permission denied")
+                return True
+
+        self.hook = refuse
+        self.result(4)
+        self.assertTrue(denied)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.commands["STOR"], 1)
+        for verb in ("RETR", "DELE", "RNFR", "RNTO"):
+            self.assertEqual(self.commands[verb], 0, verb)
+
+    def test_restart_rechecks_each_sibling_after_inspection(self):
+        self.restart_siblings()
+        moved = self.site.parent / "moved"
+
+        def swap(handler, cmd, arg):
+            if cmd == "MLSD" and "/set-" in arg and not moved.exists():
+                original = Path(handler.fs.ftp2fs(arg))
+                if not any(original.iterdir()):
+                    original.rename(moved)
+                    original.mkdir()
+                    stamp = moved.stat().st_mtime_ns
+                    os.utime(original, ns=(stamp, stamp))
+
+        self.hook = swap
+        self.result(4)
+        self.assertTrue(moved.is_dir())
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.commands["STOR"], 1)
+        for verb in ("RETR", "DELE", "RNFR", "RNTO"):
+            self.assertEqual(self.commands[verb], 0, verb)
 
     def test_dense_tree_recovers_subfolder_identities(self):
         self.make_albums()

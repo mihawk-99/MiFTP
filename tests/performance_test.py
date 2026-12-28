@@ -9,6 +9,8 @@ use a dedicated passive port pool. For STOR the server half-closes its
 unused send direction. JSON records include cumulative data completion
 deciles and the largest gap in seconds, measured from the first data request.
 Run with --help for available workloads. See docs/benchmarks.md for methodology.
+Use --link lan or --link wan for packet-level simulation in the private
+network. These measure real TCP transfers, not a physical LAN or ISP.
 """
 
 import argparse
@@ -32,6 +34,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 SOCKET_BUDGET = 14000
+# One-way latency in microseconds and aggregate link capacity in Mbit/s.
+LINKS = {"lan": (500, 1000), "wan": (20000, 100)}
 TLS_CASES = {"ftps", "ftps-large", "ftpsdelay", "ftpssingle"}
 RECOVERED = {"recovered", "recovered-delay"}
 SELECTED_DATES = {"selection-dates", "selection-dates-medium", "selection-dates-wide"}
@@ -83,6 +87,15 @@ def wait(child, predicate, timeout=20):
     raise TimeoutError(f"Client stalled after {timeout}s")
 
 
+def scaled_progress(stats, folders):
+    # A large, high-latency tree can take longer than the stall timeout
+    # to prepare before the first file. Count bounded directory work too.
+    # Retrying logins or polling one folder indefinitely cannot hide a stall.
+    commands = stats["commands"]
+    return (stats["finished"], min(folders + 1, commands["MKD"]),
+            min(2 * (folders + 1), commands["MLSD"] + commands["LIST"]))
+
+
 def scale_server(handler):
     """Keep large, unbroken plain FTP trials within the private TCP port pool."""
     # Give the listener reusable ports outside the usual ephemeral range.
@@ -98,6 +111,64 @@ def scale_server(handler):
 
     handler.passive_ports = range(20000, 20256)
     handler.dtp_handler = Receiver
+
+
+def private_loopback():
+    if socket.if_nameindex() != [(1, "lo")] or not Path("/bench/.private").is_file():
+        raise RuntimeError("Requires an isolated network namespace and temporary filesystem")
+
+
+def shape_link(name, parent_net, command):
+    """Run only in the new user and network namespaces created by bwrap."""
+    private_loopback()
+    if os.readlink("/proc/self/ns/net") == parent_net or os.getuid() != 0:
+        raise RuntimeError("Refusing to configure the caller's network")
+    latency, rate = LINKS[name]
+    # 'add' deliberately fails if anything has configured lo already.
+    tc = shutil.which("tc", path="/usr/sbin:/usr/bin")
+    if not tc:
+        raise RuntimeError("Missing iproute2 tc in the sandbox")
+    subprocess.run([tc, "qdisc", "add", "dev", "lo", "root", "netem", "delay", f"{latency}us",
+                    "rate", f"{rate}mbit", "limit", "4096"], check=True)
+    # Run the desktop as an ordinary user in a child user namespace. Its
+    # processes cannot alter the link in the outer sandbox. Drop even the
+    # capability bounding set before starting any client or test driver.
+    os.execvp("bwrap", ["bwrap", "--unshare-user", "--uid", "1000", "--gid", "1000",
+                        "--bind", "/", "/", "--dev", "/dev", "--chdir", "/bench", "--die-with-parent",
+                        "--cap-add", "CAP_SETPCAP", "setpriv", "--bounding-set=-all",
+                        "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "--", *command])
+
+
+def calibrate_link(name):
+    private_loopback()
+    if os.getuid() == 0:
+        raise RuntimeError("Benchmark still running as namespace root")
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith(("CapEff:", "CapBnd:", "CapInh:", "CapPrm:", "CapAmb:")) and int(line.split()[1], 16):
+            raise RuntimeError(f"Benchmark retained setup capabilities ({line})")
+    latency, rate = LINKS[name]
+    samples = []
+    with socket.socket() as listener, socket.socket() as client:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        client.settimeout(3)
+        client.connect(listener.getsockname())
+        with listener.accept()[0] as peer:
+            peer.settimeout(3)
+            for sock in (client, peer):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for _ in range(7):
+                start = time.monotonic_ns()
+                client.sendall(b"t")
+                peer.sendall(peer.recv(1))
+                if client.recv(1) != b"t":
+                    raise RuntimeError("Bad link calibration echo")
+                samples.append((time.monotonic_ns() - start) / 1e6)
+    rtt = statistics.median(samples)
+    target = latency / 500
+    if not target * .9 <= rtt <= target * 1.5 + 1:
+        raise RuntimeError(f"Unexpected link timing: {rtt:.3f} ms, requested {target} ms")
+    return {"link": name, "link_mbps": rate, "target_rtt_ms": target, "measured_rtt_ms": round(rtt, 3)}
 
 
 def data_finished(stats, now):
@@ -134,6 +205,7 @@ def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
     capacity = 1024 + 16 * count + 24 * folders
     events = mp.RawArray("B", capacity * event.size)
     written = mp.RawValue("I")
+    pools = mp.RawValue("I")
     lock = mp.Lock()
 
     def record(cmd, port=0):
@@ -177,6 +249,17 @@ def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
         authorizer = DummyAuthorizer()
 
         def on_connect(self):
+            if scaled:
+                # Separate simultaneous bind/listen calls in different
+                # processes. With SO_REUSEADDR two binds can both succeed
+                # before one of the listeners reports EADDRINUSE.
+                with lock:
+                    group = pools.value
+                    pools.value += 1
+                if group >= 224:
+                    raise RuntimeError("Private passive port budget exceeded")
+                start = 2048 + group * 128
+                self.passive_ports = range(start, start + 128)
             if nagle:
                 self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
 
@@ -491,7 +574,7 @@ def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, s
 
 
 def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False, nagle=False,
-          process_server=False, action=False, wide=CASES["wide"], subfolders=0):
+          process_server=False, action=False, wide=CASES["wide"], subfolders=0, link=None):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -552,6 +635,9 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     transfers = 0 if recovered else count * (2 if verify else 1)
     scaled = case == "wide" and transfers + 2 * subfolders > SOCKET_BUDGET
     timeout = max(30, transfers // 200) if scaled else 30
+    if link:
+        latency, mbps = LINKS[link]
+        timeout += int((transfers + 2 * subfolders + 16) * 24 * latency / 1e6 + 16 * sum(sizes) / (mbps * 1e6))
     if case == "wide" and delay:
         timeout += int(delay * (12 * count + 24 * subfolders))
     if verify:
@@ -608,12 +694,16 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                 elif action:
                     pressed = start_miftp(child, collect, upload)
                 if scaled:
-                    # Limit stalls, not sustained progress through a large queue.
-                    while (done := collect()["finished"]) < transfers:
-                        wait(child, lambda: collect()["finished"] > done, 60)
+                    while (done := scaled_progress(collect(), subfolders))[0] < transfers:
+                        wait(child, lambda: scaled_progress(collect(), subfolders) != done, 60)
                 else:
                     wait(child, lambda: collect()["finished"] >= transfers, timeout)
                 wait(child, complete, timeout // 6)
+                if action:
+                    # Both desktops must expose every final name, byte count
+                    # and timestamp. The server can finish a RETR while the
+                    # final bytes are still in its TCP send buffer.
+                    timing["ready_s"] = round(time.perf_counter() - pressed, 6)
             if not cli and not fz:
                 def outcome():
                     queue = json.loads((home / ".config/miftp/queue.json").read_bytes())
@@ -768,9 +858,29 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                 sessions=len(stats["connections"]), commands=stats["commands"], **timing)
 
 
+def restart_trial(opts, client):
+    from folder_upload_test import FolderUpload
+    count, folders = opts["wide"][0], opts["wide_folders"]
+    workers = opts["workers"]
+    cutoff = opts["restart_after"]
+    fixture = FolderUpload()
+    try:
+        fixture.setUp()
+        fixture.command[0] = "/clients/" + client
+        fixture.env["SDL_VIDEO_DRIVER"] = "dummy"
+        if count + 4 * folders > SOCKET_BUDGET:
+            scale_server(fixture.handler)
+        timing = fixture.restart_trial(count, count // folders, cutoff, workers, workers, max(180, count // 90))
+        return dict(client=client, case="wide", direction="upload", workers=workers,
+                    files=count, subfolders=folders, restart_after=cutoff, **timing)
+    finally:
+        fixture.doCleanups()
+
+
 def inside(opts):
-    if socket.if_nameindex() != [(1, "lo")] or not Path("/bench/.private").exists():
-        raise RuntimeError("Requires an isolated network namespace and temporary filesystem")
+    private_loopback()
+    link = opts.get("link")
+    profile = calibrate_link(link) if link else {}
     # Make the server's creation mode deterministic for replacement tests.
     os.umask(0o022)
     if opts["process_server"]:
@@ -781,9 +891,13 @@ def inside(opts):
     config_logging(level=logging.ERROR)
     for case, direction, client in opts["jobs"]:
         with tempfile.TemporaryDirectory(dir="/bench") as tmp:
-            record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
-                           opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"],
-                           opts["process_server"], opts["action"], opts["wide"], opts["wide_folders"])
+            if opts.get("restart_after"):
+                record = restart_trial(opts, client)
+            else:
+                record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
+                               opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"],
+                               opts["process_server"], opts["action"], opts["wide"], opts["wide_folders"], link)
+            record.update(profile)
             print(json.dumps(record), flush=True)
 
 
@@ -821,7 +935,7 @@ def summarize(opts, results):
                 samples = [r for r in results if (r["client"], r["case"], r["direction"]) ==
                            (client, case, direction)]
                 medians = [f"{key}={statistics.median(r[key] for r in samples):.6f}"
-                           for key in ("action_s", "setup_s", "action_queue_s", "seconds", "payload_s", "publish_s", "session_spread_s",
+                           for key in ("action_s", "ready_s", "setup_s", "action_queue_s", "seconds", "payload_s", "publish_s", "session_spread_s",
                                        "wall_s", "queue_s", "refresh_s", "cpu_s", "peak") if key in samples[0]]
                 print(f"{client:20} {case:10} {direction:10} median", *medians)
 
@@ -830,11 +944,14 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("binaries", type=Path, nargs="*", default=[ROOT / "miftp"])
     args.add_argument("--runs", type=int, choices=range(1, 11), default=3)
+    args.add_argument("--restart-after", type=int, metavar="FILES",
+                      help="Interrupt a staged folder after FILES completed writes and time recovery")
     args.add_argument("--workers", type=int, default=2, help="1–128 for MiFTP, up to 10 with FileZilla")
     args.add_argument("--verify", action="store_true",
                       help="Enable MiFTP SHA-256 verification and include readback in transfer times")
     args.add_argument("--process-server", action="store_true",
                       help="Give each plain FTP session its own server process in smoke, small or wide")
+    args.add_argument("--link", choices=LINKS, help="Isolated netem profile: lan (1 ms RTT, 1 Gbit/s) or wan (40 ms RTT, 100 Mbit/s)")
     args.add_argument("--nagle", action="store_true",
                       help="Enable Nagle's algorithm on the server's FTP control sockets")
     args.add_argument("--case", choices=CASES, action="append")
@@ -877,6 +994,13 @@ def main():
                "onefolder", *LEAF_WIDTH}
     if opts.action and (opts.cli or opts.verify or not set(opts.case or []) <= folders):
         args.error("--action requires a plain FTP desktop folder without --verify")
+    if opts.restart_after is not None:
+        if (opts.case != ["wide"] or opts.direction != ["upload"] or not opts.no_filezilla or opts.cli or
+                opts.action or opts.verify or opts.process_server or opts.nagle or opts.wide_bytes is not None):
+            args.error("--restart-after needs --case wide --direction upload --no-filezilla and its own file sizes")
+        if (count < 512 or opts.wide_folders < 8 or count % opts.wide_folders or
+                count // opts.wide_folders < 12 or not 0 < opts.restart_after < count):
+            args.error("Recovery needs 512+ files evenly split across 8+ folders of 12+ files, interrupted before the end")
     miftp_only = opts.cli or opts.no_filezilla
     if opts.verify and not miftp_only:
         args.error("--verify requires --cli or --no-filezilla")
@@ -908,6 +1032,8 @@ def main():
         args.error("LIST-only trials require --cli --direction upload to check timestamps")
     import pyftpdlib
     tools = ["bwrap"]
+    if opts.link:
+        tools.append("setpriv")
     if TLS_CASES.intersection(opts.case or []):
         if not opts.cli and not opts.no_filezilla:
             args.error("FTPS trials require --no-filezilla or --cli for MiFTP's private test CA")
@@ -931,7 +1057,8 @@ def main():
         clients.append(path.name)
         binds += ["--ro-bind", path.resolve(), "/clients/" + path.name]
     data = dict(clients=clients, action=opts.action, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
-                process_server=opts.process_server, wide=(count, size, delay, rate), wide_folders=opts.wide_folders,
+                process_server=opts.process_server, link=opts.link, wide=(count, size, delay, rate), wide_folders=opts.wide_folders,
+                restart_after=opts.restart_after,
                 wait_refresh=opts.wait_refresh, verify=opts.verify, nagle=opts.nagle,
                 case=opts.case or ["small", "delay", "limited"], direction=opts.direction or ["download", "upload"])
     # Do not inherit any sockets, processes, saved sites, credentials, home or
@@ -955,11 +1082,22 @@ def main():
                    "--ro-bind", modules, "/deps", "--bind", output, "/out", *binds]
         if opts.process_server:
             command += ["--tmpfs", "/dev/shm"]
+        if opts.restart_after:
+            for name in ("folder_upload", "restart", "scale", "e2e"):
+                module = f"{name}_test.py"
+                command += ["--ro-bind", Path(__file__).with_name(module).resolve(), "/scripts/" + module]
         for key, value in env.items():
             command += ["--setenv", key, value]
         if not opts.cli:
             x11 = Path(shutil.which("Xvfb")).resolve().parent.parent
-            command += ["--ro-bind", x11, "/x11", "xvfb-run", "-e", "/out/xvfb.log", "-a", "-s",
+            command += ["--ro-bind", x11, "/x11"]
+        if opts.link:
+            # SETFCAP is required to remap sandbox UID 0 into the child user namespace.
+            command += ["--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_ADMIN", "--cap-add", "CAP_SETFCAP",
+                        "python3", "-c", "import performance_test as p,sys; p.shape_link(sys.argv[1], sys.argv[2], sys.argv[3:])",
+                        opts.link, os.readlink("/proc/self/ns/net")]
+        if not opts.cli:
+            command += ["xvfb-run", "-e", "/out/xvfb.log", "-a", "-s",
                         "-screen 0 1280x960x24 -extension GLX -nolisten tcp", "dbus-run-session", "--"]
         command += ["python3", "-c",
                     "import performance_test as p,sys,json; p.inside(json.loads(sys.argv[1]))"]

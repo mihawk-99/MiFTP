@@ -128,7 +128,7 @@ def apple_libraries():
     return brew, [*shlex.split(output("pkg-config", "--cflags", "--libs", *PACKAGES)), "-liconv"]
 
 
-def build(obj, target, arch, intel_prefix=None):
+def build(obj, target, arch, intel_prefix=None, signing_stage=None):
     if platform.system() != "Darwin" or (not intel_prefix and arch != platform.machine()):
         raise ValueError(f"Expected a macOS {arch} toolchain")
     if intel_prefix and arch != "x86_64":
@@ -151,6 +151,8 @@ def build(obj, target, arch, intel_prefix=None):
         relocate(stage, prefix)
         package(stage, target, "macos", arch=arch)
         subprocess.run(["lipo", target, "-verify_arch", arch], check=True)
+        if signing_stage:
+            shutil.copytree(stage, signing_stage)
 
 
 if __name__ == "__main__":
@@ -159,5 +161,6 @@ if __name__ == "__main__":
     parser.add_argument("target", type=Path)
     parser.add_argument("--arch", required=True, choices=("x86_64", "arm64"))
     parser.add_argument("--intel-prefix", type=Path)
+    parser.add_argument("--signing-stage", type=Path, help="Keep a separate copy for inside-out signing")
     args = parser.parse_args()
-    build(args.object, args.target, args.arch, args.intel_prefix)
+    build(args.object, args.target, args.arch, args.intel_prefix, args.signing_stage)

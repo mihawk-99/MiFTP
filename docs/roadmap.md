@@ -5,7 +5,7 @@
 
 The first checkpoint is `9567b9c`. A checked item has supporting tests or a documented manual check. Publishing a release requires separate approval.
 
-Evidence and reproduction steps are in [compatibility checks](compatibility.md), [desktop measurements](benchmarks.md), [scale testing](scale.md) and [Linux packages](packaging.md). GitHub's [hosted Linux job](https://github.com/mihawk-99/MiFTP/actions/runs/52054442179) passed on `36c9d9b`. Production signing, a native Windows run and a macOS link remain unverified.
+Evidence and reproduction steps are in [compatibility checks](compatibility.md), [desktop measurements](benchmarks.md), [scale testing](scale.md) and [release packaging](packaging.md). Preview builds run on Linux, Windows and macOS. Intel Mac tests run under Rosetta. Signing rehearsals use disposable copies. Production signing and Apple notarization need publisher credentials.
 
 ## Current desktop and transfer milestones
 
@@ -20,6 +20,16 @@ The [desktop guide](desktop.md) covers the controls and recovery choices. Each b
 - [x] **Transfer queue** — Keep selections on the correct files through conflicts and background work. Scroll to expanded folders without walking every preceding row. Reject damaged inventories before retry.
 - [x] Repeat the final build, independent review, complete local test matrix and paired desktop measurements after integration.
 
+### December 28 · Folder scheduling and desktop previews
+
+Two optimized builds produced the same Linux executable (SHA-256 prefix `687d02910aa0`). Debug and release each passed 848 Blood tests, with 40 conditional skips. See [the isolated network results](benchmarks.md#december-28--scheduling-large-uploads) and [preview checks](packaging.md#preview-builds).
+
+- [x] Let each FTP connection work on nearby files in the same folder while preserving the original queue positions. Interrupt an upload that spans the worker queue, resume it with fewer connections and verify each payload and timestamp.
+- [x] [Check interrupted uploads in parallel](benchmarks.md#resuming-an-interrupted-upload) and compare recovery of 100,008 files. Recheck replaced folders, denied listings and single-login limits before resuming.
+- [x] Exercise [all 88 listing examples](compatibility.md) with the necessary server replies. Require independent evidence for ambiguous names, file sizes and server-specific layouts.
+- [x] Add native desktop and encrypted transfer checks to the preview jobs. Rehearse signing on separate copies with no publisher credentials.
+- [ ] Repeat the network measurements on physical LAN and WAN connections when test endpoints are available. Check the desktop on physical Windows and Mac systems and complete publisher verification before stable distribution.
+
 ### December 28 · Uploads with many small files
 
 Two optimized Linux builds with Blood 0.0.23 matched byte for byte (SHA-256 prefix `7fc73d18887a`). The local run passed 837 Blood checks with 40 conditional skips, plus 20 integration suites. Separate tests covered the large recovery cases and servers with one and four login slots.
@@ -28,7 +38,7 @@ Two optimized Linux builds with Blood 0.0.23 matched byte for byte (SHA-256 pref
 - [x] Recover from a forced shutdown halfway through 100,000 files and near the start of a million-file upload. Verify completed payloads before reusing them. Check every queue entry and destination after restart.
 - [x] [Compare Linux desktop uploads with FileZilla 3.72.1](benchmarks.md#december-28--uploading-large-folders-of-small-files) and test a second server. Exercise replacements on servers that omit Unix permissions from machine-readable listings.
 - [x] [Restore 100,000 files from 100,000 different local folders](benchmarks.md#december-28--restoring-uploads-from-many-local-folders) with ten logins and eight directory listings. Keep each source path and date on its own queue row. This follow-up build (`fbd83980392a`) passed 841 Blood checks with 40 conditional skips, the same 20 integration suites and the 128-worker test.
-- [ ] Reduce the time spent checking trees with many small directories and measure real LAN and WAN transfers. FileZilla still won on the 210-folder layout and a server with a 2 ms delay per command.
+- [x] [Check many small folders in parallel](benchmarks.md#december-28--checking-many-folders-in-parallel) and compare the full upload time with FileZilla when the server delays each command.
 
 ### December 28 · Large listings and transfer limits
 
@@ -42,8 +52,8 @@ Two independent optimized Linux builds with Blood 0.0.23 produced the same execu
 
 The Linux executable with SHA-256 prefix `92484f0ea069` was built at `--opt 3` with Blood 0.0.23. A clean offline build reproduced the same bytes. The checks used disposable homes, local servers and virtual displays.
 
-- The debug, release and expanded release test runs each passed 744 checks. The 39 conditional tests used separate server and desktop fixtures. The [Linux test instructions](linux.md) and [workflow](../.github/workflows/linux.yml) describe the local suites. GitHub Actions is disabled for this repository.
-- The [listing suite](filezilla-review.md) replayed all 88 FileZilla examples. The client accepted 59 directly in UTF-8, verified another 18 with SIZE, handled one with Shift JIS and rejected the ten unsupported cases.
+- The debug, release and expanded release test runs each passed 744 checks. The 39 conditional tests used separate server and desktop fixtures. The [Linux test instructions](linux.md) and [workflow](../.github/workflows/linux.yml) describe the local suites. The full Linux workflow remains separate from the automatic previews.
+- At this earlier checkpoint, the [listing suite](filezilla-review.md) replayed all 88 FileZilla examples. The client accepted 59 directly in UTF-8, verified another 18 with SIZE, handled one with Shift JIS and rejected ten cases that now require independent confirmation.
 - The [transfer comparison](benchmarks.md#december-28-desktop-results) covered 220 GUI launches. The client also passed 106 publication tests, 174 queue lifecycle tests and five end-to-end scenarios. The [scale tests](scale.md#additional-recovery-runs-on-december-28) include forced interruptions in both directions.
 - The browser fixture uses the test server's actual per-IP limit. All 21 browser checks passed, including a real second connection that must be rejected. A separate 16-run test delayed the disconnect callback by 50 ms and confirmed a rapid tab change still succeeded without a rejected login.
 - Two builds produced identical [Linux packages](packaging.md). The test AppImage requires glibc 2.43 on this host. The Windows client ran under Wine. The macOS check compiled objects only. Older Linux targets, native Windows and macOS execution, production signing and live-server performance remain unverified for this build.

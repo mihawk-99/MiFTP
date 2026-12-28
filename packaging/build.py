@@ -30,6 +30,8 @@ RUNTIMES = {
 RUNTIME_SHA256 = RUNTIMES.get(ARCH)
 WAYLAND_CLIENT = "libwayland-client.so.0"
 WAYLAND_SHA256 = "18d739c70810b52abc38e98f1820348d6649c108d037775c2a80da268b58a2c2"
+FONTCONFIG = "libfontconfig.so.1"
+FONTCONFIG_SHA256 = "95013637eff5f81d4871dd16cd098c273264c16d0f9f0b27cc43b81b2794bee3"
 VERSION = re.search(r'version: "([0-9.]+)"', (ROOT / "package.blood").read_text())[1]
 NAME = f"MiFTP-{VERSION}-{ARCH}"
 
@@ -86,7 +88,7 @@ def libraries(binary, env=None):
             yield name, Path(path)
 
 
-def include_libs(prefix, libs, wayland_license=None):
+def include_libs(prefix, libs, wayland_license=None, fontconfig_license=None):
     manifest = []
     for name, source in sorted(libs.items()):
         lib = prefix / "lib" / name
@@ -101,6 +103,8 @@ def include_libs(prefix, libs, wayland_license=None):
         manifest.append(f"{sha256(lib)}  {name}\n")
         if name == WAYLAND_CLIENT and wayland_license is not None:
             copy(wayland_license, prefix / "share/licenses/wayland/COPYING")
+        elif name == FONTCONFIG and fontconfig_license is not None:
+            copy(fontconfig_license, prefix / "share/licenses/fontconfig/COPYING")
         elif shutil.which("dpkg-query"):
             info = subprocess.run(["dpkg-query", "-S", source.resolve()],
                                   text=True, capture_output=True)
@@ -145,7 +149,27 @@ def build_wayland_client(work, archive):
     return output / "src" / WAYLAND_CLIENT, tree / "COPYING"
 
 
-def appimage(work, binary, epoch, runtime, wayland_source=None, standalone=None):
+def build_fontconfig(work, archive):
+    # New desktop rules use genericfamily and xsi:nil. Keep reading the
+    # user's system and per-user rules with a parser that understands both.
+    if sha256(archive) != FONTCONFIG_SHA256:
+        raise RuntimeError("Expected the pinned Fontconfig 2.18.4 source archive (see docs/packaging.md)")
+    with tarfile.open(archive, mode="r:xz") as source:
+        source.extractall(work, filter="data")
+    tree = work / "fontconfig-2.18.4"
+    env = dict(os.environ, CFLAGS=f"-O2 -ffile-prefix-map={tree}=.")
+    subprocess.run(["./configure", "--prefix=/usr", "--sysconfdir=/etc", "--localstatedir=/var",
+                    "--disable-static", "--disable-docs", "--disable-cache-build",
+                    "--disable-dependency-tracking", "--disable-nls"], cwd=tree, env=env, check=True)
+    # Generate the tables first. Skip tools, installation, and cache updates.
+    subprocess.run(["make", "-j4", "SUBDIRS=fontconfig fc-case fc-lang fc-const fc-genericfamily src"],
+                   cwd=tree, env=env, check=True)
+    library = tree / "src/.libs" / FONTCONFIG
+    subprocess.run(["strip", "--strip-unneeded", library.resolve(strict=True)], check=True)
+    return library, tree / "COPYING"
+
+
+def appimage(work, binary, epoch, runtime, wayland_source=None, standalone=None, fontconfig_source=None):
     if not runtime.is_file() or sha256(runtime) != RUNTIME_SHA256:
         raise SystemExit(f"Expected {runtime} with SHA-256 {RUNTIME_SHA256}\nDownload from {RUNTIME}")
     app = work / "MiFTP.AppDir"
@@ -156,8 +180,13 @@ def appimage(work, binary, epoch, runtime, wayland_source=None, standalone=None)
     wayland_license = None
     if wayland_source is not None:
         libs[WAYLAND_CLIENT], wayland_license = build_wayland_client(work, wayland_source)
+    fontconfig_license = None
+    if fontconfig_source is not None:
+        libs[FONTCONFIG], fontconfig_license = build_fontconfig(work, fontconfig_source)
+        for name, dependency in libraries(libs[FONTCONFIG]):
+            libs.setdefault(name, dependency)
     check_wayland_client(libs[WAYLAND_CLIENT])
-    include_libs(prefix, libs, wayland_license)
+    include_libs(prefix, libs, wayland_license, fontconfig_license)
     # The RPATH applies only to this executable and its dependencies. Helper
     # applications launched by MiFTP keep their original library search path.
     subprocess.run(["patchelf", "--force-rpath", "--set-rpath", "$ORIGIN/../lib",
@@ -271,6 +300,8 @@ def main():
     parser.add_argument("--standalone", action="store_true", help="Also link a one-file Linux executable without FUSE")
     parser.add_argument("--wayland-source", type=Path,
                         help="Build the AppImage client from the pinned Wayland 1.24.0 git archive")
+    parser.add_argument("--fontconfig-source", type=Path,
+                        help="Build the Linux font parser from the pinned Fontconfig 2.18.4 tar.xz")
     args = parser.parse_args()
     if platform.system() != "Linux" or ARCH not in RUNTIMES:
         parser.error("Packaging requires x86-64 or ARM64 Linux")
@@ -295,7 +326,8 @@ def main():
         artifacts = []
         if args.format in ("appimage", "both"):
             standalone = work / NAME if args.standalone else None
-            artifacts.append(appimage(work, binary, epoch, args.runtime, args.wayland_source, standalone))
+            artifacts.append(appimage(work, binary, epoch, args.runtime, args.wayland_source,
+                                      standalone, args.fontconfig_source))
             if standalone:
                 artifacts.append(standalone)
         if args.format in ("flatpak", "both"):

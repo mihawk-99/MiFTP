@@ -10,15 +10,42 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 
 from build import VERSION, check_help
 
 
-def smoke_release(binary):
+def check_font_rules(cmd, app, work, env):
+    # Exercise newer desktop rules even on the older Linux build image.
+    # Keep all the normal font directories and fallback fonts available.
+    rules = work / "desktop-fonts.conf"
+    rules.write_text("""<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <include>/etc/fonts/fonts.conf</include>
+  <match target="pattern">
+    <test name="family" compare="contains"><string>mono</string></test>
+    <test name="genericfamily" qual="all" compare="contains"><const xsi:nil="true"/></test>
+    <edit name="genericfamily" mode="append"><const>monospace</const></edit>
+  </match>
+</fontconfig>
+""", encoding="utf-8")
+    result = subprocess.run([*cmd, "check-desktop"], cwd=app, timeout=60, check=True,
+                            env=dict(env, FONTCONFIG_FILE=str(rules)), capture_output=True,
+                            encoding="utf-8", errors="replace")
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    if ("fontconfig warning" in result.stderr.lower() or "fontconfig error" in result.stderr.lower()
+            or result.stdout.strip() != "MiFTP desktop and artwork OK"):
+        raise ValueError("Portable desktop could not load modern system font rules")
+
+
+def smoke_release(binary, secure=False, native=False):
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import FTPHandler
+    from pyftpdlib.ioloop import IOLoop
     from pyftpdlib.servers import FTPServer
 
     with tempfile.TemporaryDirectory(prefix="MiFTP smoke ") as tmp:
@@ -61,13 +88,33 @@ def smoke_release(binary):
             if run("check-desktop").strip() != "MiFTP desktop and artwork OK":
                 raise ValueError("Cannot render the desktop from the portable download")
             print(f"PASS {binary.name} rendered the desktop and all three bundled PNGs")
+            if "settings and queue navigation" in help_text:
+                print(f"PASS {binary.name} SDL input, file selection, drag cancellation, settings and queue tabs")
+            if native:
+                # Pin a single platform driver so SDL cannot silently fall
+                # back to dummy. Controllers use only private test events.
+                driver = {"win32": "windows", "darwin": "cocoa", "linux": "x11"}[sys.platform]
+                env["SDL_VIDEO_DRIVER"] = driver
+                if run("check-desktop").strip() != "MiFTP desktop and artwork OK":
+                    raise ValueError(f"Cannot open the native {driver} desktop")
+                print(f"PASS {binary.name} native SDL window, rendering and input ({driver})")
+                env["SDL_VIDEO_DRIVER"] = "dummy"
+            if sys.platform.startswith("linux"):
+                check_font_rules(cmd, app, work, env)
+                print(f"PASS {binary.name} modern desktop font rules")
         auth = DummyAuthorizer()
         auth.add_user("fixture", "loopback", str(remote), perm="elradfmwMT")
+        modes = []
 
         class Handler(FTPHandler):
             authorizer = auth
 
-        server = FTPServer(("127.0.0.1", 0), Handler)
+            def pre_process_command(self, line, cmd, arg):
+                if cmd in ("STOR", "RETR"):
+                    modes.append((cmd, self._current_type))
+                return super().pre_process_command(line, cmd, arg)
+
+        server = FTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
         port = server.socket.getsockname()[1]
         thread = threading.Thread(target=server.serve_forever,
                                   kwargs={"timeout": .05, "handle_exit": False}, daemon=True)
@@ -75,26 +122,53 @@ def smoke_release(binary):
         try:
             args = ["-H", "127.0.0.1", "-P", str(port), "-u", "fixture", "-p", "loopback",
                     "-j", "1", "--verify", "--no-turbo", "--timeout", "8", "--retries", "0", "-q"]
-            name = "MiFTP test 水.bin"
+            name = "MiFTP test 水.txt"
             content = bytes(range(256)) * 300 + b"\n\r\n"
             (work / name).write_bytes(content)
+            stamp = 1696000000
+            os.utime(work / name, (stamp, stamp))
             run(*args, "upload", str(work / name), "/")
             if (remote / name).read_bytes() != content:
                 raise ValueError("Upload differs from source")
             run(*args, "download", "/" + name, str(back))
             if (back / name).read_bytes() != content:
                 raise ValueError("Download differs from source")
+            if any(int((parent / name).stat().st_mtime) != stamp for parent in (remote, back)):
+                raise ValueError("Portable round trip lost the modification date")
+            if ("STOR", "i") not in modes or ("RETR", "i") not in modes or any(m != "i" for _, m in modes):
+                raise ValueError("Default mode must preserve bytes even for a .txt file")
+            if "--transfer-type" in help_text:
+                for kind, filename, mode in (("Auto", "Résumé.TXT", "a"), ("Auto", "Raw.bin", "i"),
+                                             ("ASCII", "Lines.bin", "a"), ("Binary", "Exact.txt", "i")):
+                    modes.clear()
+                    source = b"x" * 65535 + "\r\nMême 水\nfinal\r\n".encode()
+                    expected = source.replace(b"\r\n", b"\n").replace(b"\n", os.linesep.encode()) if mode == "a" else source
+                    (work / filename).write_bytes(source)
+                    run(*args, "--transfer-type", kind, "upload", str(work / filename), "/")
+                    if (remote / filename).read_bytes() != expected or ("STOR", mode) not in modes:
+                        raise ValueError(f"{kind} upload used the wrong mode or bytes for {filename}: {modes}")
+                    modes.clear()
+                    run(*args, "--transfer-type", kind, "download", "/" + filename, str(back))
+                    if (back / filename).read_bytes() != expected or ("RETR", mode) not in modes:
+                        raise ValueError(f"{kind} download used the wrong mode or bytes for {filename}: {modes}")
+                print(f"PASS {binary.name} Auto, ASCII and Binary, including a split CRLF and native line endings")
         finally:
             server.close_all()
             thread.join(3)
+        if secure:
+            from secure_smoke import check_protocols
+            check_protocols(cmd, app, env, work, remote, back)
         if list(app.iterdir()) != [installed] or list(scratch.glob("MiFTP-*")):
             raise ValueError("Portable build left unexpected files")
-        print(f"PASS {binary.name} standalone version, CLI, Unicode FTP upload and download, cleanup")
+        print(f"PASS {binary.name} standalone version, CLI, Unicode FTP upload and download, dates, cleanup")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--secure", action="store_true", help="Test isolated FTPS and SFTP connections")
+    parser.add_argument("--native", action="store_true", help="Also exercise the native desktop driver")
     parser.add_argument("binary", type=Path, nargs="+")
     logging.basicConfig(level=logging.WARNING)
-    for target in parser.parse_args().binary:
-        smoke_release(target.resolve(strict=True))
+    options = parser.parse_args()
+    for target in options.binary:
+        smoke_release(target.resolve(strict=True), options.secure, options.native)
