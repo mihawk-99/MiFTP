@@ -41,7 +41,7 @@ priv struct Desktop {
     display: f64 = 1.0
     sky: SkyCache = SkyCache {}
     base: u64 = 0
-    front: u64 = 0
+    motion_layer: u64 = 0
     texture: u64 = 0
     dirty: bool = true
     typing: bool = false
@@ -72,7 +72,7 @@ priv struct Desktop {
 priv fn destroy_layers(d: Desktop) needs { Sol } {
     if d.sky.image != 0 { Sol.drop_surface(d.sky.image) }
     if d.base != 0 { Sol.drop_surface(d.base) }
-    if d.front != 0 { Sol.drop_surface(d.front) }
+    if d.motion_layer != 0 { Sol.drop_surface(d.motion_layer) }
     if d.texture != 0 { Sol.destroy_texture(d.texture) }
 }
 
@@ -99,12 +99,63 @@ priv fn resize(mut d: Desktop, mut s: SolState) -> bool needs { Sol } {
     d.pixels_h = h
     d.layout = scaled_layout(d.width, d.height, s.prefs, s.tabs.len() > 1, d.display)
     d.base = Sol.surface(0, w, h)
-    d.front = Sol.surface(0, w, h)
+    d.motion_layer = 0
     // CAIRO_FORMAT_ARGB32 and SDL_PIXELFORMAT_ARGB8888 have matching native order.
     d.texture = Sol.texture(d.renderer, 0x16362004, 1, w, h)
     sync_rows(mut s, d.layout)
     d.dirty = true
-    d.texture != 0 && Sol.status(d.base) == 0 && Sol.status(d.front) == 0
+    d.texture != 0 && Sol.status(d.base) == 0
+}
+
+// Both butterflies stay inside the log. The leftmost wing reaches at most
+// (1.92 + 0.46/2)*88 + 2 logical pixels from the right, including drift.
+priv fn motion_bounds(v: Layout, scale: f64, w: i32, h: i32) -> DisplayBounds {
+    let x = std.num.clamp(std.f64.floor((v.w - 200.0)*scale).to_i32(), 0, w - 1)
+    let y = std.num.clamp(std.f64.floor(v.log.y*scale).to_i32(), 0, h - 1)
+    let bottom = std.num.clamp(std.f64.ceil((v.log.y + v.log.h)*scale).to_i32(), y + 1, h)
+    DisplayBounds { x, y, width: w - x, height: bottom - y }
+}
+
+// Save just the unobscured log corner on a dashboard redraw. Restore
+// that patch before moving the butterflies, keeping Cairo's original
+// device coordinates and fractional sampling on the full-size surface.
+priv fn compose_frame(mut d: Desktop, s: SolState, scale: f64, seconds: f64, mut area: DisplayBounds) -> u64 needs { Sol } {
+    // Some fractional densities round the pixel height up independently
+    // of the width. Keep compositing the whole frame in that case because
+    // the bottom edge can be translucent and blend with the preceding frame.
+    let separate = d.layout.h*scale + 0.0001 < d.pixels_h.to_f64()
+    if !separate && !shows_motion(d.layout, s) { return d.base }
+    let r = if separate { area } else { motion_bounds(d.layout, scale, d.pixels_w, d.pixels_h) }
+    if d.motion_layer != 0 && (Sol.image_width(d.motion_layer) != r.width || Sol.image_height(d.motion_layer) != r.height) {
+        Sol.drop_surface(d.motion_layer)
+        d.motion_layer = 0
+    }
+    let refresh = d.dirty || d.motion_layer == 0
+    if d.motion_layer == 0 {
+        d.motion_layer = Sol.surface(0, r.width, r.height)
+        if Sol.status(d.motion_layer) != 0 { return 0 }
+    }
+    let target = if separate { d.motion_layer } else { d.base }
+    let frame = canvas(target, d.art, 1.0)
+    defer drop_canvas(frame)
+    if !separate && refresh {
+        let copy = Sol.context(d.motion_layer)
+        defer Sol.drop_context(copy)
+        Sol.source(copy, d.base, -r.x.to_f64(), -r.y.to_f64())
+        Sol.paint(copy)
+        if Sol.context_status(copy) != 0 { return 0 }
+    } else {
+        area = r
+        Sol.save(frame.cr)
+        Sol.rect(frame.cr, r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64())
+        Sol.clip(frame.cr)
+        Sol.source(frame.cr, if separate { d.base } else { d.motion_layer }, r.x.to_f64(), r.y.to_f64())
+        Sol.paint(frame.cr)
+        Sol.restore(frame.cr)
+    }
+    Sol.scale(frame.cr, scale, scale)
+    draw_motion(frame, d.layout, s, seconds)
+    if Sol.context_status(frame.cr) == 0 { target } else { 0u64 }
 }
 
 // Cache the file lists and controls while only the log butterflies animate.
@@ -133,17 +184,18 @@ priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
             let summary = if base.reader == 0 { "" } else { reader_frame(base.reader, s, v, d.hits) }
             Sol.atspi_set(d.reader, terminated(summary), showing, s.prefs.french)
         }
-        d.dirty = false
     }
-    let frame = canvas(d.front, d.art, 1.0)
-    defer drop_canvas(frame)
-    Sol.source(frame.cr, d.base, 0.0, 0.0)
-    Sol.paint(frame.cr)
-    Sol.scale(frame.cr, scale, scale)
-    let now = std.perf.now_ns()
-    draw_motion(frame, v, s, (now - d.start).to_f64()/1000000000.0)
-    Sol.flush(d.front)
-    Sol.update(d.texture, 0, Sol.pixels(d.front), Sol.stride(d.front)) &&
+    let area = DisplayBounds { x: 0, y: 0, width: d.pixels_w, height: d.pixels_h }
+    let seconds = (std.perf.now_ns() - d.start).to_f64()/1000000000.0
+    let frame = compose_frame(mut d, s, scale, seconds, mut area)
+    if frame == 0 { return false }
+    d.dirty = false
+    Sol.flush(frame)
+    let pitch = Sol.stride(frame)
+    // SDL accepts a pointer to the first updated ARGB32 pixel and the
+    // original row stride. The update rectangle is in device pixels.
+    let offset = area.y.to_u64()*pitch.to_u64() + 4*area.x.to_u64()
+    Sol.update(d.texture, mut area, Sol.pixels(frame) + offset, pitch) &&
         Sol.blit(d.renderer, d.texture, 0, 0) && Sol.present(d.renderer)
 }
 
@@ -720,7 +772,10 @@ priv fn pump_with_controls(mut d: Desktop, mut s: SolState, controls: (mut SolSt
 priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let flags = Sol.flags(d.window)
     tick_tip(mut d, std.perf.now_ns())
-    let animate = !s.still && !s.prefs.light && s.prefs.log && (flags & 0x200) != 0 && (flags & 0x40) == 0
+    // The local listing often finishes during a full dashboard paint.
+    // Poll once before sleeping so the worker can publish the rows now.
+    let listing = d.dirty && s.busy is .Local
+    let animate = !s.still && shows_motion(d.layout, s) && (flags & 0x200) != 0 && (flags & 0x40) == 0
     if d.dirty || animate {
         let unloaded = d.art.sky == 0
         if !present(mut d, s) {
@@ -733,7 +788,7 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false) ne
         }
     }
     let ev: SdlEvent = std.Default.default()
-    let wait_ms = if saving { 8i32 } else if s.queue_search.scanning { 0i32 }
+    let wait_ms = if saving { 8i32 } else if s.queue_search.scanning || (listing && !d.dirty) { 0i32 }
                   else if !s.queue_notice.is_empty() || d.outgoing is .Some(_) { 10i32 }
                   else if animate || s.drag is .Some(_) || s.measuring { 33i32 }
                   else if s.busy is .Idle { 300i32 } else { 50i32 }

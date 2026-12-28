@@ -74,3 +74,57 @@ test "Sol cached log artwork matches direct painting at fractional, high and sta
         assert cache.image == 0
     }
 }
+
+test "Sol restores the moving log corner and matches full frames at fractional and high densities" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        // The 2017-pixel buffer has an independently rounded, translucent bottom row.
+        for (w, h, pixels, display, translucent) in [
+            (920i32, 560i32, 920i32, 1.0f64, false), (1360, 810, 1360, 1.0, false),
+            (2001, 1201, 2001, 1.5, false), (1345, 815, 2017, 1.0, true), (1280, 900, 2560, 1.0, false),
+        ] {
+            let v = scaled_layout(w, h, s.prefs, false, display)
+            let scale = pixels.to_f64()/v.w
+            let rows = std.f64.ceil(v.h*scale).to_i32()
+            let r = motion_bounds(v, scale, pixels, rows)
+            assert r.x > 0 && r.y > 0 && r.x + r.width == pixels && r.y + r.height <= rows
+            assert r.width*r.height < pixels*rows/8 && shows_motion(v, s)
+            let original = Sol.surface(0, pixels, rows)
+            let expected = Sol.surface(0, pixels, rows)
+            let d = Desktop {
+                window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0,
+                layout: v, pixels_w: pixels, pixels_h: rows, base: Sol.surface(0, pixels, rows),
+            }
+            defer { Sol.drop_surface(original); Sol.drop_surface(expected); destroy_layers(d) }
+            let hits: Vec<Target> = []
+            let background = canvas(original, art, scale)
+            draw_dashboard(background, d.layout, s, mut hits)
+            drop_canvas(background)
+            for t in [0.0f64, 0.8, 1.67, 3.9, 5.0] {
+                for surface in [expected, d.base] {
+                    if surface == d.base && !d.dirty { continue }
+                    let frame = canvas(surface, art, 1.0)
+                    defer drop_canvas(frame)
+                    Sol.source(frame.cr, original, 0.0, 0.0)
+                    Sol.paint(frame.cr)
+                    if surface == expected {
+                        Sol.scale(frame.cr, scale, scale)
+                        draw_motion(frame, d.layout, s, t)
+                    }
+                }
+                let area = DisplayBounds { x: 0, y: 0, width: pixels, height: rows }
+                let actual = compose_frame(mut d, s, scale, t, mut area)
+                assert actual != 0
+                if t == 0.0 || translucent { assert area.width == pixels && area.height == rows }
+                else { assert area.x == r.x && area.y == r.y && area.width == r.width && area.height == r.height }
+                d.dirty = false
+                Sol.flush(expected)
+                Sol.flush(actual)
+                let bytes = Sol.stride(expected).to_u64()*rows.to_u64()
+                assert SolTest.compare(Sol.pixels(expected), Sol.pixels(actual), bytes) == 0
+            }
+        }
+    }
+}
