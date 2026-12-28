@@ -258,20 +258,21 @@ priv fn remote_child(mut cli: FtpClient, path: str, direct: bool) -> Option<Remo
     .None
 }
 
-priv fn remote_folder_step(mut cli: FtpClient, path: str, create: bool)
+priv fn remote_folder_step(mut cli: FtpClient, path: str, create: bool) -> Option<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     // A successful single-component MKD creates a new directory. CWD and
     // MKDP also accept existing links and cannot prove the type on failure.
-    if create && (!cli.feat.mkdp || cli.feat.turbo) && (try cli.make_dir(path)).is_ok() { return }
+    if create && (!cli.feat.mkdp || cli.feat.turbo) && (try cli.make_dir(path)).is_ok() { return .None }
     let found = remote_child(mut cli, path, false)?
     if found is .Some(e) && (e.is_symlink || !e.is_dir) { fail FtpError { msg: "Unsafe remote folder: $path" } }
     if create && cli.feat.mkdp {
         let reply = cli.send_command("MKDP $path")?
-        if reply.ok() { return }
-        if found is .None { cli.make_dir(path)?; return }
+        if reply.ok() { return move found }
+        if found is .None { cli.make_dir(path)?; return .None }
     }
     if found is .None { fail FtpError { msg: "Missing remote folder: $path" } }
+    move found
 }
 
 priv fn walk_remote_folder(mut cli: FtpClient, path: str, create: bool)
@@ -282,7 +283,7 @@ priv fn walk_remote_folder(mut cli: FtpClient, path: str, create: bool)
     for name in folder.split("/") {
         if name.is_empty() { continue }
         step = join_remote_path(step, name)
-        remote_folder_step(mut cli, step, create)?
+        let _ = remote_folder_step(mut cli, step, create)?
     }
 }
 

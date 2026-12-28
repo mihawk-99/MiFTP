@@ -56,7 +56,7 @@ priv fn scan_login(cfg: ServerConfig, feat: ServerFeatures, retries: u64, mut us
 }
 
 @derive(Copy)
-priv enum ScanRequest { List, Create, CreateChild, NewFolder, ExistingFolder, Inspect, CheckUpload }
+priv enum ScanRequest { List, Create, CreateChild, NewFolder, ExistingFolder, ConfirmFolder, Inspect, CheckUpload }
 
 priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
@@ -64,7 +64,7 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
     if kind is .List { return cli.list_dir(path)? }
     if kind is .Create | .CreateChild {
         if kind is .Create { cli.mkdir_recursive(path)? }
-        else { remote_folder_step(mut cli, path, true)? }
+        else if move remote_folder_step(mut cli, path, true)? is .Some(entry) { return [move entry] }
         return []
     }
     if kind is .NewFolder {
@@ -73,7 +73,17 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
         cli.make_dir(path)?
         return []
     }
-    if kind is .ExistingFolder {
+    if kind is .ConfirmFolder && cli.feat.mlst {
+        // A targeted probe can confirm the server's opaque identity.
+        // Some servers return Unique only in directory listings.
+        let result = probe_mlst(mut cli, path)?
+        if result is .Missing { fail FtpError { msg: "Destination changed since listing: $path" } }
+        if move result is .Found(item) {
+            if !item.is_dir || item.is_symlink { fail FtpError { msg: "Destination changed since listing: $path" } }
+            if item.stamp is .Remote(_) { return [move item] }
+        }
+    }
+    if kind is .ExistingFolder | .ConfirmFolder {
         if move remote_child(mut cli, path, false)? is .Some(item) {
             if item.is_dir && !item.is_symlink { return [move item] }
         }

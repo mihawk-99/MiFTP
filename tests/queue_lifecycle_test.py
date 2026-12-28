@@ -50,6 +50,7 @@ class DesktopQueue(unittest.TestCase):
         self.turbo = False
         self.folder_list_only = False
         self.omit_sizes = False
+        self.omit_folder_id = False
         self.before_list = None
         self.before_mlsd = None
         self.late_mode = False
@@ -97,6 +98,16 @@ class DesktopQueue(unittest.TestCase):
             def on_file_received(self, path):
                 if fixture.legacy_modes:
                     Path(path).chmod(0o644)
+
+            def ftp_MLST(self, path):
+                if not fixture.omit_folder_id or not Path(path).is_dir():
+                    return super().ftp_MLST(path)
+                facts = self._current_facts
+                try:
+                    self._current_facts = [item for item in facts if item != "unique"]
+                    return super().ftp_MLST(path)
+                finally:
+                    self._current_facts = facts
 
             def ftp_MLSD(self, path):
                 if fixture.before_mlsd and fixture.before_mlsd(Path(path)) is True:
@@ -1442,6 +1453,64 @@ class DesktopQueue(unittest.TestCase):
 
     def test_download_preflight_preserves_local_folders_during_discovery(self):
         self.check_download_preflight(True)
+
+    def check_folder_during_upload(self, *, nested=True, replace="root"):
+        source, target = self.local / "reports", self.remote / "reports"
+        for parent in (source, target):
+            (parent / "sub").mkdir(parents=True)
+        name = "sub/notes" if nested else "notes"
+        self.put(source / name, b"upload", 1_750_000_000)
+        self.put(target / name, b"before", 1_500_000_000)
+        if not replace:
+            for i in range(8):
+                self.put(source / "sub" / f"extra-{i}", bytes([i]))
+        saved = self.remote / "previous"
+        changed = target / "sub" if replace == "child" else target
+        commands = []
+
+        def during_scan(path):
+            if replace and path == (target / name).parent and not saved.exists():
+                changed.rename(saved)
+                (target / "sub").mkdir(parents=True)
+                self.put(target / name, b"edited", 1_500_000_000)
+
+        self.before_mlsd = during_scan
+        self.on_file_command = lambda cmd, path: commands.append((cmd, path))
+        self.save(self.item("reports", upload=True, policy="newer", verify_existing=True))
+        self.finish()
+        if replace:
+            self.assertTrue(saved.exists())
+            self.assertEqual((target / name).read_bytes(), b"edited")
+            self.assertEqual(self.saved()["reports"]["outcome"], 4)
+            self.assertFalse(any(cmd == "STOR" for cmd, _ in commands))
+        else:
+            self.assertEqual((target / name).read_bytes(), b"upload")
+            self.assertEqual(self.saved()["reports"]["outcome"], 1)
+            for i in range(8):
+                self.assertEqual((target / "sub" / f"extra-{i}").read_bytes(), bytes([i]))
+            # Confirm each directory once for the whole page of children.
+            self.assertEqual(commands.count(("MLST", target)), 1)
+            self.assertEqual(commands.count(("MLST", target / "sub")), 1)
+
+    def test_upload_rechecks_folder_via_listing_if_probe_omits_unique(self):
+        self.omit_folder_id = True
+        self.check_folder_during_upload(replace=None)
+
+    def test_upload_rechecks_changed_folder_if_probe_omits_unique(self):
+        self.omit_folder_id = True
+        self.check_folder_during_upload(replace="child")
+
+    def test_upload_rechecks_root_during_direct_discovery(self):
+        self.check_folder_during_upload(nested=False)
+
+    def test_upload_rechecks_root_during_nested_discovery(self):
+        self.check_folder_during_upload()
+
+    def test_upload_rechecks_child_during_nested_discovery(self):
+        self.check_folder_during_upload(replace="child")
+
+    def test_upload_rechecks_unchanged_folder_during_nested_discovery(self):
+        self.check_folder_during_upload(replace=None)
 
     def test_download_preflight_checks_the_root_during_nested_discovery(self):
         source, target = self.remote / "tree", self.local / "tree"
