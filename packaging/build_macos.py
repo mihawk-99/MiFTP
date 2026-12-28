@@ -5,6 +5,7 @@
 """Link MiFTP against the Apple SDK and relocate its non-system dylibs."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -52,7 +53,7 @@ def find_dependency(name, owner, brew):
     for path in options:
         if path.is_absolute() and path.is_file() and path.resolve().is_relative_to(brew):
             return path.resolve()
-    raise ValueError(f"Cannot locate Homebrew runtime {name!r} from {owner}")
+    raise ValueError(f"Cannot locate runtime {name!r} from {owner}")
 
 
 def relocate(stage, brew):
@@ -101,27 +102,55 @@ def relocate(stage, brew):
                 raise ValueError(f"Unexpected dependency path {resolved}")
 
 
-def build(obj, target, arch):
-    if platform.system() != "Darwin" or arch != platform.machine():
-        raise ValueError(f"Expected a native macOS {arch} runner")
+def intel_libraries(prefix, stage):
+    # Use the Apple SDK for libxml2. The other libraries are pinned Intel
+    # binaries in a private prefix, independent of the host Homebrew CPU.
+    for record in sorted((prefix / "conda-meta").glob("*.json")):
+        info = json.loads(record.read_text())
+        if info["subdir"] != "osx-64":
+            raise ValueError(f"Expected an Intel library, found {record}")
+        notices = Path(info["extracted_package_dir"]) / "info/licenses"
+        destination = stage / "share/licenses" / info["name"]
+        shutil.copytree(notices, destination)
+    libs = "SDL3 pangocairo-1.0 pango-1.0 cairo gio-2.0 gobject-2.0 glib-2.0 fontconfig ssl ssh2 crypto iconv".split()
+    for name in libs:
+        file = prefix / "lib" / f"lib{name}.dylib"
+        subprocess.run(["lipo", file, "-verify_arch", "x86_64"], check=True)
+    return ["-I", prefix / "include", "-L", prefix / "lib", *("-l" + name for name in libs), "-lxml2"]
+
+
+def apple_libraries():
     brew = Path(output("brew", "--prefix")).resolve()
     paths = [Path(output("brew", "--prefix", formula)) / "lib/pkgconfig"
              for formula in ("openssl@3", "libxml2")]
     paths.extend([brew / "lib/pkgconfig", brew / "share/pkgconfig"])
     os.environ["PKG_CONFIG_PATH"] = os.pathsep.join(map(str, paths))
-    flags = shlex.split(output("pkg-config", "--cflags", "--libs", *PACKAGES))
+    return brew, [*shlex.split(output("pkg-config", "--cflags", "--libs", *PACKAGES)), "-liconv"]
+
+
+def build(obj, target, arch, intel_prefix=None):
+    if platform.system() != "Darwin" or (not intel_prefix and arch != platform.machine()):
+        raise ValueError(f"Expected a macOS {arch} toolchain")
+    if intel_prefix and arch != "x86_64":
+        raise ValueError("The Intel library prefix is only for x86_64")
     with tempfile.TemporaryDirectory(prefix="miftp-macos-") as tmp:
         stage = Path(tmp).resolve()
         (stage / "bin").mkdir()
         (stage / "lib").mkdir()
         exe = stage / "bin/miftp"
+        if intel_prefix:
+            prefix = intel_prefix.resolve(strict=True)
+            flags = intel_libraries(prefix, stage)
+        else:
+            prefix, flags = apple_libraries()
         subprocess.run(["xcrun", "clang", "-arch", arch, "-mmacosx-version-min=15.0", "-O2",
                         "-Wl,-headerpad_max_install_names", "-Wl,-dead_strip", obj,
-                        *(ROOT / "native" / (s + ".c") for s in ADAPTERS), *flags, "-liconv",
+                        *(ROOT / "native" / (s + ".c") for s in ADAPTERS), *flags,
                         "-o", exe], check=True)
         subprocess.run(["strip", "-x", exe], check=True)
-        relocate(stage, brew)
-        package(stage, target, "macos")
+        relocate(stage, prefix)
+        package(stage, target, "macos", arch=arch)
+        subprocess.run(["lipo", target, "-verify_arch", arch], check=True)
 
 
 if __name__ == "__main__":
@@ -129,5 +158,6 @@ if __name__ == "__main__":
     parser.add_argument("object", type=Path)
     parser.add_argument("target", type=Path)
     parser.add_argument("--arch", required=True, choices=("x86_64", "arm64"))
+    parser.add_argument("--intel-prefix", type=Path)
     args = parser.parse_args()
-    build(args.object, args.target, args.arch)
+    build(args.object, args.target, args.arch, args.intel_prefix)

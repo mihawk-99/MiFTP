@@ -50,9 +50,17 @@ def smoke_release(binary):
             return subprocess.check_output([*cmd, *args], cwd=app, timeout=60, env=env,
                                            encoding="utf-8", errors="replace")
 
-        check_help(run("--help"))
+        help_text = run("--help")
+        check_help(help_text)
         if run("--version").strip() != f"MiFTP v{VERSION}":
             raise ValueError("Release file does not match the expected MiFTP version")
+        # The rebuild option also supports commits before this command.
+        # Exercise the actual UI from the isolated file on all three OSes.
+        if "check-desktop" in help_text:
+            env.update(SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software")
+            if run("check-desktop").strip() != "MiFTP desktop and artwork OK":
+                raise ValueError("Cannot render the desktop from the portable download")
+            print(f"PASS {binary.name} rendered the desktop and all three bundled PNGs")
         auth = DummyAuthorizer()
         auth.add_user("fixture", "loopback", str(remote), perm="elradfmwMT")
 

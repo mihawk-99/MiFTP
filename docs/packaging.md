@@ -23,11 +23,13 @@ The plain Linux executable works without FUSE. The AppImage is an alternative fo
 
 [MiFTP prereleases](../.github/workflows/prerelease.yml) runs on branch pushes. Each new commit in the push gets its own [build and test jobs](../.github/workflows/build-preview.yml). Releasing a tag does not start another build. The separate Linux regression suite is manual.
 
-The Linux jobs use the locked Blood toolchain and Debian 13. Windows and Mac builds compile the Blood modules into native objects, then link the system adapters and package the libraries on matching runners. Each runner copies the finished download into an empty folder and tests a verified FTP upload and download. Linux also exercises the desktop. Only the publishing job can write releases. It checks the seven filenames, executable formats and architectures, uploads a draft, verifies the assets and publishes a prerelease tagged `preview-<full commit SHA>`. Rerunning the job can finish a matching draft and leaves an existing published release alone.
+The Linux jobs use the locked Blood toolchain and Debian 13. Windows and Mac builds compile the Blood modules into native objects, then link the system adapters and package the libraries on their respective operating systems. Both Mac executables are built on Apple silicon. The Intel version uses the Apple SDK and [pinned Intel libraries](../packaging/macos-x86_64.lock). It runs under Rosetta during testing. Intel Mac users receive an x86_64 executable.
+
+Each runner copies the finished download into an empty folder and tests a verified FTP upload and download. Linux also exercises the desktop. Only the publishing job can write releases. It checks the seven filenames, executable formats and architectures, uploads a draft, verifies the assets and publishes a prerelease tagged `preview-<full commit SHA>`. Rerunning the job can finish a matching draft and leaves an existing published release alone.
 
 To rebuild a failed preview after a packaging fix, use **Actions → MiFTP prereleases → Run workflow** and enter the full source commit SHA. The workflow checks that it belongs to the selected branch and uses that revision’s application, resources, dependency lock and tests with the current packaging tools.
 
-To test the release gates locally, run `python3 packaging/prerelease_test.py`. To test a finished file, install pyftpdlib and run `python3 packaging/portable_test.py /path/to/MiFTP-linux-x86_64`. The test uses loopback and a disposable profile.
+To test the release gates locally, run `python3 packaging/prerelease_test.py`. To test a finished file, install pyftpdlib and run `python3 packaging/portable_test.py /path/to/MiFTP-linux-x86_64`. The test uses loopback and a disposable profile. For builds with the `check-desktop` command it also renders one frame and loads both icons and the backdrop from the standalone file. You can run `./MiFTP-linux-x86_64 check-desktop` without connecting to a server or opening your saved queue.
 
 ## Local Linux packages
 

@@ -64,7 +64,7 @@ def components(stage, system):
     return result
 
 
-def package(stage, target, system, prefix=None):
+def package(stage, target, system, prefix=None, *, arch=None):
     files = components(stage, system)
     target = target.absolute()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -88,6 +88,8 @@ def package(stage, target, system, prefix=None):
         elif system == "linux":
             link = ["-Wl,-Bstatic", "-lz", "-Wl,-Bdynamic", "-Wl,-z,relro,-z,now", "-s"]
         else:
+            if arch:
+                flags = ["-arch", arch]
             link = ["-lz"]
         exe = work / target.name
         subprocess.run([cc, "-std=c11", "-Os", "-Wall", "-Wextra", "-Werror", "-I.", *flags,
