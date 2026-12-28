@@ -42,6 +42,7 @@ priv struct Desktop {
     dirty: bool = true
     typing: bool = false
     dragging: Option<ActivePane> = .None
+    queue_drag: Option<TransferTab> = .None
     selecting: Option<TextDrag> = .None
     grab: f64 = 0.0
     drops: Vec<str> = []
@@ -82,6 +83,7 @@ priv fn resize(mut d: Desktop, mut s: SolState) -> bool needs { Sol } {
     if w == d.pixels_w && h == d.pixels_h && old_w == d.width && old_h == d.height && display == d.display { return true }
     d.display = display
     d.dragging = .None
+    d.queue_drag = .None
     d.selecting = .None
     d.divider = .None
     d.column = .None
@@ -158,6 +160,29 @@ priv fn drag_scroll(mut pane: Browser, r: Rect, y: f64, mut grab: f64, start: bo
     scroll_pane(mut pane, list_rows(r), delta)
 }
 
+priv fn scroll_queue(mut d: Desktop, mut s: SolState, y: f64, start: bool) {
+    if start {
+        blur(mut s)
+        s.queue_focus = true
+    }
+    let area = queue_viewport(d.layout.queue, queue_lines(s), s.queue_top)
+    let travel = area.track.h - area.thumb.h
+    if travel <= 0.0 || !s.prefs.queue { d.queue_drag = .None; return }
+    if start {
+        // Track clicks move by one page. Only a press on the thumb
+        // captures the pointer and preserves the grab point.
+        if y < area.thumb.y { s.queue_top = area.top - std.num.min(area.rows, area.top) }
+        else if y >= area.thumb.y + area.thumb.h { s.queue_top = std.num.min(area.limit, area.top + area.rows) }
+        else {
+            d.grab = (y - area.thumb.y)/area.thumb.h
+            d.queue_drag = .Some(s.chosen_tab)
+        }
+    } else {
+        let fraction = std.f64.clamp((y - d.grab*area.thumb.h - area.track.y)/travel, 0.0, 1.0)
+        s.queue_top = std.f64.round(fraction*area.limit.to_f64()).to_u64()
+    }
+}
+
 priv fn scroll_to(mut d: Desktop, mut s: SolState, side: ActivePane, y: f64, start: bool) {
     if start { blur(mut s); d.dragging = .Some(side) }
     s.active = side
@@ -227,6 +252,7 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
         if button == 1 {
             drag_text(mut d, mut s, x)
             d.dragging = .None
+            d.queue_drag = .None
             d.selecting = .None
             d.divider = .None
             d.column = .None
@@ -252,6 +278,12 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
     if ev.kind == 0x400 && s.drag is .Some(drag) && !drag.external {
         update_drag(mut s, v, x, y)
         if s.drag is .Some(held) && held.moving { d.pressed_row = ""; s.hover = .None }
+        d.dirty = true
+        return
+    }
+    if ev.kind == 0x400 && d.queue_drag is .Some(tab) {
+        if interactive(s) && tab == s.chosen_tab { scroll_queue(mut d, mut s, y, false) }
+        else { d.queue_drag = .None }
         d.dirty = true
         return
     }
@@ -363,6 +395,8 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
                 d.scroll_step = 0.0
                 begin_drag(mut s, side, count, x, y, d.modifiers, true)
             } else { activate(mut s, a, double) }
+        } else if a is .QueueScroll && interactive(s) {
+            scroll_queue(mut d, mut s, y, true)
         } else if a is .Scroll(side) && interactive(s) {
             scroll_to(mut d, mut s, side, y, true)
         } else if a is .Edit(field) {
@@ -407,6 +441,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
             s.typeahead = TypeAhead {}
             s.hover = .None
             d.dragging = .None
+            d.queue_drag = .None
             d.selecting = .None
             d.divider = .None
             d.column = .None
@@ -487,10 +522,8 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
                 else { scroll_tree(mut s.remote_tree, n, step) }
                 d.dirty = true
             } else if s.prefs.queue && inside(d.layout.queue, x, y) && tab_count(s, s.chosen_tab) > 0 {
-                let count = queue_lines(s)
-                let slots = std.f64.floor((d.layout.queue.h - TAB_H - 32.0)/LINE_H).to_u64()
-                let limit = count - std.num.min(count, slots)
-                s.queue_top = std.f64.clamp(s.queue_top.to_f64() + step/3.0, 0.0, limit.to_f64()).to_u64()
+                let area = queue_viewport(d.layout.queue, queue_lines(s), s.queue_top)
+                s.queue_top = std.f64.clamp(area.top.to_f64() + step/3.0, 0.0, area.limit.to_f64()).to_u64()
                 d.dirty = true
             } else if inside(d.layout.local, x, y) {
                 scroll_pane(mut s.local, s.local_rows, step)
@@ -717,6 +750,7 @@ priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep
     s.drag = .None
     s.hover = .None
     d.dragging = .None
+    d.queue_drag = .None
     d.selecting = .None
     d.column = .None
     d.divider = .None

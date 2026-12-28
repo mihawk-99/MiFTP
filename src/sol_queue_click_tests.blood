@@ -3,6 +3,74 @@
 
 namespace miftp
 
+test "Transfer scrollbar clamps shrinking and million-line views at desktop scales" {
+    for w in [920i32, 1280, 2560, 3840] {
+        let v = layout_for(w, w*9/16)
+        let q = v.queue
+        let empty = queue_viewport(q, 0, 200)
+        assert empty.limit == 0 && empty.top == 0 && empty.track.h == empty.thumb.h
+        let bottom = queue_viewport(q, 1000000, 2000000)
+        assert bottom.thumb.h >= 18.0 && bottom.top + bottom.rows == 1000000
+        assert std.f64.abs(bottom.thumb.y + bottom.thumb.h - (q.y + q.h - TAB_H)) < 0.01
+        let almost = queue_viewport(q, bottom.rows+1, bottom.top)
+        assert almost.top == 1 && almost.thumb.h < almost.track.h && almost.thumb.y > almost.track.y
+    }
+}
+
+test "Transfer scrollbar pages and drags through filtered rows without hitting adjacent controls" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = fixture()
+        let job = new_job(s, .Upload)
+        job.destination = "/data"
+        for i in 0..40 {
+            job.paths.push("/tmp/$i.png")
+            job.paths.push("/tmp/$i.txt")
+        }
+        s.queue.push_back(move job)
+        sync_rows(mut s, d.layout)
+        apply_query(mut s, "*.png", .All)
+        finish_queue_search(mut s)
+        assert queue_lines(s) == 40
+        select_queue(mut s, 0, false, false)
+        queue_view(c, d.layout, s, mut d.hits)
+        let r = fit_target(d.hits, .QueueScroll)
+        let x = r.x + r.w*0.5
+        assert fit_target(d.hits, .Unqueue(0)).x + 31.0 <= r.x
+        mouse_event(mut d, mut s, 0x401, 0x010101, x, r.y+r.h-2.0)
+        mouse_event(mut d, mut s, 0x402, 1, x, r.y+r.h-2.0)
+        assert s.queue_top == s.queue_visible && s.queue_focus && queue_marked(s) == 1
+        d.hits.clear()
+        queue_view(c, d.layout, s, mut d.hits)
+        mouse_event(mut d, mut s, 0x401, 0x010101, x, r.y+1.0)
+        mouse_event(mut d, mut s, 0x402, 1, x, r.y+1.0)
+        assert s.queue_top == 0
+        d.hits.clear()
+        queue_view(c, d.layout, s, mut d.hits)
+        mouse_event(mut d, mut s, 0x401, 0x010101, x, r.y+5.0)
+        mouse_event(mut d, mut s, 0x400, 1, x-70.0, r.y+r.h+5.0)
+        assert s.queue_top == 40-s.queue_visible
+        mouse_event(mut d, mut s, 0x402, 1, x-70.0, r.y+r.h+5.0)
+        d.hits.clear()
+        queue_view(c, d.layout, s, mut d.hits)
+        let last = fit_target(d.hits, .QueueItem(78))
+        assert last.y + last.h <= r.y + r.h + 0.1
+        mouse_event(mut d, mut s, 0x400, 0, x, r.y)
+        assert s.queue_top == 40-s.queue_visible && queue_marked(s) == 1 && waiting_count(s) == 80
+        apply_query(mut s, "37.png", .All)
+        finish_queue_search(mut s)
+        d.hits.clear()
+        queue_view(c, d.layout, s, mut d.hits)
+        for h in d.hits { assert !(h.action is .QueueScroll) }
+    }
+}
+
 test "Inline pause follows one filtered transfer and retires the old hit before repaint" {
     provide { Sol, std.sys.Host } {
         let art = load_art()
