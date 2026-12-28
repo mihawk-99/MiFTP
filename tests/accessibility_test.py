@@ -166,6 +166,25 @@ class AccessibilityTest(DesktopTest):
         self.tool("key", "Escape")
         self.capture("dismissed-hint", until=lambda image: not visible(image))
 
+    def test_equal_pane_widths(self):
+        w, h = self.start(1440, 900, 1)
+
+        def divider(image, x):
+            column = image.crop((x, h // 3, x + 1, 2 * h // 3))
+            return sum(n for n, rgb in column.getcolors(h) if rgb == (18, 47, 98)) >= h // 5
+
+        def centered(image):
+            return divider(image, w // 2) and not divider(image, 464)
+
+        self.tool("mousemove", "--window", self.window, "464", str(h // 2))
+        self.assertFalse(centered(self.capture(None)))
+        self.tool("click", "--repeat", "2", "--delay", "75", "1")
+        self.capture("equal-panes", until=centered)
+        self.tool("key", "ctrl+q")
+        self.app.wait(timeout=10)
+        self.assertEqual(self.launch(), (w, h))
+        self.capture("restored-panes", until=centered)
+
     def test_small_display(self):
         w, h = self.start(1024, 640, 1)
         self.assertLessEqual(w, 1024)

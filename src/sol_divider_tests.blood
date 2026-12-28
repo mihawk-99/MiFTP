@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Desktop dividers balance both lists and restore individual panel heights without erasing other settings" {
+    provide { std.sys.Host, Sol } {
+        let art = load_art()
+        defer drop_art(art)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        for scale in [1.0f64, 2.0] {
+            let s = fixture()
+            s.prefs.local_cols.first = 3490
+            s.prefs.log_height = 181
+            s.prefs.tree_height = 101
+            s.prefs.queue_height = 243
+            s.prefs.left = 385
+            s.prefs.download_kib = 121
+            let want = s.prefs
+            let defaults = Preferences {}
+            for divider in [Divider.Sites, Divider.Log, Divider.Trees, Divider.Queue] {
+                d.layout = scaled_layout((1376.0*scale).to_i32(), (918.0*scale).to_i32(), s.prefs, false, scale)
+                let bar = divider_bar(d.layout, divider)
+                let action = Action.Split(divider)
+                d.hits.clear()
+                target(mut d.hits, bar, action)
+                let x = bar.x + bar.w*0.5
+                let y = bar.y + bar.h*0.5
+                mouse_event(mut d, mut s, 0x400, 0, x, y)
+                assert d.tip.action == action && d.tip.due > 0
+                mouse_event(mut d, mut s, 0x401, 0x010101, x, y)
+                assert d.divider is .Some(part) && part == divider
+                mouse_event(mut d, mut s, 0x402, 0x010001, x, y)
+                assert s.prefs == want && d.divider is .None
+                mouse_event(mut d, mut s, 0x401, 0x020101, x, y)
+                match divider {
+                    .Sites => want.left = 500,
+                    .Log => want.log_height = defaults.log_height,
+                    .Trees => want.tree_height = defaults.tree_height,
+                    .Queue => want.queue_height = defaults.queue_height,
+                }
+                assert d.divider is .None && s.prefs == want && s.hover is .None
+            }
+            let v = layout_custom(1376, 918, s.prefs)
+            assert std.f64.abs(v.local.w - v.remote.w) <= 1.0
+        }
+    }
+}
+
+test "Desktop dividers offer equal pane widths in both View menus" {
+    provide { std.sys.Host, Sol } {
+        for french in [true, false] {
+            let s = fixture()
+            s.prefs.french = french
+            let label = if french { "Volets de même largeur" } else { "Equal pane widths" }
+            let choices = menu_entries(s, .View)
+            let found = false
+            for choice in choices {
+                if choice.caption == label {
+                    activate(mut s, choice.action, false)
+                    found = true
+                }
+            }
+            assert found && s.prefs.left == 500
+            let t = fixture()
+            assert restore_settings(mut t, settings_text(s)) && t.prefs.left == 500
+        }
+    }
+}
