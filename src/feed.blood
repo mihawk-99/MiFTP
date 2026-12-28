@@ -72,7 +72,7 @@ priv fn deferred_file(slot: FileMeter) -> bool {
 priv fn file_cancelled(slot: FileMeter) -> bool { slot.cancelled.load(.Acquire) }
 
 priv fn claim_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
-                   pending: bool = false, login: bool = false) -> Option<FileJob> {
+                   first_only: bool = false, login: bool = false) -> Option<FileJob> {
     queue.with { mut ready =>
         reprioritize(mut ready, meter)
         let selected: Option<FileJob> = .None
@@ -82,11 +82,12 @@ priv fn claim_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
                 ready.paused.push(move file)
                 continue
             }
-            // A login already in flight predates this file's refusal.
+            // An overlapping login predates this refusal. After a fixed
+            // worker hits a login limit, leave retries for healthy peers.
             // The scanner may hold the only session. Let it take retries
             // and untouched files after a refusal unless the producer
             // needs a fresh worker to drain the queue.
-            if (pending && file.login_retries > 0) ||
+            if (first_only && file.login_retries > 0) ||
                (login && (file.login_retries > 0 || ready.exhausted) && !ready.draining && meter.scanning.load(.Acquire)) {
                 ready.files.push_front(move file)
                 break

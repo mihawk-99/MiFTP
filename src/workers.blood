@@ -108,6 +108,10 @@ priv fn release_slot(slots: TransferSlots) {
 priv struct FilePool {
     upload: bool
     opening: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    // Fixed-worker refusals affect this batch only. Healthy sessions
+    // take retries while fresh logins wait for the normal retry delay.
+    online: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    retry_after: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     completed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     skipped: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
@@ -291,10 +295,16 @@ priv fn file_worker(
     let late_conflict = false
     let borrowed = false
     let final_loan = false
+    let online = false
+    defer { if online { release_counter(pool.online) } }
     let reserved = session is .Some(_)
     defer { if reserved { release_transfer(slots, meter.quota, pool.upload) } }
     let working = true
     while working && !token.is_cancelled() {
+        if online && session is .None {
+            release_counter(pool.online)
+            online = false
+        }
         let scanning = meter.scanning.load(.Acquire)
         let count = meter.discovered.load(.Acquire)
         let loan = startup.loan.load(.Acquire)
@@ -321,7 +331,12 @@ priv fn file_worker(
         // A late refusal can lower the cap while other logins still own
         // all remaining slots. Keep the healthy peer for their handoffs.
         let waiting = session is .Some(_) && pool.opening.load(.Acquire) != 0
-        if !reserved && pending.is_empty() && !take_transfer(slots, meter.quota, pool.upload, borrow || session is .Some(_)) {
+        let reuse = borrow || session is .Some(_)
+        let speculative = !pending.is_empty()
+        let after = if reuse || speculative { 0u64 } else { pool.retry_after.load(.Acquire) }
+        let peer = after != 0 && pool.online.load(.Acquire) != 0
+        let delay = after != 0 && (after > std.perf.now_ns() || (peer && opts.max_retries == 0))
+        if !reserved && !speculative && (delay || !take_transfer(slots, meter.quota, pool.upload, reuse)) {
             if !waiting {
                 release_session(startup, move session, borrowed, final_loan)
                 borrowed = false
@@ -339,7 +354,7 @@ priv fn file_worker(
             borrowed = true
             final_loan = loan == SCAN_FINAL
         }
-        let item = claim_file(queue, meter, !pending.is_empty(), session is .None)
+        let item = claim_file(queue, meter, speculative || peer, session is .None)
         let .Some(job) = move item else {
             if !pending.is_empty() { break }
             release_transfer(slots, meter.quota, pool.upload)
@@ -384,10 +399,11 @@ priv fn file_worker(
         let wanted = if job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
                      else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
-        // Even at a fixed worker count, a recursive scan can occupy the
-        // last allowed login. Let it take a refused file's remaining try.
+        // A speculative login or a recursive scan may be competing with
+        // an existing worker for the last allowed login, even in fixed mode.
         opening = extra == 0 && session is .None && !job.suspended &&
-                  job.login_retries < opts.max_retries && (slots.adaptive.load(.Acquire) || (!pool.upload && scanning))
+                  job.login_retries < opts.max_retries &&
+                  (slots.adaptive.load(.Acquire) || speculative || peer || (!pool.upload && scanning))
         if opening { let _ = pool.opening.fetch_add(1, .Release) }
         let _ = pool.next.fetch_add(1, .Release)
         let first = saved ?? AttemptGuard {}
@@ -447,6 +463,8 @@ priv fn file_worker(
                                 if adaptive {
                                     refused_login(lane(slots, meter.quota, pool.upload), std.perf.now_ns(),
                                                   attempts + job.login_retries + 1)
+                                } else if speculative || (opening && attempts == 0) {
+                                    postpone(pool.retry_after, std.perf.now_ns() + retry_millis(job.login_retries + 1)*1000000)
                                 }
                                 if !opening && meter.scanning.load(.Acquire) {
                                     // Even with no retry left, let untouched files use
@@ -467,6 +485,10 @@ priv fn file_worker(
                             continue
                         }
                     },
+                }
+                if !online {
+                    let _ = pool.online.fetch_add(1, .Release)
+                    online = true
                 }
                 if opening { release_counter(pool.opening); opening = false }
                 // A bad prefix needs a fresh transfer. An interrupted

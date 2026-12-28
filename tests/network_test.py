@@ -305,7 +305,7 @@ def interrupted_download_start(tmp):
     print("PASS download workers wait for a fresh listing after an interrupted scan")
 
 
-def upload_start(tmp, workers, fault=None, policy=None):
+def upload_start(tmp, workers, fault=None, policy=None, fixed=False):
     # Only authentication may overlap discovery. Hold MLSD until the
     # second login arrives, and a rejected login until its peers finish,
     # so these orderings do not depend on the speed of the loopback link.
@@ -355,7 +355,9 @@ def upload_start(tmp, workers, fault=None, policy=None):
     thread.start()
     try:
         failure = {"login": "530 Login refused", "listing": "550 Listing denied"}.get(fault)
-        mode = ["--retries", "1"] if fault == "busy" else ["--fixed-workers"]
+        mode = ["--retries", "1"] if fault == "busy" else []
+        if fixed or fault != "busy":
+            mode.append("--fixed-workers")
         run("127.0.0.1", server.socket.getsockname()[1], "-j", str(workers), *mode,
             *([policy] if policy else []), "upload", local, "/", failure=failure)
         if fault == "listing":
@@ -466,6 +468,7 @@ def slow_login(tmp, root):
 def busy_logins(tmp):
     # A late refusal must still let the remaining worker take the last file.
     upload_start(tmp / "late", 2, "busy")
+    upload_start(tmp / "late-fixed", 2, "busy", fixed=True)
     # Only the first two sessions can log in. Keeping these sessions
     # healthy is the only way to finish the whole folder.
     for upload in (True, False):
@@ -549,22 +552,28 @@ def busy_retry_listing(tmp, limit, nested=False):
     print("PASS a retried listing can reclaim its login with a server limit of", limit)
 
 
-def busy_download_start(tmp, staggered=False):
+def busy_download_start(tmp, staggered=False, fixed=False, retries=1):
     # Refusals can arrive together before LIST finishes, or staggered
     # after RETR. No overlapping login may spend another file's retry.
     base = tmp / "overlap"
     root = base / "server"
     source = root / "batch"
     source.mkdir(parents=True)
-    for i in range(8):
+    for i in range(8 if retries else 18):
         (source / str(i)).write_bytes(bytes([i]) * 1024)
+    # Keep the fixed scanner busy past the first retry delay. Without
+    # retries, only the seven files on the refused logins should fail.
+    mode = ["--fixed-workers"] if fixed else []
     with ftp(root, "127.0.0.1", login_limit=(1, "421 No session available"),
-             features=True, wait_for_logins=8, staggered=staggered) as (port, events):
-        run("127.0.0.1", port, "--retries", "1", "-j", "8", "download", "/batch", base)
-    assert events.count("USER") == events.count("RETR") == 8, events
-    assert all(p.read_bytes() == (base / "batch" / p.name).read_bytes() for p in source.iterdir())
-    print("PASS", "staggered" if staggered else "simultaneous",
-          "refusals preserve the download scanner and retry budgets")
+             delay_download=.1 if fixed else 0, features=True,
+             wait_for_logins=8, staggered=staggered) as (port, events):
+        run("127.0.0.1", port, *mode, "--retries", str(retries), "-j", "8", "download", "/batch", base,
+            failure=None if retries else "421 No session available")
+    copies = list((base / "batch").iterdir())
+    assert events.count("USER") == 8 and events.count("RETR") == len(copies) == (8 if retries else 11), events
+    assert all(p.read_bytes() == (source / p.name).read_bytes() for p in copies)
+    print("PASS", "staggered" if staggered else "simultaneous", "refusals preserve the scanner",
+          "fixed" if fixed else "adaptive", retries, "retries")
 
 
 def busy_nested_download(tmp, fixed=False):
@@ -672,6 +681,8 @@ def main():
         busy_retry_listing(tmp / "retry-nested", 1, nested=True)
         busy_download_start(tmp / "warm-busy")
         busy_download_start(tmp / "late-busy", staggered=True)
+        busy_download_start(tmp / "late-fixed", staggered=True, fixed=True)
+        busy_download_start(tmp / "none-fixed", fixed=True, retries=0)
         busy_nested_download(tmp / "nested-busy")
         busy_nested_download(tmp / "nested-fixed", fixed=True)
         for workers in (1, 2, 8):
