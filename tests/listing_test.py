@@ -594,6 +594,33 @@ class ListingTest(unittest.TestCase):
         self.assertEqual((self.local / "plain.txt").read_bytes(), b"my text")
         self.assertFalse(any(cmd == "SIZE" and path.name.startswith("other") for cmd, path in self.events))
 
+    def test_named_download_validates_distant_unrelated_rows(self):
+        name = "plain.txt"
+        (self.remote / name).write_bytes(b"my text")
+        machine = b"type=file;size=7; plain.txt\r\n"
+        for command in ("MLSD", "LIST", "machine LIST"):
+            self.mlsd = command != "LIST"
+            prefix = b"type=file; " if self.mlsd else b"-rw-r--r-- user group6 Jun 6 12:34 "
+            first = prefix + "other 0000 名\r\n".encode()
+            rows = b"".join(prefix + f"other {i:04d} 名\r\n".encode() for i in range(3200))
+            self.assertGreater(len(rows), 65536)
+            for tail in (b"", first, BROKEN, prefix + b"bad-utf8-\xff\r\n", prefix + b"unfinished"):
+                with self.subTest(command=command, tail=tail):
+                    self.mlsd_rows[self.remote] = machine
+                    self.listings[self.remote] = UNIX
+                    if command == "MLSD":
+                        self.mlsd_rows[self.remote] += rows + tail
+                    else:
+                        self.listings[self.remote] = (machine if self.mlsd else UNIX) + rows + tail
+                    result = self.cli("download", "/" + name, self.local)
+                    self.assertEqual(result.returncode, int(bool(tail)), result)
+                    self.assertFalse(any(cmd == "SIZE" and path.name.startswith("other") for cmd, path in self.events))
+                    if tail:
+                        self.assertFalse((self.local / name).exists())
+                    else:
+                        self.assertEqual((self.local / name).read_bytes(), b"my text")
+                        (self.local / name).unlink()
+
     def test_joined_group_download(self):
         folder = self.remote / "reports"
         folder.mkdir()

@@ -5,7 +5,8 @@ namespace miftp
 
 // A server can send 226 after a partial or unrecognizable listing. Never
 // publish a partial index or treat a failed parse as an empty directory.
-priv fn parse_directory_listing(text: str, use_mlsd: bool, mut folder_mode: str) -> Vec<RemoteEntry>
+priv fn parse_directory_listing(text: str, use_mlsd: bool, mut folder_mode: str,
+                                name: str = "", sibling: str = "") -> Vec<RemoteEntry>
     fails { FtpError }
 {
     let out: Vec<RemoteEntry> = []
@@ -15,8 +16,9 @@ priv fn parse_directory_listing(text: str, use_mlsd: bool, mut folder_mode: str)
     let pending = ""
     let current_mode = ""
     let positive_total = false
-    for i in 0..text.len() {
-        if text.byte(i) != '\n' { continue }
+    while start < text.len() {
+        let i = std.bytes.find_byte(text, start, text.len(), '\n')
+        if i == text.len() { break }
         number += 1
         let end = if i > start && text.byte(i-1) == '\r' { i-1 } else { i }
         if end == start || end-start > 65536 {
@@ -54,7 +56,9 @@ priv fn parse_directory_listing(text: str, use_mlsd: bool, mut folder_mode: str)
         if !listing_name(entry.name) {
             fail FtpError { msg: "Invalid name in directory listing at line $number" }
         }
-        out.push(move entry)
+        // Validate every row, including duplicate and unrelated names.
+        // Keep only the requested siblings for a targeted lookup.
+        if name.is_empty() || entry.name == name || entry.name == sibling { out.push(move entry) }
     }
     if start != text.len() || !pending.is_empty() || (positive_total && number == 1) {
         fail FtpError { msg: "Incomplete directory listing at line $number" }
@@ -114,11 +118,11 @@ priv fn parse_mlsd_record(raw: str, mut folder_mode: str) -> Option<RemoteEntry>
 // Consume exactly one separator. Subsequent spaces and tabs belong to
 // the filename. Some older servers omit the final fact terminator.
 priv fn mlsd_row(raw: str) -> Option<RemoteEntry> {
-    let line = std.text.trim_start(raw)
+    let line: view str = std.text.trim_start_view(raw)
     let end = 0u64
     while end < line.len() && !listing_space(line.byte(end)) { end += 1 }
     if end == 0 || end+1 >= line.len() { return .None }
-    let facts = line[0..end].clone()
+    let facts: view str = line[0..end]
     let entry = RemoteEntry { name: line[(end+1)..].clone(), size_known: false }
     let kind = ""
     let start = 0u64

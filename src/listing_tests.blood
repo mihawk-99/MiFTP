@@ -17,6 +17,23 @@ test "Listing rejects the whole result when a single child cannot be parsed" {
     assert (try parse_directory_listing("  \r\n", false, mut mode)).is_err()
 }
 
+test "Listing keeps only requested siblings after validating every record" {
+    let mode = ""
+    let first = "type=cdir;unix.mode=0750; .\r\ntype=file;size=8; .stage\n"
+    let extra = "type=file; other\n"
+    let rows = "${first}${extra}type=file;size=3;  名 \n"
+    assert (try parse_directory_listing(rows, true, mut mode, " 名 ", ".stage")) is .Ok(entries) &&
+           entries.len() == 2 && entries[0].name == ".stage" && entries[0].size == 8 &&
+           entries[1].name == " 名 " && entries[1].size == 3 && mode == "0750"
+    assert (try parse_directory_listing(rows, true, mut mode, "missing")) is .Ok(entries) && entries.is_empty()
+    for bad in [extra, "type=file;size=bad; last\n", "type=dir; ../bad\n", "type=file; incomplete"] {
+        assert (try parse_directory_listing("$rows$bad", true, mut mode, " 名 ", ".stage")).is_err()
+    }
+    let legacy = "-rw-r--r-- 1 user group 3 Mar 12 2025 report\r\n"
+    assert (try parse_directory_listing(legacy, false, mut mode, "missing")) is .Ok(entries) && entries.is_empty()
+    assert (try parse_directory_listing("${legacy}bad\n", false, mut mode, "report")).is_err()
+}
+
 test "Listing distinguishes valid empty listings and parent markers" {
     let mode = ""
     assert (try parse_directory_listing("", true, mut mode)) is .Ok(entries) && entries.is_empty()

@@ -259,7 +259,7 @@ priv fn FtpClient.read_line(mut cli: FtpClient) -> str
                 if line.len() > 0 && line.view_of()[line.len() - 1] == '\r' {
                     line.truncate(line.len() - 1)
                 }
-                return decode_ftp(line, cli.cfg.encoding, "FTP reply")?
+                return decode_ftp(move line, cli.cfg.encoding, "FTP reply")?
             }
         }
         cli.rx_buf.clear()
@@ -738,7 +738,8 @@ priv enum ListingPolicy { Required, Optional, ExistingCheckpoint, MissingCheckpo
 
 // An explicit refusal of a command is distinct from a successful empty
 // listing. Transport, completion, decoding and parser errors always fail.
-priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy, mut folder_mode: str, defer_sizes: bool = false)
+priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy, mut folder_mode: str,
+                    defer_sizes: bool = false, name: str = "", sibling: str = "")
     -> Option<Vec<RemoteEntry>>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
@@ -811,14 +812,14 @@ priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: Listi
         fail FtpError { msg: "List completion error: ${fin.text}" }
     }
 
-    let text = decode_ftp(raw, cli.cfg.encoding, "directory listing")?
+    let text = decode_ftp(move raw, cli.cfg.encoding, "directory listing")?
     // Some servers return the same machine-readable records for both
     // commands. In that case require every LIST row to use that format.
     if !use_mlsd && cli.feat.mlsd && (try text.find("\n")).ok() is .Some(end) &&
-        mlsd_row(text[0..end]) is .Some(_) {
-        return .Some(parse_directory_listing(text, true, mut folder_mode)?)
+        mlsd_row(text[0..end].clone()) is .Some(_) {
+        return .Some(parse_directory_listing(text, true, mut folder_mode, name, sibling)?)
     }
-    let rows = parse_directory_listing(text, use_mlsd, mut folder_mode)?
+    let rows = parse_directory_listing(text, use_mlsd, mut folder_mode, name, sibling)?
     // A joined group/size field has no trustworthy split on its own.
     // Direct stage and change checks consume these rows immediately.
     // Paired views reconcile names and conflicts first, then confirm
