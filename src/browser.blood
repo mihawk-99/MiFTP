@@ -435,7 +435,7 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply) -> Opt
 }
 
 priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: SolReply)
-    needs { std.sys.Fs } fails { FtpError }
+    needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     inspect_checked_destinations(job, listing, ListingCheck {}, mut reply)?
 }
@@ -464,8 +464,72 @@ priv fn preflight_sizes(mut cli: FtpClient, job: SolJob, mut listing: Vec<Remote
     }
 }
 
-priv fn inspect_checked_destinations(job: SolJob, listing: Vec<RemoteEntry>, check: ListingCheck, mut reply: SolReply)
+priv fn inspect_download_target(job: SolJob, name: str) -> Option<Replacement>
     needs { std.sys.Fs } fails { FtpError }
+{
+    let dest = std.path.join(job.destination, name)
+    let result = try std.sys.Fs.lstat(dest)
+    if result is .Ok(info) {
+        if info.kind is .Symlink { fail FtpError { msg: "Destination is a link: $name" } }
+        if !job.recovering { return .Some(download_target(info)) }
+    } else if result is .Err(e) && !(e.kind is .NotFound) {
+        fail FtpError { msg: "Cannot inspect $dest ($e)" }
+    }
+    .None
+}
+
+priv fn record_replacement(job: SolJob, move name: str, move target: Replacement, mut reply: SolReply) {
+    // Automatic policies must recheck the same observation too.
+    reply.replacements.insert_str_view(name, move target)
+    if !job.approved && job.opts.conflict is .Overwrite { reply.conflicts.push(move name) }
+}
+
+priv struct ExistingDownload { name: str, target: Replacement }
+
+priv fn inspect_download_range(job: SolJob, first: u64, end: u64) -> Vec<ExistingDownload>
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let found: Vec<ExistingDownload> = []
+    for i in first..end {
+        let name = transfer_name(job, job.paths[i])
+        if move inspect_download_target(job, name)? is .Some(target) {
+            found.push(ExistingDownload { name: move name, target: move target })
+        }
+    }
+    move found
+}
+
+// Check two bounded ranges together after validating every selected name.
+// Consume both in selection order and finish before any remote discovery.
+priv fn inspect_large_download(job: SolJob, mut reply: SolReply)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    let start = 0u64
+    while start < job.paths.len() {
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+        let end = std.num.min(start + 8192, job.paths.len())
+        let middle = (start + end)/2
+        scope {
+            let first = fork { try inspect_download_range(job, start, middle) }
+            let second = try inspect_download_range(job, middle, end)
+            let parts = [move std.tasks.Task.join_ok(move first), move second]
+            for part in move parts {
+                match move part {
+                    .Err(FtpError { msg }) => fail FtpError { msg },
+                    .Ok(found) => {
+                        for item in move found {
+                            record_replacement(job, move item.name, move item.target, mut reply)
+                        }
+                    },
+                }
+            }
+        }
+        start = end
+    }
+}
+
+priv fn inspect_checked_destinations(job: SolJob, listing: Vec<RemoteEntry>, check: ListingCheck, mut reply: SolReply)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { FtpError }
 {
     // Only a complete check can supply a replacement prompt. A later
     // invalid target must surface the error even after earlier clashes.
@@ -474,6 +538,7 @@ priv fn inspect_checked_destinations(job: SolJob, listing: Vec<RemoteEntry>, che
         reply.replacements.clear()
         reply.alternatives.clear()
     }
+    let parallel = job.op is .Download && job.paths.len() >= 4096 && std.tasks.Tasks.width() > 1
     let rules = compile_exclusions(job.filters)
     let seen = std.Set.new<str>()
     let existing = std.Map.new<str, u64>()
@@ -495,23 +560,14 @@ priv fn inspect_checked_destinations(job: SolJob, listing: Vec<RemoteEntry>, che
             if entry.is_symlink { fail FtpError { msg: "Destination is a link: $name" } }
             found = .Some(Replacement { folder: entry.is_dir, size: entry.size, identity: listing_unique(entry),
                 modified: remote_time_ns(entry.modify), mode: access_bits(entry.mode) })
-        } else if job.op is .Download {
-            let dest = std.path.join(job.destination, name)
-            let result = try std.sys.Fs.lstat(dest)
-            if result is .Ok(info) {
-                if info.kind is .Symlink { fail FtpError { msg: "Destination is a link: $name" } }
-                found = .Some(download_target(info))
-            } else if result is .Err(e) && !(e.kind is .NotFound) {
-                fail FtpError { msg: "Cannot inspect $dest ($e)" }
-            }
+        } else if job.op is .Download && !parallel {
+            found = inspect_download_target(job, name)?
         }
         if move found is .Some(target) && !job.recovering {
-            let prompt = !job.approved && job.opts.conflict is .Overwrite
-            // Automatic policies must recheck the same observation too.
-            reply.replacements.insert_str_view(name, move target)
-            if prompt { reply.conflicts.push(name) }
+            record_replacement(job, move name, move target, mut reply)
         }
     }
+    if parallel { inspect_large_download(job, mut reply)? }
     for name in reply.conflicts {
         let n = 1u64
         loop {

@@ -4,7 +4,7 @@
 namespace miftp
 
 test "Destination lookups reserve every disputed name and require a fresh consistent pair for directory scans" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let job = new_job(fixture(), .Upload)
         job.destination = "/files"
         job.paths = ["/source/a"]
@@ -42,7 +42,7 @@ test "Destination lookups reserve every disputed name and require a fresh consis
 }
 
 test "Keep both preserves earlier aliases when the destination changes during preflight" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let s = fixture()
         let job = new_job(s, .Upload)
         job.paths = ["/source/a", "/source/b", "/source/c"]
@@ -78,7 +78,7 @@ test "Keep both preserves earlier aliases when the destination changes during pr
 }
 
 test "A failed destination check cannot prompt for a partial list of replacements" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let s = fixture()
         let job = new_job(s, .Upload)
         job.paths = ["/source/existing", "/source/link", "/source/unseen"]
@@ -97,5 +97,46 @@ test "A failed destination check cannot prompt for a partial list of replacement
         assert !finish_batch(mut s, move result, false)
         assert s.held is .None && s.confirm is .Idle && s.failed.len() == 3
         assert s.error && s.status.contains("Destination is a link")
+    }
+}
+
+test "Large download preflight preserves destination order across ranges and rejects a late link" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-preflight") { root =>
+            let job = new_job(SolState {}, .Download)
+            job.destination = root.clone()
+            job.opts.conflict = .Overwrite
+            for i in 0..8195 { job.paths.push("/files/$i.txt") }
+            job.aliases.insert("4096.txt", "renamed.txt")
+            job.aliases.insert("8193.txt", "1 (1).txt")
+            for name in ["1.txt", "renamed.txt", "8192.txt"] {
+                assert (try std.sys.Fs.write_atomic("$root/$name", "old")).is_ok()
+            }
+            let reply = SolReply {}
+            assert (try inspect_destinations(job, [], mut reply)).is_ok()
+            assert reply.conflicts == ["1.txt", "renamed.txt", "8192.txt"]
+            assert reply.alternatives.get_cloned_str("1.txt") == .Some("1 (2).txt")
+            assert reply.replacements.len() == 3
+            assert reply.replacements.get_view_str("renamed.txt") is .Some(r) && r.size == 3
+
+            job.opts.conflict = .Resume
+            reply = SolReply {}
+            assert (try inspect_destinations(job, [], mut reply)).is_ok()
+            assert reply.conflicts.is_empty() && reply.replacements.len() == 3
+            job.recovering = true
+            reply = SolReply {}
+            assert (try inspect_destinations(job, [], mut reply)).is_ok()
+            assert reply.conflicts.is_empty() && reply.replacements.is_empty()
+
+            assert (try std.sys.Fs.symlink("missing", "$root/8194.txt")).is_ok()
+            for recovering in [true, false] {
+                job.recovering = recovering
+                job.opts.conflict = .Overwrite
+                reply = SolReply {}
+                let .Err(FtpError { msg }) = try inspect_destinations(job, [], mut reply) else { assert false; return }
+                assert msg == "Destination is a link: 8194.txt"
+                assert reply.conflicts.is_empty() && reply.replacements.is_empty() && reply.alternatives.is_empty()
+            }
+        }).is_ok()
     }
 }
