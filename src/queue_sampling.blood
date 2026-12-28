@@ -16,6 +16,7 @@ priv struct BatchSamples {
 priv struct RowChanges {
     finished: Vec<u64> = []
     started: bool = false
+    resized: bool = false
     watch_active: bool = false
     active: std.Set<u64> = std.Set.new<u64>()
 }
@@ -42,9 +43,11 @@ priv fn sample_batch(mut rows: Vec<TransferRow>, mut batch: LiveBatch, mut chang
                 if !rows[index].children.is_empty() { changes.watch_active = false }
                 else if part.started != 0 && part.outcome == 0 { let _ = changes.active.insert(index) }
             }
+            let before = rows[index].size
             if !rows[index].started && part.started != 0 { changes.started = true }
             if rows[index].outcome == 0 && part.outcome != 0 { changes.finished.push(index) }
             include_reading(mut sum, mut rows[index], part, now, false)
+            if rows[index].size != before { changes.resized = true }
             // A recovered folder may settle before the scanner closes.
             // Keep applying its known inventory until scanning ends.
             if part.outcome != 0 && !(sum.scanning && rows[index].recovering && rows[index].scanned) {
@@ -110,6 +113,9 @@ priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
     // A folder can finish discovery after its last child was saved.
     // Checkpoint its result even while the children keep it in the queue.
     if changes.started || !changes.finished.is_empty() { queue_changed(mut s) }
+    // Discovery can fill in a size before the worker starts. Save the
+    // new metadata without rebuilding name or activity matches.
+    else if changes.resized { queue_changed(mut s, false) }
     // A byte-only sample leaves the current order and filter intact.
     // Rebuild ranks only after a user reorder or a structural batch edit.
     if s.queue_order_dirty { sync_queue_rows(mut s); return }

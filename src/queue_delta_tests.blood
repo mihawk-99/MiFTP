@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn delta_state(path: str, count: u64) -> SolState {
+    let s = SolState { queue_path: "$path/queue.json", queue_dirty: true, busy: .Download }
+    s.running.reserve(count)
+    for i in 0..count {
+        s.running.push(TransferRow {
+            local: "/incoming/$i.bin", remote: "/data/$i.bin", op: .Download,
+            host: "127.0.0.1", port: 21, user: "anonymous", size: 0, policy: .Overwrite,
+        })
+    }
+    sync_queue_rows(mut s)
+    move s
+}
+
+priv fn periodic_save(mut s: SolState) needs { std.sys.Fs } {
+    s.queue_saved = 0
+    checkpoint_queue(mut s, false)
+    assert !s.queue_dirty && !s.queue_save_error
+}
+
+test "Queue checkpoint records a newly discovered size before the file starts" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-counters") { path =>
+            let s = delta_state(path, 1025)
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty
+            let meter = TransferMeter {}
+            watch_ordered_rows(mut meter, s.running, 0)
+            meter.exposed.store(800, .Release)
+            expect_file(meter.rows[741], 76543)
+            let live = LiveBatch { id: 0, first: 0, count: 1025, meter: std.sync.Shared.new(move meter) }
+            let changes = RowChanges {}
+            let _ = sample_batch(mut s.running, mut live, mut changes, 1000000000)
+            update_pending_rows(mut s, move changes)
+            release_monitor(move live)
+            assert s.running[741].size == 76543 && !s.running[741].started
+            periodic_save(mut s)
+            let restored = SolState {}
+            load_queue(mut restored, s.queue_path)
+            assert restored.offline.len() == 1025
+            assert restored.offline[741].size == 76543 && !restored.offline[741].recovering
+        }).is_ok()
+    }
+}
