@@ -67,7 +67,8 @@ class Prerelease(unittest.TestCase):
 
     def test_rebuild_keeps_current_tooling_and_trusts_only_the_container_checkout(self):
         def git(*args):
-            return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c",
+            return subprocess.check_output(["git", "-c", "safe.directory=" + self.root.as_posix(),
+                                            "-c", "user.name=Fixture", "-c",
                                             "user.email=fixture@example.invalid", *args],
                                            cwd=self.root, text=True).strip()
 

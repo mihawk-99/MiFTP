@@ -28,6 +28,10 @@ cp package.lock "$work/lock"
 blood pkg fetch
 cmp "$work/lock" package.lock
 export BLOOD_OFFLINE=1
+# First check creates Blood's per-checkout workspace store. Fetching the
+# lockfile dependencies alone does not initialize it on a fresh runner.
+blood check
+cmp "$work/lock" package.lock
 blood --frozen check
 
 if [[ "$1" == cross ]]; then
@@ -44,9 +48,9 @@ curl -fsSL --retry 4 "https://github.com/AppImage/type2-runtime/releases/downloa
 wayland=736d12ac67c20c60dc406dc49bb06be878501f86
 repo="$work/wayland.git"
 git init --bare "$repo"
-git -C "$repo" fetch --depth=1 https://gitlab.freedesktop.org/wayland/wayland.git "$wayland" ||
-    git -C "$repo" fetch --depth=1 https://github.com/wayland-mirror/wayland.git "$wayland"
-git -C "$repo" -c tar.umask=0002 archive --format=tar --prefix=wayland-1.24.0/ "$wayland" > "$work/wayland.tar"
+git -c safe.directory="$repo" -C "$repo" fetch --depth=1 https://gitlab.freedesktop.org/wayland/wayland.git "$wayland" ||
+    git -c safe.directory="$repo" -C "$repo" fetch --depth=1 https://github.com/wayland-mirror/wayland.git "$wayland"
+git -c safe.directory="$repo" -C "$repo" -c tar.umask=0002 archive --format=tar --prefix=wayland-1.24.0/ "$wayland" > "$work/wayland.tar"
 python3 packaging/build.py appimage --standalone --runtime "$runtime" --wayland-source "$work/wayland.tar"
 exe="out/MiFTP-linux-$suffix"
 mv build/packaging/MiFTP-*-"$arch" "$exe"
