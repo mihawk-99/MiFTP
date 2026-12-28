@@ -134,7 +134,7 @@ priv fn selected_ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mo
     -> Option<Vec<RemoteEntry>> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let check = ListingCheck {}
-    read_views(mut cli, folder, direct, mut mode, name, sibling, mut check)?
+    read_views(mut cli, folder, direct, mut mode, name, sibling, mut check) { _ => }?
 }
 
 // Only for a batch of named lookups. Never use the returned rows to
@@ -142,20 +142,28 @@ priv fn selected_ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mo
 priv fn lookup_rows(mut cli: FtpClient, folder: str, mut check: ListingCheck) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if cli.sftp != 0 || !check.by_name { return cli.list_dir(folder)? }
+    scan_rows(mut cli, folder, mut check) { _ => }?
+}
+
+priv fn scan_rows(mut cli: FtpClient, folder: str, mut check: ListingCheck, on_primary: Vec<RemoteEntry> -> ()) -> Vec<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.sftp != 0 { return cli.list_dir(folder)? }
     let mode = ""
-    let .Some(rows) = move read_views(mut cli, folder, false, mut mode, "", "", mut check)? else {
+    let .Some(rows) = move read_views(mut cli, folder, false, mut mode, "", "", mut check, on_primary)? else {
         fail FtpError { msg: "Directory listing unsupported: $folder" }
     }
     move rows
 }
 
-priv fn read_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str, name: str, sibling: str, mut check: ListingCheck)
+priv fn read_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str, name: str, sibling: str, mut check: ListingCheck,
+                   on_primary: Vec<RemoteEntry> -> ())
     -> Option<Vec<RemoteEntry>> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let policy: ListingPolicy = if direct { .Optional } else { .Required }
     if cli.feat.mlsd {
         if move ftp_listing(mut cli, folder, true, policy, mut mode)? is .Some(primary) {
+            on_primary(primary)
             let entries = lookup_view(move primary, name, sibling)
             let legacy_mode = ""
             if move ftp_listing(mut cli, folder, false, .Required, mut legacy_mode, true)? is .Some(legacy) {

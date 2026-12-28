@@ -216,7 +216,7 @@ def check_limits(server, root):
     result = subprocess.run(["blood", "test", "--release", "-k", "Pausing or cancelling discovery"],
                             cwd=BINARY.parent, env=env, capture_output=True, text=True, timeout=90)
     assert result.returncode == 0, (result.stdout, result.stderr[-1200:])
-    print("PASS pausing or cancelling discovery releases a stalled upload login")
+    print("PASS pausing or cancelling discovery releases stalled upload and download logins")
     server.fault = "no-retry"
     server.writes = 0
     server.files = {"/target": ORIGINAL}

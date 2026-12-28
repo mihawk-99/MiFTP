@@ -40,8 +40,12 @@ def run(host, port, *args, failure=None, env=None):
 
 @contextmanager
 def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=None,
-        incomplete=None, sessions=None, refresh_error=None, login_limit=None):
+        incomplete=None, sessions=None, refresh_error=None, login_limit=None, features=False,
+        wait_for_logins=0, slow_nested=False, lose_peer=False):
     events = []
+    refused = threading.Event()
+    lost = threading.Event()
+    scanned = threading.Event()
 
     class Handler(FTPHandler):
         authorizer = DummyAuthorizer()
@@ -54,10 +58,27 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
 
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
-            if cmd == "USER" and login_limit and events.count("USER") > login_limit[0]:
+            if cmd == "USER" and login_limit and events.count("USER") > login_limit[0] and not scanned.is_set():
+                if lose_peer:
+                    if events.count("USER") >= wait_for_logins:
+                        refused.set()
+                    if not refused.wait(3):
+                        return self.respond("451 Expected two concurrent refusals")
                 self.respond(login_limit[1])
                 self.close_when_done()
+                if events.count("USER") >= wait_for_logins:
+                    refused.set()
                 return
+            if wait_for_logins and cmd == "LIST" and arg == ("/batch/sub" if slow_nested else "/batch"):
+                if not refused.wait(3):
+                    return self.respond("451 Expected overlapping logins")
+                if lose_peer and not lost.wait(3):
+                    return self.respond("451 Expected a failed transfer")
+                if slow_nested:
+                    # Keep the scanner's only session occupied beyond the
+                    # first retry delay, then allow another login.
+                    time.sleep(.75)
+                    scanned.set()
             if incomplete and (line == incomplete or line.startswith(incomplete + " ")):
                 return self.respond("350 Waiting for more information.")
             if sessions is not None:
@@ -67,12 +88,20 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
                     if refresh_error == 421:
                         self.close_when_done()
                     return
+            if cmd == "RETR" and lose_peer and not lost.is_set():
+                if events.count("RETR") == 1:
+                    if not refused.wait(3):
+                        return self.respond("451 Expected concurrent refusals")
+                    time.sleep(.15)
+                elif events.count("RETR") == 2:
+                    lost.set()
+                    return self.respond("550 Cannot read file")
             if cmd == "RETR" and delay_download:
                 time.sleep(delay_download)
             super().pre_process_command(line, cmd, arg)
 
         def ftp_FEAT(self, line):
-            if epsv_error or allo_code or incomplete:
+            if features or epsv_error or allo_code or incomplete:
                 return super().ftp_FEAT(line)
             self.respond("502 Features unavailable")
 
@@ -90,7 +119,8 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
 
     Handler.authorizer.add_user("client", "loopback-test", str(root), perm="elradfmwMT")
     loop = IOLoop()
-    server = FTPServer((address, 0), Handler, ioloop=loop)
+    server_class = ThreadedFTPServer if wait_for_logins else FTPServer
+    server = server_class((address, 0), Handler, ioloop=loop)
     thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
     thread.start()
     try:
@@ -181,6 +211,85 @@ def reuse_login(tmp, root):
             assert events.count("USER") <= allowed and events.count("FEAT") == 1, (command, events)
     assert (target / "batch/test.bin").read_bytes() == (local / "test.bin").read_bytes()
     print("PASS CLI reuses its initial login for scans and single-session commands")
+
+
+def download_start(tmp, root):
+    # One account slot is sufficient to scan and download a file or flat
+    # folder. Count distinct logins, including connections with no RETR.
+    folder = root / "album"
+    folder.mkdir()
+    for i in range(12):
+        item = folder / str(i)
+        item.write_bytes(bytes([i]) * (1024 + i))
+        os.utime(item, (1600000000 + i,) * 2)
+    for workers, name in ((1, "/album/0"), (1, "/album"), (2, "/album")):
+        target = tmp / f"get-{workers}-{Path(name).name}"
+        target.mkdir()
+        sessions = {}
+        with ftp(root, "127.0.0.1", features=True, sessions=sessions) as (port, commands):
+            run("127.0.0.1", port, "-j", str(workers), "--fixed-workers", "download", name, target)
+        assert commands.count("USER") <= workers, sessions
+        scan = next(iter(sessions.values()))
+        assert "MLSD" in scan and "LIST" in scan and "RETR" in scan, sessions
+        assert scan.index("LIST") < scan.index("RETR"), scan
+        files = [folder / "0"] if name.endswith("/0") else list(folder.iterdir())
+        assert commands.count("RETR") == len(files), sessions
+        for item in files:
+            copy = target / item.name if len(files) == 1 else target / "album" / item.name
+            assert copy.read_bytes() == item.read_bytes() and copy.stat().st_mtime == item.stat().st_mtime
+    print("PASS normal FTP downloads reuse their scanner after a complete listing")
+
+
+def interrupted_download_start(tmp):
+    # Pause LIST until we see the second login, then drop the scanner.
+    # Its replacement sees a nested tree. Holding the scanner until the
+    # end would block once the producer fills the ready queue.
+    root = tmp / "ftp"
+    source = root / "album"
+    source.mkdir(parents=True)
+    target = tmp / "out"
+    target.mkdir()
+    for i in range(4):
+        (source / str(i)).write_bytes(bytes([i]) * 100)
+    warm = threading.Event()
+    released = threading.Event()
+    commands = []
+
+    class Handler(FTPHandler):
+        authorizer = DummyAuthorizer()
+
+        def pre_process_command(self, line, cmd, arg):
+            commands.append(cmd)
+            if cmd == "USER" and commands.count("USER") == 2:
+                warm.set()
+            if cmd == "LIST" and arg == "/album" and not released.is_set():
+                if not warm.wait(3):
+                    return self.respond("451 No overlapping login")
+                (source / "sub").mkdir()
+                (source / "sub/later").write_bytes(b"second listing")
+                released.set()
+                self.respond("421 Try again")
+                self.close_when_done()
+                return
+            super().pre_process_command(line, cmd, arg)
+
+    Handler.authorizer.add_user("client", "loopback-test", str(root), perm="elr")
+    server = ThreadedFTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
+    thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+    thread.start()
+    try:
+        run("127.0.0.1", server.socket.getsockname()[1], "-j", "2", "--retries", "1",
+            "download", "/album", target)
+    finally:
+        server.close_all()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+    assert released.is_set() and commands.count("RETR") == 5, commands
+    assert commands[:commands.index("RETR")].count("LIST") >= 3, commands
+    for item in source.rglob("*"):
+        if item.is_file():
+            assert (target / item.relative_to(root)).read_bytes() == item.read_bytes()
+    print("PASS download workers wait for a fresh listing after an interrupted scan")
 
 
 def upload_start(tmp, workers, fault=None, policy=None):
@@ -366,6 +475,136 @@ def busy_logins(tmp):
     print("PASS adaptive transfers keep healthy sessions after login limits")
 
 
+def busy_retry_listing(tmp, limit):
+    # On 425 the scanner is still logged in beside its pending peer.
+    # On 421 a late peer can claim the scanner's only login during backoff.
+    root = tmp / "server"
+    source = root / "batch"
+    source.mkdir(parents=True)
+    for i in range(3):
+        (source / str(i)).write_bytes(str(i).encode())
+    active = set()
+    peer = threading.Event()
+    disconnected = threading.Event()
+    events = []
+
+    class Handler(FTPHandler):
+        authorizer = DummyAuthorizer()
+
+        def on_disconnect(self):
+            active.discard(self)
+            disconnected.set()
+
+        def pre_process_command(self, line, cmd, arg):
+            events.append(cmd)
+            if cmd == "USER":
+                if events.count("USER") == 2:
+                    peer.set()
+                    if limit == 1:
+                        disconnected.wait(2)
+                if len(active) >= limit:
+                    self.respond("421 No session available")
+                    self.close_when_done()
+                    return
+                active.add(self)
+            if cmd == "LIST" and arg == "/batch" and events.count("LIST") == 2:
+                if not peer.wait(2):
+                    return self.respond("451 Expected a concurrent login")
+                if limit == 2:
+                    return self.respond("425 Cannot open data channel")
+                self.respond("421 Closing")
+                self.close_when_done()
+                return
+            super().pre_process_command(line, cmd, arg)
+
+    Handler.authorizer.add_user("client", "loopback-test", str(root), perm="elradfmwMT")
+    server = ThreadedFTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
+    thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+    thread.start()
+    try:
+        run("127.0.0.1", server.socket.getsockname()[1], "--retries", "1", "-j", "2", "download", "/batch", tmp)
+    finally:
+        server.close_all()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+    assert events.count("LIST") == 3 and events.count("RETR") == 3, events
+    assert events.index("RETR") > max(i for i, cmd in enumerate(events) if cmd == "LIST"), events
+    assert all(p.read_bytes() == (tmp / "batch" / p.name).read_bytes() for p in source.iterdir())
+    print("PASS a retried listing can reclaim its login with a server limit of", limit)
+
+
+def busy_download_start(tmp):
+    # Let every concurrent login fail before the complete inventory
+    # releases the scanner. None may use a previous refusal's retry.
+    base = tmp / "overlap"
+    root = base / "server"
+    source = root / "batch"
+    source.mkdir(parents=True)
+    for i in range(8):
+        (source / str(i)).write_bytes(bytes([i]) * 1024)
+    with ftp(root, "127.0.0.1", login_limit=(1, "421 No session available"),
+             features=True, wait_for_logins=8) as (port, events):
+        run("127.0.0.1", port, "--retries", "1", "-j", "8", "download", "/batch", base)
+    assert events.count("USER") == events.count("RETR") == 8, events
+    assert all(p.read_bytes() == (base / "batch" / p.name).read_bytes() for p in source.iterdir())
+    print("PASS simultaneous refusals preserve the download scanner and retry budgets")
+
+
+def busy_nested_download(tmp):
+    root = tmp / "server"
+    source = root / "batch"
+    (source / "sub").mkdir(parents=True)
+    (source / "first").write_bytes(b"first")
+    (source / "sub/next").write_bytes(b"next")
+    with ftp(root, "127.0.0.1", login_limit=(1, "421 No session available"),
+             features=True, wait_for_logins=2, slow_nested=True) as (port, events):
+        run("127.0.0.1", port, "--retries", "1", "-j", "1", "download", "/batch", tmp)
+    assert events.count("USER") == 2 and events.count("RETR") == 2, events
+    assert (tmp / "batch/first").read_bytes() == b"first"
+    assert (tmp / "batch/sub/next").read_bytes() == b"next"
+    print("PASS busy workers wait for a nested scan to release its only session")
+
+
+def busy_lost_peer(tmp):
+    # Two refusals hand off two files while a healthy worker runs.
+    # Its next RETR fails, leaving one retry ahead of a full queue.
+    root = tmp / "server"
+    source = root / "batch"
+    sub = source / "sub"
+    sub.mkdir(parents=True)
+    for i in range(4200):
+        ((source if i < 500 else sub) / str(i)).write_bytes(str(i).encode())
+    with ftp(root, "127.0.0.1", login_limit=(2, "421 No session available"), features=True,
+             wait_for_logins=4, slow_nested=True, lose_peer=True) as (port, events):
+        run("127.0.0.1", port, "--retries", "1", "-j", "3", "download", "/batch", tmp,
+            failure="550 Cannot read file")
+    assert events.count("RETR") == 4200, events[-20:]
+    targets = [p for p in (tmp / "batch").rglob("*") if p.is_file()]
+    assert len(targets) == 4199
+    for p in targets:
+        assert p.read_bytes() == (root / p.relative_to(tmp)).read_bytes()
+    print("PASS a second handed-off file cannot block the scanner after the first fails")
+
+
+def busy_large_download(tmp):
+    # Fill the queue twice, then make the scanner list another directory.
+    # Only the original session can authenticate for this entire run.
+    root = tmp / "server"
+    source = root / "batch"
+    (source / "sub").mkdir(parents=True)
+    (source / "sub/next").write_bytes(b"nested")
+    for i in range(5200):
+        (source / str(i)).write_bytes(str(i).encode())
+    with ftp(root, "127.0.0.1", features=True, login_limit=(1, "421 No session available")) as (port, events):
+        run("127.0.0.1", port, "--retries", "1", "-j", "4", "download", "/batch", tmp)
+    assert 1 < events.count("USER") <= 5 and events.count("RETR") == 5201, events[-20:]
+    assert "LIST" in events[events.index("RETR") + 1:], events[-20:]
+    for p in source.rglob("*"):
+        if p.is_file():
+            assert (tmp / p.relative_to(root)).read_bytes() == p.read_bytes()
+    print("PASS a full queue borrows and returns the only session before the next listing")
+
+
 def main():
     config_logging(level=logging.ERROR)
     with tempfile.TemporaryDirectory() as folder:
@@ -376,6 +615,8 @@ def main():
         allocation(tmp, root)
         incomplete_commands(tmp, root)
         reuse_login(tmp, root)
+        download_start(tmp, root)
+        interrupted_download_start(tmp / "retry-start")
         upload_start(tmp / "single", 1)
         for policy in ("--resume", "--skip", "--newer"):
             upload_start(tmp / policy, 2, policy=policy)
@@ -387,6 +628,13 @@ def main():
             server.mkdir()
             desktop_login(tmp / f"desktop-{code}", server, refresh_error=code)
         busy_logins(tmp / "busy")
+        for limit in (1, 2):
+            busy_retry_listing(tmp / f"retry-{limit}", limit)
+        busy_download_start(tmp / "warm-busy")
+        busy_nested_download(tmp / "nested-busy")
+        if "--large-admission" in sys.argv:
+            busy_large_download(tmp / "large-busy")
+            busy_lost_peer(tmp / "lost-peer")
         if "--slow-greeting" in sys.argv:
             slow_login(tmp, root)
         with ftp(root, "127.0.0.1") as (port, events):
