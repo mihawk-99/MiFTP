@@ -2961,10 +2961,533 @@ class PublicationTest(unittest.TestCase):
                         self.assertEqual(reads[0].read_bytes(), b"z" * len(data))
                         reads[0].unlink()
 
+    def test_new_upload_restricts_only_known_wider_creation_modes(self):
+        write(self.client, b"private", MIDDLE)
+        for profile in ("direct", "list", "listed", "incomplete", "missing", "no-list", "unsupported",
+                        "ignored", "stricter", "generic", "incomplete-lost", "mlsd-mode", "stat-mode"):
+            for verify in (False, True):
+                with self.subTest(profile=profile, verify=verify):
+                    self.target.unlink(missing_ok=True)
+                    self.client.chmod(0o644 if profile == "generic" else 0o600)
+                    created = 0o400 if profile == "stricter" else 0o644
+                    commands, stages = [], []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            if profile in ("direct", "incomplete", "incomplete-lost"):
+                                return super().ftp_FEAT(line)
+                            if profile == "list":
+                                return self.respond("211 End")
+                            self.respond("211-Features\r\n SIZE\r\n MLST type*;size*;modify*;unique*;\r\n211 End")
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            commands.append(cmd)
+                            return super().process_command(cmd, *args, **kwargs)
+
+                        def on_file_received(self, path):
+                            stages.append(Path(path))
+                            stages[-1].chmod(created)
+
+                        def ftp_MLST(self, path):
+                            saved = self._current_facts
+                            if profile == "stat-mode":
+                                self._current_facts = [*saved, "unix.mode"]
+                            if profile.startswith("incomplete"):
+                                self._current_facts = [f for f in saved if f != "unix.mode"]
+                            try:
+                                return super().ftp_MLST(path)
+                            finally:
+                                self._current_facts = saved
+
+                        def ftp_MLSD(self, path):
+                            if profile in ("no-list", "stat-mode"):
+                                return self.respond("502 Not implemented.")
+                            saved = self._current_facts
+                            if profile == "mlsd-mode":
+                                self._current_facts = [*saved, "unix.mode"]
+                            if profile.startswith("incomplete"):
+                                self._current_facts = [f for f in saved if f != "unix.mode"]
+                            try:
+                                return super().ftp_MLSD(path)
+                            finally:
+                                self._current_facts = saved
+
+                        def ftp_LIST(self, path):
+                            if (profile in ("missing", "no-list", "stat-mode", "mlsd-mode") or
+                                    profile == "incomplete-lost" and "SITE CHMOD" in commands):
+                                return self.respond("502 Not implemented.")
+                            return super().ftp_LIST(path)
+
+                        def ftp_SITE_CHMOD(self, path, mode):
+                            if profile == "unsupported":
+                                return self.respond("502 Not implemented.")
+                            if profile == "ignored":
+                                return self.respond("200 OK.")
+                            return super().ftp_SITE_CHMOD(path, mode)
+
+                    flags = ["--verify"] if verify else []
+                    with server(self.remote, Handler) as run:
+                        result = run(*flags, "upload", self.client, "/")
+                    after = commands[commands.index("STOR")+1:]
+                    reject = profile in ("ignored", "unsupported", "incomplete-lost")
+                    change = profile not in ("missing", "no-list", "stricter", "generic")
+                    self.assertEqual(result.returncode, int(reject), (result, after))
+                    self.assertEqual(after.count("SITE CHMOD"), int(change), after)
+                    self.assertEqual(after.count("RNTO"), int(not reject), after)
+                    if profile in ("direct", "generic"):
+                        self.assertNotIn("LIST", after)
+                        self.assertNotIn("MLSD", after)
+                    if reject:
+                        self.assertFalse(self.target.exists(), result)
+                        self.assertIn("permissions", result.stderr)
+                    else:
+                        self.assertEqual(self.target.read_bytes(), b"private")
+                        self.assertEqual(self.target.stat().st_mode & 0o777, 0o600 if change else created)
+                        self.target.unlink()
+                    for stage in stages:
+                        if stage.exists():
+                            self.assertIn(stage.name, result.stderr)
+                            stage.unlink()
+
+    def test_new_private_upload_rechecks_equivalent_stage_views(self):
+        write(self.client, b"client", MIDDLE)
+        self.client.chmod(0o600)
+        for missing in ("unix.mode", "size"):
+            for partial_before in (True, False):
+                for change in ("none", "mode", "identity"):
+                    with self.subTest(missing=missing, partial_before=partial_before, change=change):
+                        self.target.unlink(missing_ok=True)
+                        reads = []
+
+                        class Handler(FTPHandler):
+                            def on_file_received(self, path):
+                                Path(path).chmod(0o644)
+
+                            def ftp_MLST(self, path):
+                                saved = self._current_facts
+                                if partial_before != bool(reads):
+                                    self._current_facts = [f for f in saved if f != missing]
+                                try:
+                                    return super().ftp_MLST(path)
+                                finally:
+                                    self._current_facts = saved
+
+                            def ftp_MLSD(self, path):
+                                # Only LIST supplies a symbolic mode.
+                                saved = self._current_facts
+                                self._current_facts = [f for f in saved if f != "unix.mode"]
+                                try:
+                                    return super().ftp_MLSD(path)
+                                finally:
+                                    self._current_facts = saved
+
+                            def ftp_RETR(self, path):
+                                stage = Path(path)
+                                reads.append(stage)
+                                data = stage.read_bytes()
+                                if change == "mode":
+                                    stage.chmod(0o644)
+                                elif change == "identity":
+                                    copy = stage.with_name("replacement")
+                                    write(copy, b"edited", stage.stat().st_mtime)
+                                    copy.chmod(0o600)
+                                    copy.replace(stage)
+                                return self.push_dtp_data(data, cmd="RETR")
+
+                        with server(self.remote, Handler) as run:
+                            result = run("--verify", "--retries", "1", "upload", self.client, "/")
+                        self.assertEqual(len(reads), 1, result)
+                        self.assertEqual(result.returncode, int(change != "none"), result)
+                        if change == "none":
+                            self.assertEqual(self.target.read_bytes(), b"client")
+                            self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+                        else:
+                            self.assertFalse(self.target.exists())
+                            self.assertIn(reads[0].name, result.stderr)
+                            self.assertEqual(reads[0].read_bytes(), b"edited" if change == "identity" else b"client")
+                            reads[0].unlink()
+
+    def test_new_private_upload_keeps_permissions_across_partial_facts(self):
+        write(self.client, b"client", MIDDLE)
+        self.client.chmod(0o600)
+        for profile in ("list", "no-mlsd", "no-size", "mlsd-no-size", "advertised"):
+            for verify in (False, True):
+                with self.subTest(profile=profile, verify=verify):
+                    self.target.unlink(missing_ok=True)
+                    commands = []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            if profile == "list":
+                                return self.respond("211 End")
+                            if profile == "mlsd-no-size":
+                                return self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n211 End")
+                            if profile == "no-size":
+                                return self.respond("211-Features\r\n SIZE\r\n MLST type*;size*;modify*;unique*;\r\n211 End")
+                            return super().ftp_FEAT(line)
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            commands.append(cmd)
+                            return super().process_command(cmd, *args, **kwargs)
+
+                        def on_file_received(self, path):
+                            Path(path).chmod(0o644)
+
+                        def ftp_MLST(self, path):
+                            saved = self._current_facts
+                            self._current_facts = [f for f in saved if f != "unix.mode"]
+                            if profile == "no-size":
+                                self._current_facts = [f for f in self._current_facts if f != "size"] + ["unix.mode"]
+                            try:
+                                return super().ftp_MLST(path)
+                            finally:
+                                self._current_facts = saved
+
+                        def ftp_MLSD(self, path):
+                            if profile == "no-mlsd":
+                                return self.respond("502 Not implemented.")
+                            if profile not in ("mlsd-no-size", "advertised"):
+                                return super().ftp_MLSD(path)
+                            saved = self._current_facts
+                            self._current_facts = [f for f in saved if f not in ("unix.mode", "size")] + ["unix.mode"]
+                            try:
+                                return super().ftp_MLSD(path)
+                            finally:
+                                self._current_facts = saved
+
+                        def ftp_SIZE(self, path):
+                            if profile in ("mlsd-no-size", "advertised"):
+                                return self.respond("502 Not implemented.")
+                            return super().ftp_SIZE(path)
+
+                        def ftp_LIST(self, path):
+                            if profile in ("no-size", "mlsd-no-size", "advertised"):
+                                return self.respond("502 Not implemented.")
+                            return super().ftp_LIST(path)
+
+                    flags = ["--verify"] if verify else []
+                    with server(self.remote, Handler) as run:
+                        result = run(*flags, "upload", self.client, "/")
+                    after = commands[commands.index("STOR") + 1:]
+                    self.assertEqual(result.returncode, 0, (result, after))
+                    self.assertEqual(after.count("SITE CHMOD"), 1, after)
+                    self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(self.target.read_bytes(), b"client")
+                    if profile == "list":
+                        self.assertEqual(after.count("LIST"), 2 + int(verify), after)
+
+    def test_new_private_upload_checks_deferred_list_permissions(self):
+        write(self.client, b"client", MIDDLE)
+        self.client.chmod(0o600)
+        for created in (0o600, 0o644):
+            for verify in (False, True):
+                with self.subTest(created=created, verify=verify):
+                    self.target.unlink(missing_ok=True)
+                    stages, lists = [], []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            self.respond("211 End")
+
+                        def ftp_SIZE(self, path):
+                            self.respond("502 Not implemented.")
+
+                        def on_file_received(self, path):
+                            stages.append(Path(path))
+                            stages[-1].chmod(created)
+
+                        def ftp_LIST(self, path):
+                            if stages:
+                                lists.append(path)
+                                if len(lists) == 1:
+                                    return self.respond("550 Permission denied.")
+                            return super().ftp_LIST(path)
+
+                    flags = ["--verify"] if verify else []
+                    with server(self.remote, Handler) as run:
+                        result = run(*flags, "--retries", "1", "upload", self.client, "/")
+                    self.assertEqual(len(stages), 1, result)
+                    self.assertEqual(len(lists), 2, result)
+                    self.assertEqual(result.returncode, int(created != 0o600), result)
+                    if created == 0o600:
+                        self.assertEqual(self.target.read_bytes(), b"client")
+                        self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+                    else:
+                        self.assertFalse(self.target.exists())
+                        self.assertIn(stages[0].name, result.stderr)
+                        self.assertEqual(stages[0].read_bytes(), b"client")
+                        stages[0].unlink()
+
+    def test_new_private_upload_checks_first_mode_at_publication(self):
+        write(self.client, b"client", MIDDLE)
+        self.client.chmod(0o600)
+        target = self.target
+        for created, late_stat in ((0o600, False), (0o644, False), (0o600, True), (0o644, True)):
+            for verify in (False, True):
+                with self.subTest(created=created, late_stat=late_stat, verify=verify):
+                    target.unlink(missing_ok=True)
+                    stages, fallback, commands = [], [], []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n211 End")
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            commands.append(cmd)
+                            return super().process_command(cmd, *args, **kwargs)
+
+                        def on_file_received(self, path):
+                            stages.append(Path(path))
+                            stages[-1].chmod(created)
+
+                        def ftp_LIST(self, path):
+                            return self.respond("502 Not implemented.")
+
+                        def ftp_MLST(self, path):
+                            if stages and Path(path) == target:
+                                fallback.append(path)
+                                return self.respond("550 Permission denied.")
+                            if not fallback or not late_stat:
+                                return super().ftp_MLST(path)
+                            saved = self._current_facts
+                            self._current_facts = [*saved, "unix.mode"]
+                            try:
+                                return super().ftp_MLST(path)
+                            finally:
+                                self._current_facts = saved
+
+                        def ftp_MLSD(self, path):
+                            if not fallback:
+                                return super().ftp_MLSD(path)
+                            saved = self._current_facts
+                            # If the listing omits Unique, its confirmation
+                            # can be the first MLST to disclose the mode.
+                            self._current_facts = ([f for f in saved if f != "unique"] if late_stat
+                                                   else [*saved, "unix.mode"])
+                            try:
+                                return super().ftp_MLSD(path)
+                            finally:
+                                self._current_facts = saved
+
+                    flags = ["--verify"] if verify else []
+                    with server(self.remote, Handler) as run:
+                        result = run(*flags, "--retries", "1", "upload", self.client, "/")
+                    allowed = created == 0o600
+                    self.assertTrue(fallback, commands)
+                    self.assertEqual(result.returncode, int(not allowed), (result, commands))
+                    self.assertEqual(len(stages), 1, commands)
+                    self.assertEqual(commands.count("RNTO"), int(allowed), commands)
+                    self.assertNotIn("SITE CHMOD", commands)
+                    if allowed:
+                        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                    else:
+                        self.assertFalse(target.exists())
+                        self.assertEqual(stages[0].read_bytes(), b"client")
+                        self.assertIn(stages[0].name, result.stderr)
+                        stages[0].unlink()
+
+    def test_new_private_upload_stops_on_conflicting_stage_views(self):
+        write(self.client, b"client", MIDDLE)
+        self.client.chmod(0o600)
+        target = self.target
+        for case in ("identity", "mode", "list-mode", "partial", "disagree"):
+            for verify in (False, True):
+                with self.subTest(case=case, verify=verify):
+                    target.unlink(missing_ok=True)
+                    stages, changed, commands = [], [], []
+
+                    def replace(stage):
+                        changed.append(stage)
+                        if case in ("mode", "list-mode"):
+                            stage.chmod(0o644)
+                            return
+                        copy = stage.with_name("replacement")
+                        write(copy, b"client", stage.stat().st_mtime)
+                        copy.chmod(0o644 if case == "partial" else 0o600)
+                        copy.replace(stage)
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            if case == "partial":
+                                return super().ftp_FEAT(line)
+                            if case == "list-mode":
+                                return self.respond("211 End")
+                            self.respond("211-Features\r\n SIZE\r\n MLST type*;size*;modify*;unique*;\r\n211 End")
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            commands.append(cmd)
+                            return super().process_command(cmd, *args, **kwargs)
+
+                        def on_file_received(self, path):
+                            stages.append(Path(path))
+                            stages[-1].chmod(0o644)
+
+                        def ftp_SIZE(self, path):
+                            if case == "list-mode" and stages and not changed and Path(path) == target:
+                                replace(stages[0])
+                            return super().ftp_SIZE(path)
+
+                        def ftp_MLST(self, path):
+                            if stages and not changed and case in ("identity", "mode") and Path(path) == target:
+                                replace(stages[0])
+                                return self.respond("550 Permission denied.")
+                            if not stages or changed or case != "partial" or Path(path) != stages[0]:
+                                return super().ftp_MLST(path)
+                            saved = self._current_facts
+                            self._current_facts = [f for f in saved if f != "size"]
+                            result = super().ftp_MLST(path)
+                            self._current_facts = saved
+                            replace(stages[0])
+                            return result
+
+                        def ftp_MLSD(self, path):
+                            saved = self._current_facts
+                            if case == "disagree":
+                                self._current_facts = [*saved, "unix.mode"]
+                            try:
+                                return super().ftp_MLSD(path)
+                            finally:
+                                self._current_facts = saved
+
+                        def ftp_LIST(self, path):
+                            if case == "disagree" and stages and not changed:
+                                replace(stages[0])
+                            return super().ftp_LIST(path)
+
+                    flags = ["--verify"] if verify else []
+                    with server(self.remote, Handler) as run:
+                        result = run(*flags, "--retries", "1", "upload", self.client, "/")
+                    self.assertEqual(result.returncode, 1, (result, commands))
+                    self.assertEqual(stages, changed, commands)
+                    self.assertEqual(len(changed), 1, commands)
+                    self.assertEqual(commands.count("SITE CHMOD"), int(case in ("identity", "mode", "list-mode")), commands)
+                    self.assertNotIn("DELE", commands)
+                    self.assertNotIn("RNTO", commands)
+                    self.assertFalse(target.exists())
+                    self.assertEqual(changed[0].read_bytes(), b"client")
+                    self.assertIn(changed[0].name, result.stderr)
+                    changed[0].unlink()
+
+    def test_new_private_upload_rechecks_mlst_identity_when_listings_lack_it(self):
+        write(self.client, b"client", MIDDLE)
+        self.client.chmod(0o600)
+        target = self.target
+        for machine in (False, True):
+            for change in ("none", "read", "publish", "chmod"):
+                with self.subTest(machine=machine, change=change):
+                    target.unlink(missing_ok=True)
+                    stages, swaps, commands = [], [], []
+
+                    def replace(stage):
+                        swaps.append(stage)
+                        copy = stage.with_name("replacement")
+                        write(copy, b"edited", stage.stat().st_mtime)
+                        copy.chmod(stage.stat().st_mode & 0o777)
+                        copy.replace(stage)
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            self.respond("211-Features\r\n SIZE\r\n MLST type*;size*;modify*;unique*;\r\n211 End")
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            commands.append(cmd)
+                            return super().process_command(cmd, *args, **kwargs)
+
+                        def on_file_received(self, path):
+                            stages.append(Path(path))
+                            stages[-1].chmod(0o644)
+
+                        def ftp_MLSD(self, path):
+                            if not machine:
+                                return self.respond("502 Not implemented.")
+                            saved = self._current_facts
+                            self._current_facts = [f for f in saved if f != "unique"]
+                            try:
+                                return super().ftp_MLSD(path)
+                            finally:
+                                self._current_facts = saved
+
+                        def ftp_MLST(self, path):
+                            if stages and not swaps and change == "publish" and Path(path) == target:
+                                replace(stages[0])
+                                return self.respond("550 File unavailable.")
+                            return super().ftp_MLST(path)
+
+                        def ftp_SITE_CHMOD(self, path, mode):
+                            if change == "chmod" and not swaps:
+                                replace(Path(path))
+                            return super().ftp_SITE_CHMOD(path, mode)
+
+                        def ftp_RETR(self, path):
+                            if change == "read" and not swaps:
+                                data = Path(path).read_bytes()
+                                replace(Path(path))
+                                return self.push_dtp_data(data, cmd="RETR")
+                            return super().ftp_RETR(path)
+
+                    with server(self.remote, Handler) as run:
+                        result = run("--verify", "--retries", "1", "upload", self.client, "/")
+                    changed = change != "none"
+                    self.assertEqual(len(stages), 1, commands)
+                    self.assertEqual(bool(swaps), changed, (result, commands))
+                    self.assertEqual(result.returncode, int(changed), (result, commands))
+                    self.assertNotIn("DELE", commands)
+                    if changed:
+                        self.assertFalse(target.exists())
+                        self.assertIn(stages[0].name, result.stderr)
+                        self.assertEqual(stages[0].read_bytes(), b"edited")
+                        stages[0].unlink()
+                    else:
+                        self.assertEqual(target.read_bytes(), b"client")
+                        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
     def test_upload_private_permissions(self):
         for options in ([], ["--newer"], ["--resume"]):
             with self.subTest(options=options):
                 self.check_permissions(options, deny=False)
+
+    def test_new_private_upload_rechecks_list_date_after_readback(self):
+        write(self.client, b"client", MIDDLE)
+        self.client.chmod(0o600)
+        for change in (False, True):
+            with self.subTest(change=change):
+                self.target.unlink(missing_ok=True)
+                reads, commands = [], []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        self.respond("211 End")
+
+                    def process_command(self, cmd, *args, **kwargs):
+                        commands.append(cmd)
+                        return super().process_command(cmd, *args, **kwargs)
+
+                    def on_file_received(self, path):
+                        stage = Path(path)
+                        os.utime(stage, (MIDDLE, MIDDLE))
+                        stage.chmod(0o644)
+
+                    def ftp_RETR(self, path):
+                        stage = Path(path)
+                        reads.append(stage)
+                        data = stage.read_bytes()
+                        if change:
+                            write(stage, b"edited", EARLY)
+                        return self.push_dtp_data(data, cmd="RETR")
+
+                with server(self.remote, Handler) as run:
+                    result = run("--verify", "--retries", "1", "upload", self.client, "/")
+                self.assertEqual(len(reads), 1, commands)
+                self.assertEqual(result.returncode, int(change), (result, commands))
+                self.assertNotIn("DELE", commands)
+                self.assertEqual(commands[commands.index("STOR") + 1:].count("LIST"), 3, commands)
+                if change:
+                    self.assertFalse(self.target.exists())
+                    self.assertIn(reads[0].name, result.stderr)
+                    self.assertEqual(reads[0].read_bytes(), b"edited")
+                    reads[0].unlink()
+                else:
+                    self.assertEqual(self.target.read_bytes(), b"client")
 
     def test_upload_permission_refusal(self):
         self.check_permissions([], deny=True)

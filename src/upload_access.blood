@@ -16,6 +16,8 @@ priv fn upload_info(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
 priv struct UploadSnapshot {
     entry: RemoteEntry
     unique: str
+    // Recheck the same combination of MLST and listing facts after a readback.
+    creation: bool = false
 }
 
 // MLST and MLSD may pad the same UTC fraction differently between
@@ -71,12 +73,119 @@ priv fn access_bits(mode: str) -> Option<u32> {
     .None
 }
 
+priv fn creation_limit(before: Option<std.sys.Stat>) -> u32 {
+    let source = if before is .Some(st) { st.mode.to_u32() & 0o777 } else { 0o777u32 }
+    if (source & 0o644) != 0o644 { source } else { 0o777u32 }
+}
+
+// A fallback can be the first reply with UNIX.mode. By this point a
+// readback may have finished. Never publish a known wider mode or
+// introduce an unchecked metadata write after verification.
+priv fn creation_allowed(entry: RemoteEntry, limit: u32) -> bool {
+    if limit != 0o777 && access_bits(entry.mode) is .Some(bits) { return (bits & limit) == bits }
+    true
+}
+
+// Keep a partial MLST until we have checked it against the other view.
+// Size and UNIX.mode are optional facts and can arrive independently.
+priv fn creation_stat(mut cli: FtpClient, path: str, size: u64, mut owned: bool) -> Option<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if !cli.feat.mlst { return .None }
+    let probe = probe_mlst(mut cli, path)?
+    if probe is .Missing { fail unconfirmed_stage(mut owned, path) }
+    if move probe is .Found(entry) {
+        if entry.is_dir || entry.is_symlink || (entry.size_known && entry.size != size) {
+            fail unconfirmed_stage(mut owned, path)
+        }
+        return .Some(move entry)
+    }
+    .None
+}
+
+// Keep every fact supplied by a fresh MLST, even if a different
+// omission in the listing prompted that stat. Check conflicts separately.
+priv fn complete_stage_facts(mut row: RemoteEntry, fresh: RemoteEntry) {
+    if access_bits(row.mode) is .None { row.mode = fresh.mode.clone() }
+    if row.stamp is .Missing { row.stamp = fresh.stamp.clone() }
+    if remote_time_ns(row.modify) is .None && remote_time_ns(fresh.modify) is .Some(_) {
+        row.modify = fresh.modify.clone()
+    }
+}
+
+priv fn creation_access(mut cli: FtpClient, path: str, size: u64, mut owned: bool) -> Option<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let direct = cli.feat.unix_mode
+    let stat: Option<RemoteEntry> = if direct { creation_stat(mut cli, path, size, mut owned)? } else { .None }
+    if stat is .Some(entry) && entry.size_known && !entry.mode.is_empty() { return move stat }
+
+    let folder = parent_remote_dir(path)
+    let mode = ""
+    let name = basename_of(path)
+    let check = ListingCheck { by_name: true }
+    let views = try {
+        let rows = read_views(mut cli, folder, true, mut mode, name, "", mut check) { _ => }?
+        check_name(check, folder, name)?
+        move rows
+    } catch {
+        FtpError { msg } => fail unconfirmed_stage(mut owned, path, msg)
+    }
+    if move views is .Some(rows) {
+        for row in move rows {
+            if row.is_dir || row.is_symlink || (row.size_known && row.size != size) {
+                fail unconfirmed_stage(mut owned, path)
+            }
+            // LIST can supply the mode while only MLST identifies the stage.
+            // Retain that identity and UTC time across CHMOD and readback.
+            if !direct && (access_bits(row.mode) is .None || !row.size_known ||
+                           row.stamp is .Missing || remote_time_ns(row.modify) is .None) {
+                stat = creation_stat(mut cli, path, size, mut owned)?
+                if stat is .Some(entry) { complete_stage_facts(mut row, entry) }
+            }
+            if stat is .Some(entry) && (try confirm_listed_stage(mut cli, path, entry, mut row)).ok() != .Some(true) {
+                fail unconfirmed_stage(mut owned, path)
+            }
+            if !row.size_known {
+                // A joined LIST column still needs independent SIZE confirmation.
+                if !row.joined_size && stat is .Some(entry) && entry.size_known {
+                    row.size = entry.size
+                    row.size_known = true
+                } else { require_listing_size(mut cli, path, mut row)? }
+                if row.size != size { fail unconfirmed_stage(mut owned, path) }
+            }
+            return .Some(move row)
+        }
+    }
+    if !direct { stat = creation_stat(mut cli, path, size, mut owned)? }
+    if move stat is .Some(entry) {
+        if !entry.size_known {
+            require_listing_size(mut cli, path, mut entry)?
+            if entry.size != size { fail unconfirmed_stage(mut owned, path) }
+        }
+        return .Some(move entry)
+    }
+    .None
+}
+
+priv fn creation_proof(move entry: RemoteEntry, before_hash: bool) -> UploadCheck {
+    let unique = listing_unique(entry)
+    let saved = UploadSnapshot { entry: upload_version(move entry), unique, creation: before_hash }
+    if before_hash { .Inspected(move saved) } else { .Observed(move saved) }
+}
+
 // A legacy editor may have learned the permissions from LIST even
 // when the server cannot supply UNIX.mode in a targeted MLST.
-priv fn staged_access(mut cli: FtpClient, stage: str, size: u64, expected_time: Option<i64>, mut unique: str)
+priv fn staged_access(mut cli: FtpClient, stage: str, size: u64, expected_time: Option<i64>, mut unique: str,
+                      fresh: bool, mut owned: bool)
     -> (u32, RemoteEntry)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
+    if fresh {
+        if move creation_access(mut cli, stage, size, mut owned)? is .Some(entry) &&
+           access_bits(entry.mode) is .Some(bits) { return (bits, move entry) }
+        fail unconfirmed_stage(mut owned, stage, "Cannot verify permissions on the temporary upload")
+    }
     let current = if cli.sftp != 0 || cli.feat.unix_mode { probe_upload_info(mut cli, stage, mut unique)? }
                   else { remote_child(mut cli, stage, false)? }
     if current is .Some(entry) && !entry.is_symlink && !entry.is_dir && entry.size_known {
@@ -112,6 +221,8 @@ priv struct ListedStage {
     name: str
     size: u64
     mode: Option<u32> = .None
+    applied: bool = false
+    limit: u32 = 0o777
     previous: Option<RemoteEntry> = .None
 }
 
@@ -124,7 +235,7 @@ priv fn conflicting_upload(a: RemoteEntry, b: RemoteEntry) -> bool {
 }
 
 // The initial MLST can omit Size but still describe the uploaded object.
-// If the listing lacks a previously reported Unique or UTC timestamp,
+// If the listing lacks a reported Unique, UTC timestamp or UNIX.mode,
 // require a fresh stat before adjusting permissions or publishing it.
 priv fn confirm_listed_stage(mut cli: FtpClient, path: str, previous: RemoteEntry, mut current: RemoteEntry) -> bool
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
@@ -132,18 +243,15 @@ priv fn confirm_listed_stage(mut cli: FtpClient, path: str, previous: RemoteEntr
     if conflicting_upload(previous, current) { return false }
     let identity = previous.stamp is .Remote(_) && current.stamp is .Missing
     let time = remote_time_ns(previous.modify) is .Some(_) && remote_time_ns(current.modify) is .None
-    if !identity && !time { return true }
+    let mode = access_bits(previous.mode) is .Some(_) && access_bits(current.mode) is .None
+    if !identity && !time && !mode { return true }
     if !cli.feat.mlst { return false }
     let .Found(fresh) = probe_mlst(mut cli, path)? else { return false }
     if conflicting_upload(previous, fresh) || conflicting_upload(current, fresh) { return false }
-    if identity {
-        if fresh.stamp != previous.stamp { return false }
-        current.stamp = fresh.stamp.clone()
-    }
-    if time {
-        if remote_time_ns(fresh.modify) != remote_time_ns(previous.modify) { return false }
-        current.modify = fresh.modify.clone()
-    }
+    if mode && access_bits(fresh.mode) != access_bits(previous.mode) { return false }
+    if identity && fresh.stamp != previous.stamp { return false }
+    if time && remote_time_ns(fresh.modify) != remote_time_ns(previous.modify) { return false }
+    complete_stage_facts(mut current, fresh)
     true
 }
 
@@ -171,7 +279,7 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mu
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let name = basename_of(path)
-    let changed = false
+    let changed = stage.applied
     let previous = stage.previous.clone()
     let folder = parent_remote_dir(path)
     let file = join_remote_path(folder, stage.name)
@@ -194,7 +302,7 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mu
         for e in move entries {
             if e.name == stage.name {
                 if e.is_symlink || e.is_dir || (previous is .Some(saved) &&
-                   (try confirm_listed_stage(mut cli, file, saved, mut e)).ok() != .Some(true)) {
+                   (try confirm_listed_stage(mut cli, file, saved, mut e)).ok() != .Some(true)) || !creation_allowed(e, stage.limit) {
                     fail unconfirmed_stage(mut owned, file)
                 }
                 if !e.size_known || e.size != stage.size {
@@ -215,6 +323,9 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mu
         if !found { fail unconfirmed_stage(mut owned, file) }
         check_name(check, folder, name)?
         if stage.mode is .Some(bits) && mode != stage.mode {
+            if stage.applied {
+                fail unconfirmed_stage(mut owned, file, "Cannot retain remote permissions")
+            }
             if changed || mode is .None {
                 fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
             }
@@ -246,7 +357,22 @@ priv fn upload_still_matches(mut cli: FtpClient, stage: FileJob, proof: UploadCh
     match proof {
         .Ready | .Observed(_) | .Listed(_) => true,
         .Length => optional_size(mut cli, stage.remote_path)? == .Some(stage.size),
-        .Inspected(expected) => upload_snapshot(mut cli, stage.remote_path)? is .Some(current) && current == expected,
+        .Inspected(expected) => {
+            if expected.creation {
+                let ignored = false
+                let .Some(entry) = move creation_access(mut cli, stage.remote_path, stage.size, mut ignored)? else { return false }
+                // An optional fact can switch the lookup between MLST and
+                // LIST. Normalize only the two representations of this name
+                // and mode. Keep the full Unique, time and size comparison.
+                if entry.name != expected.entry.name && basename_of(entry.name) == basename_of(expected.entry.name) {
+                    entry.name = expected.entry.name.clone()
+                    let mode = entry_mode(entry.mode)
+                    if !mode.is_empty() && mode == entry_mode(expected.entry.mode) { entry.mode = expected.entry.mode.clone() }
+                }
+                return upload_version(move entry) == expected.entry
+            }
+            upload_snapshot(mut cli, stage.remote_path)? is .Some(current) && current == expected
+        },
         .Legacy(expected) => remote_child(mut cli, stage.remote_path, false)? is .Some(current) && upload_version(move current) == expected,
     }
 }
@@ -254,8 +380,8 @@ priv fn upload_still_matches(mut cli: FtpClient, stage: FileJob, proof: UploadCh
 // Compare like-for-like when both snapshots are listings. If MLST
 // requires a directory fallback, names and modes can be formatted
 // differently and LIST can omit the machine timestamp or Unique.
-priv fn verified_pair(mut cli: FtpClient, path: str, saved: RemoteEntry, exact: bool, mut owned: bool)
-    -> Option<RemoteEntry>
+priv fn verified_pair(mut cli: FtpClient, path: str, saved: RemoteEntry, exact: bool, mut owned: bool,
+                      limit: u32 = 0o777) -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let name = basename_of(path)
@@ -277,8 +403,8 @@ priv fn verified_pair(mut cli: FtpClient, path: str, saved: RemoteEntry, exact: 
             // recorded before the readback. Confirm omitted facts now.
             let file = join_remote_path(parent_remote_dir(path), sibling)
             matched = e.size_known && e.size == saved.size &&
-                      (saved.mode.is_empty() || access_bits(e.mode) == access_bits(saved.mode)) &&
-                      (try confirm_listed_stage(mut cli, file, saved, mut e)).ok() == .Some(true)
+                      (try confirm_listed_stage(mut cli, file, saved, mut e)).ok() == .Some(true) &&
+                      (saved.mode.is_empty() || access_bits(e.mode) == access_bits(saved.mode)) && creation_allowed(e, limit)
         }
     }
     if !matched {
@@ -296,7 +422,13 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
     // Before hashing a stage or its destination, finish all metadata
     // writes. Other LIST-only replacements can use the final listing.
     let before_hash = verify || !guard.digest.is_empty()
-    if cli.sftp != 0 || cli.feat.unix_mode || (before_hash && guard.mode is .Some(_)) {
+    let source = creation_limit(before)
+    let restrict = source != 0o777
+    let fresh = guard.missing && restrict && cli.sftp == 0
+    let listed: Option<RemoteEntry> = if fresh {
+        creation_access(mut cli, stage.remote_path, job.size, mut owned)?
+    } else { .None }
+    if cli.sftp != 0 || cli.feat.unix_mode || (before_hash && guard.mode is .Some(_)) || listed is .Some(_) {
         // Use the observed mode for staging. The final stat must still
         // match it, even if another program changed only the access bits.
         let mode = guard.mode
@@ -306,15 +438,28 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
         }
         // For a newly created file respect the server's creation mode
         // while also retaining restrictions on private source files.
-        let source = if before is .Some(st) { st.mode.to_u32() & 0o777 } else { 0o777u32 }
-        let restrict = (source & 0o644) != 0o644
         if mode is .Some(_) || restrict || expected_time is .Some(_) {
             let unique = ""
-            let (current, entry) = staged_access(mut cli, stage.remote_path, job.size, expected_time, mut unique)?
+            let (current, entry) = if move listed is .Some(found) {
+                let .Some(bits) = access_bits(found.mode) else {
+                    if cli.feat.unix_mode {
+                        fail FtpError { msg: "Cannot verify permissions on the temporary upload" }
+                    }
+                    return creation_proof(move found, before_hash)
+                }
+                (bits, move found)
+            } else { staged_access(mut cli, stage.remote_path, job.size, expected_time, mut unique, fresh, mut owned)? }
             let desired = mode ?? (if restrict { current & source } else { current })
             if desired != current {
                 set_upload_access(mut cli, stage.remote_path, desired)?
-                let (updated, confirmed) = staged_access(mut cli, stage.remote_path, job.size, expected_time, mut unique)?
+                if fresh && !before_hash && !cli.feat.mlst {
+                    // LIST must check both names at publication. Let that
+                    // same reply confirm CHMOD, without applying it twice.
+                    entry.mode = ""
+                    return .Listed(ListedStage { name: basename_of(stage.remote_path), size: job.size,
+                                                 mode: .Some(desired), applied: true, previous: .Some(move entry) })
+                }
+                let (updated, confirmed) = staged_access(mut cli, stage.remote_path, job.size, expected_time, mut unique, fresh, mut owned)?
                 // CHMOD can finish on a different object or after an in-place
                 // edit of the same length. Retain both pieces of evidence.
                 if (entry.stamp is .Remote(_) && confirmed.stamp != entry.stamp) ||
@@ -327,6 +472,7 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
                     fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
                 }
             }
+            if fresh { return creation_proof(move entry, before_hash) }
             let entry = upload_version(move entry)
             if !before_hash {
                 if cli.sftp == 0 && cli.feat.unix_mode { return .Observed(UploadSnapshot { entry, unique }) }
@@ -369,7 +515,11 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
     } else if optional_size(mut cli, stage.remote_path)? is .Some(size) {
         if size != job.size { fail FtpError { msg: bad } }
     } else { list = true }
-    if list { return .Listed(ListedStage { name: basename_of(stage.remote_path), size: job.size, mode: guard.mode, previous }) }
+    if list {
+        // A previously unavailable LIST can supply the first mode at publication.
+        let limit = if fresh { source } else { 0o777u32 }
+        return .Listed(ListedStage { name: basename_of(stage.remote_path), size: job.size, mode: guard.mode, previous, limit })
+    }
     if before_hash { .Length } else { .Ready }
 }
 

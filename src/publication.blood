@@ -146,7 +146,8 @@ priv fn require_remote_absent(mut cli: FtpClient, path: str)
 // A fresh upload has already passed its length check. When a server
 // also requires a fallback listing, inspect the sibling in that same
 // response. Never publish a shorter replacement or delete it as a prefix.
-priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size: u64, proof: UploadCheck, mut owned: bool)
+priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size: u64, proof: UploadCheck,
+                                mut owned: bool, limit: u32 = 0o777)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if cli.sftp != 0 {
@@ -169,8 +170,15 @@ priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size:
                 // A new file may already have a stage MLST from the size
                 // or permission check. Retain it across a listing refusal.
                 let previous: Option<RemoteEntry> = if proof is .Observed(saved) { .Some(saved.entry.clone()) } else { .None }
-                let target = if proof is .Inspected(saved) { verified_pair(mut cli, path, saved.entry, false, mut owned)? }
-                             else { check_listed_stage(mut cli, path, ListedStage { name: basename_of(stage), size, previous }, mut owned)? }
+                let target = if proof is .Inspected(saved) {
+                                 // The paired LIST replaces the post-readback stage
+                                 // check. Compare its date to the earlier LIST too.
+                                 let exact = saved.creation && !cli.feat.mlst && saved.entry.name == basename_of(stage)
+                                 verified_pair(mut cli, path, saved.entry, exact, mut owned, limit)?
+                             } else {
+                                 let listed = ListedStage { name: basename_of(stage), size, previous, limit }
+                                 check_listed_stage(mut cli, path, listed, mut owned)?
+                             }
                 if target is .Some(_) {
                     fail FtpError { msg: "Remote file appeared since listing: $path" }
                 }
