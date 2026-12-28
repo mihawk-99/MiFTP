@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Queue counter samples refresh an active inventory page in the next checkpoint" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-progress") { dir =>
+            let s = cached_folder(dir)
+            s.paused = false
+            let meter = TransferMeter {}
+            watch_ordered_rows(mut meter, s.running, 0)
+            expect_file(meter.rows[0], 20)
+            start_file(meter.rows[0], 1)
+            let file = FileJob { local_path: "/home/mihawk/Documents/file512", remote_path: "/data/Documents/file512",
+                                 child_index: PAGE_ROWS, size: 20 }
+            activate_worker(meter.controls[0], file, false)
+            let live = LiveBatch { id: 0, first: 0, count: 1, meter: std.sync.Shared.new(move meter),
+                                   children: [ChildSlot { row: 0, index: PAGE_ROWS, active: true }] }
+            let changes = RowChanges {}
+            let _ = sample_batch(mut s.running, mut live, mut changes, 1000000000)
+            update_pending_rows(mut s, move changes)
+            checkpoint_queue(mut s, true)
+            let first = s.running[0].checkpoint.keys[0].children[0].clone()
+            live.meter.with { m => test_bytes(worker_meter(m, 0, 0, true), 12) }
+            let tick = RowChanges {}
+            let _ = sample_batch(mut s.running, mut live, mut tick, 2000000000)
+            update_pending_rows(mut s, move tick)
+            release_monitor(move live)
+            assert !s.queue_dirty
+            assert s.running[0].children[PAGE_ROWS].transferred == 12
+            adjust_waiting(mut s, 0, .Pause)
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty && s.running[0].checkpoint.keys[0].children[0] == first
+            let t = SolState {}
+            load_queue(mut t, s.queue_path)
+            assert t.offline.len() == 1 && t.offline[0].paused && t.offline[0].children.len() == PAGE_ROWS+1
+            assert t.offline[0].children[PAGE_ROWS].transferred == 12
+        }).is_ok()
+    }
+}
