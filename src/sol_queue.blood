@@ -73,6 +73,47 @@ priv fn queue_button(c: Canvas, s: SolState, mut hits: Vec<Target>, r: Rect, a: 
     target(mut hits, r, a)
 }
 
+priv fn direction_color(s: SolState, upload: bool) -> u32 {
+    if upload { palette(s).accent }
+    else if s.prefs.light { 0x006649 } else { 0x77f1bf }
+}
+
+priv fn progress_track(c: Canvas, s: SolState, r: Rect, row: TransferRow, thickness: f64) needs { Sol } {
+    let p = palette(s)
+    let width = r.w - 8.0
+    let progress = std.f64.clamp(row.progress, 0.0, 1.0)
+    let y = r.y + r.h - thickness - 1.0
+    let fg = if row.paused || s.paused || row.cancelled { p.muted } else { direction_color(s, row.op is .Upload) }
+    fill(c.cr, box(r.x + 4.0, y, width, thickness), 0.0, p.text, 0.18)
+    if progress > 0.0 { fill(c.cr, box(r.x + 4.0, y, width*progress, thickness), 0.0, fg, 1.0) }
+}
+
+// Use stable column positions for neighboring files, yielding space
+// first from the ETA, then from speed. Never elide part of a unit.
+priv fn rate_cells(c: Canvas, s: SolState, r: Rect, info: StatusDetail, fg: u32) needs { Sol } {
+    if info.speed.is_empty() && !info.text.ends_with("%") { cell(c, r, info.text, fg, .Left); return }
+    let amount = info.text.clone()
+    let room = r.w - 9.0
+    if ui_width(c, amount) > room && amount.ends_with("%") && amount.contains(".") {
+        amount = "${amount.split(".")[0]}%"
+    }
+    if info.speed.is_empty() { cell(c, r, amount, fg, .Left); return }
+    let gap = 11.0
+    let amount_width = std.f64.max(ui_width(c, amount), ui_width(c, "99.9%"))
+    let actual_speed = ui_width(c, info.speed)
+    let speed_width = std.f64.max(actual_speed, ui_width(c, "999.99 MiB/s"))
+    let line = box(r.x + 4.0, r.y - 1.0, room, r.h)
+    ui_text(c, amount, box(line.x, line.y, std.f64.min(amount_width, room), line.h), fg, .Left)
+    let available = room - amount_width - gap
+    if actual_speed > available { return }
+    let x = line.x + amount_width + gap
+    ui_text(c, info.speed, box(x, line.y, std.f64.min(available, speed_width), line.h), fg, .Left)
+    let remaining = available - speed_width - gap
+    if !info.eta.is_empty() && ui_width(c, info.eta) <= remaining {
+        ui_text(c, info.eta, box(x + speed_width + gap, line.y, remaining, line.h), palette(s).muted, .Left)
+    }
+}
+
 priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRow, hit: QueueHit, y: f64,
                   cols: QueueColumns) needs { Sol } {
     let p = palette(s)
@@ -111,7 +152,7 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     }
     cell(c, box(x + indent, y, cols.local - indent, h), row.local, p.text, .Path)
     x += cols.local
-    icon(c.cr, if upload { .Right } else { .Left }, x + cols.arrow*0.5, y + h*0.5, 20.0, p.accent)
+    icon(c.cr, if upload { .Right } else { .Left }, x + cols.arrow*0.5, y + h*0.5, 20.0, direction_color(s, upload))
     x += cols.arrow
     cell(c, box(x, y, cols.remote, h), row.remote, p.text, .Path)
     x += cols.remote
@@ -123,24 +164,29 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     let can_pause = waiting && !row.cancelled && row.outcome == 0 &&
                     (row.start_utc == 0 || cols.status >= 302.0)
     let space = cols.status - if can_pause { 66.0 } else if action is .None { 5.0 } else { 35.0 }
-    let text = if row.start_utc > 0 {
-        let hint = if row.paused || s.paused { tr(s, "Paused") } else if offline { tr(s, "Offline") } else { tr(s, "Scheduled") }
-        "$hint · ${schedule_label(row.start_utc)}"
-    } else if active {
-        if !(s.confirm is .Idle) { tr(s, "Waiting for confirmation") }
-        else { detailed_status(c, s, row, index, .None, space) }
-    } else if offline && row.paused { tr(s, "Paused") }
-      else if offline { if s.prefs.french { "En attente de ${endpoint(row.host, row.port)}" } else { "Waiting for ${endpoint(row.host, row.port)}" } } else if waiting {
-        if !row.status.is_empty() { row.status.clone() }
-        else if s.paused || row.paused { tr(s, "Paused") } else { tr(s, "Queued") }
-    } else if row.cancelled { tr(s, "Cancelled") }
-      else if s.chosen_tab is .Successful { if row.outcome == FILE_SKIPPED { tr(s, "Skipped") } else { tr(s, "Successful") } }
-      else { row.status.clone() }
+    let status = box(x, y, space, h)
     if active && row.started && row.outcome == 0 && row.size > 0 {
-        let progress = box(x + 3.0, y + h - 4.0, (space - 6.0)*row.progress, 3.0)
-        fill(c.cr, progress, 0.0, p.focus, 1.0)
+        progress_track(c, s, status, row, 3.0)
     }
-    cell(c, box(x, y, space, h), text, fg, if row.start_utc > 0 { .MiddleEllipsis } else { .Left })
+    if active && row.start_utc == 0 && s.confirm is .Idle {
+        rate_cells(c, s, status, detailed_status(s, row, index, .None), fg)
+    } else {
+        let text = if row.start_utc > 0 {
+            let hint = if row.paused || s.paused { tr(s, "Paused") } else if offline { tr(s, "Offline") } else { tr(s, "Scheduled") }
+            "$hint · ${schedule_label(row.start_utc)}"
+        } else if active { tr(s, "Waiting for confirmation") }
+          else if offline && row.paused { tr(s, "Paused") }
+          else if offline {
+              if s.prefs.french { "En attente de ${endpoint(row.host, row.port)}" }
+              else { "Waiting for ${endpoint(row.host, row.port)}" }
+          } else if waiting {
+              if !row.status.is_empty() { row.status.clone() }
+              else if s.paused || row.paused { tr(s, "Paused") } else { tr(s, "Queued") }
+          } else if row.cancelled { tr(s, "Cancelled") }
+          else if s.chosen_tab is .Successful { if row.outcome == FILE_SKIPPED { tr(s, "Skipped") } else { tr(s, "Successful") } }
+          else { row.status.clone() }
+        cell(c, status, text, fg, if row.start_utc > 0 { .MiddleEllipsis } else { .Left })
+    }
     if can_pause {
         let a = Action.PauseItem { index, resume: row.paused }
         queue_button(c, s, mut hits, box(x + cols.status - 64.0, y, 31.0, h), a, row.paused)
@@ -331,18 +377,20 @@ priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: Transf
     let saved = hit.offline || hit.job is .Some(_)
     let actionable = !saved && s.chosen_tab is .Waiting && file.outcome == 0 && !file.cancelled && !parent.cancelled
     let w = cols.status - if actionable { 65.0 } else { 5.0 }
-    // Translate known results only. A server message may happen to match
-    // an unrelated menu label, and a pending cancellation is still live.
-    let text = if saved { inventory_status(s, parent, file, hit.offline) }
-               else if actionable { detailed_status(c, s, row, position, .Some(index), w) }
-               else if file.cancelled && (file.outcome != 0 || !(s.chosen_tab is .Waiting)) { tr(s, "Cancelled") }
-               else if file.outcome == FILE_FAILED && !file.error.is_empty() {
-                   if file.error == failure_hint(file.error) { tr(s, file.error) } else { file.error.clone() }
-               } else { tr(s, row_status(row)) }
-    if actionable && file.active && file.size != 0 {
-        fill(c.cr, box(x+3.0, y+LINE_H-3.0, (w-4.0)*row.progress, 2.0), 0.0, p.focus, 1.0)
+    let status = box(x, y, w, LINE_H)
+    if actionable {
+        if file.active && file.size != 0 { progress_track(c, s, status, row, 2.0) }
+        rate_cells(c, s, status, detailed_status(s, row, position, .Some(index)), p.text)
+    } else {
+        // Translate known results only. A server message may happen to match
+        // an unrelated menu label, and a pending cancellation is still live.
+        let text = if saved { inventory_status(s, parent, file, hit.offline) }
+                   else if file.cancelled && (file.outcome != 0 || !(s.chosen_tab is .Waiting)) { tr(s, "Cancelled") }
+                   else if file.outcome == FILE_FAILED && !file.error.is_empty() {
+                       if file.error == failure_hint(file.error) { tr(s, file.error) } else { file.error.clone() }
+                   } else { tr(s, row_status(row)) }
+        cell(c, status, text, fg, .Left)
     }
-    cell(c, box(x, y, w, LINE_H), text, fg, .Left)
     if actionable {
         for cancel in [false, true] {
             let a = Action.ChildControl { parent: position, index, cancel }
