@@ -538,6 +538,37 @@ async def sftp_stage_change(port, args, root):
     print("PASS SFTP preserves a replacement at the temporary name after readback")
 
 
+async def sftp_upload_modes(port, args, root, requests):
+    source = root / "private"
+    source.write_bytes(b"replacement")
+    # Each request records the exclusive OPEN mode, then any CHMOD.
+    for name, local, prior, expected, final in (
+        ("private", 0o600, None, [0o600], 0o600),
+        ("replace", 0o644, 0o600, [0o600], 0o600),
+        ("readonly", 0o400, None, [0o600, 0o400], 0o400),
+        ("executable", 0o644, 0o750, [0o640, 0o750], 0o750),
+        ("ignored", 0o600, None, [0o600, 0o600], 0o600),
+        ("masked-new", 0o640, None, [0o640], 0o600),
+        ("masked-old", 0o600, 0o640, [0o640, 0o640], 0o640),
+        ("denied", 0o644, 0o600, [0o600, 0o600], None),
+    ):
+        folder = root / "server" / ("mode-" + name)
+        folder.mkdir()
+        source.chmod(local)
+        remote = folder / source.name
+        if prior is not None:
+            remote.write_bytes(b"original")
+            remote.chmod(prior)
+        requests.clear()
+        failure = "Cannot retain remote permissions" if final is None else None
+        await client(port, args, "--retries", "0", "--verify", "upload", source, "/" + folder.name, failure=failure)
+        assert requests == expected, (name, requests)
+        assert remote.read_bytes() == (b"original" if failure else source.read_bytes())
+        assert remote.stat().st_mode & 0o777 == (prior if failure else final)
+        assert not list(folder.glob(".miftp-*.part"))
+    print("PASS SFTP requests restricted stages and verifies masked or ignored permissions")
+
+
 async def sftp_upload_times(port, args, root):
     source = root / "dated"
     source.write_bytes(b"replacement")
@@ -606,6 +637,7 @@ async def ssh(root):
     auth_attempts = []
     lookups = []
     attempts = {}
+    mode_requests = []
     same_time_reads = []
     tiny_reads = []
 
@@ -631,7 +663,21 @@ async def ssh(root):
                 attrs.atime = attrs.mtime = None
             return attrs
 
+        def open(self, path, pflags, attrs):
+            f = super().open(path, pflags, attrs)
+            if path.startswith(b"/mode-") and pflags & asyncssh.FXF_EXCL:
+                mode_requests.append(attrs.permissions & 0o777)
+                if path.startswith(b"/mode-masked-"):
+                    os.fchmod(f.fileno(), 0o600)
+                if path.startswith((b"/mode-ignored/", b"/mode-denied/")):
+                    os.fchmod(f.fileno(), 0o644)
+            return f
+
         def setstat(self, path, attrs):
+            if path.startswith(b"/mode-") and attrs.permissions is not None:
+                mode_requests.append(attrs.permissions & 0o777)
+                if path.startswith(b"/mode-denied/"):
+                    return
             if attrs.mtime is not None:
                 if path.startswith(b"/ignored-time/"):
                     return
@@ -784,6 +830,7 @@ async def ssh(root):
         await short_sftp_reads(port, args, root)
         await changed_sftp_downloads(port, args, root)
         await untimed_sftp_uploads(port, args, root)
+        await sftp_upload_modes(port, args, root, mode_requests)
         await sftp_upload_times(port, args, root)
         await sftp_stage_change(port, args, root)
         await same_time_sftp_uploads(port, args, root, same_time_reads)

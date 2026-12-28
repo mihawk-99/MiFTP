@@ -321,17 +321,22 @@ priv fn sftp_move(cli: FtpClient, src: str, dst: str, replace: bool)
     }
 }
 
-priv fn sftp_open(cli: FtpClient, path: str, dir: bool, write: bool, resume: bool) -> u64
+priv fn sftp_open(cli: FtpClient, path: str, dir: bool, write: bool, resume: bool, limit: u32 = 0o644) -> u64
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let start = std.perf.now_ns()
     let name = terminated(path)
     // FXF_WRITE | FXF_CREAT | FXF_EXCL for a new staging file.
-    let flags: u64 = if dir { 0 } else if write && resume { 2 } else if write { 42 } else { 1 }
+    let create = !dir && write && !resume
+    let flags: u64 = if dir { 0 } else if create { 42 } else if write { 2 } else { 1 }
+    // Narrow group and other access from the first byte. Keep owner
+    // access for resume and readback. The server can mask or ignore
+    // this request, so publication still checks the actual permissions.
+    let mode = if create { 0o600u32 | (limit & 0o044) } else { 0o644u32 }
     let kind: i32 = if dir { 1 } else { 0 }
     loop {
         let h = SecureIO.open(cli.sftp, name, path.len().to_u32(), std.ffi.CULong.from_u64(flags),
-                              std.ffi.CLong.from_i64(0o644), kind)
+                              std.ffi.CLong.from_i64(mode.to_i64()), kind)
         if h != 0 { return h }
         if SecureIO.ssh_error(cli.ssh) != SSH_AGAIN {
             fail FtpError { msg: sftp_message(cli.sftp, "open", path) }

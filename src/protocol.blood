@@ -905,6 +905,7 @@ priv struct Payload {
     offset: u64
     length: u64
     ranged: bool = false
+    create_limit: u32 = 0o644
     small_sftp_reads: bool = false
     // Keep the descriptor state after each write, before waiting for
     // more data, a final FTP reply or an SFTP close. All PRETR streams
@@ -1037,7 +1038,7 @@ priv fn transfer_payload(
     let progress = 0u64
     errdefer { undo_bytes(slot, current, progress) }
     if cli.sftp != 0 {
-        let h = sftp_open(cli, path, false, p.upload, p.offset != 0)?
+        let h = sftp_open(cli, path, false, p.upload, p.offset != 0, p.create_limit)?
         if p.upload { created = true }
         {
             errdefer { let _ = try close_sftp_handle(cli, h, slot) }
@@ -1075,12 +1076,13 @@ priv fn transfer_payload(
 pub fn FtpClient.upload_file_standard(
     mut cli: FtpClient, local_path: str, remote_path: str, start_off: u64, total_size: u64,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool,
+    create_limit: u32 = 0o644,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let fd = try { std.sys.Fs.open(local_path, .ReadNonBlockNoFollow)? }
              catch { e => fail FtpError { msg: "Open local $local_path failed: $e" } }
     defer { let _ = try std.sys.Fs.close(move fd) }
     let _ = try std.sys.advise_file(fd.borrow(), start_off, 0, .Sequential)
-    let p = Payload { offset: start_off, length: total_size - start_off, upload: true }
+    let p = Payload { offset: start_off, length: total_size - start_off, upload: true, create_limit }
     transfer_payload(mut cli, fd, remote_path, mut p, slot, slots, current, mut created)?
 }
 

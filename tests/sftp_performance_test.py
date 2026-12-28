@@ -39,8 +39,10 @@ async def trial(opts, root, binary, direction):
         path = folder / name
         path.parent.mkdir(exist_ok=True)
         path.write_bytes(payload(i))
+        if opts.private:
+            path.chmod(0o600)
         os.utime(path, (STAMP, STAMP))
-    stats = Counter()
+    stats = Counter(chmods=0)
 
     class Server(asyncssh.SSHServer):
         def password_auth_supported(self):
@@ -69,6 +71,11 @@ async def trial(opts, root, binary, direction):
             if opts.delay:
                 await asyncio.sleep(opts.delay / 1000)
             return super().lstat(path)
+
+        def setstat(self, path, attrs):
+            if attrs.permissions is not None:
+                stats["chmods"] += 1
+            return super().setstat(path, attrs)
 
         async def open(self, path, pflags, attrs):
             stats["opens"] += 1
@@ -107,12 +114,14 @@ async def trial(opts, root, binary, direction):
         path = dest / name
         assert not path.is_symlink() and path.read_bytes() == payload(index), path
         assert int(path.stat().st_mtime) == STAMP, path
+        if opts.private:
+            assert path.stat().st_mode & 0o777 == 0o600, path
     streams = opts.files * (2 if opts.verify else 1)
     assert stats["opens"] == stats["closes"] == streams, stats
     assert 1 <= stats["sessions"] <= opts.workers + 1, stats
     return dict(binary=str(binary), direction=direction, files=opts.files, size=opts.size, workers=opts.workers,
-                folders=opts.folders, delay=opts.delay, verify=opts.verify, wall=round(wall, 6),
-                server_cpu=round(server_cpu, 6), **stats)
+                folders=opts.folders, delay=opts.delay, verify=opts.verify, private=opts.private,
+                wall=round(wall, 6), server_cpu=round(server_cpu, 6), **stats)
 
 
 async def main():
@@ -126,7 +135,10 @@ async def main():
     ap.add_argument("--delay", type=float, default=0, help="Milliseconds added to each LSTAT and OPEN")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--private", action="store_true", help="Upload mode 0600 files and check destination modes")
     opts = ap.parse_args()
+    if opts.private and opts.direction != "upload":
+        ap.error("--private requires --direction upload")
     if opts.files < 1 or min(opts.size, opts.folders, opts.delay) < 0 or opts.runs < 1 or not 1 <= opts.workers <= 128:
         ap.error("Check file count, size, folder count, delay, runs and worker limit")
     for direction in ([opts.direction] if opts.direction else ["download", "upload"]):

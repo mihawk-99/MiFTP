@@ -35,3 +35,25 @@ python3 tests/sftp_performance_test.py build/before build/after --verify --folde
 python3 tests/sftp_performance_test.py build/before build/after --workers 8 --folders 4
 python3 tests/sftp_performance_test.py build/before build/after --verify --files 1 --size 9437184
 ```
+
+## Creating private upload files
+
+For a fresh SFTP staging file, MiFTP can ask the server to limit group and other access in OPEN. It still inspects the result and corrects unexpected permissions before publishing. A replacement keeps the original destination permissions. A new file respects both a restrictive source mode and a stricter server creation mask.
+
+The table gives median seconds from CLI launch to exit across six alternating trials per build. Binary `9abe770f5e7a` requested mode 0644 at creation. Binary `406dee944c9c` requested 0600 for the private files. Both used two fixed workers, 8 KiB files, libssh2 1.11.1 and an AsyncSSH 2.20.0 loopback server with umask 0022. The delayed runs added 10 ms per OPEN and LSTAT.
+
+| Upload workload | Before | After |
+| --- | ---: | ---: |
+| 16 private files with delay | 0.443 | 0.346 |
+| 16 private files with delay and verification | 0.645 | 0.550 |
+| 16 mode 0644 files with delay | 0.335 | 0.333 |
+| 100 private files without delay | 0.278 | 0.219 |
+
+For each private file the server accepted mode 0600 at creation, saving a permission SETSTAT and the LSTAT to confirm that change. The verified batches still made 32 OPEN, 32 CLOSE and 32 READ requests. All 48 trials passed the fixture checks, including final permissions for private files.
+
+```sh
+python3 tests/sftp_performance_test.py build/before build/after --direction upload --runs 6 --files 16 --delay 10 --private
+python3 tests/sftp_performance_test.py build/before build/after --direction upload --runs 6 --files 16 --delay 10 --private --verify
+python3 tests/sftp_performance_test.py build/before build/after --direction upload --runs 6 --files 16 --delay 10
+python3 tests/sftp_performance_test.py build/before build/after --direction upload --runs 6 --private
+```
