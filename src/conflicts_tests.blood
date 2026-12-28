@@ -140,3 +140,25 @@ test "Large download preflight preserves destination order across ranges and rej
         }).is_ok()
     }
 }
+
+test "A restored file selection uses the saved type before checking each live source" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-origin") { root =>
+            let job = new_job(fixture(), .Upload)
+            job.paths = [std.path.join(root, "missing"), std.path.join(root, "other")]
+            job.stage_id = "12-34"
+            job.origins = [.Some(QueueOrigin { dir: false }), .Some(QueueOrigin { dir: false })]
+            assert restored_lookups(job, true)
+            job.recovering = true
+            assert restored_lookups(job, false)
+            job.origins[1] = .Some(QueueOrigin { dir: true })
+            assert !restored_lookups(job, true)
+            job.origins[1] = .None
+            assert !restored_lookups(job, true)
+            assert (try std.sys.Fs.write_atomic(job.paths[1], "file")).is_ok()
+            assert restored_lookups(job, true)
+            job.paths[1] = root.clone()
+            assert !restored_lookups(job, true)
+        }).is_ok()
+    }
+}

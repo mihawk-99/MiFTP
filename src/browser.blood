@@ -461,8 +461,13 @@ priv fn named_destinations(job: SolJob, reuse_stage: bool = false) -> bool {
 priv fn restored_lookups(job: SolJob, reuse_stage: bool) -> bool needs { std.sys.Fs } {
     if !(job.op is .Upload) || !(job.recovering || reuse_stage) || job.cut || !job.guards.is_empty() ||
        job.resume_tree is .Some(_) || job.stage_id.is_empty() { return false }
-    for path in job.paths {
-        if !((try std.sys.Fs.lstat(path)).ok() is .Some(st) && st.kind is .File) { return false }
+    // scan_source checks each live type before it can enqueue files or
+    // enter a directory. Only older queues and external drops may have
+    // no recorded type and need an extra filesystem check here.
+    for i in 0..job.paths.len() {
+        if selection_origin(job, i) is .Some(origin) {
+            if origin.dir { return false }
+        } else if !((try std.sys.Fs.lstat(job.paths[i])).ok() is .Some(st) && st.kind is .File) { return false }
     }
     true
 }
