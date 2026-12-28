@@ -338,21 +338,34 @@ class IntegrityTest(unittest.TestCase):
     def test_late_listing_mode_or_timestamp_conflict_stops_replacement(self):
         write(self.client, b"client", LATE)
         target = self.target
-        for case in ("target-mode", "stage-mode", "target-time", "stage-time"):
+        for case in ("target-mode", "stage-mode", "target-time", "stage-time",
+                     "stage-identity", "stage-hidden", "stage-omitted", "stage-link", "stage-duplicate",
+                     "stage-new-link"):
             with self.subTest(case=case):
                 write(target, b"server", MIDDLE)
                 target.chmod(0o644)
+                if case == "stage-new-link":
+                    target.unlink()
                 stages, changes, renames = [], [], []
 
                 class Handler(FTPHandler):
                     def ftp_FEAT(self, line):
+                        if case.endswith("link"):
+                            return self.respond("211-Features\r\n SIZE\r\n MLST type*;size*;modify*;unique*;\r\n211 End")
                         self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n MFMT\r\n211 End")
 
                     def on_file_received(self, path):
                         stages.append(Path(path))
                         stages[-1].chmod(0o644)
 
+                    def ftp_MLST(self, path):
+                        if case == "stage-new-link" and Path(path) == target:
+                            return self.respond("550 Permission denied.")
+                        return super().ftp_MLST(path)
+
                     def ftp_MLSD(self, path):
+                        if case == "stage-omitted" and stages:
+                            return self.push_dtp_data(b"type=file;size=6; report\r\n", cmd="MLSD")
                         if "unix.mode" not in self._current_facts:
                             self._current_facts = [*self._current_facts, "unix.mode"]
                         return super().ftp_MLSD(path)
@@ -363,6 +376,21 @@ class IntegrityTest(unittest.TestCase):
                             changes.append(file)
                             if case.endswith("mode"):
                                 file.chmod(0o600)
+                            elif case == "stage-identity":
+                                copy = file.with_name("new")
+                                write(copy, file.read_bytes(), file.stat().st_mtime)
+                                copy.chmod(0o644)
+                                copy.replace(file)
+                                return self.ftp_MLSD(path)
+                            elif case in ("stage-hidden", "stage-omitted"):
+                                return self.push_dtp_data(b"-rw-r--r-- 1 u g 6 Dec 31 2020 report\r\n", cmd="LIST")
+                            elif case.endswith("link"):
+                                other = file.with_name("other")
+                                file.rename(other)
+                                file.symlink_to(other.name)
+                            elif case == "stage-duplicate":
+                                row = f"-rw-r--r-- 1 u g 6 Dec 31 2020 {file.name}\r\n".encode()
+                                return self.push_dtp_data(row * 2, cmd="LIST")
                             else:
                                 # Some servers reply with machine facts to both commands.
                                 write(file, b"edited", LATE if file == target else MIDDLE)
@@ -374,14 +402,25 @@ class IntegrityTest(unittest.TestCase):
                         return super().ftp_RNTO(path)
 
                 with server(self.remote, Handler) as run:
-                    result = run("upload", self.client, "/")
+                    result = run("--retries", "1" if case.startswith("stage") else "0", "upload", self.client, "/")
                 self.assertEqual(len(changes), 1, result)
                 self.assertEqual(result.returncode, 1, result)
                 self.assertEqual(renames, [])
-                self.assertEqual(target.read_bytes(), b"edited" if case == "target-time" else b"server")
-                self.assertEqual(target.stat().st_mode & 0o777, 0o600 if case == "target-mode" else 0o644)
-                if case == "stage-time":
-                    self.assertEqual(stages[-1].read_bytes(), b"edited")
+                if case == "stage-new-link":
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), b"edited" if case == "target-time" else b"server")
+                    self.assertEqual(target.stat().st_mode & 0o777, 0o600 if case == "target-mode" else 0o644)
+                if case.startswith("stage"):
+                    self.assertEqual(len(stages), 1, result)
+                    self.assertTrue(stages[0].exists(), result)
+                    self.assertEqual(stages[0].read_bytes(), b"edited" if case == "stage-time" else b"client")
+                    self.assertIn(stages[0].name, result.stderr)
+                    if case.endswith("link"):
+                        self.assertTrue(stages[0].is_symlink())
+                        stages[0].with_name("other").unlink()
+                else:
+                    self.assertFalse(stages[0].exists(), result)
                 for stage in stages:
                     stage.unlink(missing_ok=True)
 

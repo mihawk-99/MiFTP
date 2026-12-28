@@ -1131,7 +1131,8 @@ class PublicationTest(unittest.TestCase):
                         partial, = self.remote.glob(".miftp-*.part")
                         self.assertIn(partial.name, result.stderr)
                         self.assertEqual(partial.read_bytes(), b"cli" if short else b"client")
-                        self.assertEqual(commands.count("LIST"), 3, commands)
+                        # Never reclaim a name omitted by the final listing.
+                        self.assertEqual(commands.count("LIST"), 2, commands)
                         partial.unlink()
                     elif reply == 502:
                         # Only a rejected copy gets pre/post readback checks.

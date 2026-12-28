@@ -133,6 +133,12 @@ priv fn confirm_listed_stage(mut cli: FtpClient, path: str, previous: RemoteEntr
     true
 }
 
+priv fn unconfirmed_stage(mut owned: bool, file: str, detail: str = "") -> FtpError {
+    owned = false
+    let reason = if detail.is_empty() { "" } else { ". $detail" }
+    FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: $file$reason" }
+}
+
 // Legacy FTP needs a fresh directory listing for publication. Verify
 // the two sibling names from the same complete, validated inventory.
 priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mut owned: bool) -> Option<RemoteEntry>
@@ -141,20 +147,22 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mu
     let name = basename_of(path)
     let changed = false
     let previous = stage.previous.clone()
+    let folder = parent_remote_dir(path)
+    let file = join_remote_path(folder, stage.name)
     loop {
         let target: Option<RemoteEntry> = .None
         let found = false
         let mode: Option<u32> = .None
-        for e in move publication_entries(mut cli, path, stage.name)? {
+        let check = ListingCheck { by_name: true }
+        let entries = try { publication_views(mut cli, path, stage.name, mut check)? }
+                      catch { FtpError { msg } => fail unconfirmed_stage(mut owned, file, msg) }
+        for e in move entries {
             if e.name == stage.name {
-                if previous is .Some(saved) {
-                    let file = join_remote_path(parent_remote_dir(path), stage.name)
-                    if (try confirm_listed_stage(mut cli, file, saved, mut e)).ok() != .Some(true) {
-                        owned = false
-                        fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: $file" }
-                    }
+                if e.is_symlink || e.is_dir || (previous is .Some(saved) &&
+                   (try confirm_listed_stage(mut cli, file, saved, mut e)).ok() != .Some(true)) {
+                    fail unconfirmed_stage(mut owned, file)
                 }
-                if e.is_symlink || e.is_dir || !e.size_known || e.size != stage.size {
+                if !e.size_known || e.size != stage.size {
                     fail FtpError { msg: "Incomplete upload of $path" }
                 }
                 found = true
@@ -169,14 +177,15 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mu
                 target = .Some(move e)
             }
         }
-        if !found { fail FtpError { msg: "Cannot verify the temporary upload size. Destination left unchanged: $path" } }
+        if !found { fail unconfirmed_stage(mut owned, file) }
+        check_name(check, folder, name)?
         if stage.mode is .Some(bits) && mode != stage.mode {
             if changed || mode is .None {
                 fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
             }
             // A single fresh listing confirms both the permission update
             // and that the destination still matches the original scan.
-            set_upload_access(mut cli, join_remote_path(parent_remote_dir(path), stage.name), bits)?
+            set_upload_access(mut cli, file, bits)?
             changed = true
             continue
         }

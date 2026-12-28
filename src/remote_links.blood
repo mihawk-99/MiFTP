@@ -132,11 +132,24 @@ priv fn named_ftp_views(mut cli: FtpClient, folder: str, direct: bool, mut mode:
 priv fn publication_entries(mut cli: FtpClient, path: str, sibling: str) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
+    let check = ListingCheck {}
+    publication_views(mut cli, path, sibling, mut check)?
+}
+
+// A failed stage check must inhibit cleanup and retries. Keep a dispute
+// about the destination separate so an intact upload can still be removed.
+priv fn publication_views(mut cli: FtpClient, path: str, sibling: str, mut check: ListingCheck) -> Vec<RemoteEntry>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
     let folder = parent_remote_dir(path)
     if cli.sftp != 0 { return cli.list_dir(folder)? }
     let mode = ""
-    let .Some(rows) = move selected_ftp_views(mut cli, folder, false, mut mode, basename_of(path), sibling)? else {
+    let .Some(rows) = move read_views(mut cli, folder, false, mut mode, basename_of(path), sibling, mut check) { _ => }? else {
         fail FtpError { msg: "Cannot verify directory listing: $folder" }
+    }
+    if check.by_name {
+        check_name(check, folder, sibling)?
+        return sized_listing(mut cli, folder, move rows)?
     }
     move rows
 }
