@@ -1303,11 +1303,31 @@ class PublicationTest(unittest.TestCase):
                     self.assertEqual(list(self.remote.iterdir()), [self.target] if replace else [], result)
                     self.assertEqual(result.returncode, 1, result)
 
+    def test_verified_download_full_chunks_and_tail(self):
+        data = bytes(range(256)) * 16384 + b"tail"
+        write(self.target, data, MIDDLE)
+        reads = []
+
+        class Handler(FTPHandler):
+            def ftp_RETR(self, path):
+                reads.append(Path(path))
+                return super().ftp_RETR(path)
+
+        with server(self.remote, Handler) as run:
+            result = run("--verify", "download", "/report", self.local)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(reads, [self.target, self.target])
+        self.assertEqual(self.client.read_bytes(), data)
+        self.assertEqual(list(self.local.iterdir()), [self.client])
+
     def test_verified_download_keeps_a_stage_edited_during_readback(self):
-        for change in ("replace", "edit", "edit-and-interrupt", "open"):
+        for change in ("replace", "edit", "edit-and-interrupt", "open", "large-interrupt"):
             with self.subTest(change=change):
                 write(self.client, b"original", EARLY)
-                write(self.target, b"server", MIDDLE)
+                # A save after concurrent hashing and writing can also
+                # preserve size and timestamp while changing only the tail.
+                prefix = b"a" * (2 * 1024 * 1024) if change == "large-interrupt" else b""
+                write(self.target, prefix + b"server", MIDDLE)
                 local = self.local
                 reads = []
 
@@ -1324,9 +1344,9 @@ class PublicationTest(unittest.TestCase):
                                 replacement.write_bytes(b"edited")
                                 replacement.replace(stage)
                             else:
-                                stage.write_bytes(b"edited")
+                                stage.write_bytes(prefix + b"edited")
                             os.utime(stage, ns=(stamp, stamp))
-                            if change == "edit-and-interrupt":
+                            if change in ("edit-and-interrupt", "large-interrupt"):
                                 return self.respond("451 Verification interrupted.")
                         return super().ftp_RETR(path)
 
@@ -1336,7 +1356,7 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(self.client.read_bytes(), b"original", result)
                 self.assertEqual(result.returncode, 1, result)
                 stage, = self.local.glob(".miftp-*.part")
-                self.assertEqual(stage.read_bytes(), b"edited")
+                self.assertEqual(stage.read_bytes(), prefix + b"edited")
                 stage.unlink()
 
     def test_verified_upload_rechecks_stage_after_readback(self):

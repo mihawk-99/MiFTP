@@ -965,6 +965,22 @@ priv fn pump_payload(
                 } else {
                     ranges.with { mut saved => write_download(local, at, buf.view_of(), mut saved)? }
                 }
+            } else if p.verify && buf.len() == DATA_CHUNK_BYTES && h == 0 && tls == 0 &&
+                      slots.active.load(.Relaxed) <= 1 && std.tasks.Tasks.width() > 1 {
+                // Use spare CPU for a single verified FTP download. The caller
+                // keeps the write checkpoint and joins before reusing the buffer.
+                hash = scope {
+                    let chunk = buf.view_of()
+                    let task = fork {
+                        let next = hash
+                        next.update(chunk)
+                        next
+                    }
+                    let result = try write_download(local, at, chunk, mut p.written)
+                    let next = std.tasks.Task.join_ok(move task)
+                    if result is .Err(FtpError { msg }) { fail FtpError { msg } }
+                    next
+                }
             } else {
                 write_download(local, at, buf.view_of(), mut p.written)?
                 if p.verify { hash.update(buf.view_of()) }
