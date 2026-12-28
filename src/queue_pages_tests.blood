@@ -246,3 +246,38 @@ test "Queue recovery restores paired pages in order and rejects a damaged second
         }).is_ok()
     }
 }
+
+test "Queue recovery bounds repeated child pages while allowing shared inventories" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-shared-pages") { dir =>
+            let path = "$dir/queue.json"
+            let writer = QueueWriter {
+                path: path.clone(), paged: true, available: std.Map.new<str, std.sys.Stat>(),
+                manifest: SavedQueue { version: 2, rows: [] },
+            }
+            let files: Vec<ChildFile> = []
+            for i in 0..PAGE_ROWS { files.push(ChildFile { name: "child-$i", size: i }) }
+            let .Ok(key) = try write_part(mut writer, std.json.encode(files)) else { assert false; return }
+            let row = saved_row(TransferRow {
+                op: .Upload, host: "test", user: "anonymous", port: 21, local: "/src/a", remote: "/dst/a",
+            }, FILE_FAILED)
+            row.parts.push(key.clone())
+            let second = row.clone()
+            second.local = "/src/b"
+            second.remote = "/dst/b"
+            let restored = fixture()
+            assert restore_page(mut restored, path, [row.clone(), move second])
+            assert restored.failed.len() == 2 && restored.failed[1].children.len() == PAGE_ROWS
+
+            // A repeated page within one folder always repeats file names.
+            // Stop before materializing all 65,536 duplicate children.
+            for _ in 0..128 { row.parts.push(key.clone()) }
+            let pending = fixture()
+            let before = std.perf.heap_bytes()
+            assert !restore_page(mut pending, path, [move row])
+            assert std.perf.heap_bytes() - before < 1048576
+            assert pending.failed.is_empty()
+        }).is_ok()
+    }
+}
