@@ -242,7 +242,11 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os 
         if r.filters is .Some(f) && (!valid_setting(f.files) || !valid_setting(f.folders)) { return false }
         if !r.parts.is_empty() { return false }
         let interrupted = r.outcome == FILE_FAILED && r.incomplete_scan
-        if r.scanned && (!r.started || (r.outcome != 0 && !interrupted) || r.plan is .Some(_)) { return false }
+        if r.scanned && (!r.started || (r.outcome != 0 && !interrupted)) { return false }
+        // A sync comparison authorizes only the selected item. Retry
+        // would turn archived children into independent, unguarded jobs.
+        if (r.scanned || !r.children.is_empty()) &&
+           (r.plan is .Some(_) || (r.origin is .Some(origin) && !origin.dir)) { return false }
         // An unscanned job starts afresh. Only archived rows may carry
         // children without the inventory needed to resume them.
         if !r.scanned && (!r.remaining_dirs.is_empty() || (r.outcome == 0 && !r.children.is_empty())) { return false }
@@ -256,9 +260,9 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os 
                (child.cancelled && child.outcome != 0 && child.outcome != FILE_FAILED) { return false }
             if !valid_outcome(child.outcome) || !add_inventory_name(mut names, os, child.name) { return false }
         }
-        // Neither a file nor an unscanned directory can be an ancestor of
-        // another recorded path. Replaying both would target one stage twice.
-        if r.scanned {
+        // A file cannot also be a directory. A subtree awaiting discovery
+        // cannot overlap another entry, including in archived retries.
+        if !r.children.is_empty() || !r.remaining_dirs.is_empty() {
             for path in names.items_view() {
                 for i in 0..path.len() {
                     if path.byte(i) == '/' && names.contains_str(path[0..i]) { return false }

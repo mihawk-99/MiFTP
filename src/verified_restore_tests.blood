@@ -96,3 +96,53 @@ test "Verified restore groups by effective checks and keeps unrelated accounts o
         assert n == 5
     }
 }
+
+test "Verified restore rejects child inventories on guarded and file-only retries" {
+    let input = fixture()
+    let job = queue_test_job(input, .Upload, "/local/alpha", "/remote", 2)
+    job.local = "/local"
+    job.remote = "/remote"
+    job.folders_only = true
+    job.guards.insert_str_view("alpha", Difference {
+        path: "alpha", local: .Some(TreeItem { path: "alpha", dir: true, size: 0, modified: "20261225000000" }),
+    })
+    let failed = saved_row(transfer_row(job, 0), FILE_FAILED)
+    let valid = SavedQueue { rows: [failed.clone()] }
+    let t = fixture()
+    assert restore_queue(mut t, std.json.encode(valid))
+    retry_failed(mut t, false)
+    assert t.offline.len() == 1 && !t.offline[0].plan.is_empty() && t.offline[0].plan[0].folders_only
+
+    // Retry turns failed children into individual transfers. Neither
+    // the selected folder alone nor a known file permits descendants.
+    failed.children = [ChildFile { name: "unselected", size: 1, outcome: FILE_FAILED }]
+    let prior = saved_row(transfer_row(queue_test_job(input, .Download, "/remote/beta", "/local", 2), 0), 0)
+    for guarded in [true, false] {
+        if !guarded {
+            failed.plan = .None
+            failed.origin = .Some(QueueOrigin { dir: false })
+        }
+        let s = fixture()
+        let malformed = SavedQueue { paused: true, rows: [prior.clone(), failed.clone()] }
+        assert !restore_queue(mut s, std.json.encode(malformed))
+        assert s.failed.is_empty() && s.offline.is_empty() && !s.paused
+    }
+}
+
+test "Verified restore rejects child inventories with a file used as a directory on Retry" {
+    let input = fixture()
+    let source = queue_test_job(input, .Download, "/remote/files", "/local", 2)
+    let failed = saved_row(transfer_row(source, 0), FILE_FAILED)
+    failed.origin = .Some(QueueOrigin { dir: true })
+    failed.children = [
+        ChildFile { name: "one/two/three", size: 2, outcome: FILE_FAILED },
+        ChildFile { name: "one/two", size: 4, outcome: FILE_FAILED },
+    ]
+    let history = fixture()
+    assert !restore_queue(mut history, std.json.encode(SavedQueue { rows: [failed.clone()] }))
+    assert history.failed.is_empty()
+    failed.children[1].name = "one/two.txt"
+    assert restore_queue(mut history, std.json.encode(SavedQueue { rows: [move failed] }))
+    retry_failed(mut history, false)
+    assert history.offline.len() == 2 && history.offline[0].local == "/local/files/one/two/three"
+}
