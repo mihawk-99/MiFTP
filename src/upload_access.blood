@@ -97,26 +97,72 @@ priv struct ListedStage {
     name: str
     size: u64
     mode: Option<u32> = .None
+    previous: Option<RemoteEntry> = .None
+}
+
+priv fn conflicting_upload(a: RemoteEntry, b: RemoteEntry) -> bool {
+    a.is_symlink || b.is_symlink || a.is_dir || b.is_dir ||
+    (a.size_known && b.size_known && a.size != b.size) ||
+    (a.stamp is .Remote(_) && b.stamp is .Remote(_) && a.stamp != b.stamp) ||
+    (remote_time_ns(a.modify) is .Some(first) && remote_time_ns(b.modify) is .Some(last) && first != last) ||
+    (access_bits(a.mode) is .Some(old) && access_bits(b.mode) is .Some(now) && old != now)
+}
+
+// The initial MLST can omit Size but still describe the uploaded object.
+// If the listing lacks a previously reported Unique or UTC timestamp,
+// require a fresh stat before adjusting permissions or publishing it.
+priv fn confirm_listed_stage(mut cli: FtpClient, path: str, previous: RemoteEntry, mut current: RemoteEntry) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if conflicting_upload(previous, current) { return false }
+    let identity = previous.stamp is .Remote(_) && current.stamp is .Missing
+    let time = remote_time_ns(previous.modify) is .Some(_) && remote_time_ns(current.modify) is .None
+    if !identity && !time { return true }
+    if !cli.feat.mlst { return false }
+    let .Found(fresh) = probe_mlst(mut cli, path)? else { return false }
+    if conflicting_upload(previous, fresh) || conflicting_upload(current, fresh) { return false }
+    if identity {
+        if fresh.stamp != previous.stamp { return false }
+        current.stamp = fresh.stamp.clone()
+    }
+    if time {
+        if remote_time_ns(fresh.modify) != remote_time_ns(previous.modify) { return false }
+        current.modify = fresh.modify.clone()
+    }
+    true
 }
 
 // Legacy FTP needs a fresh directory listing for publication. Verify
 // the two sibling names from the same complete, validated inventory.
-priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage) -> Option<RemoteEntry>
+priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mut owned: bool) -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let name = basename_of(path)
     let changed = false
+    let previous = stage.previous.clone()
     loop {
         let target: Option<RemoteEntry> = .None
         let found = false
         let mode: Option<u32> = .None
         for e in move publication_entries(mut cli, path, stage.name)? {
             if e.name == stage.name {
+                if previous is .Some(saved) {
+                    let file = join_remote_path(parent_remote_dir(path), stage.name)
+                    if (try confirm_listed_stage(mut cli, file, saved, mut e)).ok() != .Some(true) {
+                        owned = false
+                        fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: $file" }
+                    }
+                }
                 if e.is_symlink || e.is_dir || !e.size_known || e.size != stage.size {
                     fail FtpError { msg: "Incomplete upload of $path" }
                 }
                 found = true
                 mode = access_bits(e.mode)
+                if !changed && stage.mode is .Some(_) && mode != stage.mode {
+                    // CHMOD intentionally changes only the access bits.
+                    e.mode = ""
+                    previous = .Some(move e)
+                }
             } else if e.name == name {
                 if e.is_symlink || e.is_dir || !e.size_known { fail FtpError { msg: "Not a regular file: $path" } }
                 target = .Some(move e)
@@ -238,6 +284,7 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
         fail FtpError { msg: bad }
     }
     let list = guard.mode is .Some(_)
+    let previous: Option<RemoteEntry> = .None
     if cli.feat.size {
         if cli.file_size(stage.remote_path)? != job.size { fail FtpError { msg: bad } }
     } else if cli.feat.mlst && list {
@@ -246,11 +293,12 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
         // confirm the stage if MLST is denied or omits its byte count.
         let probe = probe_mlst(mut cli, stage.remote_path)?
         if probe is .Missing { fail FtpError { msg: bad } }
-        if probe is .Found(entry) {
+        if move probe is .Found(entry) {
             if entry.is_dir || entry.is_symlink {
                 fail FtpError { msg: "Cannot verify file details for ${stage.remote_path}" }
             }
             if entry.size_known && entry.size != job.size { fail FtpError { msg: bad } }
+            previous = .Some(move entry)
         }
     } else if cli.feat.mlst {
         if !(upload_info(mut cli, stage.remote_path)? is .Some(entry) && entry.size == job.size) {
@@ -259,7 +307,7 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
     } else if optional_size(mut cli, stage.remote_path)? is .Some(size) {
         if size != job.size { fail FtpError { msg: bad } }
     } else { list = true }
-    if list { return .Listed(ListedStage { name: basename_of(stage.remote_path), size: job.size, mode: guard.mode }) }
+    if list { return .Listed(ListedStage { name: basename_of(stage.remote_path), size: job.size, mode: guard.mode, previous }) }
     if before_hash { .Length } else { .Ready }
 }
 

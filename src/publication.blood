@@ -165,8 +165,9 @@ priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size:
         // listing. Confirm the name is still absent on the live server.
         if optional_size(mut cli, path)? is .None {
             if !stage.is_empty() {
+                let ignored = false
                 let target = if proof is .Inspected(saved) { verified_pair(mut cli, path, saved.entry, false)? }
-                             else { check_listed_stage(mut cli, path, ListedStage { name: basename_of(stage), size })? }
+                             else { check_listed_stage(mut cli, path, ListedStage { name: basename_of(stage), size }, mut ignored)? }
                 if target is .Some(_) {
                     fail FtpError { msg: "Remote file appeared since listing: $path" }
                 }
@@ -203,7 +204,8 @@ priv fn check_remote_guard(mut cli: FtpClient, path: str, guard: RemoteGuard, pe
 {
     check_remote_digest(mut cli, path, guard, slots, slot)?
     let proof: UploadCheck = if pending is .Some(stage) { .Listed(stage.clone()) } else { .Ready }
-    check_remote_facts(mut cli, path, guard, proof)?
+    let ignored = false
+    check_remote_facts(mut cli, path, guard, proof, mut ignored)?
 }
 
 priv fn check_remote_digest(mut cli: FtpClient, path: str, guard: RemoteGuard, slots: TransferSlots, slot: FileMeter)
@@ -214,7 +216,7 @@ priv fn check_remote_digest(mut cli: FtpClient, path: str, guard: RemoteGuard, s
     }
 }
 
-priv fn check_remote_facts(mut cli: FtpClient, path: str, guard: RemoteGuard, proof: UploadCheck)
+priv fn check_remote_facts(mut cli: FtpClient, path: str, guard: RemoteGuard, proof: UploadCheck, mut owned: bool)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if guard.missing && !(proof is .Listed(_)) { require_remote_absent(mut cli, path)?; return }
@@ -223,7 +225,7 @@ priv fn check_remote_facts(mut cli: FtpClient, path: str, guard: RemoteGuard, pr
         if guard.missing && optional_size(mut cli, path)? is .Some(_) {
             fail FtpError { msg: "Remote file appeared since listing: $path" }
         }
-        listed = check_listed_stage(mut cli, path, stage)?
+        listed = check_listed_stage(mut cli, path, stage, mut owned)?
         if guard.missing {
             if listed is .Some(_) { fail FtpError { msg: "Remote file appeared since listing: $path" } }
             return

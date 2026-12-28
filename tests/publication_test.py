@@ -2439,6 +2439,96 @@ class PublicationTest(unittest.TestCase):
                 for path in self.remote.glob("*.part"):
                     path.unlink()
 
+    def test_listed_upload_keeps_stage_evidence_across_fallback_and_chmod(self):
+        write(self.client, b"client", MIDDLE)
+        for case in ("partial", "complete", "modified", "same-bytes", "same-mode", "chmod",
+                     "denied", "size", "omitted-swap", "lost", "omitted"):
+            chmod = case in ("chmod", "denied", "size")
+            with self.subTest(case=case):
+                write(self.target, b"original", EARLY)
+                self.target.chmod(0o644 if case == "same-mode" else 0o600)
+                changes = []
+                commands, probes = [], []
+
+                def replace(stage):
+                    changes.append(stage)
+                    if case == "modified":
+                        write(stage, b"edited", LATE)
+                    else:
+                        copy = stage.with_name("replacement")
+                        write(copy, b"client" if case == "same-bytes" else b"edited", stage.stat().st_mtime)
+                        copy.chmod(stage.stat().st_mode & 0o777)
+                        copy.replace(stage)
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        if case == "size":
+                            return self.respond("211-Features\r\n SIZE\r\n MLST type*;size*;modify*;unique*;\r\n211 End")
+                        self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n MFMT\r\n211 End")
+
+                    def process_command(self, cmd, *args, **kwargs):
+                        commands.append(cmd)
+                        return super().process_command(cmd, *args, **kwargs)
+
+                    def on_file_received(self, path):
+                        Path(path).chmod(0o644)
+
+                    def ftp_MLST(self, path):
+                        if not path.endswith(".part"):
+                            return super().ftp_MLST(path)
+                        probes.append(path)
+                        if len(probes) > 1:
+                            if case == "lost":
+                                return self.respond("550 Permission denied.")
+                            return super().ftp_MLST(path)
+                        if case == "denied":
+                            return self.respond("550 Permission denied.")
+                        facts = self._current_facts
+                        if case != "complete":
+                            self._current_facts = [f for f in facts if f != "size"]
+                        result = super().ftp_MLST(path)
+                        self._current_facts = facts
+                        if not chmod and case not in ("omitted", "lost"):
+                            replace(Path(path))
+                        return result
+
+                    def ftp_MLSD(self, path):
+                        if case not in ("omitted", "omitted-swap", "lost"):
+                            return super().ftp_MLSD(path)
+                        facts = self._current_facts
+                        self._current_facts = [f for f in facts if f != "unique"]
+                        result = super().ftp_MLSD(path)
+                        self._current_facts = facts
+                        return result
+
+                    def ftp_SITE_CHMOD(self, path, mode):
+                        if chmod and not changes:
+                            replace(Path(path))
+                        return super().ftp_SITE_CHMOD(path, mode)
+
+                with server(self.remote, Handler) as run:
+                    result = run("--retries", "1", "upload", self.client, "/")
+                if case == "omitted":
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertEqual(self.target.read_bytes(), b"client")
+                    self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+                    continue
+                self.assertEqual(len(changes), int(case != "lost"), result)
+                self.assertEqual(result.returncode, 1, (result, commands))
+                self.assertEqual(self.target.read_bytes(), b"original")
+                self.assertEqual(self.target.stat().st_mode & 0o777, 0o644 if case == "same-mode" else 0o600)
+                self.assertEqual(commands.count("STOR"), 1, commands)
+                self.assertNotIn("RNTO", commands)
+                self.assertNotIn("DELE", commands)
+                if case == "lost":
+                    changes.append(Path(probes[0]))
+                if not chmod:
+                    self.assertNotIn("SITE CHMOD", commands)
+                    self.assertEqual(changes[0].stat().st_mode & 0o777, 0o644)
+                self.assertEqual(changes[0].read_bytes(), b"client" if case in ("same-bytes", "lost") else b"edited")
+                self.assertIn(changes[0].name, result.stderr)
+                changes[0].unlink()
+
     def test_legacy_list_replacement_preserves_modes(self):
         write(self.client, b"client", MIDDLE)
         target = self.target
