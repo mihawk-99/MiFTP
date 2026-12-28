@@ -19,6 +19,7 @@ priv struct Desktop {
     // SDL may have read the Shift/Ctrl release before we process the
     // preceding click. Apply modifier changes in event order.
     modifiers: u16 = 0
+    resume_poll: bool = false
     tip: HoverTip = HoverTip {}
     pressed_row: str = ""
     pressed_control: Option<Rect> = .None
@@ -484,6 +485,7 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
 }
 
 priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sys.Fs } {
+    if ev.kind == DESKTOP_WAKE { return }
     if ev.kind != 0x400 && (ev.kind >= 0x300 || ev.kind == 0x20d || ev.kind == 0x20f ||
                             ev.kind == 0x206 || ev.kind == 0x207 || ev.kind == 0x213 || ev.kind == 0x214) { clear_tip(mut d) }
     // SDL sends a drop as a sequence. Never accept only the files that
@@ -751,10 +753,10 @@ priv fn desktop_checkpoint(mut d: Desktop, mut s: SolState, controls: (mut SolSt
 }
 
 priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    pump_with_controls(mut d, mut s) { mut _ => }
+    pump_with_controls(mut d, mut s, false) { mut _ => }
 }
 
-priv fn pump_with_controls(mut d: Desktop, mut s: SolState, controls: (mut SolState) -> ())
+priv fn pump_with_controls(mut d: Desktop, mut s: SolState, filling: bool, controls: (mut SolState) -> ())
     needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     save_preferences(mut d, mut s)
@@ -766,10 +768,18 @@ priv fn pump_with_controls(mut d: Desktop, mut s: SolState, controls: (mut SolSt
     desktop_checkpoint(mut d, mut s, controls)
     if desktop_action_pending(s) { return }
     scroll_file_drag(mut d, mut s, std.perf.now_ns())
-    paint_and_wait(mut d, mut s)
+    paint_and_wait(mut d, mut s, false, filling)
 }
 
-priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+// A menu change or pending job may have stopped the last event drain
+// before SDL's end-of-poll marker. Cross that marker once so a queued
+// pause, cancel or close reaches the desktop before the next dispatch.
+priv fn next_desktop_event(mut d: Desktop, mut ev: SdlEvent, wait_ms: i32 = 0) -> bool needs { Sol } {
+    let received = if wait_ms == 0 { Sol.poll(mut ev) } else { Sol.wait(mut ev, wait_ms) }
+    received || (std.mem.replace(mut d.resume_poll, false) && Sol.poll(mut ev))
+}
+
+priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false, filling: bool = false) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let flags = Sol.flags(d.window)
     tick_tip(mut d, std.perf.now_ns())
     // The local listing often finishes during a full dashboard paint.
@@ -788,25 +798,27 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false) ne
         }
     }
     let ev: SdlEvent = std.Default.default()
-    let wait_ms = if saving { 8i32 } else if s.queue_search.scanning || (listing && !d.dirty) { 0i32 }
+    let wait_ms = if saving { 8i32 } else if filling || s.queue_search.scanning || (listing && !d.dirty) { 0i32 }
                   else if !s.queue_notice.is_empty() || d.outgoing is .Some(_) { 10i32 }
                   else if animate || s.drag is .Some(_) || s.measuring { 33i32 }
                   else if s.busy is .Idle { 300i32 } else { 50i32 }
     // SDL's native wait holds the only scheduler slot on a single CPU.
     // Lend it to pending work, then poll without blocking the scheduler.
-    let received = if (saving || !s.queue_notice.is_empty() || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
+    if (saving || !s.queue_notice.is_empty() || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
         let _ = try std.tasks.sleep(std.time.millis(if animate { 33 } else { 8 }))
-        Sol.poll(mut ev)
-    } else { Sol.wait(mut ev, tip_wait(d.tip, wait_ms, std.perf.now_ns())) }
-    if received {
-        loop {
-            let menu = s.menu
-            let modal = modal_open(s)
-            event(mut d, mut s, ev)
-            // Repaint before the next activation. A single SDL event drain
-            // can contain Escape and a click over the former Upload command.
-            if menu != s.menu || ((modal || modal_open(s)) && (ev.kind == 0x300 || ev.kind == 0x401)) { break }
-            if desktop_action_pending(s) || !Sol.poll(mut ev) { break }
+        wait_ms = 0
+    } else { wait_ms = tip_wait(d.tip, wait_ms, std.perf.now_ns()) }
+    while next_desktop_event(mut d, mut ev, wait_ms) {
+        wait_ms = 0
+        let menu = s.menu
+        let modal = modal_open(s)
+        event(mut d, mut s, ev)
+        // Repaint before the next activation. A single SDL event drain
+        // can contain Escape and a click over the former Upload command.
+        if menu != s.menu || ((modal || modal_open(s)) && (ev.kind == 0x300 || ev.kind == 0x401)) ||
+           desktop_action_pending(s) {
+            d.resume_poll = true
+            break
         }
     }
 }
@@ -900,7 +912,7 @@ priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep
     // A fast step can finish before the first paint. Handle any pending
     // close while the placeholder still owns input, before publishing work.
     let ev: SdlEvent = std.Default.default()
-    while !s.quit && Sol.poll(mut ev) { event(mut d, mut s, ev) }
+    while !s.quit && next_desktop_event(mut d, mut ev) { event(mut d, mut s, ev) }
     let restored = std.sync.Mutex.into_inner(move pending)
     let closing = s.quit
     s = move restored.state
@@ -941,7 +953,7 @@ priv fn finish_desktop_job(mut s: SolState, move result: ConnectionResult, keyri
 
 // Listing and directory operations keep the event loop responsive too.
 priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
-    needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+    needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
     if job.op is .Connect {
         let trust = try { desktop_trust(job.cfg, s.default_hosts, s.ssh_folder)? } catch {
@@ -968,6 +980,7 @@ priv fn process_job(mut d: Desktop, mut s: SolState, move job: SolJob)
             let result = if job.op is .Connect { open_connection(job, connection_file, keyring) }
                          else { ConnectionResult { reply: execute_job(job, meter, slots, notices) } }
             ready.store(true, .Release)
+            wake_desktop()
             result
         }
         while !ready.load(.Acquire) && !s.quit && !s.cancel {
@@ -1052,7 +1065,7 @@ priv fn close_desktop_services(reader: u64, source: u64) needs { Sol } {
 }
 
 priv fn run_sol(launch: Launch, remote: str) -> u8
-    needs { Sol, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles }
+    needs { Sol, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
     let cfg = launch.cfg
     let opts = launch.opts

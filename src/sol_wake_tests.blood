@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "A finished batch wakes the desktop after delivering its result" {
+    provide { Sol, SolTest, DesktopEvents, std.sys.Host, std.tasks.PoolTasks, LocalFiles, SecureIO } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-wake") { path =>
+            let inbox = std.sync.Channel.unbounded<BatchWork>()
+            let replies = std.sync.Channel.unbounded<BatchResult>()
+            let slots = transfer_slots(2)
+            let notices = std.sync.Mutex.new(ChildBoard {})
+            let job = new_job(fixture(), .Local)
+            job.local = path.clone()
+            let work = BatchWork { id: 7, job: move job, meter: std.sync.Shared.new(TransferMeter {}) }
+            match move inbox.try_send(move work) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => { drop_batch(move item); assert false },
+                .Err(.Closed { item }) => { drop_batch(move item); assert false },
+            }
+            scope {
+                let task = fork { run_batch(inbox, replies, slots, notices) }
+                std.tasks.Task.join_ok(move task)
+            }
+            let ev: SdlEvent = std.Default.default()
+            let woken = false
+            while Sol.poll(mut ev) {
+                if ev.kind == DESKTOP_WAKE { woken = true }
+            }
+            assert replies.try_recv() is .Ok(reply) && reply.id == 7
+            std.sync.Channel.close_drain(move inbox) { move item => drop_batch(move item) }
+            std.sync.Channel.release(move replies)
+            let _ = std.sync.Mutex.into_inner(move notices)
+            assert woken
+        }).is_ok()
+    }
+}
+
+test "Slot filling honors controls clicked just after dismissing a menu" {
+    provide { Sol, SolTest, DesktopEvents, std.sys.Host, std.tasks.PoolTasks } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"Queue controls", 1280, 760, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        let d = Desktop { window: win, renderer, art: load_art(), hand: 0, beam: 0, start: 0 }
+        defer drop_art(d.art)
+        defer destroy_layers(d)
+        let s = fixture()
+        s.connected = true
+        s.prefs.light = true
+        begin_job(mut s, queue_test_job(s, .Upload, "/source/a", "/target", 2))
+        s.pending = .None
+        s.queue.push_back(queue_test_job(s, .Upload, "/source/b", "/target", 2))
+        assert resize(mut d, mut s) && present(mut d, s)
+        for action in [Action.Pause, .Cancel] {
+            let r = fit_target(d.hits, action)
+            assert r.w > 0.0
+            s.menu = .Some(Popup { menu: .Transfer, x: 1.0, y: 1.0 })
+            d.dirty = true
+            let ev: SdlEvent = std.Default.default()
+            while Sol.poll(mut ev) {}
+            wake_desktop()
+            ev = std.Default.default()
+            ev.kind = 0x300
+            ev.b = 27
+            assert DesktopEvents.push(mut ev)
+            if action is .Cancel {
+                ev.kind = 0x301
+                assert DesktopEvents.push(mut ev)
+            }
+            paint_and_wait(mut d, mut s, false, true)
+            assert s.menu is .None && !s.cancel && !s.paused
+            // Escape stopped the previous drain for repaint. The click
+            // can arrive behind SDL's end-of-poll marker.
+            wake_desktop()
+            ev.kind = 0x401
+            ev.a = 0x010101
+            ev.b = std.f32.to_bits(((r.x+5.0)*d.layout.scale).to_f32())
+            ev.c = std.f32.to_bits(((r.y+5.0)*d.layout.scale).to_f32())
+            assert DesktopEvents.push(mut ev)
+            paint_and_wait(mut d, mut s, false, true)
+            assert s.paused == (action is .Pause) && s.cancel == (action is .Cancel)
+            s.paused = false
+        }
+    }
+}
