@@ -31,15 +31,24 @@ priv struct NameIndex {
 
 priv enum ListingLookup { Load { by_name: bool }, Wait, Rejected, Disputed, Found { entry: Option<RemoteEntry> } }
 
-priv fn cached_entry(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str) -> Option<RemoteEntry>
+priv fn disputed_lookup(check: ListingCheck, id: str, name: str, remote: str, local: str) -> bool {
+    if check.disputed.is_empty() { return false }
+    if check.disputed.contains_str(name) { return true }
+    if id.is_empty() { return false }
+    // Only a known local file can use a recovered per-name lookup.
+    // A subsequent directory lookup must still reject any disagreement.
+    local.is_empty() || check.disputed.contains_str(journal_leaf(id, true, local, remote))
+}
+
+priv fn cached_entry(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str, local: str = "") -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    let .Some(entry) = move cached_candidate(mut cli, queue, path)? else { return .None }
+    let .Some(entry) = move cached_candidate(mut cli, queue, path, local)? else { return .None }
     require_listing_size(mut cli, path, mut entry)?
     .Some(move entry)
 }
 
-priv fn cached_candidate(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str) -> Option<RemoteEntry>
+priv fn cached_candidate(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, path: str, local: str) -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let dir = parent_remote_dir(path)
@@ -48,10 +57,12 @@ priv fn cached_candidate(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
     loop {
         let lookup = queue.with { mut ready =>
             if ready.listings.get_view_str(dir) is .Some(index) {
-                if index.check.disputed.contains_str(name) { ListingLookup.Disputed }
+                if disputed_lookup(index.check, ready.restored_stage, name, path, local) { ListingLookup.Disputed }
                 else { ListingLookup.Found { entry: index.entries.get_cloned_str(name) } }
             } else if ready.rejected.contains_str(dir) { ListingLookup.Rejected }
-            else if ready.loading.insert(dir.clone()) { ListingLookup.Load { by_name: ready.by_name } }
+            else if ready.loading.insert(dir.clone()) {
+                ListingLookup.Load { by_name: ready.by_name || (!ready.restored_stage.is_empty() && !local.is_empty()) }
+            }
             else { ListingLookup.Wait }
         }
         if lookup is .Found { entry } { return entry.clone() }
@@ -74,8 +85,11 @@ priv fn cached_candidate(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, 
         index.entries.insert(move key, move e)
     }
     let found = index.entries.get_cloned_str(name)
-    let disputed = index.check.disputed.contains_str(name)
-    queue.with { mut ready => ready.listings.insert_str_view(dir, move index) }
+    let disputed = queue.with { mut ready =>
+        let changed = disputed_lookup(index.check, ready.restored_stage, name, path, local)
+        ready.listings.insert_str_view(dir, move index)
+        changed
+    }
     if disputed { fail FtpError { msg: "MLSD and LIST disagree about the directory listing for $dir" } }
     found
 }

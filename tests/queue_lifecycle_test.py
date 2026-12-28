@@ -589,6 +589,59 @@ class DesktopQueue(unittest.TestCase):
                 self.assertEqual(self.reads.count(self.remote / name), 2)
         return rows
 
+    def recovered_upload_during_publish(self, pair, disputed=None):
+        row = self.item("report", upload=True, size=6, started=True, stage_id="123-456")
+        self.put(self.local / "report", b"source")
+        key = f"123-456/true\0{row['local']}\0{row['remote']}"
+        own = self.remote / (".miftp-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".part")
+        target = self.remote / "report"
+        peer = self.remote / (".miftp-" + "e" * 32 + ".part")
+        self.put(peer, b"copy")
+        calls = []
+
+        def change(path):
+            if path != self.remote:
+                return
+            calls.append(path)
+            # First the visible pane, then preflight, then the batch cache.
+            if len(calls) == pair:
+                peer.rename(self.remote / "finished")
+                if disputed is not None:
+                    self.put(own if disputed == "stage" else target, b"earlier")
+
+        self.before_list = change
+        self.save(row)
+        self.finish()
+        self.assertGreaterEqual(len(calls), pair)
+        self.assertEqual((self.remote / "finished").read_bytes(), b"copy")
+        result = self.saved()["report"]
+        self.assertEqual(result["outcome"], 4 if disputed else 1, result)
+        if disputed == "stage":
+            self.assertFalse(target.exists())
+            self.assertEqual(own.read_bytes(), b"earlier")
+        elif disputed:
+            self.assertEqual(target.read_bytes(), b"earlier")
+        else:
+            self.assertEqual(target.read_bytes(), b"source")
+
+    def test_recovered_upload_with_sibling_rename_at_preflight(self):
+        self.recovered_upload_during_publish(2)
+
+    def test_recovered_upload_with_sibling_rename_at_cache_load(self):
+        self.recovered_upload_during_publish(3)
+
+    def test_recovered_upload_checks_own_target_at_preflight(self):
+        self.recovered_upload_during_publish(2, "target")
+
+    def test_recovered_upload_checks_own_stage_at_preflight(self):
+        self.recovered_upload_during_publish(2, "stage")
+
+    def test_recovered_upload_checks_own_target_at_cache_load(self):
+        self.recovered_upload_during_publish(3, "target")
+
+    def test_recovered_upload_checks_own_stage_at_cache_load(self):
+        self.recovered_upload_during_publish(3, "stage")
+
     def test_upload_preflight_while_sibling_starts(self):
         stage = self.remote / (".miftp-" + "8" * 32 + ".part")
         self.upload_listing_race(["report"], lambda: self.put(stage, b"in progress"), 1)
