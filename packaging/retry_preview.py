@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Recover a failed push when GitHub never assigned its hosted runner."""
+"""Recognize an unavailable hosted runner or an interrupted preview publication."""
 
 import json
 import os
@@ -53,6 +53,39 @@ def unassigned_jobs(event, repo):
     return failed
 
 
+def missed_publication(run, repo, head):
+    """Rebuild a historical source once after its publisher was corrected."""
+    if not (eligible(run, repo) or eligible(run, repo, exhausted=True)):
+        return None
+    previous = run["head_sha"]
+    if (subprocess.run(["git", "merge-base", "--is-ancestor", previous, head]).returncode or
+            subprocess.run(["git", "diff", "--quiet", previous, head, "--",
+                            "packaging/prerelease.py", "packaging/preview_source.py"]).returncode != 1):
+        return None
+    path = f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
+    jobs = [job for page in pages(path) for job in page["jobs"]]
+    failed = [job for job in jobs if job["conclusion"] not in ("success", "skipped")]
+    if len(failed) != 1:
+        return None
+    job = failed[0]
+    match = re.fullmatch(r"preview \(([0-9a-f]{40})\) / publish", job["name"])
+    if (not match or job["run_id"] != run["id"] or job["conclusion"] != "failure" or
+            not any(s["name"] == "Validate all eight files and publish this revision" and
+                    s["conclusion"] == "failure" for s in job.get("steps", []))):
+        return None
+    source = match[1]
+    prefix = f"preview ({source}) / "
+    passed = [j["name"][len(prefix):].split(" ")[0] for j in jobs if j["name"].startswith(prefix)
+              and j["run_id"] == run["id"] and j["conclusion"] == "success"]
+    if (passed.count("linux") != 2 or passed.count("windows") != 2 or passed.count("macos") != 1 or
+            source == previous or
+            subprocess.run(["git", "merge-base", "--is-ancestor", source, previous]).returncode or
+            subprocess.run(["git", "diff", "--quiet", source, previous, "--", ".github/workflows"]).returncode != 1 or
+            subprocess.check_output(["git", "tag", "--list", "preview-" + source, "v*-preview.*.g" + source])):
+        return None
+    return source
+
+
 def missed_push(repo, current_id, head):
     """Give one missed main preview a single chance on a newer build recipe."""
     path = f"repos/{repo}/actions/workflows/prerelease.yml/runs?branch=main&event=push&per_page=10"
@@ -75,7 +108,9 @@ def missed_push(repo, current_id, head):
             continue
         if all(unassigned_jobs(dict(run, run_attempt=n), repo) for n in range(1, MAX_ATTEMPTS + 1)):
             return sha
-    return None
+    # Only the immediately preceding main push can qualify. Use its job
+    # metadata for selection only. No artifacts from the failed run are read.
+    return missed_publication(pushes[1], repo, head)
 
 
 def recover(event, repo):

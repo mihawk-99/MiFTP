@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 
+from preview_source import APPLICATION, builds, checked_sources, release_target, revision
 from retry_preview import missed_push
 
 ASSETS = {
@@ -31,12 +32,6 @@ ASSETS = {
 
 def command(*args):
     return subprocess.check_output(args, text=True).strip()
-
-
-def revision(value):
-    if not re.fullmatch(r"[0-9a-f]{40}", value):
-        raise ValueError("Expected a full commit SHA")
-    return value
 
 
 def git(*args):
@@ -56,8 +51,7 @@ def prepare(sha, head):
         # A later packaging fix can rebuild an earlier source revision.
         # Never execute packaging scripts from the requested old commit.
         subprocess.run(git("merge-base", "--is-ancestor", sha, head), check=True)
-        subprocess.run(git("restore", "--source", sha, "--worktree", "--", "src", "native", "assets",
-                           "package.blood", "package.lock", "LICENSE", "tests"), check=True)
+        subprocess.run(git("restore", "--source", sha, "--worktree", "--", *APPLICATION), check=True)
     print("MiFTP source", sha, "packaging", head)
 
 
@@ -85,7 +79,7 @@ def revisions(event, head):
         try:
             prior = missed_push(os.environ["GITHUB_REPOSITORY"], int(os.environ["GITHUB_RUN_ID"]), head)
             if prior and prior not in commits:
-                print("Including an earlier preview that never received a runner:", prior)
+                print("Including an earlier unpublished preview:", prior)
                 commits.append(prior)
         except (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError):
             # A history lookup failure must never hold up this push.
@@ -142,8 +136,15 @@ def preview_name(sha):
     return tag, f"MiFTP {version[1]} preview · {date:%Y-%m-%d %H:%M UTC} · {sha[:12]}"
 
 
-def download_links(repo, tag, sha):
+def download_links(repo, tag, sha, builder=None, target=None):
     base = f"https://github.com/{repo}/releases/download/{tag}"
+    details = f"[Source commit {sha[:12]}](https://github.com/{repo}/commit/{sha})"
+    if builder and builder != sha:
+        details += f" · [Build tools {builder[:12]}](https://github.com/{repo}/commit/{builder})"
+    if target and target != sha:
+        details += (f"\n\nRebuilt with current packaging. The [release tag](https://github.com/{repo}/commit/{target}) "
+                    f"contains the same application, artwork, tests and dependency lock as the "
+                    f"[original source](https://github.com/{repo}/archive/{sha}.zip).")
     return f"""Download **one file** for your computer. MiFTP includes its artwork and libraries.
 
 | System | Intel or AMD (64-bit) | Arm (64-bit) |
@@ -154,7 +155,7 @@ def download_links(repo, tag, sha):
 
 On Linux and macOS, mark the file executable before opening it. These previews have no publisher signature or Apple notarization.
 
-[Checksums]({base}/SHA256SUMS) · [Source commit {sha[:12]}](https://github.com/{repo}/commit/{sha})"""
+[Checksums]({base}/SHA256SUMS) · {details}"""
 
 
 def release(repo, action, tag, *args):
@@ -167,7 +168,7 @@ def release(repo, action, tag, *args):
 
 
 def lookup(repo, tag):
-    output = release(repo, "view", tag, "--json", "isDraft,isPrerelease,targetCommitish,assets,url")
+    output = release(repo, "view", tag, "--json", "isDraft,isPrerelease,targetCommitish,assets,url,body")
     return json.loads(output) if output is not None else None
 
 
@@ -182,7 +183,7 @@ def after_write(repo, tag, *, draft):
     raise ValueError(f"Could not confirm release state for {tag}")
 
 
-def publish_once(repo, sha, folder, sums, tag, title):
+def publish_once(repo, sha, folder, sums, tag, title, builder, default):
     prior = lookup(repo, tag)
     if prior is None:
         # Earlier previews and interrupted drafts used the full SHA alone.
@@ -190,8 +191,18 @@ def publish_once(repo, sha, folder, sums, tag, title):
         prior = lookup(repo, legacy)
         if prior is not None:
             tag = legacy
+    if prior is not None and (not prior["isPrerelease"] or
+                              (prior["targetCommitish"] != sha and
+                               f"https://github.com/{repo}/archive/{sha}.zip" not in prior.get("body", ""))):
+        raise ValueError(f"Refusing to change unrelated release {tag}")
+    target = sha
+    if default:
+        target = release_target(repo, sha, builder, default, prior["targetCommitish"] if prior else None)
+    if target != sha:
+        title += " · rebuilt"
+        print(f"Rebuilt source {sha} with {builder}. Archive target {target}.")
     if prior is not None:
-        if prior["targetCommitish"] != sha or not prior["isPrerelease"]:
+        if prior["targetCommitish"] != target:
             raise ValueError(f"Refusing to change unrelated release {tag}")
         if not prior["isDraft"]:
             print("Already published", prior["url"])
@@ -201,15 +212,15 @@ def publish_once(repo, sha, folder, sums, tag, title):
         checksums = Path(tmp) / "SHA256SUMS"
         checksums.write_text("".join(f"{value}  {name}\n" for name, value in sums.items()), encoding="ascii")
         files = [folder / name for name in sums] + [checksums]
-        notes = download_links(repo, tag, sha)
+        notes = download_links(repo, tag, sha, builder, target)
         if prior is not None:
             release(repo, "upload", tag, *files, "--clobber")
         else:
             release(repo, "create", tag, *files, "--draft", "--prerelease",
-                    "--target", sha, "--title", title, "--notes", notes)
+                    "--target", target, "--title", title, "--notes", notes)
         draft = after_write(repo, tag, draft=True)
         sizes = {asset["name"]: asset["size"] for asset in draft["assets"]}
-        if (not draft["isPrerelease"] or draft["targetCommitish"] != sha
+        if (not draft["isPrerelease"] or draft["targetCommitish"] != target
                 or sizes != {item.name: item.stat().st_size for item in files}):
             raise ValueError(f"Unexpected draft contents for {tag}")
         hashes = {**sums, checksums.name: hashlib.sha256(checksums.read_bytes()).hexdigest()}
@@ -231,7 +242,7 @@ def publish_once(repo, sha, folder, sums, tag, title):
         print(f"Verified {len(sums)} downloads and SHA256SUMS from GitHub")
         release(repo, "edit", tag, "--draft=false", "--prerelease", "--latest=false")
         published = after_write(repo, tag, draft=False)
-        if not published["isPrerelease"] or published["targetCommitish"] != sha:
+        if not published["isPrerelease"] or published["targetCommitish"] != target:
             raise ValueError(f"Could not confirm prerelease for {sha}")
         print(published["url"])
         if os.getenv("GITHUB_STEP_SUMMARY"):
@@ -239,7 +250,7 @@ def publish_once(repo, sha, folder, sums, tag, title):
                 print(f"## [{title}]({published['url']})\n\n{notes}", file=out)
 
 
-def publish(sha, folder):
+def publish(sha, folder, builder=None, default=None):
     repo = os.environ["GITHUB_REPOSITORY"]
     sums = release_files(folder)
     tag, title = preview_name(sha)
@@ -247,7 +258,7 @@ def publish(sha, folder):
     # release is immutable even when GitHub lost the final acknowledgement.
     for delay in (2, 6, None):
         try:
-            return publish_once(repo, sha, folder, sums, tag, title)
+            return publish_once(repo, sha, folder, sums, tag, title, builder, default)
         except subprocess.TimeoutExpired:
             if delay is None:
                 raise
@@ -261,6 +272,25 @@ def publish(sha, folder):
         time.sleep(delay)
 
 
+def publish_build(first, folder):
+    builder = revision(os.environ["GITHUB_SHA"])
+    branch = os.environ["MIFTP_DEFAULT_BRANCH"]
+    default = revision(command(*git("rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}")))
+    if command(*git("rev-parse", "HEAD")) != builder:
+        raise ValueError("Unexpected publishing checkout")
+    additional = json.loads(os.environ.get("MIFTP_ADDITIONAL", "[]"))
+    errors = []
+    for sha in checked_sources(first, additional, builder):
+        try:
+            publish(sha, folder, builder, default)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            # A missed preview must never prevent publication of the new one.
+            print(f"::error::Could not publish {sha}: {error}")
+            errors.append(error)
+    if errors:
+        raise errors[0]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare", action="store_true")
@@ -270,10 +300,11 @@ if __name__ == "__main__":
     if args.prepare:
         prepare(os.environ["MIFTP_REVISION"], os.environ["GITHUB_SHA"])
     elif args.publish:
-        publish(args.publish, args.assets)
+        publish_build(args.publish, args.assets)
     else:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         commits = revisions(event, os.environ["GITHUB_SHA"])
-        print("Building", len(commits), "revisions")
+        groups = builds(commits, os.environ["GITHUB_SHA"])
+        print("Building", len(groups), "distinct applications for", len(commits), "revisions")
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            print("commits=" + json.dumps(commits, separators=(",", ":")), file=out)
+            print("builds=" + json.dumps(groups, separators=(",", ":")), file=out)

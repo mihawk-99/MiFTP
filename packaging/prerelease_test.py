@@ -16,10 +16,11 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import build_macos
+import preview_source
 import retry_preview
 import sign_macos
 from portable import manifest
-from prerelease import ASSETS, download_links, prepare, preview_name, publish, pushed, release_files, revisions
+from prerelease import ASSETS, download_links, prepare, preview_name, publish, publish_build, pushed, release_files, revisions
 from smoke_server import serving
 
 
@@ -159,7 +160,7 @@ class Prerelease(unittest.TestCase):
         for asset in [*ASSETS, "SHA256SUMS"]:
             self.assertIn(f"({base}{asset})", notes)
 
-    def simulate(self, existing=None, corrupt=None, interrupt=None, legacy=False):
+    def simulate(self, existing=None, corrupt=None, interrupt=None, legacy=False, rebuilt=False):
         state = {"targetCommitish": self.head, "isDraft": True, "isPrerelease": True, "url": "test"}
         present = existing is not None
         files = []
@@ -187,6 +188,15 @@ class Prerelease(unittest.TestCase):
                     self.assertIn("--draft", args)
                     self.assertIn("--prerelease", args)
                     self.assertFalse(present)
+                    target = args[args.index("--target") + 1]
+                    self.assertEqual(target, self.other if rebuilt else self.head)
+                    if rebuilt:
+                        self.assertIn("rebuilt", args[args.index("--title") + 1])
+                        notes = args[args.index("--notes") + 1]
+                        self.assertIn("/commit/" + self.other, notes)
+                        self.assertIn("/archive/" + self.head + ".zip", notes)
+                        state["body"] = notes
+                    state["targetCommitish"] = target
                     present = True
                 self.assertTrue(state["isDraft"])
                 files[:] = [path for path in args if isinstance(path, Path)]
@@ -217,9 +227,22 @@ class Prerelease(unittest.TestCase):
         self.steps = []
         with patch.dict(os.environ, GITHUB_REPOSITORY="local/test", GITHUB_STEP_SUMMARY=""), \
                 patch("prerelease.subprocess.run", side_effect=run), \
+                patch("prerelease.release_target", return_value=self.other), \
                 patch("prerelease.preview_name", return_value=("v1.0.0-preview.1.2.g" + self.head, "preview")), \
                 patch("prerelease.time.sleep"), patch("builtins.print"):
-            publish(self.head, self.root)
+            if rebuilt:
+                publish(self.head, self.root, self.other, self.other)
+            else:
+                publish(self.head, self.root)
+
+    def test_rebuilt_preview_still_verifies_every_download_and_reconciles_drafts(self):
+        self.packages()
+        self.simulate(rebuilt=True, interrupt="timeout")
+        self.assertEqual(self.steps.count("create"), 1)
+        self.assertEqual(self.steps[-3:], ["download", "edit", "view"])
+        with self.assertRaises(ValueError):
+            self.simulate(rebuilt=True, corrupt="binary")
+        self.assertNotIn("edit", self.steps)
 
     def test_draft_upload_verification_and_retry(self):
         self.packages()
@@ -253,6 +276,96 @@ class Prerelease(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.simulate(interrupt=cause)
             self.assertEqual(self.steps, ["view"] * attempts)
+
+
+class BuildIdentity(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c",
+                                        "user.email=build@example.invalid", *args], text=True).strip()
+
+    def commit(self, path, content="new"):
+        Path(path).write_text(content)
+        self.git("add", ".")
+        self.git("commit", "-qm", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(temp.name)
+        self.git("init", "-q", "-b", "main")
+        for directory in ("src", "native", "tests", "assets", "packaging", ".github/workflows"):
+            Path(directory).mkdir(parents=True)
+            (Path(directory) / "file").write_text("original")
+        for path in ("package.blood", "package.lock", "LICENSE"):
+            Path(path).write_text("original")
+        self.source = self.commit("README.md", "original")
+        self.builder = self.commit(".github/workflows/file")
+        self.repo = "local/test"
+
+    def test_group_only_matching_application_inputs_and_prefer_the_current_push(self):
+        head = self.commit("packaging/file")
+        groups = preview_source.builds([self.source, self.builder, head, self.source], head)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["commit"], head)
+        self.assertEqual(json.loads(groups[0]["additional"]), [self.source, self.builder])
+        self.assertEqual(preview_source.builds([], head), [])
+        self.assertEqual(preview_source.checked_sources(head, [self.source], head), [self.source, head])
+        for name in preview_source.APPLICATION:
+            with self.subTest(name=name):
+                changed = self.commit(name + "/file" if Path(name).is_dir() else name)
+                self.assertEqual(len(preview_source.builds([head, changed], changed)), 2)
+                with self.assertRaises(ValueError):
+                    preview_source.checked_sources(changed, [head], changed)
+                head = changed
+        with self.assertRaises(subprocess.CalledProcessError):
+            preview_source.checked_sources(head, [], self.source)
+
+    def test_publish_current_even_when_the_historical_release_fails(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.builder)
+        with patch.dict(os.environ, GITHUB_SHA=self.builder, MIFTP_DEFAULT_BRANCH="main",
+                        MIFTP_ADDITIONAL=json.dumps([self.source])), patch("builtins.print"), \
+                patch("prerelease.publish", side_effect=[ValueError("bad draft"), None]) as submit:
+            with self.assertRaisesRegex(ValueError, "bad draft"):
+                publish_build(self.builder, Path("downloads"))
+            self.assertEqual([c.args[0] for c in submit.call_args_list], [self.source, self.builder])
+
+    def test_original_and_identical_rebuild_both_use_existing_commits(self):
+        later = self.commit("src/file")
+        with patch("preview_source.api") as api:
+            target = preview_source.release_target
+            self.assertEqual(target(self.repo, self.source, self.builder, self.builder), self.builder)
+            self.assertEqual(target(self.repo, self.builder, later, later), self.builder)
+            self.assertEqual(target(self.repo, later, later, later), later)
+            api.assert_not_called()
+
+    @staticmethod
+    def tree(entries):
+        return dict(sha="b" * 40, tree=[dict(path=p, mode=m, type=t, sha=s)
+                                         for p, (m, t, s) in entries.items()])
+
+    def test_archive_preserves_original_application_and_current_packager_without_moving_a_branch(self):
+        self.commit("packaging/file")
+        head = self.commit("assets/file")
+        contents = preview_source.entries(head)
+        contents.update(preview_source.entries(self.source, *preview_source.APPLICATION))
+        tree = self.tree(contents)
+        commit = {"sha": "c" * 40, "tree": {"sha": tree["sha"]}}
+        with patch("preview_source.api", side_effect=[tree, commit, tree]) as api:
+            target = preview_source.release_target(self.repo, self.source, head, head)
+            self.assertEqual(target, commit["sha"])
+            self.assertEqual(preview_source.release_target(self.repo, self.source, head, head, target), target)
+            self.assertEqual([c.args[1] for c in api.call_args_list], ["trees", "commits", "trees/" + target])
+            self.assertEqual([e["path"] for e in api.call_args_list[0].kwargs["tree"]], ["assets"])
+            self.assertEqual(api.call_args_list[1].kwargs["parents"], [head])
+        with patch("preview_source.api", return_value=self.tree(preview_source.entries(head))) as api:
+            with self.assertRaisesRegex(ValueError, "archive"):
+                preview_source.release_target(self.repo, self.source, head, head)
+            self.assertEqual(api.call_count, 1)
+            with self.assertRaisesRegex(ValueError, "Release target"):
+                preview_source.release_target(self.repo, self.source, head, head, target)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
 
 
 class RunnerRecovery(unittest.TestCase):
@@ -365,6 +478,36 @@ class RunnerRecovery(unittest.TestCase):
                     self.assertEqual(revisions(event, head), [head])
             self.assertEqual(revisions({"deleted": True}, head), [])
             check.assert_not_called()
+
+    def test_repair_a_historical_publication_only_after_platform_success_and_a_packaging_fix(self):
+        source = "b" * 40
+        head = "c" * 40
+        prefix = f"preview ({source}) / "
+        jobs = [dict(name=prefix + name, conclusion="success", run_id=23)
+                for name in ("windows (x64)", "windows (arm64)", "linux (x64)", "linux (arm64)", "macos")]
+        step = dict(name="Validate all eight files and publish this revision", conclusion="failure")
+        failed = dict(name=prefix + "publish", conclusion="failure", run_id=23, steps=[step])
+
+        def select(platforms=jobs, failure=failed, changed=True, different=True, tagged=False):
+            def git(args):
+                if args[1] == "merge-base":
+                    return subprocess.CompletedProcess(args, 0)
+                self.assertEqual(args[1], "diff")
+                result = different if args[-1] == ".github/workflows" else changed
+                return subprocess.CompletedProcess(args, int(result))
+
+            with patch("retry_preview.pages", return_value=[dict(jobs=platforms), dict(jobs=[failure])]), \
+                    patch.object(subprocess, "run", side_effect=git), \
+                    patch.object(subprocess, "check_output", return_value=b"present" if tagged else b""):
+                return retry_preview.missed_publication(self.run, self.repo, head)
+
+        self.assertEqual(select(), source)
+        for options in (dict(platforms=jobs[:-1]), dict(platforms=jobs + [failed]), dict(different=False),
+                        dict(failure=dict(failed, steps=[])), dict(failure=dict(failed, run_id=11)),
+                        dict(failure=dict(failed, name=prefix + "publisher")), dict(changed=False),
+                        dict(failure=dict(failed, conclusion="cancelled")), dict(tagged=True)):
+            with self.subTest(options=options):
+                self.assertIsNone(select(**options))
 
 
 class SmokeServer(unittest.TestCase):
