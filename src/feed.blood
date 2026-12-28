@@ -422,12 +422,29 @@ priv fn enter_download_folder(root: ScanDir, path: str, mut entered: Option<std.
 // to drain that queue would deadlock. A width of one reuses the scanner
 // without opening extra sessions in advance.
 priv fn reusable_scan(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
-    job.paths.len() == 1 && !job.recovering && job.resume_tree is .None && !meter.reuse_stage &&
+    job.paths.len() == 1 && reusable_session(cli, job, meter)
+}
+
+priv fn reusable_session(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
+    !job.recovering && job.resume_tree is .None && !meter.reuse_stage &&
     !job.cut && job.guards.is_empty() &&
     cli.cfg.protocol == "ftp" && cli.cfg.proxy.kind == "direct" && !cli.cfg.active &&
     cli.feat == job.feat && cli.feat.probed && cli.feat.mlsd && cli.feat.mlst &&
     !cli.feat.turbo && !cli.list_unsupported &&
     !(job.opts.prefer_turbo && (if job.op is .Upload { cli.feat.pstor && cli.feat.alloc } else { cli.feat.pretr }))
+}
+
+// A pane selection with a known file type for every source cannot
+// expand beyond its row count. scan_source rejects a file that became a
+// directory. Unknown types and larger selections need streaming workers.
+priv fn flat_upload(job: SolJob) -> bool {
+    let count = job.paths.len()
+    if count < 2 || count >= READY_LIMIT || job.origins.len() != count ||
+       !job.destination.starts_with("/") || has_exclusions(job.filters) { return false }
+    for origin in job.origins {
+        if !(origin is .Some(source) && !source.dir) { return false }
+    }
+    true
 }
 
 priv fn prepare_scan(meter: TransferMeter, slots: TransferSlots, upload: bool, width: u64) {
@@ -652,7 +669,13 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
             }
         }
     }
-    // Check the known selection before starting workers. Stream unknown
+    // The preflight found no replacements. Peers may log in during
+    // the space check and fresh inventory, but cannot yet claim files.
+    if upload && report.observed is .Some(targets) && targets.is_empty() &&
+       reusable_session(scanner[0], job, meter) && flat_upload(job) {
+        prepare_scan(meter, slots, true, std.num.min(job.paths.len(), flow_limit(slots, meter.quota, true)))
+    }
+    // Check the known selection before starting transfers. Stream unknown
     // trees one directory at a time, without an extra recursion or listing.
     if job.opts.conflict is .Overwrite && !job.recovering && !job.folders_only {
         report.capacity = destination_capacity(mut scanner[0], job.destination, upload)

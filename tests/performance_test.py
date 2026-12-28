@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 # Number of files, bytes each, delay for each control command, per-connection bytes/s.
 CASES = {"wide": (4200, 8192, 0, 0), "small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
+         "selection": (16, 8192, .04, 0),
          "single": (1, 8192, .04, 0), "onefolder": (1, 8192, .04, 0),
          # Each large workload has a short final chunk after full buffers.
          "large": (1, 128 * MIB + 11, 0, 0), "parallel": (16, 8 * MIB + 13, 0, 0),
@@ -205,7 +206,7 @@ def start_folder(child, stats, upload):
     run("xdotool", "mousemove", "180" if upload else "765", "525", "click", "1", "key", "End", "Return")
 
 
-def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False):
+def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, selection=None):
     args = [f"/clients/{client}", "-H", "127.0.0.1", "-P", str(port), "-u", "bench", "-p", "temporary",
             "-j", str(workers), "--fixed-workers", "--no-turbo", "--retries", "0"]
     if ftps:
@@ -220,7 +221,11 @@ def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False):
     row = dict(host="127.0.0.1", port=port, protocol="ftps" if ftps else "ftp", user="bench", local=str(local / "payload"),
                remote="/payload", upload=upload, size=0, priority=2, started=False, outcome=0,
                paused=False, verify=verify, policy="overwrite")
-    (config / "queue.json").write_text(json.dumps(dict(version=1, paused=False, rows=[row])))
+    rows = [row]
+    if selection:
+        rows = [dict(row, local=str(local / name), remote="/" + name, size=(local / name).stat().st_size,
+                     origin=dict(dir=False)) for name in selection]
+    (config / "queue.json").write_text(json.dumps(dict(version=1, paused=False, rows=rows)))
     return args + ["gui", "/"]
 
 
@@ -233,11 +238,13 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"))
     count, size, delay, rate = CASES[case]
     source, target = (local, remote) if upload else (remote, local)
-    if case != "single":
+    if case not in ("single", "selection"):
         (source / "payload").mkdir()
     if case in ("private", "partial"):
         (target / "payload").mkdir()
     names = ["payload"] if case == "single" else [f"payload/{i:06d}.bin" for i in range(count)]
+    if case == "selection":
+        names = [f"{i:06d}.bin" for i in range(count)]
     sizes = [size] * count
     if case == "mixed":
         names = [f"payload/group-{i//4}/{i:06d}.bin" for i in range(count)]
@@ -264,7 +271,8 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     with endpoint(remote, stats, delay, rate, case, wait_refresh, nagle) as port:
         fz = client == "FileZilla"
         cmd = (filezilla(home, local, port, workers) if fz else
-               miftp(client, home, local, port, workers, upload, cli, case == "ftps", verify))
+               miftp(client, home, local, port, workers, upload, cli, case == "ftps", verify,
+                     names if case == "selection" else None))
         if policy != "overwrite":
             cmd.insert(1, "--" + policy)
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -296,6 +304,9 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             if not cli and not fz:
                 def outcome():
                     queue = json.loads((home / ".config/miftp/queue.json").read_bytes())
+                    if case == "selection":
+                        results = [row["outcome"] for row in queue["rows"]]
+                        return max(results) if len(results) == count and all(results) else None
                     return queue["rows"][0]["outcome"] if queue["rows"] else None
                 result = wait(child, outcome)
                 if result != 1:
@@ -417,6 +428,8 @@ def main():
     if opts.wait_refresh and (opts.cli or not opts.no_filezilla or opts.direction != ["upload"] or
                               not opts.case or not set(opts.case) <= {"smoke", "small", "delay", "mixed"}):
         args.error("--wait-refresh requires --no-filezilla --direction upload and --case smoke, small, delay or mixed")
+    if "selection" in (opts.case or []) and (opts.cli or not opts.no_filezilla or opts.direction != ["upload"]):
+        args.error("Individual queue rows require --no-filezilla --direction upload")
     if not opts.cli and opts.policy != "overwrite":
         args.error("Alternate conflict policies require --cli")
     if not opts.cli and "private" in (opts.case or []):

@@ -37,6 +37,7 @@ class DesktopQueue(unittest.TestCase):
             warnings.simplefilter("ignore", RuntimeWarning)
             auth.add_anonymous(str(self.remote), perm="elradfmwMT")
         self.interrupt = False
+        self.logins = 0
         self.reads = []
         self.replace_source = None
         self.on_first_read = None
@@ -62,6 +63,8 @@ class DesktopQueue(unittest.TestCase):
             authorizer = auth
 
             def pre_process_command(self, line, cmd, arg):
+                if cmd == "USER":
+                    fixture.logins += 1
                 if self.authenticated and fixture.on_range:
                     if cmd == "ALLOC":
                         size, path = arg.split(" ", 1)
@@ -406,6 +409,19 @@ class DesktopQueue(unittest.TestCase):
         self.assertEqual(original.read_bytes(), b"new")
         self.assertEqual(len(stores), 1)
         self.assertEqual(len(lists), 2 if retries else 1)
+
+    def test_new_upload_selection_reuses_inventory_session(self):
+        self.workers = 1
+        names = ("alpha", "beta", "gamma")
+        for name in names:
+            self.put(self.local / name, name.encode())
+        self.save(*(self.item(name, upload=True, policy="overwrite", size=len(name), origin=dict(dir=False))
+                    for name in names))
+        self.finish()
+        self.assertEqual(self.logins, 2)  # Browser and scanning worker.
+        for name in names:
+            self.assertEqual(self.saved()[name]["outcome"], 1)
+            self.assertEqual((self.remote / name).read_bytes(), name.encode())
 
     def test_upload_refresh_rechecks_one_concurrent_change(self):
         self.upload_refresh(3, False)

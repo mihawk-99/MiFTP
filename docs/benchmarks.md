@@ -181,6 +181,16 @@ python3 tests/performance_test.py ./before ./after --cli --case single --case on
 python3 tests/performance_test.py ./before ./after --no-filezilla --case single --case onefolder --direction upload --runs 4
 ~~~
 
+### Selecting multiple new files in the desktop
+
+For 2 to 4,095 individually selected files on the same direct FTP connection, MiFTP can also keep the scanner and start peer logins during the free-space check and fresh inventory. This requires a known file type for every source, no active exclusions and no existing destination among the selected names. A file that became a folder fails its type check. Mixed selections and larger jobs continue to feed the workers during discovery.
+
+Six alternating desktop pairs used the same Linux setup as the one-file comparison. Each restored queue contained 16 new 8 KiB files, with two workers and 40 ms per command. Compared with the one-file change alone, the executable with selection reuse (`03e5b12f8f73`) reduced logins from four to three. Median time before the first STOR fell from 1.912 to 1.720 s. Launch to saved success went from 4.396 to 4.169 s, improving in five of six pairs. The publication interval increased from 2.261 to 2.281 s. All 192 files passed the checks.
+
+~~~sh
+python3 tests/performance_test.py ./before ./after --no-filezilla --case selection --direction upload --runs 6
+~~~
+
 ## Refreshing the remote folder after an upload
 
 A successful desktop upload on plain FTP can reuse the last worker’s connection to read the remote folder. The client still asks the server for a fresh listing and available space. A temporary connection failure during the refresh allows a new login to repeat the read. MiFTP keeps the completed upload.
