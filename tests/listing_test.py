@@ -567,6 +567,26 @@ class ListingTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertFalse(any(cmd == "SIZE" for cmd, _ in self.events))
 
+    def test_paired_epoch_dates_keep_mlsd_fractional_precision(self):
+        self.mlsd = True
+        facts = b"type=file;size=7;modify=20200101000000.10; plain.txt\r\n"
+        self.mlsd_rows[self.remote] = facts
+        for row, ok in ((b"+i100,m1577836800,r,s7,\tplain.txt\r\n", True),
+                        (b"+i100,m1577836801,r,s7,\tplain.txt\r\n", False),
+                        (b"0100644 501 502 7 1577836800 plain.txt\r\n", True),
+                        (b"0100644 501 502 7 1577836799 plain.txt\r\n", False),
+                        (facts.replace(b".10;", b".100;"), True),
+                        (facts.replace(b".10;", b".1;"), True),
+                        (facts.replace(b".10;", b".20;"), False),
+                        (facts.replace(b".10;", b";"), False)):
+            with self.subTest(row=row):
+                self.listings[self.remote] = row
+                result = self.cli("ls", "/")
+                self.assertEqual(result.returncode, int(not ok), result)
+                self.assertEqual("plain.txt" in result.stdout, ok, result)
+                if ok:
+                    self.assertIn("20200101000000.10", result.stdout)
+
     def test_joined_group_machine_listing(self):
         self.mlsd = True
         path = self.remote / "notes"
