@@ -18,6 +18,10 @@ pub struct WaitingJobs {
     priv slots: Vec<SolJob> = []
     priv free: Vec<u64> = []
     priv page_serial: u64 = 0
+    // Count unscheduled, unpaused jobs by priority. Link, unlink and
+    // expiry are the only transitions. The schedule editor can still
+    // hold picked jobs, so this bounds the best dispatchable priority.
+    priv ready: [u64; 4] = [0; 4]
     priv rows: u64 = 0
     priv lines: u64 = 0
 }
@@ -32,7 +36,8 @@ pub fn WaitingJobs.get(q: WaitingJobs, index: u64) -> Option<view SolJob> {
 }
 
 // The order contains only occupied slots. In-place edits must leave
-// path and expanded child counts unchanged.
+// path and expanded child counts unchanged. Changes to a timer, priority
+// or pause also need to update the ready counts.
 priv fn batch_slot(q: WaitingJobs, index: u64) -> Option<u64> {
     let .Some(pos) = q.order.get(index) else { return .None }
     .Some(pos.slot)
@@ -51,7 +56,16 @@ priv fn hold_batch(mut q: WaitingJobs, move job: SolJob) -> u64 {
     slot
 }
 
+priv fn batch_available(job: SolJob) -> bool { !job.paused && job.start_utc == 0 }
+
+priv fn note_ready_batch(mut q: WaitingJobs, slot: u64) {
+    if batch_available(q.slots[slot]) {
+        q.ready[q.slots[slot].priority.to_u64()] += 1
+    }
+}
+
 priv fn link_batch(mut q: WaitingJobs, slot: u64, front: bool = false) {
+    note_ready_batch(mut q, slot)
     let rows = q.slots[slot].paths.len()
     let lines = rows + expanded_files(q.slots[slot])
     let pos = BatchStart { slot, row: 0, line: 0 }
@@ -66,6 +80,9 @@ priv fn link_batch(mut q: WaitingJobs, slot: u64, front: bool = false) {
 
 priv fn unlink_front(mut q: WaitingJobs) -> Option<u64> {
     let .Some(first) = q.order.pop_front() else { return .None }
+    if batch_available(q.slots[first.slot]) {
+        q.ready[q.slots[first.slot].priority.to_u64()] -= 1
+    }
     let rows = q.slots[first.slot].paths.len()
     q.rows -= rows
     q.lines -= rows + expanded_files(q.slots[first.slot])

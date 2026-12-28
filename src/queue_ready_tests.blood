@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn compare_ready_order(mut s: SolState, mut restored: SolState) {
+    while next_ready(mut s) is .Some(job) {
+        let .Some(other) = next_ready(mut restored) else { assert false; return }
+        assert job.paths == other.paths && job.destination == other.destination
+        assert job.priority == other.priority
+    }
+    assert ready_job(restored) is .None
+    assert s.queue.len() == restored.queue.len()
+}
+
+test "Ready batch dispatch before and after restoring pauses, timers and priorities" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-ready") { dir =>
+            let s = SolState { queue_path: "$dir/queue.json", connected: true }
+            for i in 0..660 {
+                let job = queue_test_job(s, .Upload, "/src/$i", "/dest/$i", (1+i%3).to_u8())
+                job.paused = i%5 == 0
+                job.start_utc = if i%4 == 0 { 111 } else { 0 }
+                remember_start(mut s, job.start_utc)
+                s.queue.push_back(move job)
+            }
+            select_queue(mut s, 516, false, false)
+            select_queue(mut s, 632, false, true)
+            assert schedule_rows(mut s, 222)
+            adjust_selected(mut s, .First, false)
+            adjust_selected(mut s, .High, false)
+            clear_queue_marks(mut s)
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty && !s.queue_save_error
+            let restored = SolState { connected: true }
+            load_queue(mut restored, s.queue_path)
+            restore_connected_queue(mut restored)
+            assert s.queue.len() == restored.queue.len()
+            compare_ready_order(mut s, mut restored)
+            for now in [111i64, 222i64] {
+                assert release_due(mut s, now) && release_due(mut restored, now)
+                compare_ready_order(mut s, mut restored)
+            }
+            assert !s.queue.is_empty()
+            for _ in 0..s.queue.len() {
+                adjust_waiting(mut s, 0, .Pause)
+                adjust_waiting(mut restored, 0, .Pause)
+                compare_ready_order(mut s, mut restored)
+            }
+            assert s.queue.is_empty()
+        }).is_ok()
+    }
+}
+
+test "Ready batch queries over normal and paused queues" {
+    provide { std.sys.Host } {
+        let s = fixture()
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 128u64 }
+        for i in 0..n {
+            let job = queue_test_job(s, .Upload, "/src/a", "/dest", 2)
+            job.tab_id = i
+            s.queue.push_back(move job)
+        }
+        let before = std.perf.now_ns()
+        for i in 0..128 {
+            let .Some(job) = next_ready(mut s) else { assert false; return }
+            assert job.tab_id == i
+            s.queue.push_back(move job)
+        }
+        let normal = std.perf.now_ns()-before
+        select_queue(mut s, 0, false, false)
+        select_queue(mut s, n-1, false, true)
+        adjust_selected(mut s, .Pause, false)
+        let paused_start = std.perf.now_ns()
+        for _ in 0..128 {
+            assert ready_job(s) is .None
+            let .Some(job) = s.queue.pop_front() else { assert false; return }
+            s.queue.push_back(move job)
+        }
+        let paused = std.perf.now_ns()-paused_start
+        if n > 10000 { std.sys.Stdio.eprintln("128 dispatch probes with rotation, $n batches: normal ${normal/1000} us, paused ${paused/1000} us") }
+        // A timer and Resume are independent. Keep a selected job held
+        // in the schedule editor without blocking unselected work.
+        clear_queue_marks(mut s)
+        adjust_waiting(mut s, n-1, .Pause)
+        adjust_waiting(mut s, n-1, .Pause)
+        adjust_waiting(mut s, 0, .High)
+        assert ready_job(s) == .Some(0)
+        select_queue(mut s, 0, false, false)
+        s.page = .Schedule
+        s.schedule.source = .Queue
+        assert ready_job(s) == .Some(1)
+        assert schedule_rows(mut s, 123)
+        assert !release_due(mut s, 123) && ready_job(s) == .Some(1)
+        s.page = .None
+        assert release_due(mut s, 124) && ready_job(s) == .Some(0)
+    }
+}
