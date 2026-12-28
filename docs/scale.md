@@ -107,6 +107,23 @@ With `--flat --crash`, the harness selects **Resume**. An unattended **Overwrite
 
 The million-file run used `1a4d618` at `--opt 3` (binary `44603e232c4e`). Both directions verified every path and byte and exactly 1,954 final history pages. The upload history used 277.6 MiB, the download history 281.5 MiB. A flat checkpoint records both unfinished and finished rows. Its page count at interruption does **not** tell you how many files were finished. The client used an average of 235% and 236% CPU respectively. Kernel TCP TIME_WAIT counts reached 262,144 in the private network. These trials demonstrate recovery under load. They cannot isolate the overhead of revalidating previously completed files.
 
+## Adjusting a selection with Shift
+
+In a million-entry file pane, extending or shrinking a contiguous selection now updates only the names at its edges. Sorting or toggling individual rows invalidates the saved range. MiFTP also rebuilds the selection in display order if a duplicate name makes the size ambiguous.
+
+Six alternating pairs compared `2dd4b72` with this change alone on one Linux CPU core using Blood 0.0.23 release tests. Each run selected one million synthetic filenames with **Shift+End**, then held Shift through **Up**, **Page Up**, **Page Down** and **Down**. With 30 rows per page these four adjustments remove 31 names and add them back. The table gives median times and cumulative bytes allocated by the test thread. Directory reads, event delivery and drawing are outside the timers.
+
+| Operation | Previous median | New median | Previous allocation | New allocation |
+| --- | ---: | ---: | ---: | ---: |
+| Shift+End | 132.6 ms | 112.8 ms | 184.5 MB | 102.5 MB |
+| Four adjustments | 537.3 ms | 0.004 ms | 256.0 MB | 1,984 bytes |
+
+The initial selection still visits every file and varied with load, including one 414 ms run after the change. The four adjustments together took 3–7 microseconds in the updated build. To repeat the check after `blood check`, run the following command.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 MIFTP_MILLION_TESTS=1 blood --frozen test --release --show-output -k "Shift navigation"
+```
+
 ## Preparing large selections
 
 A selection records each file's size and modification time so MiFTP can spot changes before it starts a job. In a large folder, building an index of every name used to delay even a single selection. MiFTP now follows the order in the pane and builds an index only if the order of dropped files requires it.

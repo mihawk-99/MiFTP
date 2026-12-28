@@ -51,6 +51,9 @@ priv struct Browser {
     selected: u64 = 0
     anchor: u64 = 0
     marked: std.Set<str> = std.Set.new<str>()
+    // Present only when every name in this half-open range is unique
+    // and the range accounts for the entire selection.
+    marked_range: Option<(u64, u64)> = .None
     bytes: u64 = 0
     marked_carry: ByteCarry = ByteCarry {}
     marked_unknown: u64 = 0
@@ -79,15 +82,22 @@ priv fn reveal(mut pane: Browser, index: u64, rows: u64) {
     pane.top = if pane.items.len() <= rows { 0 } else { std.num.min(pane.top, pane.items.len() - rows) }
 }
 
-priv fn clear_marks(mut pane: Browser) {
-    pane.marked.clear()
+priv fn clear_marks(mut pane: Browser, reserve: u64 = 0) {
+    pane.marked_range = .None
+    // Set.clear retains and sweeps the slot table on every arrow key.
+    // Release a large selection when returning to a much smaller one.
+    let slots = pane.marked.capacity()
+    if slots > 1024 && reserve < slots/8 { pane.marked = std.Set.new<str>() }
+    else { pane.marked.clear() }
+    pane.marked.reserve(reserve)
     pane.bytes = 0
     pane.marked_carry = ByteCarry {}
     pane.marked_unknown = 0
 }
 
 priv fn mark(mut pane: Browser, i: u64) {
-    if pane.marked.insert(pane.items[i].name.clone()) {
+    pane.marked_range = .None
+    if pane.marked.insert_str_view(pane.items[i].name) {
         let item = pane.items[i]
         if !item.is_dir && !item.size_known { pane.marked_unknown += 1 }
         else { pane.bytes = tally_bytes(pane.bytes, mut pane.marked_carry, item.size, true) }
@@ -95,6 +105,7 @@ priv fn mark(mut pane: Browser, i: u64) {
 }
 
 priv fn toggle_mark(mut pane: Browser, i: u64) {
+    pane.marked_range = .None
     if pane.marked.remove(pane.items[i].name) {
         let item = pane.items[i]
         if !item.is_dir && !item.size_known { pane.marked_unknown -= 1 }
@@ -103,21 +114,49 @@ priv fn toggle_mark(mut pane: Browser, i: u64) {
 }
 
 priv fn select_all(mut pane: Browser) {
-    for i in 0..pane.items.len() { mark(mut pane, i) }
+    let n = pane.items.len()
+    if pane.marked_range == .Some((0, n)) { return }
+    if n > pane.marked.len() { pane.marked.reserve(n - pane.marked.len()) }
+    for i in 0..n { mark(mut pane, i) }
+    if pane.marked.len() == n { pane.marked_range = .Some((0, n)) }
+}
+
+// Shift+Arrow usually changes one row. Keep the common interval intact
+// and use the ordinary mark operations for size, carry and unknown counts.
+priv fn resize_marks(mut pane: Browser, first: u64, end: u64) -> bool {
+    let .Some((left, right)) = pane.marked_range else { return false }
+    let start = std.num.max(left, first)
+    let stop = std.num.min(right, end)
+    if start >= stop || stop-start <= (right-left)/2 { return false }
+    for i in left..start { toggle_mark(mut pane, i) }
+    for i in stop..right { toggle_mark(mut pane, i) }
+    pane.marked.reserve((start-first) + (end-stop))
+    for i in first..start { mark(mut pane, i) }
+    for i in stop..end { mark(mut pane, i) }
+    // A duplicate name can change which row supplies its size. Rebuild
+    // in display order in that case, just like an arbitrary selection.
+    pane.marked.len() == end-first
 }
 
 priv fn choose(mut pane: Browser, index: u64, rows: u64, ctrl: bool, shift: bool) {
     reveal(mut pane, index, rows)
-    if !ctrl { clear_marks(mut pane) }
-    if pane.items.is_empty() { return }
+    if pane.items.is_empty() {
+        if !ctrl { clear_marks(mut pane) }
+        return
+    }
     let i = pane.selected
     if shift {
         let first = std.num.min(pane.anchor, i)
         let end = std.num.max(pane.anchor, i) + 1
-        for j in first..end { mark(mut pane, j) }
+        if ctrl || !resize_marks(mut pane, first, end) {
+            if !ctrl { clear_marks(mut pane, end-first) }
+            for j in first..end { mark(mut pane, j) }
+        }
+        if !ctrl && pane.marked.len() == end-first { pane.marked_range = .Some((first, end)) }
     } else {
         pane.anchor = i
-        if ctrl { toggle_mark(mut pane, i) } else { mark(mut pane, i) }
+        if ctrl { toggle_mark(mut pane, i) }
+        else { clear_marks(mut pane); mark(mut pane, i) }
     }
 }
 
@@ -249,6 +288,7 @@ priv fn locate(pane: Browser, name: str, fallback: u64) -> u64 {
 }
 
 priv fn sort_column(mut pane: Browser, column: Column, rows: u64) {
+    pane.marked_range = .None
     pane.reverse = pane.column == column && !pane.reverse
     pane.column = column
     if pane.items.is_empty() { return }

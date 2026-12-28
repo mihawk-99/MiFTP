@@ -236,3 +236,97 @@ test "Interrupted desktop drops cannot restart over another remote folder" {
         }
     }
 }
+
+test "Shift navigation in a large pane preserves exact file counts and sizes" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 } else { 4096u64 }
+        let pane = Browser { items: Vec.with_capacity<RemoteEntry>(n) }
+        for i in 0..n {
+            pane.items.push(RemoteEntry { name: "monthly-backup-report-$i.txt", size: i+1 })
+        }
+        select_row(mut pane, 0, 30)
+        let initial = std.perf.heap_bytes()
+        let begin = std.perf.now_ns()
+        move_focus(mut pane, KEY_END, 30, true, false)
+        let total = n*(n+1)/2
+        assert pane.marked.len() == n && pane.bytes == total && pane.anchor == 0
+        let full = (std.perf.now_ns()-begin)/1000
+        let allocated = std.perf.heap_bytes()
+        let initial_bytes = allocated-initial
+        let start = std.perf.now_ns()
+        for key in [KEY_UP, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_DOWN] {
+            move_focus(mut pane, key, 30, true, false)
+            let count = pane.selected + 1
+            assert pane.marked.len() == count && pane.bytes == count*(count+1)/2
+            assert pane.anchor == 0 && pane.marked.contains_str(pane.items[count-1].name)
+            if count < n { assert !pane.marked.contains_str(pane.items[count].name) }
+        }
+        let elapsed = (std.perf.now_ns()-start)/1000
+        let bytes = std.perf.heap_bytes()-allocated
+        assert pane.selected == n-1 && pane.marked.len() == n && pane.bytes == total
+        let collapse = std.perf.now_ns()
+        move_focus(mut pane, KEY_HOME, 30, false, false)
+        assert pane.marked.len() == 1 && pane.bytes == 1
+        let collapsed = (std.perf.now_ns()-collapse)/1000
+        let once = std.perf.now_ns()
+        for i in 1..9 {
+            move_focus(mut pane, KEY_DOWN, 30, false, false)
+            assert pane.marked.len() == 1 && pane.bytes == i+1
+        }
+        let arrow = (std.perf.now_ns()-once)/1000
+        if n > 4096 {
+            std.sys.Stdio.eprintln("Shift $n full=$full us initial=$initial_bytes bytes adjust=$elapsed us bytes=$bytes collapse=$collapsed us arrow8=$arrow us")
+        }
+        // Only 31 long names are re-added across these four keystrokes.
+        assert bytes < 65536
+        assert pane.marked.capacity() < n
+    }
+}
+
+test "Shift ranges follow the anchor after Ctrl, sorting and name collisions" {
+    let pane = Browser { items: [
+        RemoteEntry { name: "a", size: 4 },
+        RemoteEntry { name: "b", size: 1 },
+        RemoteEntry { name: "c", size_known: false },
+        RemoteEntry { name: "d", size: std.u64.MAX },
+        RemoteEntry { name: "e", size: 8 },
+        RemoteEntry { name: "f", size: 5 },
+        RemoteEntry { name: "g", size: 9 },
+    ] }
+    for step in 0..7 {
+        select_row(mut pane, 3, 3)
+        for index in [6u64, 5, 1, 0, 2, 4, 6, 2, 5] {
+            match step {
+                1 => move_focus(mut pane, KEY_HOME, 3, false, true),
+                2 => choose(mut pane, 1, 3, true, true),
+                3 => toggle_mark(mut pane, 2),
+                4 => sort_column(mut pane, .Size, 3),
+                5 => select_all(mut pane),
+                6 => clear_marks(mut pane),
+                _ => {},
+            }
+            let anchor = pane.anchor
+            let expected = Browser { items: pane.items.clone() }
+            for i in std.num.min(anchor, index)..std.num.max(anchor, index)+1 { mark(mut expected, i) }
+            choose(mut pane, index, 3, false, true)
+            assert pane.anchor == anchor && pane.selected == index
+            assert selected_paths(pane) == selected_paths(expected)
+            assert pane.bytes == expected.bytes && pane.marked_unknown == expected.marked_unknown
+            assert pane.marked_carry.high == expected.marked_carry.high
+            if pane.marked_carry.high > 0 { assert pane.marked_carry.low == expected.marked_carry.low }
+        }
+    }
+    // Extending upward includes a second copy of a name. In display
+    // order its first occurrence must supply the size, as on a fresh Shift.
+    let duplicate = Browser { items: [
+        RemoteEntry { name: "x", size: 3 }, RemoteEntry { name: "y", size: 1 },
+        RemoteEntry { name: "x", size: 8 }, RemoteEntry { name: "z", size: 5 },
+    ] }
+    select_row(mut duplicate, 3, 4)
+    choose(mut duplicate, 1, 4, false, true)
+    assert duplicate.bytes == 14
+    choose(mut duplicate, 0, 4, false, true)
+    assert duplicate.bytes == 9 && duplicate.marked.len() == 3
+    choose(mut duplicate, 1, 4, false, true)
+    assert duplicate.bytes == 14 && duplicate.marked.len() == 3
+}
