@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Queue state preserves history scrolling while another batch finishes" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    for i in 0..40 { job.paths.push("/src/$i") }
+    s.failed = transfer_rows(job)
+    s.running = transfer_rows(queue_test_job(s, .Upload, "/src/new", "/dest", 2))
+    sync_queue_rows(mut s)
+    s.chosen_tab = .Failed
+    select_queue(mut s, 15, false, false)
+    s.queue_top = 14
+    s.running[0].outcome = FILE_OK
+    archive_transfer(mut s, false, "")
+    refresh_matches(mut s)
+    assert s.queue_top == 14 && s.queue_caret == .Some(15) && queue_selected(s, 15)
+}
+
+test "Queue state keeps the first visible row when removing a later filtered transfer" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    for i in 0..40 {
+        job.paths.push("/src/$i.txt")
+        job.paths.push("/src/$i.png")
+    }
+    s.queue.push_back(move job)
+    apply_query(mut s, "*.png", .All)
+    s.queue_top = 14
+    remove_waiting(mut s, 31)
+    refresh_matches(mut s)
+    assert s.queue_top == 14 && s.queue_search.order[14] == 29
+}
+
+test "Queue state ignores controls on a settled folder awaiting its batch" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/src/tree", "/src/b"], "/dest")
+    s.running[0].children = [ChildFile { name: "pending.txt", size: 8 }]
+    s.running[0].outcome = FILE_FAILED
+    update_pending_rows(mut s, RowChanges { finished: [0u64] })
+    change_child(mut s, 0, 0, true)
+    assert s.child_edits.is_empty() && !s.running[0].children[0].cancelled
+}
+
+test "Queue state bulk pause leaves settled and cancelling rows alone" {
+    let s = fixture()
+    s.connected = true
+    enqueue(mut s, .Upload, ["/src/tree", "/src/b", "/src/c"], "/dest")
+    s.running[0].children = [ChildFile { name: "done.txt", size: 8, outcome: FILE_OK }]
+    s.running[0].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [0u64] })
+    adjust_waiting(mut s, 1, .Cancel)
+    queue_key(mut s, 'a', true, false, false)
+    adjust_selected(mut s, .Pause, false)
+    assert !s.running[0].paused && !s.running[1].paused && s.running[2].paused
+}
