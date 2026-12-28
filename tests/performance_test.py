@@ -3,6 +3,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Compare desktop FTP engines or time MiFTP commands in isolation.
 
+Use --case wide --wide-count 100000 --direction upload --action for an
+unbroken folder trial. Beyond 14,000 data connections per run, both clients
+use a dedicated passive port pool. For STOR the server half-closes its
+unused send direction. JSON records include cumulative data completion
+deciles and the largest gap in seconds, measured from the first data request.
 Run with --help for available workloads. See docs/benchmarks.md for methodology.
 """
 
@@ -26,6 +31,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
+SOCKET_BUDGET = 14000
 TLS_CASES = {"ftps", "ftps-large", "ftpsdelay", "ftpssingle"}
 RECOVERED = {"recovered", "recovered-delay"}
 SELECTED_DATES = {"selection-dates", "selection-dates-medium", "selection-dates-wide"}
@@ -49,7 +55,7 @@ CASES = {"wide": (4200, 8192, 0, 0), "small": (300, 8192, 0, 0), "delay": (16, 8
          "ftps": (300, 8192, 0, 0), "ftps-large": (1, 128 * MIB + 11, 0, 0),
          "ftpsdelay": (16, 8192, .04, 0), "ftpssingle": (1, 8192, .04, 0),
          "listonly": (16, 8192, .04, 0),
-         "partial": (16, 8192, .04, 0),
+         "partial": (16, 8192, .04, 0), "replace": (512, 8192, 0, 0),
          "epsv": (16, 8192, .04, 0), "allo": (16, 8192, .04, 0), "private": (16, 8192, .04, 0),
          "limited": (1, 9 * MIB, 0, 4 * MIB), "smoke": (8, 4096, 0, 0)}
 
@@ -77,8 +83,39 @@ def wait(child, predicate, timeout=20):
     raise TimeoutError(f"Client stalled after {timeout}s")
 
 
+def scale_server(handler):
+    """Keep large, unbroken plain FTP trials within the private TCP port pool."""
+    # Give the listener reusable ports outside the usual ephemeral range.
+    # FileZilla binds a source port before connecting. On uploads client
+    # TIME_WAIT can otherwise consume the whole pool in under a minute.
+    # Half-close only the server's unused send direction. It still reads
+    # through EOF and pyftpdlib still reports the final transfer result.
+    class Receiver(handler.dtp_handler):
+        def enable_receiving(self, transfer_type, cmd):
+            if cmd == "STOR":
+                self.socket.shutdown(socket.SHUT_WR)
+            super().enable_receiving(transfer_type, cmd)
+
+    handler.passive_ports = range(20000, 20256)
+    handler.dtp_handler = Receiver
+
+
+def data_finished(stats, now):
+    stats["finished"] += 1
+    if "expected" in stats:
+        # Detect port-pool stalls and distinguish them from a gradual fall
+        # in throughput. Measure at the server, independent of UI polling.
+        previous = stats.get("last", stats["first"])
+        stats["max_gap"] = max(stats["max_gap"], now - previous)
+        if stats["finished"] * 10 // stats["expected"] > len(stats["deciles"]):
+            stats["deciles"].append(round(now - stats["first"], 6))
+            print(f"{stats['finished']:,}/{stats['expected']:,} data transfers in "
+                  f"{stats['deciles'][-1]:.2f} s", file=sys.stderr, flush=True)
+    stats["last"] = now
+
+
 @contextmanager
-def process_endpoint(remote, stats, count, nagle):
+def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
     """Evaluate plain FTP on a server that can use several processor cores."""
     import multiprocessing as mp
     import struct
@@ -92,11 +129,12 @@ def process_endpoint(remote, stats, count, nagle):
     # round trip per FTP command. Record events in timestamp order. Fail
     # explicitly on overflow instead of reporting an incomplete trial.
     event = struct.Struct("dH32s")
-    capacity = 1024 + 16 * count
+    # Creating, visiting and checking a directory produces additional
+    # commands even if it contains only one file.
+    capacity = 1024 + 16 * count + 24 * folders
     events = mp.RawArray("B", capacity * event.size)
     written = mp.RawValue("I")
     lock = mp.Lock()
-    stats["completed"] = Counter()
 
     def record(cmd, port=0):
         with lock:
@@ -129,8 +167,7 @@ def process_endpoint(remote, stats, count, nagle):
                     stats.setdefault("first", stamp)
                     stats["connections"].setdefault(port, stamp)
             elif cmd == "finished":
-                stats["last"] = stamp
-                stats["finished"] += 1
+                data_finished(stats, stamp)
             else:
                 stats["published"] = stamp
                 stats["completed"][cmd] += 1
@@ -145,6 +182,10 @@ def process_endpoint(remote, stats, count, nagle):
 
         def pre_process_command(self, line, cmd, arg):
             record(cmd.encode(), self.remote_port)
+            # Each login has its own process. Keep other sessions and
+            # data sockets running while this command awaits a reply.
+            if delay:
+                time.sleep(delay)
             super().pre_process_command(line, cmd, arg)
 
         def log_cmd(self, cmd, arg, respcode, respstr):
@@ -157,6 +198,8 @@ def process_endpoint(remote, stats, count, nagle):
 
         on_file_received = on_file_sent = done
 
+    if scaled:
+        scale_server(FTP)
     FTP.authorizer.add_user("bench", "temporary", str(remote), perm="elradfmwMT")
     server = MultiprocessFTPServer(("127.0.0.1", 0), FTP, ioloop=IOLoop())
     stop = mp.Event()
@@ -188,7 +231,7 @@ def process_endpoint(remote, stats, count, nagle):
 
 
 @contextmanager
-def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
+def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, scaled=False):
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import ThrottledDTPHandler
     from pyftpdlib.ioloop import IOLoop
@@ -263,6 +306,8 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
             return super().ftp_MLST(path)
 
         def ftp_FEAT(self, line):
+            if case == "replace":
+                self._available_facts = [fact for fact in self._available_facts if fact != "unix.mode"]
             if case == "partial":
                 return self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n MFMT\r\n211 End")
             if case == "listonly":
@@ -276,8 +321,8 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
 
         def pre_process_command(self, line, cmd, arg):
             with lock:
-                if wait_refresh and stats.get("renames", 0) == CASES[case][0]:
-                    stats.setdefault("after_publish", []).append(cmd)
+                if wait_refresh and "after_publish" in stats:
+                    stats["after_publish"].append(cmd)
                 stats["commands"][cmd] += 1
                 if cmd in ("RETR", "STOR"):
                     if measure_peak:
@@ -311,7 +356,7 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
                 # The final pane listing on this fixture ends with a free
                 # space probe, even when pyftpdlib rejects the command.
                 with lock:
-                    if stats.get("renames", 0) == CASES[case][0]:
+                    if "after_publish" in stats:
                         stats["refreshed"] = time.perf_counter()
 
         def log_cmd(self, cmd, arg, respcode, respstr):
@@ -320,14 +365,17 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
                 # when one client stages uploads and the other writes directly.
                 with lock:
                     stats["published"] = time.perf_counter()
+                    stats["completed"][cmd] += 1
                     if wait_refresh and cmd == "RNTO":
-                        stats["renames"] = stats.get("renames", 0) + 1
+                        # A folder can be published by a single final rename.
+                        # Observe the refresh after the last successful rename.
+                        stats["after_publish"] = []
+                        stats.pop("refreshed", None)
             super().log_cmd(cmd, arg, respcode, respstr)
 
         def done(self, filename):
             with lock:
-                stats["last"] = time.perf_counter()
-                stats["finished"] += 1
+                data_finished(stats, time.perf_counter())
                 if measure_peak:
                     stats["inflight"] -= 1
                 if "copies" in stats:
@@ -337,6 +385,8 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False):
 
         on_file_received = on_file_sent = done
 
+    if scaled:
+        scale_server(FTP)
     FTP.authorizer.add_user("bench", "temporary", str(remote), perm="elradfmwMT")
     server_type = ThreadedFTPServer if delay else FTPServer
     server = server_type(("127.0.0.1", 0), FTP, ioloop=IOLoop())
@@ -441,20 +491,25 @@ def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, s
 
 
 def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False, nagle=False,
-          process_server=False, action=False):
+          process_server=False, action=False, wide=CASES["wide"], subfolders=0):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
     remote.mkdir()
     env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"))
-    count, size, delay, rate = CASES[case]
+    count, size, delay, rate = wide if case == "wide" else CASES[case]
+    if case == "wide" and ((count, size) != CASES["wide"][:2] or subfolders):
+        # Both copies coexist until validation. Include a block per file for
+        # rounding and metadata, and leave room for the queue and desktop.
+        if 2 * (count * (size + 4096) + subfolders * 4096) + 128 * MIB > shutil.disk_usage(root).free:
+            raise RuntimeError("Insufficient benchmark space. Use a larger TMPDIR or fewer files.")
     source, target = (local, remote) if upload else (remote, local)
     recovered = case in RECOVERED
     selection = recovered or case == "selection" or case in SELECTED_DATES
     if not selection and case != "single":
         (source / "payload").mkdir()
-    if case in ("private", "partial"):
+    if case in ("private", "partial", "replace"):
         (target / "payload").mkdir()
     names = ["payload"] if case == "single" else [f"payload/{i:06d}.bin" for i in range(count)]
     if selection:
@@ -462,6 +517,10 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     if case == "nested":
         (source / "payload/2026/invoices").mkdir(parents=True)
         names = [f"payload/2026/invoices/{i:06d}.bin" for i in range(count)]
+    if case == "wide" and subfolders:
+        for i in range(subfolders):
+            (source / f"payload/group-{i:06d}").mkdir()
+        names = [f"payload/group-{i * subfolders // count:06d}/{i:06d}.bin" for i in range(count)]
     sizes = [size] * count
     if case in LEAF_WIDTH:
         width = LEAF_WIDTH[case]
@@ -483,24 +542,35 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             existing.write_bytes(filename.read_bytes()[::-1])
             os.utime(existing, (1700000000 + i, 1700000000 + i))
             previous[names[i]] = existing.stat()
-        if case in ("private", "partial"):
+        if case in ("private", "partial", "replace"):
             existing = target / "payload" / filename.name
             existing.write_bytes(b"old")
             existing.chmod(0o600 if case == "private" else 0o644)
-    stats = dict(commands=Counter(), finished=0, connections={})
+    stats = dict(commands=Counter(), completed=Counter(), finished=0, connections={})
     # This endpoint has no XSHA256. Verification reads every file back
     # over FTP, including uploads before their temporary names are published.
     transfers = 0 if recovered else count * (2 if verify else 1)
+    scaled = case == "wide" and transfers + 2 * subfolders > SOCKET_BUDGET
+    timeout = max(30, transfers // 200) if scaled else 30
+    if case == "wide" and delay:
+        timeout += int(delay * (12 * count + 24 * subfolders))
     if verify:
         stats["copies"] = Counter()
     timing = {}
+    if case == "wide" and subfolders:
+        timing["subfolders"] = subfolders
+    if scaled:
+        stats.update(expected=transfers, max_gap=0, deciles=[])
+        timing["scaled_server"] = True
     if nagle:
         timing["nagle"] = True
     if process_server:
         timing["process_server"] = True
-        server = process_endpoint(remote, stats, count, nagle)
+        if delay:
+            timing["command_delay_ms"] = delay * 1000
+        server = process_endpoint(remote, stats, count, nagle, scaled, delay, subfolders)
     else:
-        server = endpoint(remote, stats, delay, rate, case, wait_refresh, nagle)
+        server = endpoint(remote, stats, delay, rate, case, wait_refresh, nagle, scaled)
     with server as (port, collect):
         fz = client == "FileZilla"
         cmd = (filezilla(home, local, port, workers) if fz else
@@ -527,7 +597,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
 
         try:
             if cli:
-                output, _ = child.communicate(timeout=45)
+                output, _ = child.communicate(timeout=timeout + 15)
                 finished = time.perf_counter()
                 if child.returncode or not complete() or collect()["finished"] != transfers:
                     raise AssertionError(f"CLI exit {child.returncode}, incomplete transfer: {output[-1000:]!r}")
@@ -537,8 +607,13 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     pressed = start_folder(child, collect, upload, action)
                 elif action:
                     pressed = start_miftp(child, collect, upload)
-                wait(child, lambda: collect()["finished"] >= transfers, 30)
-                wait(child, complete, 5)
+                if scaled:
+                    # Limit stalls, not sustained progress through a large queue.
+                    while (done := collect()["finished"]) < transfers:
+                        wait(child, lambda: collect()["finished"] > done, 60)
+                else:
+                    wait(child, lambda: collect()["finished"] >= transfers, timeout)
+                wait(child, complete, timeout // 6)
             if not cli and not fz:
                 def outcome():
                     queue = json.loads((home / ".config/miftp/queue.json").read_bytes())
@@ -559,7 +634,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                             raise AssertionError(f"Inconsistent outcomes: {Counter(results)}")
                         return results[0]
                     return queue["rows"][0]["outcome"] if queue["rows"] else None
-                result = wait(child, outcome)
+                result = wait(child, outcome, max(20, timeout // 6))
                 if result != (2 if recovered else 1):
                     raise AssertionError(f"MiFTP desktop outcome {result}")
                 finished = time.perf_counter()
@@ -577,6 +652,13 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                 timing["before_data_s"] = round(stats["first"] - started, 6)
                 timing["after_data_s"] = round(finished - stats["last"], 6)
             if not cli:
+                if scaled:
+                    # Only the client process in this private namespace.
+                    # Sample after publication and MiFTP's queue write,
+                    # outside both clients' transfer timers.
+                    status = Path(f"/proc/{child.pid}/status").read_text().splitlines()
+                    high = next(int(row.split()[1]) for row in status if row.startswith("VmHWM:"))
+                    timing["peak_rss_mib"] = round(high / 1024, 2)
                 time.sleep(.15)
         except Exception:
             print(client, case, stats, file=sys.stderr)
@@ -619,10 +701,22 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         timing["peak"] = stats["peak"]
     elif len(stats["connections"]) > workers:
         raise AssertionError(f"Unexpected number of transfer sessions: {stats}")
-    expected = set(names)
-    if {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()} != expected:
-        raise AssertionError("Unexpected destination file list")
-    for name in expected:
+    # Account for directories too. Even an empty abandoned staging folder
+    # must fail the trial. Discard entries as we go to keep one large set.
+    remaining = set(names)
+    for name in names:
+        parent = os.path.dirname(name)
+        while parent and parent not in remaining:
+            remaining.add(parent)
+            parent = os.path.dirname(parent)
+    for path in target.rglob("*"):
+        name = path.relative_to(target).as_posix()
+        if path.is_symlink() or name not in remaining:
+            raise AssertionError(f"Unexpected destination entry: {name}")
+        remaining.remove(name)
+    if remaining:
+        raise AssertionError(f"Missing destination entry: {next(iter(remaining))}")
+    for name in names:
         if recovered:
             info, old = (target / name).stat(), previous[name]
             if (info.st_ino, info.st_mtime_ns, info.st_ctime_ns) != (old.st_ino, old.st_mtime_ns, old.st_ctime_ns):
@@ -632,9 +726,11 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             continue
         if (source / name).read_bytes() != (target / name).read_bytes():
             raise AssertionError(f"Content mismatch: {name}")
+        if upload and case in ("wide", "replace") and (source / name).stat().st_mtime_ns != (target / name).stat().st_mtime_ns:
+            raise AssertionError(f"Timestamp mismatch: {name}")
         if case == "private" and (target / name).stat().st_mode & 0o777 != 0o600:
             raise AssertionError(f"Private permissions lost: {name}")
-        if case == "partial" and (target / name).stat().st_mode & 0o777 != 0o644:
+        if case in ("partial", "replace") and (target / name).stat().st_mode & 0o777 != 0o644:
             raise AssertionError(f"Replacement permissions lost: {name}")
     if recovered:
         changes = {"DELE", "RNFR", "RNTO", "MFMT", "APPE", "STOR", "SITE"}
@@ -643,12 +739,18 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         return dict(client=client, case=case, direction="upload", policy="newer", files=count, bytes=0,
                     workers=workers, commands=stats["commands"], **timing)
     seconds = stats["last"] - stats["first"]
+    if scaled:
+        timing["max_data_gap_s"] = round(stats["max_gap"], 6)
+        timing["data_deciles_s"] = stats["deciles"]
     timing["session_spread_s"] = round(max(stats["connections"].values()) - stats["first"], 6)
     if upload:
-        if process_server:
+        if process_server or case in ("wide", "replace"):
             completed = Counter(MFMT=count)
             if not fz:
-                completed["RNTO"] = count
+                renames = stats["commands"]["RNTO"]
+                if renames not in (1, count) or stats["commands"]["RNFR"] != renames:
+                    raise AssertionError(f"Unexpected publication strategy: {stats}")
+                completed["RNTO"] = renames
             if stats["completed"] != completed:
                 raise AssertionError(f"Unexpected successful publication counts: {stats}")
         if stats.get("published", 0) < stats["last"]:
@@ -680,7 +782,8 @@ def inside(opts):
     for case, direction, client in opts["jobs"]:
         with tempfile.TemporaryDirectory(dir="/bench") as tmp:
             record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
-                           opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"], opts["process_server"], opts["action"])
+                           opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"],
+                           opts["process_server"], opts["action"], opts["wide"], opts["wide_folders"])
             print(json.dumps(record), flush=True)
 
 
@@ -691,15 +794,18 @@ def batches(opts):
     jobs = []
     sockets = 0
     for case in opts["case"]:
-        cost = CASES[case][0] * (2 if opts["verify"] else 1)
+        count = opts["wide"][0] if case == "wide" else CASES[case][0]
+        cost = count * (2 if opts["verify"] else 1)
         if case in LEAF_WIDTH:
             cost += 2 * (CASES[case][0] // LEAF_WIDTH[case] + 4)
+        if case == "wide":
+            cost += 2 * opts["wide_folders"]
         for direction in opts["direction"]:
             for n in range(opts["runs"]):
                 clients = opts["clients"]
                 offset = n % len(clients)
                 for client in clients[offset:] + clients[:offset]:
-                    if jobs and sockets + cost > 14000:
+                    if jobs and sockets + cost > SOCKET_BUDGET:
                         yield jobs
                         jobs, sockets = [], 0
                     jobs.append((case, direction, client))
@@ -732,6 +838,12 @@ def main():
     args.add_argument("--nagle", action="store_true",
                       help="Enable Nagle's algorithm on the server's FTP control sockets")
     args.add_argument("--case", choices=CASES, action="append")
+    args.add_argument("--wide-count", type=int, help="Files per --case wide folder (default 4200, maximum 1000000)")
+    args.add_argument("--wide-bytes", type=int, help="Bytes per file for --case wide (default 8192)")
+    args.add_argument("--wide-folders", type=int, default=0,
+                      help="Distribute --case wide files across this many subfolders (default flat)")
+    args.add_argument("--wide-command-ms", type=float, default=0,
+                      help="Delay each FTP command in its own login's process (0–100 ms, requires --process-server --case wide)")
     args.add_argument("--direction", choices=("download", "upload"), action="append")
     args.add_argument("--no-filezilla", action="store_true")
     args.add_argument("--action", action="store_true",
@@ -742,13 +854,29 @@ def main():
     args.add_argument("--policy", choices=("overwrite", "skip", "resume"), default="overwrite",
                       help="MiFTP conflict policy for CLI trials")
     opts = args.parse_args()
+    count, size, delay, rate = CASES["wide"]
+    if opts.wide_command_ms:
+        if not opts.process_server or "wide" not in (opts.case or []) or not 0 <= opts.wide_command_ms <= 100:
+            args.error("--wide-command-ms requires --process-server --case wide and 0–100 ms")
+        delay = opts.wide_command_ms / 1000
+    if opts.wide_count is not None or opts.wide_bytes is not None or opts.wide_folders:
+        if "wide" not in (opts.case or []):
+            args.error("--wide-count, --wide-bytes and --wide-folders require --case wide")
+        if opts.wide_count is not None:
+            count = opts.wide_count
+        if opts.wide_bytes is not None:
+            size = opts.wide_bytes
+        if not 1 <= count <= 1_000_000 or not 0 <= size <= 128 * MIB:
+            args.error("--wide-count must be 1–1000000 and --wide-bytes must be 0–134217728")
+        if not 0 <= opts.wide_folders <= count:
+            args.error("--wide-folders must be between zero and the number of files")
     if opts.process_server and (not opts.case or not set(opts.case) <= {"smoke", "small", "wide"} or
                                 opts.verify or opts.wait_refresh):
         args.error("--process-server requires --case smoke, small or wide without --verify or --wait-refresh")
     folders = {"smoke", "delay", "small", "wide", "large", "parallel", "burst", "limited", "nested", "mixed",
                "onefolder", *LEAF_WIDTH}
-    if opts.action and (opts.cli or opts.verify or opts.process_server or not set(opts.case or []) <= folders):
-        args.error("--action requires a plain FTP desktop folder without --verify or --process-server")
+    if opts.action and (opts.cli or opts.verify or not set(opts.case or []) <= folders):
+        args.error("--action requires a plain FTP desktop folder without --verify")
     miftp_only = opts.cli or opts.no_filezilla
     if opts.verify and not miftp_only:
         args.error("--verify requires --cli or --no-filezilla")
@@ -774,6 +902,8 @@ def main():
         args.error("Login limit trials require --cli --direction download")
     if "partial" in (opts.case or []) and (not opts.cli or opts.direction != ["upload"]):
         args.error("Partial MLST trials require --cli --direction upload")
+    if "replace" in (opts.case or []) and (not opts.cli or opts.direction != ["upload"] or opts.policy != "overwrite"):
+        args.error("Replacement trials require --cli --direction upload --policy overwrite")
     if "listonly" in (opts.case or []) and (not opts.cli or opts.direction != ["upload"]):
         args.error("LIST-only trials require --cli --direction upload to check timestamps")
     import pyftpdlib
@@ -801,7 +931,7 @@ def main():
         clients.append(path.name)
         binds += ["--ro-bind", path.resolve(), "/clients/" + path.name]
     data = dict(clients=clients, action=opts.action, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
-                process_server=opts.process_server,
+                process_server=opts.process_server, wide=(count, size, delay, rate), wide_folders=opts.wide_folders,
                 wait_refresh=opts.wait_refresh, verify=opts.verify, nagle=opts.nagle,
                 case=opts.case or ["small", "delay", "limited"], direction=opts.direction or ["download", "upload"])
     # Do not inherit any sockets, processes, saved sites, credentials, home or

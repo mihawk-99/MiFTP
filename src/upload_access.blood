@@ -218,6 +218,7 @@ priv fn set_upload_access(mut cli: FtpClient, stage: str, bits: u32)
 }
 
 priv struct ListedStage {
+    wide_folder: bool = false
     name: str
     size: u64
     mode: Option<u32> = .None
@@ -275,7 +276,8 @@ priv fn unconfirmed_stage(mut owned: bool, file: str, detail: str = "") -> FtpEr
 
 // Legacy FTP needs a fresh directory listing for publication. Verify
 // the two sibling names from the same complete, validated inventory.
-priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mut owned: bool) -> Option<RemoteEntry>
+priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mut owned: bool,
+                           guard: Option<view RemoteGuard> = .None) -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let name = basename_of(path)
@@ -288,7 +290,11 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mu
         let found = false
         let mode: Option<u32> = .None
         let check = ListingCheck { by_name: true }
-        let entries = try { publication_views(mut cli, path, stage.name, mut check)? } catch {
+        let entries = try {
+            if guard is .Some(target) && named_replacement(cli, path, file, target, stage) &&
+               move replacement_pair(mut cli, path, file, target, stage, mut previous)? is .Some(rows) { move rows }
+            else { publication_views(mut cli, path, stage.name, mut check)? }
+        } catch {
             FtpError { msg } => {
                 // Cleanup still requires the previous MLST and the
                 // uploaded bytes, even when the primary view agrees.
@@ -518,7 +524,8 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
     if list {
         // A previously unavailable LIST can supply the first mode at publication.
         let limit = if fresh { source } else { 0o777u32 }
-        return .Listed(ListedStage { name: basename_of(stage.remote_path), size: job.size, mode: guard.mode, previous, limit })
+        return .Listed(ListedStage { name: basename_of(stage.remote_path), size: job.size, mode: guard.mode,
+                                     previous, limit, wide_folder: job.wide_folder })
     }
     if before_hash { .Length } else { .Ready }
 }

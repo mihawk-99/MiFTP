@@ -9,6 +9,8 @@ priv const READY_RESUME: u64 = READY_LIMIT*3/4
 // A producer enumerates each tree while a fixed number of persistent
 // sessions drain it. Only a priority change needs to reorder existing work.
 priv struct ReadyFiles {
+    // An empty identity never authorizes removal of a remote name.
+    omitted: std.Map<u64, str> = std.Map.new<u64, str>()
     files: std.VecDeque<FileJob> = std.VecDeque.new<FileJob>()
     paused: Vec<FileJob> = []
     draining: bool = false
@@ -22,6 +24,7 @@ priv struct ReadyFiles {
     // session while the producer still has file names to publish.
     handed_off: bool = false
     stopped: bool = false
+    folder_error: str = ""
     // Only files paused in this process need a saved attempt.
     paused_attempts: std.Map<str, AttemptGuard> = std.Map.new<str, AttemptGuard>()
     revision: u64 = 0
@@ -204,6 +207,7 @@ priv fn drain_scan(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles
 }
 
 priv struct ScanReport {
+    folder_upload: Option<FolderUpload> = .None
     matches: Vec<RecoveryMatch> = []
     interrupted_read: bool = false
     loan_paths: bool = false
@@ -336,6 +340,26 @@ priv fn inventoried_name(queue: std.sync.Mutex<ReadyFiles>, path: str) -> Listin
     }
 }
 
+// Once the final inventory is complete the producer may block on the
+// bounded queue. Give worker zero the reserved login, or close it if a
+// pause, reconnect or capability change made it unusable.
+priv fn release_final_scan(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>,
+                           startup: UploadStart, job: SolJob, meter: TransferMeter, report: ScanReport)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let .Ok(cli) = move (try scanner.pop_linear()) else { fail FtpError { msg: "Discovery connection lost" } }
+    let grouped = report.folder_upload is .Some(_) && cli.cfg == job.cfg && cli.feat == job.feat &&
+                  reusable_control(cli, true)
+    if meter.preparing.load(.Acquire) > 0 && report.issues.is_empty() && (grouped || reusable_scan(cli, job, meter)) &&
+       cli.rx_pos == cli.rx_buf.len() && current_trust(cli) {
+        save_scanner(startup, .Some(move cli), SCAN_IDLE)
+        queue.with { mut ready => ready.handed_off = true }
+    } else { FtpClient.close(move cli) }
+    startup.dates_ready.notify_all()
+    startup.ready.notify_all()
+    startup.peers.notify_all()
+}
+
 priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, row: u64,
                          root: ScanDir, job: SolJob, slots: TransferSlots, notices: std.sync.Mutex<ChildBoard>,
                          files: Vec<ChildFile>, move sources: Vec<ChildSource>, first: u64, saved: bool, startup: UploadStart,
@@ -344,27 +368,22 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
 {
     let slot = row_meter(meter, row)
     let upload = job.op is .Upload
-    let lend = !saved && can_lend_scanner(scanner[0], job, meter, report)
+    let lend = !saved && report.folder_upload is .None && can_lend_scanner(scanner[0], job, meter, report)
+    let branches = std.Map.new<str, u64>()
+    if report.folder_upload is .Some(flight) {
+        for i in 0..flight.branches.len() { branches.insert(flight.branches[i].name.clone(), i) }
+    }
     if !lend && startup.loan.load(.Acquire) == SCAN_HELD { startup.loan.store(SCAN_IDLE, .Release) }
     for n in 0..files.len() {
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
-        // This is the last directory of a single fresh transfer. All
-        // network checks are complete. Hand off the scanner and its
-        // reservation before the bounded queue can block the producer.
         if handoff && n == READY_LIMIT-1 {
-            let .Ok(cli) = move (try scanner.pop_linear()) else { fail FtpError { msg: "Discovery connection lost" } }
-            if report.issues.is_empty() && reusable_scan(cli, job, meter) && cli.rx_pos == cli.rx_buf.len() && current_trust(cli) {
-                save_scanner(startup, .Some(move cli), SCAN_IDLE)
-                queue.with { mut ready => ready.handed_off = true }
-            } else { FtpClient.close(move cli) }
-            startup.dates_ready.notify_all()
-            startup.ready.notify_all()
-            startup.peers.notify_all()
+            release_final_scan(mut scanner, queue, startup, job, meter, report)?
         }
         let file: view ChildFile = files[n]
         // Recovery may continue interrupted siblings, but must not write
         // a known published file again without an explicit retry.
-        if saved && file.outcome == FILE_FAILED && (file.cancelled || published_warning(file.error) is .Some(_)) {
+        if saved && report.folder_upload is .None && file.outcome == FILE_FAILED &&
+           (file.cancelled || published_warning(file.error) is .Some(_)) {
             scan_result(meter, mut report, FILE_FAILED)
             report.issues.push("${file.name}: ${cancelled_reason(file.error)}")
             expect_file(slot, 0)
@@ -379,9 +398,15 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
             source_ns: file.modified, source_mode: if n < sources.len() { sources[n].mode } else { .None },
             remote_identity: if n < sources.len() { std.mem.replace(mut sources[n].identity, "") } else { "" },
             row, child_index: first + n, must_create: root.must_create, inspect_leaf,
+            wide_folder: upload && !saved && files.len() >= 128,
             suspended: saved && (file.cancelled || file.paused), deferred_check: saved && file.paused,
         }
-        if !job.recovering && !inspect_leaf && (upload || !item.must_create) {
+        if report.folder_upload is .Some(flight) {
+            if file.name.contains("/") {
+                let .Ok(i) = try branches.get(parent_remote_dir(file.name)) else { fail FtpError { msg: "Missing upload directory" } }
+                item.folder_upload = .Some(flight.branches[i].key.clone())
+            } else { item.folder_upload = .Some(flight.folder.temporary.clone()) }
+        } else if !job.recovering && !inspect_leaf && (upload || !item.must_create) {
             // A failed listing invalidates discovery. A known conflict
             // belongs to just this child, so keep scanning its siblings
             // and let Retry select the failed child alone.
@@ -412,7 +437,13 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
                 continue
             }
         }
-        if job.recovering {
+        if saved && report.folder_upload is .Some(flight) {
+            item.folder_published = flight.published
+            item.deferred_check = false
+            if flight.existing.get_view_str(file.name) is .Some(entry) {
+                remember_target(mut item, .Some(entry.to_owned()))?
+            } else { item.must_create = true }
+        } else if job.recovering {
             if report.interrupted_read { resume_recovery(mut scanner[0], job.opts.max_retries, mut report)? }
             if saved { recovery_folder(mut scanner[0], queue, root, parent_remote_dir(item.local_path), upload, mut checked)? }
             // Cancelled work still goes through the normal worker for stage cleanup.
@@ -572,19 +603,20 @@ priv fn can_lend_scanner(cli: FtpClient, job: SolJob, meter: TransferMeter, repo
 
 // Move the whole authenticated control connection, including its
 // verified TLS context. Data connections still negotiate TLS separately.
-priv fn reusable_control(cli: FtpClient) -> bool {
+priv fn reusable_control(cli: FtpClient, standard_upload: bool = false) -> bool {
     let supported = cli.cfg.protocol == "ftp" ||
                     (is_ftps(cli.cfg.protocol) && cli.tls_ctx != 0 && cli.control_tls != 0)
     supported && cli.cfg.proxy.kind == "direct" && !cli.cfg.active &&
-    cli.feat.probed && cli.feat.mlsd && cli.feat.mlst && !cli.feat.turbo &&
+    cli.feat.probed && cli.feat.mlsd && cli.feat.mlst && (!cli.feat.turbo || standard_upload) &&
     !cli.list_unsupported && !cli.awaiting_completion
 }
 
-priv fn reusable_session(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
+priv fn reusable_session(cli: FtpClient, job: SolJob, meter: TransferMeter, standard_folder: bool = false) -> bool {
     !job.recovering && job.resume_tree is .None && !meter.reuse_stage &&
     !job.cut && job.guards.is_empty() &&
-    cli.cfg == job.cfg && cli.feat == job.feat && reusable_control(cli) &&
-    !(job.opts.prefer_turbo && (if job.op is .Upload { cli.feat.pstor && cli.feat.alloc } else { cli.feat.pretr }))
+    cli.cfg == job.cfg && cli.feat == job.feat &&
+    reusable_control(cli, job.op is .Upload && (!job.opts.prefer_turbo || standard_folder)) &&
+    !(!standard_folder && job.opts.prefer_turbo && (if job.op is .Upload { cli.feat.pstor && cli.feat.alloc } else { cli.feat.pretr }))
 }
 
 // A pane selection with a known file type for every source cannot
@@ -806,7 +838,20 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
     // of skipped files into a successful copy. Empty folders still count.
     defer { if !meter.rows.is_empty() { finish_discovery(slot, complete, first) } }
     let checked = std.Set.new<str>()
-    if job.resume_tree is .Some(saved) {
+    if !job.folder_token.is_empty() {
+        let .Some(saved) = job.resume_tree else { fail FtpError { msg: "Missing upload inventory" } }
+        let flight = recover_upload_folder(mut scanner[0], job, root, saved, slot)?
+        let resumed = ScanDir { local: root.local.clone(), remote: flight.folder.stage.clone() }
+        report.folder_upload = .Some(move flight)
+        expect_file(slot, 0)
+        // Recovery validated the whole tree. Nothing else needs
+        // the scanner, even if the server permits only one connection.
+        prepare_scan(meter, slots, true, 1)
+        release_final_scan(mut scanner, queue, startup, job, meter, report)?
+        enqueue_children(mut scanner, queue, meter, row, resumed, job, slots, notices,
+                         saved.files, [], 0, true, startup, mut checked, mut report)?
+        first = saved.files.len()
+    } else if job.resume_tree is .Some(saved) {
         recovery_folder(mut scanner[0], queue, root, root.local, upload, mut checked)?
         stack = saved.dirs.clone()
         enqueue_children(mut scanner, queue, meter, row, root, job, slots, notices,
@@ -832,23 +877,33 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
         // a startup interrupted by a previous directory's reconnect.
         let last = first == 0 && stack.is_empty() && !startup.peers.is_set() && !startup.ready.is_set()
         let prepare = (relative.is_empty() || last) && dir.remote.starts_with("/") && reusable_scan(scanner[0], job, meter)
+        // A server can advertise Turbo while every file is well below
+        // the threshold for a ranged transfer. Wait for the inventory
+        // before deciding whether the standard workers can take over.
+        let candidate = upload && relative.is_empty() && job.paths.len() == 1 && dir.remote.starts_with("/") &&
+                        can_group_upload(job, meter, root) &&
+                        (prepare || (job.opts.chunk_threshold > 65536 && reusable_session(scanner[0], job, meter, true)))
+        let group = candidate
+        let local_files: Vec<std.sys.Stat> = []
         if upload {
-            if !job.recovering && (!prepare || !relative.is_empty()) {
+            if !job.recovering && ((!prepare && !candidate) || !relative.is_empty()) {
                 identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots, startup.peers)?
             }
             let entries = try { std.sys.Fs.list(dir.local)? }
                           catch { e => fail FtpError { msg: "Cannot list ${dir.local} ($e)" } }
+            group = group && !entries.is_empty()
             for ent in entries {
                 if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
                 if !listing_name(ent.name) { fail FtpError { msg: "Unsupported filename in ${dir.local}" } }
                 let name = std.path.join(relative, ent.name)
                 if excluded(report.exclude, name, ent.kind is .Dir) { scan_result(meter, mut report, FILE_SKIPPED); continue }
                 if ent.kind is .Dir { page.dirs.push(move name); continue }
-                if !(ent.kind is .File) { scan_result(meter, mut report, FILE_SKIPPED); continue }
+                if !(ent.kind is .File) { group = false; scan_result(meter, mut report, FILE_SKIPPED); continue }
                 let path = std.path.join(dir.local, ent.name)
                 let st = try { std.sys.Fs.lstat(path)? }
                          catch { e => fail FtpError { msg: "Cannot stat $path ($e)" } }
                 if !(st.kind is .File) { fail FtpError { msg: "Source changed: $path" } }
+                if group { local_files.push(st) }
                 page.files.push(ChildFile { name, size: st.len, modified: .Some(st.modified.ns) })
             }
         } else {
@@ -891,10 +946,43 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
             }
             if selected { enter_download_folder(root, dir.local, mut entered)? }
         }
-        if report.capacity is .Some(_) {
-            let bytes = 0u64
-            for file in page.files { bytes = add_size(bytes, file.size) }
-            reserve_size(mut report, bytes, upload)?
+        let child_root = root.clone()
+        let token = ""
+        let immediate = page.files.len()
+        let branches: Vec<UploadBranch> = []
+        if group && !page.dirs.is_empty() {
+            group = scanner[0].feat.unix_mode &&
+                    collect_upload_tree(root.local, slot, mut page, mut local_files, mut branches)?
+        }
+        if group && groupable_sources(page.files, local_files, branches) {
+            if report.capacity is .Some(_) {
+                require_space(report.capacity, add_size(report.accounted, inventory_bytes(page.files)), true)?
+            }
+            let parent = folder_identity(root.local)?
+            let stage = folder_stage(meter.stage_id, root)
+            if move begin_upload_folder(mut scanner[0], root.local, root.remote, stage)? is .Some(folder) {
+                if !branches.is_empty() {
+                    create_upload_branches(mut scanner[0], folder, mut branches, slot)?
+                    let stamp = upload_folder_stamp(mut scanner[0], folder)?
+                    if !upload_tree_rows(mut scanner[0], folder, mut branches, slot)?.is_empty() ||
+                       upload_folder_stamp(mut scanner[0], folder)? != stamp {
+                        fail FtpError { msg: "Upload folder changed: $stage" }
+                    }
+                    page.dirs = []
+                }
+                child_root.remote = stage
+                token = folder_token(folder, root, meter.stage_id, parent, page.files, local_files, branches)
+                report.folder_upload = .Some(FolderUpload { folder, sources: move local_files, parent, branches: move branches })
+                // Keep the parent open through the final inventory and rename.
+                expect_file(slot, 0)
+            }
+        }
+        if token.is_empty() { page.files.truncate(immediate) }
+        if report.capacity is .Some(_) { reserve_size(mut report, inventory_bytes(page.files), upload)? }
+        if candidate && !prepare {
+            if token.is_empty() {
+                identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots, startup.peers)?
+            } else { prepare = true }
         }
         if prepare {
             // A fully inventoried final download can hand off its scanner
@@ -910,7 +998,7 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
                     prepare_scan(meter, slots, true, std.num.min(page.files.len(), flow_limit(slots, meter.quota, true)))
                 }
             }
-            if upload && relative.is_empty() {
+            if upload && relative.is_empty() && token.is_empty() {
                 identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots, startup.peers)?
             }
         }
@@ -936,9 +1024,9 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
         let listed_upload = false
         if prepare && upload && stack.is_empty() && page.dirs.is_empty() && page.files.len() >= READY_LIMIT &&
            !startup.ready.is_set() && !startup.peers.is_set() {
-            let path = join_remote_path(root.remote, page.files[0].name)
-            let _ = cached_candidate(mut scanner[0], queue, path, "")?
-            if inventoried_name(queue, path) is .Found {
+            let path = join_remote_path(child_root.remote, page.files[0].name)
+            if report.folder_upload is .None { let _ = cached_candidate(mut scanner[0], queue, path, "")? }
+            if report.folder_upload is .Some(_) || inventoried_name(queue, path) is .Found {
                 prepare_scan(meter, slots, true, 1)
                 listed_upload = meter.preparing.load(.Acquire) > 0
             }
@@ -952,7 +1040,9 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
         }
         for dir_name in page.dirs { stack.push(dir_name.clone()) }
         if !meter.rows.is_empty() {
-            post_notice(notices, ChildNotice { batch: meter.id, row, worker: 0, page: .Some(page.clone()) })
+            if !token.is_empty() { request_folder_checkpoint(slot) }
+            post_notice(notices, ChildNotice { batch: meter.id, row, worker: 0, page: .Some(page.clone()), folder_token: move token })
+            if report.folder_upload is .Some(_) { staged_checkpoint(slot)? }
         }
         // Each new leaf has a separate destination inventory. When it
         // would occupy fewer than half the workers, the first worker
@@ -963,10 +1053,14 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
                    !page.files.is_empty() && page.files.len()*2 < flow_limit(slots, meter.quota, true) &&
                    job.opts.conflict is .Overwrite && reusable_scan(scanner[0], job, meter) &&
                    scanner[0].cfg.protocol == "ftp" && dir.remote.starts_with("/")
-        enqueue_children(mut scanner, queue, meter, row, root, job, slots, notices,
+        enqueue_children(mut scanner, queue, meter, row, child_root, job, slots, notices,
                          page.files, move sources, first, false, startup, mut checked, mut report,
                          listed_upload || (prepare && !upload && stack.is_empty() && meter.preparing.load(.Acquire) > 0), leaf)?
         first += page.files.len()
+        if move std.mem.replace(mut report.folder_upload, .None) is .Some(flight) {
+            flight.files = move page.files
+            report.folder_upload = .Some(move flight)
+        }
     }
     complete = true
 }
@@ -1018,8 +1112,8 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
         .Some(session) => move session,
         .None => move scan_connection(job.cfg, job.feat, job.opts.max_retries)?,
     }
-    // The single linear session can leave the producer only during
-    // drain_scan, which must restore it before returning successfully.
+    // Interim loans return through drain_scan. The last inventory
+    // can transfer the session permanently to a worker.
     let scanner: Vec<FtpClient> = Vec.new_linear()
     scanner.push_linear(move cli)
     defer { for client in move scanner { FtpClient.close(move client) } }
@@ -1037,7 +1131,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
         // A removed parent must not be recreated under an old approval.
         let listed = report.observed is .Some(_) && job.destination.starts_with("/") &&
                      !meter.reuse_stage && !job.cut && job.resume_tree is .None
-        let request: ScanRequest = if listed { .ListedParent } else { .Create }
+        let request: ScanRequest = if listed || !job.folder_token.is_empty() { .ListedParent } else { .Create }
         let _ = scan_directory(mut scanner[0], request, job.destination, job.opts.max_retries, slots)?
     }
     else {
@@ -1274,6 +1368,7 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
         let item = FileJob {
             local_path: local, remote_path: remote, size, source_mode, source_ns: if upload { local_ns } else { remote_ns },
             row: i, must_create, fetch_date, remote_identity: move remote_identity,
+            wide_folder: job.paths.len() >= 128 && named_destinations(job, meter.reuse_stage),
         }
         if upload && !job.recovering && job.guards.is_empty() {
             inspect_upload(mut scanner[0], queue, mut item, job.paths.len() == 1, job.opts.max_retries, slots,

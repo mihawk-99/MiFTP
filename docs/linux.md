@@ -87,6 +87,14 @@ FTP and both forms of FTPS use passive `EPSV` or `PASV` by default. For a server
 
 FTP uses `MLSD` or `LIST` for directories and `STOR` or `RETR` for file data. On compatible servers Turbo uses `ALLOC` and `PSTOR` for uploads and `PRETR` for downloads. The default transfer buffer is 2 MiB. Use `--no-turbo` to disable ranged transfers.
 
+## Uploading large folders from the desktop
+
+Drag a folder from the left pane to a destination where its name is free. On compatible FTP servers, MiFTP uploads small files into a temporary sibling folder ending in `.part-dir`. The queue shows **Staged** for files that have arrived. MiFTP checks the complete list of names, sizes, types and modification dates, then gives the folder its final name with one rename. Wait for the folder to appear under **Successful transfers** before using it.
+
+MiFTP chooses this automatically for eligible new folders with at least 128 regular files of up to 64 KiB each. It needs a saved queue, passive FTP, UTF-8, timestamp preservation and a server that reports reliable directory identities and permissions. Small or sparse selections, replacements, moves, filtered transfers, speed-limited uploads, explicit checksum verification, FTPS and SFTP keep their usual transfer paths. Leave verification enabled if you need a byte-for-byte readback of every upload.
+
+Keep other writers out of the temporary folder. FTP cannot lock a name between a check and a write or rename. If the app closes, open it again with the same account and resume the queue. MiFTP checks the saved inventory and compares the contents of previously uploaded files before sending missing ones. If a file is incomplete or has changed, MiFTP leaves it in place. Review the path in the error, move the conflicting file aside if appropriate and retry. A cancelled transfer can leave a temporary folder on the server.
+
 ## Test
 
 See [the listing compatibility checks](compatibility.md), [desktop transfers compared with FileZilla](benchmarks.md), [large queue measurements](scale.md) and [packaging and signature checks](packaging.md).
@@ -116,6 +124,12 @@ python3 tests/network_test.py --slow-greeting --date-controls --large-admission
 # Run each wide test in its own fresh loopback namespace.
 python3 tests/network_test.py --wide-dates
 python3 tests/network_test.py --wide-upload
+python3 tests/folder_upload_test.py
+python3 tests/folder_controls_test.py
+python3 tests/upload_status_test.py
+# Optional crash recovery checks. Use separate disposable loopback networks.
+MIFTP_LARGE_TESTS=1 python3 tests/folder_upload_test.py -k large_upload_recovery
+MIFTP_MILLION_TESTS=1 python3 tests/folder_upload_test.py -k large_upload_recovery
 python3 tests/publication_test.py
 python3 tests/browsing_test.py
 python3 tests/proxy_test.py

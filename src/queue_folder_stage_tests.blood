@@ -1,0 +1,252 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv const QUEUE_FOLDER_TOKEN: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+test "Staged folder interruption retains its publication token through Retry all" {
+    let source = fixture()
+    let job = queue_test_job(source, .Upload, "/local/photos", "/remote", 2)
+    job.stage_id = "128-930"
+    let row = transfer_row(job, 0)
+    row.scanned = true
+    row.incomplete_scan = true
+    row.outcome = FILE_FAILED
+    row.children = [ChildFile { name: "staged", size: 42, outcome: FILE_OK, transferred: 42, modified: .Some(15) },
+                    ChildFile { name: "waiting", size: 71, paused: true, modified: .Some(25) }]
+    source.failed.push(move row)
+    let json = queue_text(source).replace("\"scanned\":true", "\"folder_token\":\"$QUEUE_FOLDER_TOKEN\",\"scanned\":true")
+    let s = fixture()
+    assert restore_queue(mut s, json)
+    retry_failed(mut s, false)
+    assert s.offline.len() == 1 && s.offline[0].children.len() == 2
+    assert queue_text(s).contains(QUEUE_FOLDER_TOKEN)
+}
+
+
+// Exercise both the initial checkpoint and the transition from "all bytes
+// sent" to a failed or successful directory rename across a page boundary.
+priv fn stage_test_checkpoint(path: str, reject: bool) -> SolState needs { std.sys.Fs } {
+    let s = fixture()
+    let job = queue_test_job(s, .Upload, "/local/photos", "/remote", 2)
+    job.stage_id = "128-930"
+    s.running = transfer_rows(job)
+    sync_queue_rows(mut s)
+    s.queue_path = "$path/queue.json"
+    queue_changed(mut s)
+    checkpoint_queue(mut s, true)
+    assert !s.queue_save_error && s.queue_saved != 0 && !queue_text(s).contains("folder_token")
+    if reject { s.queue_path = "$path/queue.json/not-a-directory" }
+
+    let meter = TransferMeter { stage_journal: true }
+    watch_ordered_rows(mut meter, s.running, 0)
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch {
+        id: 0, first: 0, count: 1, upload: true, children: [ChildSlot {}], meter: std.sync.Shared.new(move meter),
+    })
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    let files: Vec<ChildFile> = []
+    for i in 0..(PAGE_ROWS + 1) { files.push(ChildFile { name: "image-$i", size: 8, modified: .Some(42) }) }
+    assert !folder_save_requested(live)
+    live[0].meter.with { m => request_folder_checkpoint(m.rows[0]) }
+    assert folder_save_requested(live)
+    post_notice(notices, ChildNotice { batch: 0, row: 0, worker: 0, folder_token: QUEUE_FOLDER_TOKEN,
+                                      page: .Some(FolderResume { files: move files, dirs: [] }) })
+    collect_notices(mut s, mut live, notices)
+    let _ = std.sync.Mutex.into_inner(move notices)
+    assert staged_folder(s.running[0]) && s.queue_dirty && s.queue_saved == 0
+    checkpoint_queue(mut s, false)
+    finish_folder_saves(s, mut live)
+    let result = live[0].meter.with { m =>
+        stage_ack(m.rows[0], reject) // A late signal cannot override the first.
+        test_stage_result(m.rows[0])
+    }
+    for batch in move live { release_monitor(move batch) }
+    assert s.queue_save_error == reject && result == (if reject { 2u8 } else { 1u8 })
+    move s
+}
+
+priv fn test_stage_result(slot: FileMeter) -> u8 { slot.stage_saved.load(.Acquire) }
+
+test "Staged folder writer acknowledges the durable inventory and refuses a failed checkpoint" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-stage") { path =>
+            let _ = stage_test_checkpoint("$path/bad", true)
+            let s = stage_test_checkpoint("$path/good", false)
+            let saved = fixture()
+            load_queue(mut saved, s.queue_path)
+            assert saved.offline.len() == 1 && staged_folder(saved.offline[0])
+            assert saved.offline[0].children.len() == PAGE_ROWS + 1
+            assert saved.offline[0].stage_id == "128-930"
+
+            for i in 0..s.running[0].children.len() {
+                s.running[0].children[i].outcome = FILE_OK
+                s.running[0].children[i].transferred = 8
+                dirty_children(mut s.running[0], i)
+            }
+            change_child(mut s, 0, 0, true)
+            assert !s.running[0].children[0].cancelled && s.child_edits.is_empty()
+            assert row_status(child_row(s.running[0], s.running[0].children[0])) == STAGED_STATUS
+            archive_transfer(mut s, true, RENAME_UNCONFIRMED)
+            assert s.failed.len() == 1 && s.succeeded.is_empty() && s.failed[0].incomplete_scan
+            assert row_status(child_row(s.failed[0], s.failed[0].children[0])) == STAGED_STATUS
+            checkpoint_queue(mut s, true)
+            let t = fixture()
+            load_queue(mut t, s.queue_path)
+            assert t.failed.len() == 1 && t.failed[0].status == RENAME_UNCONFIRMED
+            retry_row(mut t, 0)
+            assert t.offline.len() == 1 && t.offline[0].children.len() == PAGE_ROWS + 1
+            assert inventory_status(t, t.offline[0], t.offline[0].children[PAGE_ROWS], true) == STAGED_STATUS
+            t.connected = true
+            restore_connected_queue(mut t)
+            let .Some(job) = next_ready(mut t) else { assert false; return }
+            assert job.folder_token == QUEUE_FOLDER_TOKEN && job.stage_id == "128-930" && job.opts.conflict is .Overwrite
+            assert job.paths == ["/local/photos"] && job.destination == "/remote"
+            t.running = transfer_rows(job)
+            assert staged_folder(t.running[0]) && t.running[0].children.len() == PAGE_ROWS + 1
+            let bytes = (PAGE_ROWS+1)*8
+            apply_reading(mut t.running[0], FileReading { started: 1, total: bytes, done: 0, existing: bytes, outcome: FILE_OK }, 2, true)
+            assert !queue_text(t).contains("folder_token")
+            archive_transfer(mut t, false, "")
+            assert t.succeeded.len() == 1 && t.succeeded[0].stage_id.is_empty()
+            assert row_status(child_row(t.succeeded[0], t.succeeded[0].children[0])) == "Successful"
+            checkpoint_queue(mut t, true)
+            let done = fixture()
+            load_queue(mut done, t.queue_path)
+            assert done.succeeded.len() == 1 && !queue_text(done).contains("folder_token")
+        }).is_ok()
+    }
+}
+
+test "Staged folder recovery accepts nested names and rejects invalid markers or paths" {
+    let s = fixture()
+    let job = queue_test_job(s, .Upload, "/local/photos", "/remote", 2)
+    job.stage_id = "128-930"
+    job.folder_token = QUEUE_FOLDER_TOKEN
+    let row = transfer_row(job, 0)
+    row.scanned = true
+    row.children = [ChildFile { name: "image", size: 8, modified: .Some(42), outcome: FILE_OK, transferred: 8 }]
+    s.running = [move row]
+    let data = queue_text(s)
+    let t = fixture()
+    assert restore_queue(mut t, data) && staged_folder(t.offline[0])
+    let nested = fixture()
+    assert restore_queue(mut nested, data.replace("\"image\"", "\"dir/image\""))
+    for broken in [data.replace(QUEUE_FOLDER_TOKEN, "/path"), data.replace(QUEUE_FOLDER_TOKEN, QUEUE_FOLDER_TOKEN.upper()),
+                   data.replace("128-930", ""), data.replace("128-930", "abc"), data.replace("overwrite", "resume"),
+                   data.replace("\"upload\":true", "\"upload\":false"), data.replace("\"ftp\"", "\"sftp\""),
+                   data.replace("\"UTF-8\"", "\"ISO-8859-1\""), data.replace("\"preserve_time\":true", "\"preserve_time\":false"),
+                   data.replace("\"image\"", "\"dir/../image\""), data.replace("\"image\"", "\"dir/.hidden\""),
+                   data.replace("\"image\"", "\"dir//image\""), data.replace("\"modified\":42", "\"modified\":null")] {
+        let bad = fixture()
+        assert !restore_queue(mut bad, broken) && bad.offline.is_empty()
+    }
+    // Batch completion without an explicit positive publication signal is
+    // never enough to archive an upload as successful.
+    apply_reading(mut s.running[0], FileReading { started: 1, total: 8, done: 8, existing: 0, outcome: 0 }, 2, true)
+    archive_transfer(mut s, false, "")
+    assert s.failed.len() == 1 && s.succeeded.is_empty() && staged_folder(s.failed[0])
+}
+
+priv fn stage_test_live() -> SolState {
+    let s = fixture()
+    let job = queue_test_job(s, .Upload, "/local/photos", "/remote", 2)
+    job.stage_id = "128-930"
+    job.folder_token = QUEUE_FOLDER_TOKEN
+    job.recovering = true
+    job.resume_tree = .Some(FolderResume { files: [
+        ChildFile { name: "staged", size: 8, modified: .Some(42), outcome: FILE_OK, transferred: 8 },
+        ChildFile { name: "pending", size: 4, modified: .Some(43) },
+    ], dirs: [] })
+    s.running = transfer_rows(job)
+    sync_queue_rows(mut s)
+    s
+}
+
+test "Staged folder cancellation survives a checkpoint and closing before worker acknowledgement" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-stage-cancel") { path =>
+            let s = stage_test_live()
+            s.queue_path = "$path/queue.json"
+            adjust_waiting(mut s, 0, .Cancel)
+            assert s.running[0].cancelled
+            checkpoint_queue(mut s, true)
+            let t = fixture()
+            load_queue(mut t, s.queue_path)
+            assert t.offline.is_empty() && t.failed.len() == 1 && staged_folder(t.failed[0])
+            assert t.failed[0].status == "Cancelled" && t.failed[0].children.len() == 2
+            prepare_quit_rows(mut s)
+            let restored = fixture()
+            assert restore_queue(mut restored, queue_text(s))
+            assert restored.offline.is_empty() && restored.failed.len() == 1 && staged_folder(restored.failed[0])
+            retry_row(mut restored, 0)
+            assert restored.offline.len() == 1 && restored.offline[0].children.len() == 2
+            assert restored.offline[0].stage_id == "128-930" && !restored.offline[0].cancelled
+            // The final result wins if the worker already published.
+            let finished = stage_test_live()
+            adjust_waiting(mut finished, 0, .Cancel)
+            finished.running[0].children[1].outcome = FILE_OK
+            finished.running[0].outcome = FILE_OK
+            prepare_quit_rows(mut finished)
+            let done = fixture()
+            assert restore_queue(mut done, queue_text(finished))
+            assert done.succeeded.len() == 1 && done.failed.is_empty() && done.offline.is_empty()
+            assert !has_folder_token(done.succeeded[0])
+        }).is_ok()
+    }
+}
+
+test "Staged folder publication excluding a cancelled child retires the token but remains in Failed" {
+    for terminal in [false, true] {
+        let s = stage_test_live()
+        change_child(mut s, 0, 1, true)
+        s.running[0].children[1].outcome = FILE_FAILED
+        s.running[0].children[1].error = "Cancelled"
+        if terminal {
+            s.running[0].incomplete_scan = true
+            s.running[0].outcome = FILE_FAILED
+        }
+        let meter = TransferMeter {}
+        let live: Vec<LiveBatch> = Vec.new_linear()
+        live.push_linear(LiveBatch { id: 0, first: 0, count: 1, upload: true, children: [ChildSlot {}],
+                                     meter: std.sync.Shared.new(move meter) })
+        let notices = std.sync.Mutex.new(ChildBoard {})
+        post_notice(notices, ChildNotice { batch: 0, row: 0, worker: 0, folder_published: true })
+        collect_notices(mut s, mut live, notices)
+        let _ = std.sync.Mutex.into_inner(move notices)
+        for batch in move live { release_monitor(move batch) }
+        assert !queue_text(s).contains("folder_token") && s.running[0].stage_id.is_empty()
+        assert row_status(child_row(s.running[0], s.running[0].children[0])) == "Successful"
+        if terminal { archive_transfer(mut s, true, "Cancelled") } else { prepare_quit_rows(mut s) }
+        let t = fixture()
+        assert restore_queue(mut t, queue_text(s))
+        assert t.succeeded.is_empty() && t.offline.is_empty() && t.failed.len() == 1
+        assert t.failed[0].status == "Folder uploaded except for cancelled files"
+        assert !t.failed[0].incomplete_scan && t.failed[0].children[1].cancelled
+        retry_failed(mut t, false)
+        assert t.failed.len() == 1 && t.offline.is_empty() && t.pending is .None
+    }
+}
+
+test "Staged folder retry retains a failed child with its cancelled and completed siblings" {
+    let s = stage_test_live()
+    change_child(mut s, 0, 1, true)
+    s.running[0].children[1].outcome = FILE_FAILED
+    s.running[0].children[1].error = "Cancelled"
+    s.running[0].children.push(ChildFile { name: "failed", size: 6, modified: .Some(44),
+                                         outcome: FILE_FAILED, error: "Timed out" })
+    archive_transfer(mut s, true, "Timed out")
+    let pending = fixture()
+    assert restore_queue(mut pending, queue_text(s))
+    retry_failed(mut pending, false)
+    let t = fixture()
+    assert restore_queue(mut t, queue_text(pending))
+    assert t.offline.len() == 1 && staged_folder(t.offline[0]) && t.offline[0].children.len() == 3
+    let job = row_job(t, t.offline[0])
+    assert job.folder_token == QUEUE_FOLDER_TOKEN && job.stage_id == "128-930"
+    assert job.resume_tree is .Some(tree) && tree.files[0].outcome == FILE_OK &&
+           tree.files[1].cancelled && !tree.files[2].cancelled && tree.files[2].outcome == FILE_FAILED
+}

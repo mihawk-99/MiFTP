@@ -21,6 +21,7 @@ from pyftpdlib.ioloop import IOLoop
 from pyftpdlib.servers import FTPServer, ThreadedFTPServer
 
 from restart_test import BINARY, stop
+from scale_test import page
 
 
 def run(root, binary, workers, count, delay, upload, require_full):
@@ -94,12 +95,28 @@ def run(root, binary, workers, count, delay, upload, require_full):
                                   "-j", str(workers), "--no-turbo", "gui", "/"], env=env)
         try:
             deadline = start + 30 + (count + workers - 1) // workers * (delay + .1)
+            previous = None
             while True:
                 assert child.poll() is None, f"Desktop exited early with {child.returncode}"
-                saved = json.loads(queue.read_bytes())["rows"]
-                if len(saved) == count and all(row["outcome"] for row in saved):
-                    end = time.monotonic()
-                    break
+                # Finished rows can move to a content-addressed page even
+                # when the starting manifest fit inline. Check page digests
+                # once per snapshot, outside the 3 ms polling loop.
+                snapshot = queue.read_bytes()
+                if snapshot != previous:
+                    manifest = json.loads(snapshot)
+                    saved = manifest["rows"]
+                    try:
+                        for key in manifest.get("pages", []):
+                            saved.extend(page(queue, key))
+                    except FileNotFoundError:
+                        # A concurrent save can retire the old pages.
+                        if queue.read_bytes() == snapshot:
+                            raise
+                    else:
+                        if len(saved) == count and all(row["outcome"] for row in saved):
+                            end = time.monotonic()
+                            break
+                        previous = snapshot
                 assert time.monotonic() < deadline, f"Queue did not finish, peak {peak}/{workers}"
                 time.sleep(.003)
             errors = [(r["remote"], r.get("reason", "")) for r in saved if r["outcome"] != 1]

@@ -89,7 +89,8 @@ priv struct QueueWriter {
 // same optional storage as the row's filters and inventory. A shift can
 // retire a page head without invalidating its transfer options.
 priv fn has_transfer_options(r: TransferRow) -> bool {
-    !r.extras.is_empty() && (!r.extras[0].filters.is_empty() || !r.extras[0].plan.is_empty() || !r.extras[0].dirs.is_empty())
+    !r.extras.is_empty() && (!r.extras[0].filters.is_empty() || !r.extras[0].plan.is_empty() ||
+                            !r.extras[0].dirs.is_empty() || !r.extras[0].folder_token.is_empty())
 }
 
 priv fn ensure_page_keys(mut r: TransferRow) {
@@ -192,7 +193,7 @@ priv fn shares_file_header(row: SavedTransfer, base: SavedTransfer) -> bool {
     row.verify == base.verify && row.verify_existing == base.verify_existing &&
     row.preserve_time == base.preserve_time && row.stage_id == base.stage_id && row.policy == base.policy &&
     row.filters == base.filters && row.schedule is .None && row.plan is .None &&
-    row.reason.is_empty() && !row.incomplete_scan && !row.scanned &&
+    row.reason.is_empty() && !row.incomplete_scan && !row.scanned && row.folder_token.is_empty() &&
     row.parts.is_empty() && row.children.is_empty() && row.remaining_dirs.is_empty()
 }
 
@@ -342,10 +343,15 @@ priv fn save_large_row(mut out: QueueWriter, mut row: TransferRow, outcome: u8) 
 }
 
 priv fn row_tag(row: TransferRow, i: u64, section: u8) -> RowTag {
-    let outcome = if section == 1 { row.outcome } else if section == 2 { 0u8 }
+    // Ordinary cancelled rows can be omitted until they reach history.
+    // An unpublished directory must keep its identity even if the user
+    // closes the app before the worker acknowledges cancellation.
+    let staged_cancel = section == 1 && row.cancelled && has_folder_token(row)
+    let outcome = if staged_cancel && row.outcome != FILE_OK { FILE_FAILED }
+                  else if section == 1 { row.outcome } else if section == 2 { 0u8 }
                   else if section == 3 { FILE_FAILED } else if row.outcome == FILE_SKIPPED { FILE_SKIPPED } else { FILE_OK }
     RowTag { start_utc: row.start_utc, index: i, section, size: row.size, outcome, priority: row.priority, paused: row.paused,
-             started: row.started || row.recovering, omitted: section == 1 && (row.archived || row.cancelled) }
+             started: row.started || row.recovering, omitted: section == 1 && (row.archived || (row.cancelled && !staged_cancel)) }
 }
 
 // A small queue can still have thousands of inline child records. Larger
@@ -929,7 +935,7 @@ priv fn known_queue_page(data: str) -> bool {
         if !valid_saved_rows(rows, std.os.target(), true) { return false }
         for row in rows {
             if !saved_child_fields(row.children) { return false }
-            if row.incomplete_scan {
+            if row.incomplete_scan && row.folder_token.is_empty() {
                 if row.reason != "Folder scan incomplete" { return false }
             } else if !saved_message(row.outcome, row.reason) { return false }
         }

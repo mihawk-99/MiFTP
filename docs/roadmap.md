@@ -20,6 +20,15 @@ The [desktop guide](desktop.md) covers the controls and recovery choices. Run th
 - [x] **Transfer queue** — Keep selections on the correct files through conflicts and background work. Scroll to expanded folders without walking every preceding row. Reject damaged inventories before retry.
 - [x] Repeat the final build, independent review, complete local test matrix and paired desktop measurements after integration.
 
+### December 28 · Uploads with many small files
+
+Two optimized Linux builds with Blood 0.0.23 matched byte for byte (SHA-256 prefix `7fc73d18887a`). The local run passed 837 Blood checks with 40 conditional skips, plus 20 integration suites. Separate tests covered the large recovery cases and servers with one and four login slots.
+
+- [x] [Publish a new folder in one rename](linux.md#uploading-large-folders-from-the-desktop) after checking the local sources and the full remote inventory. Save the queue before sending any file. Keep cancellation, pause and retry available while the folder is staged.
+- [x] Recover from a forced shutdown halfway through 100,000 files and near the start of a million-file upload. Verify completed payloads before reusing them. Check every queue entry and destination after restart.
+- [x] [Compare Linux desktop uploads with FileZilla 3.72.1](benchmarks.md#december-28--uploading-large-folders-of-small-files) and test a second server. Exercise replacements on servers that omit Unix permissions from machine-readable listings.
+- [ ] Reduce the time spent checking trees with many small directories and measure real LAN and WAN transfers. FileZilla still won on the 210-folder layout and a server with a 2 ms delay per command.
+
 ### December 28 · Large listings and transfer limits
 
 Two independent optimized Linux builds with Blood 0.0.23 produced the same executable (SHA-256 prefix `d866ae39195d`). Each of three Blood test runs passed 829 checks with 40 conditional tests skipped. Separate local suites exercised live protocol and desktop cases, including 106 publication tests, 186 queue lifecycle tests, 24 cut checks, 21 browser tests, seven Dolphin drag tests and five end-to-end scenarios. The installed executable passed 18 additional smoke checks.

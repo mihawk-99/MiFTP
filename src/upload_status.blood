@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Some servers implement MLST and expose permissions only in their Unix
+// listing. Asking for two literal names avoids listing a whole directory
+// for every replacement. A status reply alone cannot prove absence.
+priv fn literal_status_path(path: str) -> bool {
+    if !path.starts_with("/") || path.ends_with("/") || path.contains("//") { return false }
+    let data: [u8] = path
+    for byte in data {
+        if byte < 32 || byte == 127 || byte == '*' || byte == '?' || byte == '[' || byte == ']' ||
+           byte == '{' || byte == '}' || byte == '\\' || byte == '"' { return false }
+    }
+    true
+}
+
+priv fn named_replacement(cli: FtpClient, path: str, file: str, guard: RemoteGuard, stage: ListedStage) -> bool {
+    stage.wide_folder && cli.sftp == 0 && cli.cfg.encoding == "UTF-8" && cli.feat.mlst && cli.feat.mlsd &&
+    !cli.feat.unix_mode && !cli.stat_unsupported && !cli.list_unsupported &&
+    !guard.missing && guard.stamp is .Some(_) && guard.size is .Some(_) && guard.mode is .Some(_) &&
+    !guard.identity.is_empty() && guard.digest.is_empty() && stage.previous is .None && !stage.applied &&
+    path != file && literal_status_path(path) && literal_status_path(file)
+}
+
+// Accept a single regular file with an explicit link count, an ordinary
+// Unix mode, a size, and the exact basename below a matching full path.
+// STAT is optional. Once the server claims this file, a conflicting row
+// must not be silently replaced by a later, more convenient observation.
+priv fn status_row(reply: FtpReply, path: str) -> Option<RemoteEntry> fails { FtpError } {
+    let lines = reply.text.split("\n")
+    if reply.code != 213 || lines.is_empty() || !lines[0].starts_with("213-Status of ") { return .None }
+    let error = "Cannot confirm FTP status for $path"
+    if lines.len() != 3 || lines[0] != "213-Status of \"$path\":" || !lines[2].starts_with("213 ") {
+        fail FtpError { msg: error }
+    }
+    let cols = listing_columns(lines[1])
+    let .Some(row) = move unix_row(lines[1], cols) else { fail FtpError { msg: error } }
+    if row.name != basename_of(path) || row.mode.len() != 10 || !row.mode.starts_with("-") ||
+       row.is_dir || row.is_symlink || row.multiple_links || !row.size_known || row.joined_size ||
+       cols.count < 9 || cols.fields[1] != "1" || access_bits(row.mode) is .None {
+        fail FtpError { msg: error }
+    }
+    .Some(move row)
+}
+
+// Learn the server's literal Unix STAT format on a known, complete file
+// from this draft. Some servers ignore STAT's argument and return general
+// session information instead. Never carry that capability across logins.
+priv fn learn_folder_status(mut cli: FtpClient, job: FileJob)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.file_status_ready || cli.stat_unsupported || !literal_status_path(job.remote_path) { return }
+    let reply = cli.send_command("STAT ${job.remote_path}")?
+    if !reply.ok() && reply.code != 500 && reply.code != 502 && reply.code != 504 {
+        fail FtpError { msg: "Cannot check FTP status for ${job.remote_path}: ${reply.text}" }
+    }
+    let .Some(row) = move status_row(reply, job.remote_path)? else {
+        cli.stat_unsupported = true
+        return
+    }
+    if row.size != job.size { fail FtpError { msg: "Upload file changed: ${job.remote_path}" } }
+    cli.file_status_ready = true
+}
+
+// A checked Unix status can detect a dangling link which MLST followed.
+// Never send a wildcard to a server that may expand it as a pattern.
+priv fn literal_folder_status(cli: FtpClient, path: str) -> bool {
+    cli.file_status_ready && !cli.stat_unsupported && literal_status_path(path)
+}
+
+priv fn replacement_status(mut cli: FtpClient, path: str, guard: RemoteGuard, mut observed: Option<RemoteEntry>)
+    -> Option<RemoteEntry> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let error = "Remote file changed during transfer: $path"
+    let probe = probe_mlst(mut cli, path)?
+    if probe is .Missing { fail FtpError { msg: error } }
+    let .Found(entry) = move probe else { return .None }
+    check_partial_target(path, entry, guard)?
+    if entry.multiple_links || entry.joined_size { fail FtpError { msg: error } }
+    if !entry.size_known || entry.stamp is .Missing || remote_time_ns(entry.modify) is .None {
+        observed = .Some(move entry)
+        return .None
+    }
+    let reply = cli.send_command("STAT $path")?
+    if !reply.ok() && reply.code != 500 && reply.code != 502 && reply.code != 504 {
+        fail FtpError { msg: "Cannot check FTP status for $path: ${reply.text}" }
+    }
+    let .Some(unix) = move status_row(reply, path)? else {
+        cli.stat_unsupported = true
+        observed = .Some(move entry)
+        return .None
+    }
+    if !merge_entry(mut entry, unix) || entry.is_symlink || entry.is_dir || entry.multiple_links {
+        fail FtpError { msg: error }
+    }
+    check_partial_target(path, entry, guard)?
+    entry.name = basename_of(path)
+    .Some(move entry)
+}
+
+// Falling back to MLSD + LIST cannot forget an earlier observation,
+// including one made immediately before the server rejected STAT.
+priv fn retain_status(file: str, mut previous: Option<RemoteEntry>, move observed: RemoteEntry) fails { FtpError } {
+    if previous is .Some(prior) {
+        if conflicting_upload(prior, observed) { fail FtpError { msg: "Upload changed during validation: $file" } }
+        complete_stage_facts(mut observed, prior)
+        if !observed.size_known && prior.size_known { observed.size = prior.size; observed.size_known = true }
+    }
+    observed.name = basename_of(file)
+    previous = .Some(move observed)
+}
+
+priv fn replacement_pair(mut cli: FtpClient, path: str, file: str, guard: RemoteGuard, stage: ListedStage,
+                         mut previous: Option<RemoteEntry>)
+    -> Option<Vec<RemoteEntry>> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let expected = RemoteGuard { size: .Some(stage.size) }
+    let observed: Option<RemoteEntry> = .None
+    let .Some(draft) = move replacement_status(mut cli, file, expected, mut observed)? else {
+        if move observed is .Some(entry) { retain_status(file, mut previous, move entry)? }
+        return .None
+    }
+    let .Some(target) = move replacement_status(mut cli, path, guard, mut observed)? else {
+        retain_status(file, mut previous, move draft)?
+        return .None
+    }
+    if listing_unique(draft) == listing_unique(target) {
+        fail FtpError { msg: "Upload and destination share an identity: $path" }
+    }
+    .Some([move draft, move target])
+}

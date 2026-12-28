@@ -5,6 +5,96 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 28 · Uploading large folders of small files
+
+On the Linux desktop, MiFTP can upload an eligible new folder to a temporary sibling and publish it with one rename. The queue saves the file inventory and the identities of the temporary directories before the first upload. A final check covers the names, types, sizes and modification dates. [Using the folder upload and recovering after an interruption](linux.md#uploading-large-folders-from-the-desktop) explains when this applies.
+
+### Desktop timings
+
+The timer starts at the upload keystroke on a connected desktop. It includes scanning the local folder and ends at the last successful server publication command. FileZilla writes directly to the destination and finishes with the last timestamp update. MiFTP finishes with the last rename. A separate MiFTP timer includes writing the completed queue. Neither timer includes preparing the files, signing in or independently checking the result.
+
+| Upload | MiFTP | Previous MiFTP (`c5971e2`) | FileZilla 3.72.1 |
+| --- | ---: | ---: | ---: |
+| 4,200 × 1 KiB across 210 folders | 2.81 s | 3.09 s | 2.35 s |
+| 20,000 × 1 KiB across 20 folders | 11.48 s | 16.52 s | 13.65 s |
+| 100,000 × 1 KiB across 100 folders | 56.06 s | 86.35 s | Incomplete |
+| 100,000 × 8 KiB in one folder, two workers | 64.67 s | 91.83 s | 368.88 s |
+| 100,000 × 8 KiB in one folder, eight workers | 56.22 s | 83.34 s | 281.91 s |
+| 200,000 × 8 KiB in one folder | 110.71 s | 156.37 s | 1,390.53 s |
+| 1,000,000 × 1 KiB in one folder | 576.85 s | — | — |
+
+Times are medians for the release build (SHA-256 prefix `7fc73d18887a`), the previous build (`d866ae39195d`) and FileZilla. The 4,200-file, 20,000-file and flat 100,000-file comparisons with eight workers used three runs per client, rotating the order each round. The two-worker comparison used two runs per client. Both MiFTP versions ran twice on the 100-folder workload. FileZilla stalled for 60 seconds on that workload and those attempts are excluded from speed comparisons. The 200,000-file figures combine separate trials with the same settings, three for the release build and two each for the other clients. Only MiFTP ran the million-file test, once.
+
+In one folder with eight workers, MiFTP took 51.71–60.45 seconds for 100,000 files and 103.26–118.19 seconds for 200,000. FileZilla took 260.96–449.69 and 1,266.53–1,514.53 seconds respectively. Keeping the upload inventory in memory raised median peak client memory from 97 to 136 MiB at 100,000 files and from 121 to 190 MiB at 200,000. FileZilla used 182 and 246 MiB respectively.
+
+FileZilla won on the layout with 20 files per folder. MiFTP spends more time creating and checking the temporary directories on that layout. FileZilla also won on a separate server configuration with a process per login and a 2 ms delay per command. For 2,000 files of 1 KiB in ten folders, the three-run medians were 2.39 seconds for FileZilla, 2.82 seconds for MiFTP and 4.04 seconds for the previous MiFTP.
+
+### A second FTP server
+
+On an unmodified Linux build of ftpsrv (SHA-256 prefix `d5280ad620dd`), the release build uploaded 4,200 files of 8 KiB in one folder in **0.41 seconds**, compared with **0.54 seconds** for the previous MiFTP and **1.73 seconds** for FileZilla. These are medians of five runs with eight workers, standard FTP and Turbo disabled. MiFTP finished ahead in all five rounds. The timer ran from the upload keystroke to the last filesystem change on the server, using the latest change time of the destination folder and all its files. Every name, file content and modification time was checked.
+
+### Sustained speed
+
+In a single million-file run, the release build averaged **1,734 files per second** from the desktop command to publication. The data transfers took 557.06 seconds. The complete upload took 576.85 seconds, or **583.12 seconds** including the final queue save. The client's peak resident memory was **475.75 MiB**. The server recorded 1,000,000 uploads, 1,000,000 timestamp updates and one rename. Neither comparison client ran the million-file workload.
+
+In the first 200,000-file run on the release build (`7fc73d18887a`), the first 20,000 transfers took 10.80 seconds and the final 20,000 took 11.16. FileZilla took 15.86 and 301.13 seconds respectively. These intervals run from the first data request and between successive completion milestones. They exclude the final directory rename.
+
+FileZilla 3.72.1’s `CDirectoryCache::UpdateFile` in `src/engine/directorycache.cpp` walks the cached listing when updating an entry. That is one possible contributor to the slowdown in a very large single directory. The timings do not isolate the cost of that function. MiFTP uses an index of expected names to check complete directory listings and publishes the new folder in one rename.
+
+### Restarting an interrupted upload
+
+The release build completed the 100,000-file recovery test in **97.37 seconds**. The test stopped MiFTP after 50,000 uploads. On restart it read back all 50,000 to check their contents, sent the other 50,000, and published the folder once. The test also verified all queue entries, names, contents and timestamps.
+
+The [million-file test](../tests/folder_upload_test.py) stopped the release build after the 64th file arrived, before its timestamp update completed, then relaunched it with eight workers. The server recorded exactly 1,000,000 uploads, 64 readbacks and one final rename. The test checked every queue entry, filename, byte and modification date. The entire test took **791.50 seconds** including file creation, restart, verification and cleanup.
+
+```sh
+MIFTP_LARGE_TESTS=1 python3 tests/folder_upload_test.py -k large_upload_recovery
+MIFTP_MILLION_TESTS=1 python3 tests/folder_upload_test.py -k large_upload_recovery
+```
+
+### Replacing existing files
+
+On a server that omitted Unix permissions from machine-readable listings, replacing 512 existing files of 8 KiB took **0.84 seconds**, down from **4.10 seconds**. These are medians of three alternating command-line runs per MiFTP version, from process launch through exit. There was no FileZilla trial for this case.
+
+MiFTP requested four full directory listings, down from 1,028. It checked each temporary file and destination by name and still performed 512 separate renames. The harness compared contents, timestamps and permissions. Servers without an unambiguous file-status response use the directory-listing checks.
+
+```sh
+python3 tests/performance_test.py ./miftp ./previous --case replace --cli --direction upload --workers 8 --runs 3
+```
+
+### Checking the simultaneous upload limit
+
+The desktop reached the configured limit of 1, 4, 32 and 128 simultaneous requests in separate tests. At 128 workers the test verified all 512 files and their saved queue rows. The test server held the first requests until the configured limit was reached, so these runs measure concurrency only. The test reads both inline history and separately saved pages and verifies each page digest.
+
+```sh
+python3 tests/dispatch_test.py --direction upload --files 512 --workers 128 --require-full
+```
+
+### What the benchmark measures
+
+Each desktop trial used fresh local and remote folders, a disposable home, a software X11 display and a private loopback network on a Ryzen 7 5700X3D. The three clients used eight simultaneous transfers unless otherwise specified, plain passive FTP, binary mode and preserved modification dates. The main server was pyftpdlib 2.0.1. The harness restricted each trial to four logical CPUs. Other local tests ran concurrently, so load varied.
+
+Every source file has deterministic content and a known whole-second timestamp. The harness compares every directory, filename, byte and timestamp after upload, and rejects extra files, symbolic links and abandoned temporary folders. For large trials the same server fixture gives both clients a dedicated passive port range and half-closes the unused sending side of each upload socket. This reduces short-lived port exhaustion on loopback. The server continues receiving until EOF. No system TCP settings are changed.
+
+These measurements cover the workload and server shown here. A busy server, a high-latency link, different directory layouts, FTPS, SFTP or explicit readback verification can change the ranking.
+
+### Repeat the desktop test
+
+Use two distinct executable names for the current and previous Linux builds. The FileZilla desktop must be installed for a comparison. The harness creates its own isolated network and never connects to a saved site.
+
+```sh
+python3 tests/performance_test.py ./miftp ./previous --case wide --direction upload --action --workers 8 --runs 3 --wide-count 4200 --wide-folders 210 --wide-bytes 1024
+python3 tests/performance_test.py ./miftp ./previous --case wide --direction upload --action --workers 8 --runs 3 --wide-count 2000 --wide-folders 10 --wide-bytes 1024 --process-server --wide-command-ms 2
+python3 tests/performance_test.py ./miftp ./previous --case wide --direction upload --action --workers 8 --runs 3 --wide-count 20000 --wide-folders 20 --wide-bytes 1024
+python3 tests/performance_test.py ./miftp ./previous --case wide --direction upload --action --workers 8 --runs 2 --wide-count 100000 --wide-folders 100 --wide-bytes 1024 --no-filezilla
+python3 tests/performance_test.py ./miftp ./previous --case wide --direction upload --action --workers 2 --runs 2 --wide-count 100000
+python3 tests/performance_test.py ./miftp ./previous --case wide --direction upload --action --workers 8 --runs 3 --wide-count 100000
+python3 tests/performance_test.py ./miftp ./previous --case wide --direction upload --action --workers 8 --runs 1 --wide-count 200000
+python3 tests/performance_test.py ./miftp --case wide --direction upload --action --workers 8 --runs 1 --wide-count 1000000 --wide-bytes 1024 --no-filezilla
+```
+
+Use `action_s` for the desktop comparison. The `seconds` and `files_s` fields cover just the first to last data transfer. Use `action_queue_s` to include the MiFTP queue checkpoint. For large runs the output also reports progress at each tenth of the workload, the longest gap between data completions and the client process’s peak resident memory. To model independent command delays, add `--process-server --wide-command-ms 2`. This adds two milliseconds of processing per command on each login. It does not emulate a network round trip.
+
 ## December 28 · Starting a transfer from a connected desktop
 
 The Linux build with SHA-256 prefix `d866ae39195d` and FileZilla 3.72.1 each transferred a folder of 16 files of 8 KiB. A private FTP server delayed every command by 40 ms. Both clients started connected with the source selected. The timer starts at Ctrl+V in MiFTP or Enter in FileZilla and ends at the last data close for a download or the last timestamp update or rename for an upload. The test checks filenames, contents and modification dates. It excludes the final screen refresh.

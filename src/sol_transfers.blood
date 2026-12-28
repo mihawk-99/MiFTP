@@ -14,6 +14,7 @@ priv struct BatchWork {
 priv struct LiveBatch {
     endpoint: str = ""
     upload: bool = false
+    saving_folder: bool = false
     quota: SiteQuota = SiteQuota {}
     id: u64
     first: u64
@@ -111,6 +112,7 @@ priv fn prepare_batch(mut s: SolState, move job: SolJob, id: u64) -> Option<Prep
         return .None
     }
     let meter = TransferMeter { id, stage_id: job.stage_id.clone(), reuse_stage: reuse,
+                                stage_journal: !s.queue_path.is_empty(),
                                 exposed: std.sync.Atomic.new<u64>(PAGE_ROWS) }
     watch_ordered_rows(mut meter, s.running, first)
     .Some(PreparedBatch { job: move job, first, meter: move meter })
@@ -181,6 +183,13 @@ priv fn submit_desktop_batch(mut d: Desktop, mut s: SolState, mut live: Vec<Live
                              inbox: std.sync.Channel<BatchWork>, move job: SolJob, id: u64, slots: TransferSlots)
     needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
+    // A short scan can reach its first durable checkpoint entirely
+    // inside the normal 50 ms event wait. Check sooner at dispatch,
+    // without polling continuously throughout a large transfer.
+    if job.op is .Upload && job.paths.len() == 1 && job.cfg.protocol == "ftp" && job.stage_id.is_empty() &&
+       (job.origins.is_empty() || !(job.origins[0] is .Some(origin) && !origin.dir)) {
+        d.folder_check_until = std.perf.now_ns() + 120000000
+    }
     if !large_dispatch(s, job) {
         submit_batch(mut s, mut live, inbox, move job, id, slots)
         return
@@ -510,10 +519,14 @@ priv fn prepare_quit_rows(mut s: SolState) {
     // join tasks. Keep these interrupted rows pending on normal exit.
     for i in 0..s.running.len() {
         if s.running[i].archived { continue }
+        if s.running[i].outcome == FILE_FAILED && s.running[i].status == PARTIAL_FOLDER_PUBLISHED {
+            archive_finished(mut s, i)
+            continue
+        }
         if s.running[i].cancelled {
-            // A cancelled folder is omitted from the pending checkpoint.
-            // Keep its child warnings in history without restarting siblings.
-            if has_published_warning(s.running[i]) { archive_finished(mut s, i) }
+            // Keep the checked inventory and any child warnings in
+            // history without restarting a deliberately cancelled folder.
+            if has_folder_token(s.running[i]) || has_published_warning(s.running[i]) { archive_finished(mut s, i) }
             continue
         }
         // A completed rename needs explicit review, even when the last
@@ -524,6 +537,43 @@ priv fn prepare_quit_rows(mut s: SolState) {
     }
     sync_queue_rows(mut s)
     queue_changed(mut s)
+}
+
+priv fn stage_requested(slot: FileMeter) -> bool { slot.stage_saved.load(.Acquire) == 3 }
+
+priv fn stage_ack(slot: FileMeter, saved: bool) {
+    let _ = slot.stage_saved.compare_exchange(3, if saved { 1u8 } else { 2u8 }, .Release, .Relaxed)
+}
+
+// A new upload directory needs one durable inventory before its workers
+// can store any file. Wake the normal progress and checkpoint pass early.
+priv fn folder_save_requested(live: Vec<LiveBatch>) -> bool {
+    for batch in live {
+        if batch.saving_folder { return true }
+        if !batch.upload || batch.count != 1 { continue }
+        let requested = batch.meter.with { meter =>
+            meter.stage_journal && !meter.rows.is_empty() && stage_requested(row_meter(meter, 0))
+        }
+        if requested { return true }
+    }
+    false
+}
+
+// pump_with_controls joins the existing background writer before returning.
+// A pause or priority edit during that save can already have dirtied the
+// queue again. Only acknowledge rows actually included in the manifest.
+priv fn finish_folder_saves(s: SolState, mut live: Vec<LiveBatch>) {
+    for i in 0..live.len() {
+        if !live[i].saving_folder { continue }
+        live[i].saving_folder = false
+        let row = live[i].first
+        let saved = !s.quit && !s.cancel && s.queue_saved != 0 && !s.queue_save_error && !s.queue_path.is_empty() &&
+                    live[i].count == 1 && row < s.running.len() && !s.running[row].cancelled &&
+                    !s.running[row].archived && s.running[row].scanned && staged_folder(s.running[row])
+        live[i].meter.with { meter =>
+            stage_ack(row_meter(meter, 0), saved)
+        }
+    }
 }
 
 priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob, login: Option<view BrowserLogin>)
@@ -593,16 +643,18 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob,
                 }
             }
             let now = std.perf.now_ns()
-            if last == 0 || now - last >= 125000000 {
+            if last == 0 || now - last >= 125000000 || folder_save_requested(live) {
                 report_batches(mut s, mut live, slots, finished, start, now, notices)
                 d.dirty = true
                 last = now
             }
-            pump_with_controls(mut d, mut s, filling) { mut app =>
+            let saving = for batch in live { if batch.saving_folder { break true } } else { false }
+            pump_with_controls(mut d, mut s, filling || saving) { mut app =>
                 apply_controls(mut app, live, notices)
                 update_limits(slots, app.opts)
                 slots.limit.store(if app.paused || app.quit || app.cancel { 0 } else { app.opts.max_workers }, .Release)
             }
+            if saving { finish_folder_saves(s, mut live); d.folder_check_until = 0 }
             if !(s.manager.files.work is .Idle) {
                 let settings = d.settings_file.clone()
                 site_files_work(mut d, mut s, settings)

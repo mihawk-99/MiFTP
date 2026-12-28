@@ -516,7 +516,7 @@ priv fn file_worker(
             queue.with { mut ready => ready.paused_attempts.remove("${job.row}/${job.child_index}") }
         } else { .None }
         let resuming = saved is .Some(_)
-        let wanted = if job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
+        let wanted = if job.folder_upload is .Some(_) || job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
                      else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
         // Even two cold fixed workers can race for the last permitted
@@ -526,7 +526,7 @@ priv fn file_worker(
         if opening { let _ = pool.opening.fetch_add(1, .Release) }
         let _ = pool.next.fetch_add(1, .Release)
         let first = saved ?? AttemptGuard {}
-        if !resuming && pool.upload && job.reuse_stage && cfg.protocol != "sftp" {
+        if !resuming && pool.upload && job.reuse_stage && cfg.protocol != "sftp" && job.folder_upload is .None {
             first.listed = listed_prefix(queue, job)
         }
         let dir = (try std.path.parent(job.local_path)).ok() ?? "."
@@ -577,7 +577,7 @@ priv fn file_worker(
             let since = 0u64
             let attempts = 0u64
             let small_reads = false
-            let check_partial = resuming && !job.stage_id.is_empty()
+            let check_partial = resuming && !job.stage_id.is_empty() && job.folder_upload is .None
             while attempts + job.login_retries <= budget && !token.is_cancelled() {
                 first.retries_left = budget - attempts - job.login_retries
                 if !wait_ready(slots, slot) { error = "Cancelled"; break }
@@ -751,6 +751,19 @@ priv fn file_worker(
                     },
                     .Err(FtpError { msg }) => {
                         error = msg
+                        // This observation invalidates the whole draft.
+                        // Stop discovery and all workers, not just this
+                        // connection. Keep the inventory for Retry.
+                        if job.folder_upload is .Some(_) && msg.starts_with("Upload folder changed: ") {
+                            queue.with { mut ready =>
+                                ready.folder_error = msg.clone()
+                                ready.stopped = true
+                                pool.unavailable.store(true, .Release)
+                            }
+                            FtpClient.close(move cli)
+                            session = .None
+                            break
+                        }
                         if first.retry_rename {
                             check_partial = true
                             job.reuse_stage = true
@@ -792,7 +805,7 @@ priv fn file_worker(
                                 }
                             }
                         }
-                        if passive_retry(error) {
+                        if !cli.control_lost && passive_retry(error) {
                             session = .Some(move cli)
                             if !wait_for_port(slots, mut since, cfg.port_wait) { break }
                         } else {
@@ -858,11 +871,14 @@ priv fn file_worker(
         if !ok && first.retry_rename { error = "$RENAME_UNCONFIRMED ${job.remote_path}" }
         // Cancellation or a failed check can stop a resumed file before
         // checked_file takes responsibility for its saved partial.
-        if !ok && resuming && !first.unconfirmed_target && !first.unconfirmed_partial && first.paused_readback is .None &&
+        if !ok && resuming && job.folder_upload is .None && !first.unconfirmed_target && !first.unconfirmed_partial && first.paused_readback is .None &&
            !job.stage_id.is_empty() && !slots.preserve.load(.Acquire) {
             let stage = stage_job(job, pool.upload)
             if pool.upload { discard_paused_upload(cfg, feat, stage, slots, slot, mut first) }
             else { discard_owned_download(cfg, stage.local_path, first.local_partial) }
+        }
+        if !ok && child && job.folder_upload is .Some(_) && file_cancelled(slot) && !file_cancelled(meter.rows[job.row]) {
+            queue.with { mut ready => ready.omitted.insert(job.child_index, first.cancelled_identity.clone()) }
         }
         if child {
             post_notice(notices, ChildNotice {
@@ -952,8 +968,14 @@ priv fn consume_files(
         let remaining = count - meter.completed.load(.Acquire)
         failed += remaining
         let report = Vec.with_capacity<str>(details.len() + 1)
-        report.push("$FTP_UNAVAILABLE. $remaining pending.")
-        report.append_move(move details)
+        let invalid = queue.with { mut ready => ready.folder_error.clone() }
+        if invalid.is_empty() {
+            report.push("$FTP_UNAVAILABLE. $remaining pending.")
+            report.append_move(move details)
+        } else {
+            report.push(invalid.clone())
+            post_notice(notices, ChildNotice { batch: meter.id, row: 0, worker: 0, standalone: true, error: invalid })
+        }
         move report
     } else { move details }
     TransferSummary {
@@ -999,7 +1021,8 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
         notices.with { mut board =>
             for i in 0..saved.files.len() {
                 let file: view ChildFile = saved.files[i]
-                if file.outcome == 0 && (file.paused || file.cancelled) && !board.commands.contains_str("${meter.id}/0/$i") {
+                if (file.outcome == 0 || !job.folder_token.is_empty()) && (file.paused || file.cancelled) &&
+                   !board.commands.contains_str("${meter.id}/0/$i") {
                     set_child_command(mut board, meter.id, 0, i, file.paused, file.cancelled)
                 }
             }
@@ -1034,6 +1057,35 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
         for reason in move report.issues {
             summary.failed_files += 1
             summary.errors.push(reason)
+        }
+        if move report.folder_upload is .Some(flight) {
+            let row: view FileMeter = row_meter(meter, 0)
+            let omitted = queue.with { mut ready => std.mem.replace(mut ready.omitted, std.Map.new<u64, str>()) }
+            let partial = !omitted.is_empty()
+            let complete = summary.failed_files == omitted.len() && summary.completed_files > 0 &&
+                           summary.completed_files + omitted.len() == flight.files.len() &&
+                           flight.files.len() == summary.total_files
+            if complete {
+                let result = try commit_folder_upload(job, move flight, row, slots, refresh, move omitted)
+                if result is .Err(FtpError { msg }) {
+                    post_notice(notices, ChildNotice {
+                        batch: meter.id, row: 0, worker: 0, standalone: true, error: msg.clone(),
+                    })
+                    summary.errors.push(msg)
+                    complete = false
+                } else if partial {
+                    post_notice(notices, ChildNotice { batch: meter.id, row: 0, worker: 0, folder_published: true })
+                }
+            }
+            if !complete {
+                summary.failed_files = std.num.max(1, summary.total_files)
+                summary.completed_files = 0
+                summary.skipped_files = 0
+                summary.restored_files = 0
+                if summary.errors.is_empty() { summary.errors.push("Upload folder was not published.") }
+            }
+            finish_discovery(row, complete, 0)
+            summary.elapsed_ns = std.perf.now_ns() - started
         }
     }
     let _ = std.sync.Mutex.into_inner(move queue)

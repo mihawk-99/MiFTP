@@ -1,0 +1,247 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Large fresh folders can be published with one rename. Keep the identity
+// of both directories through transfer, inventory verification and recovery.
+@derive(Eq)
+priv struct UploadDirectoryKey {
+    identity: str
+    mode: u32
+}
+
+priv struct UploadFolder {
+    local: str
+    remote: str
+    stage: str
+    parent: UploadDirectoryKey
+    temporary: UploadDirectoryKey
+    observed: i64
+}
+
+priv fn upload_folder_key(row: RemoteEntry, created: bool = false) -> Option<UploadDirectoryKey> {
+    let .Some(mode) = access_bits(row.mode) else { return .None }
+    if !row.is_dir || row.is_symlink || (!created && (mode & 0o022) != 0) { return .None }
+    let identity = listing_unique(row)
+    if identity.is_empty() { return .None }
+    .Some(UploadDirectoryKey { identity, mode })
+}
+
+// Files can arrive in any order. Consume each name once, without building
+// full paths or keeping a second set of file records in memory.
+priv fn upload_folder_matches(files: Vec<ChildFile>, rows: Vec<RemoteEntry>) -> bool {
+    if files.len() != rows.len() { return false }
+    let names = std.Map.new<str, u64>()
+    names.reserve(files.len())
+    for i in 0..files.len() {
+        if !group_path(files[i].name) { return false }
+        names.insert_str_view(files[i].name, i)
+    }
+    for row in rows {
+        let .Some(i) = names.remove(row.name) else { return false }
+        if row.is_dir || row.is_symlink || row.multiple_links || !row.size_known || row.size != files[i].size { return false }
+        // MFMT sets the whole UTC second. Do not round to the next second.
+        let .Some(source) = files[i].modified else { return false }
+        let .Some(actual) = remote_time_ns(row.modify) else { return false }
+        if actual % 1000000000 != 0 || whole_seconds(actual) != whole_seconds(source) { return false }
+    }
+    true
+}
+
+// This optimization needs *both* views. Some servers dereference links in
+// MLSD, some hide names from LIST and some implement LIST as another MLSD.
+priv fn upload_folder_views(mut cli: FtpClient, path: str, name: str = "", sibling: str = "")
+    -> Option<Vec<RemoteEntry>> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let mode = ""
+    let .Some(rows) = move ftp_listing(mut cli, path, true, .Optional, mut mode, true, name, sibling)? else { return .None }
+    let .Some(text) = move listing_text(mut cli, path, false, .Optional)? else { return .None }
+    if machine_listing(text) { return .None }
+    if name.is_empty() {
+        parse_listing_rows(text, false, mut mode, "", "", mut rows, .Some(path.clone()))?
+    } else {
+        let legacy = parse_directory_listing(text, false, mut mode, name, sibling)?
+        reconcile_listing(path, mut rows, legacy)?
+    }
+    .Some(move rows)
+}
+
+priv fn upload_folder_supported(cli: FtpClient, remote: str, stage: str) -> bool {
+    cli.sftp == 0 && cli.cfg.protocol == "ftp" && !cli.cfg.active && cli.cfg.proxy.kind == "direct" &&
+    cli.cfg.encoding == "UTF-8" && cli.feat.mlst && cli.feat.mlsd && cli.feat.mfmt && !cli.list_unsupported &&
+    valid_queue_path(remote) && valid_queue_path(stage) && remote != stage &&
+    parent_remote_dir(remote) == parent_remote_dir(stage)
+}
+
+// The server root has no parent from which to obtain missing mode bits.
+// Refuse the fast path if it cannot identify itself through MLST.
+priv fn upload_folder_parent(mut cli: FtpClient, parent: str) -> Option<UploadDirectoryKey>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let .Found(row) = move probe_mlst(mut cli, parent)? else { return .None }
+    if row.stamp is .Missing || remote_time_ns(row.modify) is .None { return .None }
+    if parent != "/" {
+        let above = parent_remote_dir(parent)
+        require_remote_folder(mut cli, above)?
+        let .Some(found) = move upload_folder_views(mut cli, above, basename_of(parent))? else { return .None }
+        if found.len() != 1 || !merge_entry(mut row, found[0]) { return .None }
+    }
+    upload_folder_key(row)
+}
+
+// Open only an unambiguous pair. Recovery can also pass the published
+// name as stage to check a lost rename reply, without writing to it.
+// Only the immediate MKD result may be inspected for a clean fallback.
+priv fn open_upload_folder(mut cli: FtpClient, local: str, remote: str, stage: str, created: bool = false) -> UploadFolder
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let error = "Cannot confirm the upload folder. Check $stage and $remote before retrying."
+    if !upload_folder_supported(cli, remote, stage) { fail FtpError { msg: error } }
+    let path = parent_remote_dir(stage)
+    let .Some(parent) = move upload_folder_parent(mut cli, path)? else { fail FtpError { msg: error } }
+    let name = basename_of(stage)
+    let .Some(rows) = move upload_folder_views(mut cli, path, name, basename_of(remote))? else { fail FtpError { msg: error } }
+    let .Found(item) = move probe_mlst(mut cli, stage)? else { fail FtpError { msg: error } }
+    if rows.len() != 1 || rows[0].name != name || !merge_entry(mut item, rows[0]) {
+        fail FtpError { msg: error }
+    }
+    let .Some(observed) = remote_time_ns(item.modify) else { fail FtpError { msg: error } }
+    let .Some(temporary) = upload_folder_key(item, created) else { fail FtpError { msg: error } }
+    if temporary.identity == parent.identity || !(probe_mlst(mut cli, remote)? is .Missing) {
+        fail FtpError { msg: error }
+    }
+    UploadFolder { local: local.clone(), remote: remote.clone(), stage: stage.clone(), parent, temporary, observed }
+}
+
+priv fn begin_upload_folder(mut cli: FtpClient, local: str, remote: str, stage: str) -> Option<UploadFolder>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if !upload_folder_supported(cli, remote, stage) { return .None }
+    let path = parent_remote_dir(stage)
+    let .Some(parent) = move upload_folder_parent(mut cli, path)? else { return .None }
+    let .Some(rows) = move upload_folder_views(mut cli, path, basename_of(stage), basename_of(remote))? else { return .None }
+    if !rows.is_empty() || !(probe_mlst(mut cli, remote)? is .Missing) || !(probe_mlst(mut cli, stage)? is .Missing) {
+        return .None
+    }
+    let made = cli.send_command("MKD $stage")?
+    if made.code >= 500 && made.code < 600 { return .None }
+    if made.code != 257 && made.code != 250 { fail FtpError { msg: "Cannot create upload folder: $stage" } }
+    // Pin the first identity immediately after MKD. Another writer could
+    // replace this directory while the parent listings are being checked.
+    let changed = "Upload folder changed before transfer. Check $stage before retrying."
+    let .Found(initial) = move probe_mlst(mut cli, stage)? else { fail FtpError { msg: changed } }
+    let folder = open_upload_folder(mut cli, local, remote, stage, true)?
+    if folder.parent != parent || !initial.is_dir || initial.is_symlink ||
+       listing_unique(initial) != folder.temporary.identity || remote_time_ns(initial.modify) != .Some(folder.observed) ||
+       (!initial.mode.is_empty() && access_bits(initial.mode) != .Some(folder.temporary.mode)) ||
+       !(upload_folder_views(mut cli, stage)? is .Some(items) && items.is_empty()) ||
+       upload_folder_stamp(mut cli, folder)? != folder.observed {
+        fail FtpError { msg: changed }
+    }
+    if (folder.temporary.mode & 0o022) != 0 {
+        // The server may create shared directories even under a private
+        // parent. Remove only the freshly identified, still-empty directory
+        // with a nonrecursive RMD. Never remove a recovered folder here.
+        cli.remove_dir(stage)?
+        return .None
+    }
+    .Some(move folder)
+}
+
+priv fn upload_folder_stamp(mut cli: FtpClient, folder: UploadFolder) -> i64
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    directory_stamp(mut cli, folder.stage, folder.temporary)?
+}
+
+priv fn directory_stamp(mut cli: FtpClient, path: str, key: UploadDirectoryKey) -> i64
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if move probe_mlst(mut cli, path)? is .Found(item) && item.is_dir && !item.is_symlink &&
+       listing_unique(item) == key.identity &&
+       (item.mode.is_empty() || access_bits(item.mode) == .Some(key.mode)) &&
+       remote_time_ns(item.modify) is .Some(ns) { return ns }
+    fail FtpError { msg: "Upload folder changed: $path" }
+}
+
+priv fn check_upload_folder(mut cli: FtpClient, folder: UploadFolder, files: Vec<ChildFile>,
+                            mut branches: Vec<UploadBranch>, slot: FileMeter)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let current = open_upload_folder(mut cli, folder.local, folder.remote, folder.stage)?
+    if current.parent != folder.parent || current.temporary != folder.temporary ||
+       !upload_folder_matches(files, upload_tree_rows(mut cli, folder, mut branches, slot)?) ||
+       upload_folder_stamp(mut cli, folder)? != current.observed ||
+       !(probe_mlst(mut cli, folder.remote)? is .Missing) {
+        fail FtpError { msg: "Cannot verify the complete upload folder: ${folder.stage}" }
+    }
+}
+
+priv fn publish_upload_folder(mut cli: FtpClient, folder: UploadFolder, slot: FileMeter, slots: TransferSlots) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if file_cancelled(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+    if deferred_file(slot) || slots.limit.load(.Acquire) == 0 { return false }
+    let ready = cli.send_command("RNFR ${folder.stage}")?
+    if ready.code != 350 { fail FtpError { msg: "Cannot publish ${folder.stage}: ${ready.text}" } }
+    // A cancelled RNFR is discarded by closing this control login.
+    // Once RNTO has been sent its reply, or recovery, decides the result.
+    if file_cancelled(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+    if deferred_file(slot) || slots.limit.load(.Acquire) == 0 { return false }
+    let .Ok(done) = try cli.send_command("RNTO ${folder.remote}") else {
+        fail FtpError { msg: "$RENAME_UNCONFIRMED ${folder.remote}" }
+    }
+    if done.code != 250 { fail FtpError { msg: "Cannot publish ${folder.remote}: ${done.text}" } }
+    true
+}
+
+test "Folder publication requires a stable directory ID and private write access" {
+    let row = RemoteEntry { name: "stage", is_dir: true, mode: "0755", stamp: .Remote("id") }
+    assert upload_folder_key(row) == .Some(UploadDirectoryKey { identity: "id", mode: 0o755 })
+    row.mode = "drwxr-x---"
+    assert upload_folder_key(row) == .Some(UploadDirectoryKey { identity: "id", mode: 0o750 })
+    for unsafe in ["0775", "0757", "", "invalid"] {
+        row.mode = unsafe.clone()
+        assert upload_folder_key(row) is .None
+    }
+    row.mode = "0700"
+    row.is_symlink = true
+    assert upload_folder_key(row) is .None
+    row.is_symlink = false
+    row.stamp = .Missing
+    assert upload_folder_key(row) is .None
+}
+
+test "Folder publication checks both directions of the exact file set and MFMT precision" {
+    let files: Vec<ChildFile> = [ChildFile { name: "b", size: 2, modified: .Some(2123456789) },
+                 ChildFile { name: "a", size: 1, modified: .Some(1000000000) }]
+    let rows: Vec<RemoteEntry> = [RemoteEntry { name: "a", size: 1, modify: "19700101000001" },
+                RemoteEntry { name: "b", size: 2, modify: "19700101000002.000" }]
+    assert upload_folder_matches(files, rows)
+    rows[1].size_known = false
+    assert !upload_folder_matches(files, rows)
+    rows[1].size_known = true
+    rows[1].is_dir = true
+    assert !upload_folder_matches(files, rows)
+    rows[1].is_dir = false
+    rows[1].is_symlink = true
+    assert !upload_folder_matches(files, rows)
+    rows[1].is_symlink = false
+    rows[1].multiple_links = true
+    assert !upload_folder_matches(files, rows)
+    rows[1].multiple_links = false
+    rows[1].size = 0
+    assert !upload_folder_matches(files, rows)
+    rows[1].size = 2
+    rows[1].modify = "19700101000003"
+    assert !upload_folder_matches(files, rows)
+    rows[1].modify = "19700101000002"
+    rows[1].name = "extra"
+    assert !upload_folder_matches(files, rows)
+    rows[1] = rows[0].clone()
+    assert !upload_folder_matches(files, rows)
+    assert !upload_folder_matches(files, [rows[0].clone()])
+    files[0] = files[1].clone()
+    assert !upload_folder_matches(files, rows)
+}

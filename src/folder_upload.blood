@@ -1,0 +1,379 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// One publication barrier for a complete, new directory. A ChildFile in
+// this inventory describes a staged payload until that barrier succeeds.
+priv struct FolderUpload {
+    folder: UploadFolder
+    files: Vec<ChildFile> = []
+    sources: Vec<std.sys.Stat>
+    parent: FolderIdentity
+    branches: Vec<UploadBranch> = []
+    published: bool = false
+    existing: std.Map<str, RemoteEntry> = std.Map.new<str, RemoteEntry>()
+}
+
+priv fn folder_stage(id: str, root: ScanDir) -> str {
+    let leaf = journal_leaf(id, true, root.local, root.remote)
+    join_remote_path(parent_remote_dir(root.remote), "${leaf[1..]}-dir")
+}
+
+// A saved queue never supplies a path to rename. Recompute it from the
+// original endpoints, then bind both directory identities to the journal.
+priv fn folder_token(folder: UploadFolder, root: ScanDir, id: str, parent: FolderIdentity,
+                     files: Vec<ChildFile>, sources: Vec<std.sys.Stat>, branches: Vec<UploadBranch>) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update("folder/$id\0")
+    hash.update(root.local)
+    hash.update("\0")
+    hash.update(root.remote)
+    hash.update("\0${parent.dev}/${parent.inode}/${parent.high}\0")
+    hash.update(folder.parent.identity)
+    hash.update("\0${folder.parent.mode}\0")
+    hash.update(folder.temporary.identity)
+    hash.update("\0${folder.temporary.mode}")
+    for dir in branches {
+        hash.update("\0dir\0")
+        hash.update(dir.name)
+        hash.update("\0${dir.local.dev}/${dir.local.inode}/${dir.local.high}\0")
+        hash.update(dir.key.identity)
+        hash.update("\0${dir.key.mode}")
+    }
+    // Bind the checkpoint to the source selection as well. A file may
+    // have been replaced with one of the same size and timestamp while
+    // the desktop was closed. Access time changes on our own reads.
+    for i in 0..files.len() {
+        let st = sources[i]
+        hash.update("\0")
+        hash.update(files[i].name)
+        hash.update("\0${st.dev}/${st.inode_hi}/${st.inode}/${st.len}/${st.modified.ns}/${st.changed.ns}/${st.mode}")
+    }
+    hex_of_digest(hash.finish())
+}
+
+priv fn can_group_upload(job: SolJob, meter: TransferMeter, root: ScanDir) -> bool {
+    meter.stage_journal && !meter.rows.is_empty() && !meter.stage_id.is_empty() &&
+    root.must_create && root.target is .None && job.opts.conflict is .Overwrite &&
+    job.opts.upload_kib == 0 &&
+    !job.opts.verify_sha256 && !job.opts.verify_existing && job.opts.preserve_mtime &&
+    job.cfg.protocol == "ftp" && job.cfg.encoding == "UTF-8" && job.feat.mfmt &&
+    !has_exclusions(job.filters) && job.folder_token.is_empty()
+}
+
+priv fn groupable_sources(files: Vec<ChildFile>, sources: Vec<std.sys.Stat>, branches: Vec<UploadBranch>) -> bool {
+    if files.len() < 128 || sources.len() != files.len() { return false }
+    let names = std.Set.new<str>()
+    for dir in branches { if !names.insert(std.text.lower(dir.name)) { return false } }
+    for i in 0..files.len() {
+        let name = files[i].name
+        if sources[i].len > 65536 || creation_limit(.Some(sources[i])) != 0o777 ||
+           !group_path(name) ||
+           !names.insert(std.text.lower(name)) { return false }
+    }
+    true
+}
+
+priv fn request_folder_checkpoint(slot: FileMeter) { slot.stage_saved.store(3, .Release) }
+
+priv fn staged_checkpoint(slot: FileMeter) needs { std.tasks.Tasks } fails { FtpError } {
+    while slot.stage_saved.load(.Acquire) == 3 {
+        if file_cancelled(slot) || (try std.tasks.sleep(std.time.millis(2))).is_err() {
+            fail FtpError { msg: "Cancelled" }
+        }
+    }
+    if slot.stage_saved.load(.Acquire) != 1 { fail FtpError { msg: "Could not save the upload folder before starting." } }
+}
+
+// Never recreate a lost draft. RNTO may have succeeded just before a
+// crash or a lost reply. In that case only read the published folder.
+priv fn recover_upload_folder(mut cli: FtpClient, job: SolJob, root: ScanDir, saved: FolderResume, slot: FileMeter)
+    -> FolderUpload needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let error = "Cannot confirm the interrupted upload. Check ${root.remote} before retrying."
+    if !job.recovering || !(job.op is .Upload) || job.paths.len() != 1 || job.stage_id.is_empty() ||
+       !valid_stage_id(job.stage_id) || !(job.opts.conflict is .Overwrite) || !job.opts.preserve_mtime ||
+       job.cfg.protocol != "ftp" || job.cfg.encoding != "UTF-8" || job.cut || !job.guards.is_empty() ||
+       !saved.dirs.is_empty() || has_exclusions(job.filters) { fail FtpError { msg: error } }
+    let parent = folder_identity(root.local)?
+    let stage = folder_stage(job.stage_id, root)
+    let published = probe_mlst(mut cli, stage)? is .Missing
+    let folder = if published { open_upload_folder(mut cli, root.local, stage, root.remote)? }
+                  else { open_upload_folder(mut cli, root.local, root.remote, stage)? }
+    let branches = recover_branches(root.local, saved.files, slot)?
+    let sources: Vec<std.sys.Stat> = []
+    let names = std.Map.new<str, u64>()
+    names.reserve(saved.files.len())
+    for i in 0..saved.files.len() {
+        if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+        let file: view ChildFile = saved.files[i]
+        let path = std.path.join(root.local, file.name)
+        let .Some(st) = local_snapshot(path)? else { fail FtpError { msg: "Missing upload source: $path" } }
+        if st.len != file.size || file.modified != .Some(st.modified.ns) {
+            fail FtpError { msg: "Upload source changed: $path" }
+        }
+        sources.push(st)
+        names.insert_str_view(file.name, i)
+    }
+    let entries = upload_tree_rows(mut cli, folder, mut branches, slot)?
+    if !groupable_sources(saved.files, sources, branches) ||
+       folder_token(folder, root, job.stage_id, parent, saved.files, sources, branches) != job.folder_token {
+        fail FtpError { msg: error }
+    }
+    let existing = std.Map.new<str, RemoteEntry>()
+    existing.reserve(entries.len())
+    for entry in move entries {
+        let .Some(i) = names.remove(entry.name) else { fail FtpError { msg: error } }
+        if (published && saved.files[i].cancelled) || entry.is_dir || entry.is_symlink || entry.multiple_links || !entry.size_known ||
+           entry.size > saved.files[i].size || listing_unique(entry).is_empty() {
+            fail FtpError { msg: error }
+        }
+        let name = entry.name.clone()
+        existing.insert(move name, move entry)
+    }
+    if upload_folder_stamp(mut cli, folder)? != folder.observed { fail FtpError { msg: error } }
+    FolderUpload { folder, files: saved.files.clone(), sources, parent, branches: move branches, published, existing: move existing }
+}
+
+// A saved outcome alone cannot prove that this is still our file.
+// Check the bytes, then recheck the remote identity before crediting
+// a completed child. A matching prefix does not prove ownership.
+priv fn check_folder_bytes(mut cli: FtpClient, job: FileJob, slots: TransferSlots, slot: FileMeter,
+                           previous: UploadSnapshot)
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let size = previous.entry.size
+    if previous.unique.is_empty() || previous.entry.multiple_links || size != job.size ||
+       hash_remote_size(mut cli, job.remote_path, .Some(size), slots, slot)? !=
+       hash_local_bytes(job.local_path, slot, .Some(size))? ||
+       upload_snapshot(mut cli, job.remote_path)? != .Some(previous.clone()) {
+        fail FtpError { msg: "Upload file changed. Left unchanged: ${job.remote_path}" }
+    }
+}
+
+// Limit the lifetime of a connection's observation of the stage. Check
+// every new login and every resumed child as well as the final inventory.
+priv fn confirm_folder_session(mut cli: FtpClient, job: FileJob, key: UploadDirectoryKey)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let now = std.perf.now_ns()
+    if cli.folder_left == 0 || now - cli.folder_checked_ns >= 1000000000 ||
+       cli.folder_identity != key.identity || job.suspended {
+        let parent = parent_remote_dir(job.remote_path)
+        if !(probe_mlst(mut cli, parent)? is .Found(entry) && entry.is_dir && !entry.is_symlink &&
+             listing_unique(entry) == key.identity && (entry.mode.is_empty() || access_bits(entry.mode) == .Some(key.mode))) {
+            fail FtpError { msg: "Upload folder changed: $parent" }
+        }
+        cli.folder_identity = key.identity.clone()
+        cli.folder_checked_ns = now
+        cli.folder_left = 64
+    }
+    cli.folder_left -= 1
+}
+
+priv fn stage_folder_file(mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots,
+                          current: std.sync.Atomic<u64>, before: Option<std.sys.Stat>, key: UploadDirectoryKey,
+                          verify: bool, mut first: AttemptGuard)
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let .Some(st) = before else { fail FtpError { msg: "Missing upload source" } }
+    if !cli.feat.mfmt || creation_limit(before) != 0o777 {
+        fail FtpError { msg: "Upload source or permissions changed: ${job.local_path}" }
+    }
+    let complete = false
+    let dated = false
+    if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
+    confirm_folder_session(mut cli, job, key)?
+    let retry = first.folder_attempted
+    let error = "Upload destination changed. Left unchanged: ${job.remote_path}"
+    // A saved or suspended draft has been out of our hands. MLST can
+    // report a dangling link as missing, even after a complete scan.
+    // Apply the existing checkpoint rule to each such name before STOR.
+    let recheck = retry || job.suspended || job.reuse_stage || !job.must_create
+    if recheck {
+        if upload_snapshot(mut cli, job.remote_path)? is .Some(found) {
+            if job.must_create && !retry { fail FtpError { msg: error } }
+            if !job.must_create && (job.remote_identity != found.unique || job.target_size != .Some(found.entry.size) ||
+                          job.target_ns != remote_time_ns(found.entry.modify)) {
+                fail FtpError { msg: error }
+            }
+            if found.entry.size < job.size && !job.folder_published {
+                fail FtpError { msg: "Partial upload changed or incomplete (${found.entry.size} of ${job.size} bytes). Move ${job.remote_path} aside and retry." }
+            }
+            check_folder_bytes(mut cli, job, slots, slot, found)?
+            complete = true
+            dated = remote_time_ns(found.entry.modify) == .Some(whole_seconds(st.modified.ns)*1000000000)
+            // A live LIST catches a link that MLST followed. Never
+            // modify an unconfirmed or already published name.
+            if !dated && !job.folder_published &&
+               (!confirm_ftp_stage(mut cli, job.remote_path, .Some(job.size))? ||
+                upload_snapshot(mut cli, job.remote_path)? != .Some(found)) { fail FtpError { msg: error } }
+        } else if !job.must_create {
+            fail FtpError { msg: error }
+        }
+    }
+    if job.folder_published && !dated { fail FtpError { msg: error } }
+    if !complete {
+        // The two directory views established absence at discovery. Do
+        // a live Unix name check even for new drafts. The passive open
+        // can overlap it once this login has proved literal file STAT.
+        // ftpsrv.elf implements MLST using lstat. Keep a separate
+        // listing for recovered or interrupted names on every server.
+        if (recheck || !cli.ftpsrv_turbo) && !literal_folder_status(cli, job.remote_path) &&
+           !confirm_ftp_stage(mut cli, job.remote_path, .None, .Unknown, true)? {
+            fail FtpError { msg: error }
+        }
+        if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
+        cli.upload_file_standard(job.local_path, job.remote_path, 0, job.size, slot, slots, current,
+                                 mut first.folder_attempted, 0o644, .NewFolderChild)?
+    }
+    errdefer {
+        if !complete {
+            undo_bytes(slot, current, job.size)
+            // A cancellation can arrive during STOR. Only a complete
+            // write on this login can supply a later cleanup identity.
+            if file_cancelled(slot) && !cli.control_lost &&
+               (try upload_snapshot(mut cli, job.remote_path)) is .Ok(.Some(written)) &&
+               written.entry.size == job.size && !written.entry.multiple_links {
+                first.cancelled_identity = written.unique.clone()
+            }
+        }
+    }
+    if !dated {
+        if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
+        cli.set_mtime(job.remote_path, whole_seconds(st.modified.ns))?
+        if !complete && verify {
+            let .Some(written) = upload_snapshot(mut cli, job.remote_path)? else { fail FtpError { msg: error } }
+            if written.entry.size != job.size { fail FtpError { msg: error } }
+            check_folder_bytes(mut cli, job, slots, slot, written)?
+        }
+    }
+    if !job.folder_published && !cli.ftpsrv_turbo { learn_folder_status(mut cli, job)? }
+    let _ = transfer_parent(job.local_path, first.local_parent)?
+    check_local_guard(job.local_path, before)?
+    if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+    if complete { credit_existing(slot, job.size) }
+}
+
+priv fn wait_folder_ready(slot: FileMeter, slots: TransferSlots) needs { std.tasks.Tasks } fails { FtpError } {
+    while deferred_file(slot) || slots.limit.load(.Acquire) == 0 {
+        if file_cancelled(slot) || (try std.tasks.sleep(std.time.millis(20))).is_err() {
+            fail FtpError { msg: "Cancelled" }
+        }
+    }
+    if file_cancelled(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+}
+
+// A matching copy in a replacement directory is not our cancelled write.
+// Pin the path to the original directories as well as the STOR identity.
+priv fn cancelled_folder_parent(mut cli: FtpClient, upload: FolderUpload, name: str)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let _ = upload_folder_stamp(mut cli, upload.folder)?
+    let part = parent_remote_dir(name)
+    while part != "/" {
+        let present = for branch in upload.branches {
+            if branch.name == part {
+                let _ = directory_stamp(mut cli, join_remote_path(upload.folder.stage, part), branch.key)?
+                break true
+            }
+        } else { false }
+        if !present { fail FtpError { msg: "Cannot verify cancelled upload folder: $part" } }
+        part = parent_remote_dir(part)
+    }
+}
+
+// Only workers that acknowledged a cancellation can omit a child. If a
+// STOR was accepted in this run, verify its contents before cleanup. An
+// unexpected or incomplete name still blocks publication of this draft.
+priv fn omit_folder_files(mut cli: FtpClient, mut upload: FolderUpload, slot: FileMeter, slots: TransferSlots,
+                         move omitted: std.Map<u64, str>)
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let files: Vec<ChildFile> = []
+    let sources: Vec<std.sys.Stat> = []
+    for i in 0..upload.files.len() {
+        if omitted.remove(i) is .Some(identity) {
+            if !identity.is_empty() {
+                wait_folder_ready(slot, slots)?
+                let file: view ChildFile = upload.files[i]
+                cancelled_folder_parent(mut cli, upload, file.name)?
+                let stage = FileJob { local_path: std.path.join(upload.folder.local, file.name),
+                                      remote_path: join_remote_path(upload.folder.stage, file.name), size: file.size }
+                if upload.published || !(upload_snapshot(mut cli, stage.remote_path)? is .Some(found) && found.unique == identity) ||
+                   !confirm_ftp_stage(mut cli, stage.remote_path, .Some(file.size))? ||
+                   !owns_unpublished(mut cli, stage, .Some(upload.sources[i]), slots, slot, .Complete)? {
+                    fail FtpError { msg: "Cannot confirm cancelled upload. Left unchanged: ${stage.remote_path}" }
+                }
+                cancelled_folder_parent(mut cli, upload, file.name)?
+                if !(upload_snapshot(mut cli, stage.remote_path)? is .Some(current) && current.unique == identity) {
+                    fail FtpError { msg: "Cancelled upload changed. Left unchanged: ${stage.remote_path}" }
+                }
+                cli.remove_file(stage.remote_path)?
+            }
+        } else {
+            files.push(upload.files[i].clone())
+            sources.push(upload.sources[i])
+        }
+    }
+    if !omitted.is_empty() || files.is_empty() { fail FtpError { msg: "Cancelled" } }
+    upload.files = move files
+    upload.sources = move sources
+}
+
+priv fn finish_folder_upload(mut cli: FtpClient, mut upload: FolderUpload, slot: FileMeter, slots: TransferSlots,
+                             move omitted: std.Map<u64, str>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if !omitted.is_empty() { omit_folder_files(mut cli, mut upload, slot, slots, move omitted)? }
+    let dir = upload.folder.local
+    // A pause during validation must repeat the checks after Resume.
+    // Complete the expensive local walk before taking the final listing.
+    loop {
+        wait_folder_ready(slot, slots)?
+        if folder_identity(dir)? != upload.parent { fail FtpError { msg: "Local folder changed: $dir" } }
+        for branch in upload.branches {
+            if folder_identity(std.path.join(dir, branch.name))? != branch.local {
+                fail FtpError { msg: "Local folder changed: ${branch.name}" }
+            }
+        }
+        for i in 0..upload.files.len() {
+            if file_cancelled(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+            check_local_guard(std.path.join(dir, upload.files[i].name), .Some(upload.sources[i]))?
+        }
+        if folder_identity(dir)? != upload.parent { fail FtpError { msg: "Local folder changed: $dir" } }
+        check_upload_folder(mut cli, upload.folder, upload.files, mut upload.branches, slot)?
+        if deferred_file(slot) || slots.limit.load(.Acquire) == 0 { continue }
+        if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
+        return upload.published || publish_upload_folder(mut cli, upload.folder, slot, slots)?
+    }
+}
+
+// Take back the last worker connection where possible. Do not return a
+// control session with a failed command to the browser.
+priv fn commit_folder_upload(job: SolJob, move upload: FolderUpload, slot: FileMeter, slots: TransferSlots,
+                             refresh: UploadRefresh, move omitted: std.Map<u64, str>)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let session = refresh.session.with { mut held => std.mem.replace(mut held, .None) }
+    let cli = match move session {
+        .Some(last) => move last,
+        .None => move scan_connection(job.cfg, job.feat, job.opts.max_retries)?,
+    }
+    loop {
+        let left = std.mem.replace(mut omitted, std.Map.new<u64, str>())
+        let result = try finish_folder_upload(mut cli, mut upload, slot, slots, move left)
+        if result is .Ok(true) { break }
+        // Never leave a pending RNFR on a reusable session. A pause
+        // at this boundary resumes from a fresh inventory and login.
+        FtpClient.close(move cli)
+        if result is .Err(FtpError { msg }) { fail FtpError { msg } }
+        wait_folder_ready(slot, slots)?
+        cli = scan_connection(job.cfg, job.feat, job.opts.max_retries)?
+    }
+    if refresh.requested {
+        let prior = refresh.session.with { mut held => std.mem.replace(mut held, .Some(move cli)) }
+        if move prior is .Some(old) { FtpClient.close(move old) }
+    } else { FtpClient.close(move cli) }
+}

@@ -12,6 +12,9 @@ priv struct ChildNotice {
     // A directory and its file inventory are applied together. Its children
     // are queued by stable index, regardless of which worker starts first.
     page: Option<FolderResume> = .None
+    folder_token: str = ""
+    // The directory was published but intentionally omits cancelled files.
+    folder_published: bool = false
     index: u64 = 0
     batch: u64
     row: u64
@@ -64,7 +67,25 @@ priv fn collect_notices(mut s: SolState, mut live: Vec<LiveBatch>, notices: std.
         let row = live[i].first + event.row
         if row >= s.running.len() || s.running[row].archived { continue }
         if state { s.queue_search.dirty = true }
-        if move event.page is .Some(page) {
+        if event.folder_published {
+            // This barrier follows all the child results. A cancelled
+            // child keeps the parent in Failed, but its siblings are now
+            // published and the temporary directory no longer exists.
+            if !has_folder_token(s.running[row]) { continue }
+            release_stage(mut s.running[row])
+            s.running[row].cancelled = false
+            s.running[row].paused = false
+            s.running[row].incomplete_scan = false
+            s.running[row].outcome = FILE_FAILED
+            s.running[row].status = PARTIAL_FOLDER_PUBLISHED
+            queue_changed(mut s, true, false)
+        } else if move event.page is .Some(page) {
+            if !event.folder_token.is_empty() {
+                if s.running[row].extras.is_empty() { s.running[row].extras = row_slot(RowExtras {}) }
+                s.running[row].extras[0].folder_token = move event.folder_token
+                live[i].saving_folder = true
+                s.queue_saved = 0
+            }
             if s.running[row].extras.is_empty() {
                 set_remaining_dirs(mut s.running[row], move page.dirs)
             } else {
@@ -145,9 +166,13 @@ priv fn sample_children(mut rows: Vec<TransferRow>, batch: LiveBatch, meter: Tra
     }
 }
 
+priv const STAGED_STATUS: str = "Staged · awaiting publication"
+priv const PARTIAL_FOLDER_PUBLISHED: str = "Folder uploaded except for cancelled files"
+
 priv fn child_row(parent: TransferRow, file: ChildFile) -> TransferRow {
     let status = if file.outcome == FILE_FAILED { file.error.clone() }
                  else if file.outcome == FILE_SKIPPED { "Skipped" }
+                 else if file.outcome == FILE_OK && staged_folder(parent) { STAGED_STATUS }
                  else if file.outcome == FILE_OK { "Successful" } else { "" }
     TransferRow {
         origin: row_origin(.Some(QueueOrigin { dir: false, modified: file.modified })),

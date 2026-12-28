@@ -56,6 +56,9 @@ priv fn row_slot<T>(move value: T) -> Vec<T> {
 // Most rows are plain files. A single optional slot covers filters,
 // sync guards, the pending directory stack and sparse page metadata.
 priv struct RowExtras {
+    // One upload directory identity for the entire inventory. Ordinary
+    // file rows (including children) need no extra storage.
+    folder_token: str = ""
     filters: Vec<TransferFilters> = []
     plan: Vec<SavedPlan> = []
     dirs: Vec<str> = []
@@ -64,9 +67,23 @@ priv struct RowExtras {
     names: Vec<bool> = []
 }
 
-priv fn row_extras(move filters: Vec<TransferFilters>, move plan: Vec<SavedPlan>, move dirs: Vec<str>) -> Vec<RowExtras> {
-    if filters.is_empty() && plan.is_empty() && dirs.is_empty() { return [] }
-    row_slot(RowExtras { filters: move filters, plan: move plan, dirs: move dirs })
+priv fn row_extras(move filters: Vec<TransferFilters>, move plan: Vec<SavedPlan>, move dirs: Vec<str>,
+                   folder_token: str = "") -> Vec<RowExtras> {
+    if filters.is_empty() && plan.is_empty() && dirs.is_empty() && folder_token.is_empty() { return [] }
+    row_slot(RowExtras { filters: move filters, plan: move plan, dirs: move dirs, folder_token: folder_token.clone() })
+}
+
+priv fn has_folder_token(row: TransferRow) -> bool {
+    !row.extras.is_empty() && !row.extras[0].folder_token.is_empty()
+}
+
+priv fn staged_folder(row: TransferRow) -> bool {
+    row.outcome != FILE_OK && has_folder_token(row)
+}
+
+priv fn release_stage(mut row: TransferRow) {
+    row.stage_id = ""
+    if !row.extras.is_empty() { row.extras[0].folder_token = "" }
 }
 
 priv fn row_plan(row: TransferRow) -> Option<view SavedPlan> {
@@ -162,7 +179,7 @@ priv fn transfer_header(job: SolJob, i: u64, labels: Option<RowLabels> = .None) 
         origin: row_origin(selection_origin(job, i)), expanded: job.expanded,
         selected: job.picks.contains(i),
         extras: row_extras(if has_exclusions(job.filters) { row_slot(job.filters.clone()) } else { [] },
-                           transfer_guard(job, path), []),
+                           transfer_guard(job, path), [], job.folder_token),
         op: job.op, tab_id: job.tab_id, host: job.cfg.host.clone(), port: job.cfg.port,
         user: job.cfg.user.clone(), protocol: names.protocol, encoding: names.encoding,
         preserve_time: job.opts.preserve_mtime,
@@ -223,8 +240,12 @@ priv fn watch_ordered_rows(mut meter: TransferMeter, rows: Vec<TransferRow>, fir
 }
 
 priv fn apply_reading(mut row: TransferRow, part: FileReading, now: u64, complete: bool) {
-    row.outcome = if complete && part.outcome == 0 { FILE_OK } else { part.outcome }
-    row.incomplete_scan = part.incomplete_scan
+    // Only the directory publication result can confirm staged files.
+    // A generic batch completion is insufficient even if all bytes arrived.
+    let staged = staged_folder(row)
+    row.outcome = if staged && (part.outcome == FILE_SKIPPED || (complete && part.outcome == 0)) { FILE_FAILED }
+                  else if complete && part.outcome == 0 { FILE_OK } else { part.outcome }
+    row.incomplete_scan = part.incomplete_scan || (staged && row.outcome == FILE_FAILED)
     row.started = part.started != 0
     if part.total > 0 { row.size = part.total }
     row.transferred = part.done
@@ -273,7 +294,7 @@ priv fn update_rows(mut rows: Vec<TransferRow>, first: u64, meter: TransferMeter
 }
 
 priv fn archive_failed(row: TransferRow, failed: bool) -> bool {
-    row.outcome == FILE_FAILED || ((failed || row.cancelled) && row.outcome == 0)
+    row.outcome == FILE_FAILED || ((failed || row.cancelled) && row.outcome == 0) || staged_folder(row)
 }
 
 priv fn archive_details(mut copy: DesktopCopy, mut row: TransferRow, failed: bool, status: str) {
@@ -284,7 +305,12 @@ priv fn archive_details(mut copy: DesktopCopy, mut row: TransferRow, failed: boo
     if row.outcome == FILE_OK || row.outcome == FILE_SKIPPED { row.cancelled = false }
     // A published file cannot resume its private stage. Release long
     // identifiers now, while an incomplete folder may still need its own.
-    if row.outcome == FILE_OK { row.stage_id = "" }
+    if row.outcome == FILE_OK {
+        release_stage(mut row)
+    } else if staged_folder(row) {
+        row.outcome = FILE_FAILED
+        row.incomplete_scan = true
+    }
     row.selected = false
     row.anchored = false
     row.focused = false

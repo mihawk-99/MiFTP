@@ -64,6 +64,8 @@ priv struct SavedTransfer {
     verify_existing: bool = false
     preserve_time: bool = true
     stage_id: str = ""
+    @std.Json(omit_empty)
+    folder_token: str = ""
     plan: Option<SavedPlan> = .None
     policy: str = "overwrite"
     children: Vec<ChildFile> = []
@@ -114,6 +116,7 @@ priv fn service_unavailable(summary: TransferSummary) -> bool {
 // Keep a small, fixed set of human-readable categories across restarts.
 priv fn failure_hint(message: str) -> str {
     if message == FTP_UNAVAILABLE { return FTP_UNAVAILABLE }
+    if message == PARTIAL_FOLDER_PUBLISHED { return PARTIAL_FOLDER_PUBLISHED }
     if published_warning(message) is .Some(warning) { return warning.clone() }
     if message.starts_with("Partial upload may have another name.") || message == "The partial upload may be linked to another file. Check it before retrying." {
         return "The partial upload may be linked to another file. Check it before retrying."
@@ -183,7 +186,9 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
     let scheduled = outcome == 0 && row.start_utc > 0
     // An interrupted folder can still have paused children and unvisited
     // directories. Retry must see the same inventory after another restart.
-    let keep_tree = row.scanned && (outcome == 0 || (outcome == FILE_FAILED && row.incomplete_scan))
+    let staged = staged_folder(row)
+    let interrupted = row.incomplete_scan || (staged && outcome == FILE_FAILED)
+    let keep_tree = row.scanned && (outcome == 0 || (outcome == FILE_FAILED && interrupted))
     // A paused attempt can still own a private sibling when other
     // workers exhaust the server's login budget.
     let partial = outcome == FILE_FAILED && row.status == FTP_UNAVAILABLE &&
@@ -192,12 +197,14 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
         origin: saved_origin(row.origin),
         schedule: if scheduled { .Some(SavedSchedule { start_utc: row.start_utc, paused: row.paused }) } else { .None },
         filters: if row_filters(row) is .Some(f) { .Some(f.to_owned()) } else { .None },
-        reason: if row.incomplete_scan { "Folder scan incomplete" }
+        reason: if staged && row.cancelled { cancelled_reason(row.status) }
+                else if interrupted && !staged { "Folder scan incomplete" }
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
-        incomplete_scan: row.incomplete_scan, verify: row.verify, verify_existing: row.verify_existing,
+        incomplete_scan: interrupted, verify: row.verify, verify_existing: row.verify_existing,
         preserve_time: row.preserve_time,
         plan: if row_plan(row) is .Some(p) { .Some(p.to_owned()) } else { .None },
         stage_id: if outcome == 0 || keep_tree || partial { row.stage_id.clone() } else { "" },
+        folder_token: if staged && keep_tree { row.extras[0].folder_token.clone() } else { "" },
         scanned: keep_tree, remaining_dirs: if keep_tree { remaining_dirs(row) } else { [] },
         policy: policy_text(row.policy), protocol: row_protocol(row), encoding: encoding_name(row.encoding), host: row.host.clone(), port: row.port, user: row.user.clone(),
         upload: row.op is .Upload, local: row.local.clone(), remote: row.remote.clone(), size: row.size,
@@ -208,7 +215,8 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
 priv fn queue_text(s: SolState) -> str {
     let saved = SavedQueue { paused: s.paused, rows: [] }
     for row in s.running {
-        if !row.archived && !row.cancelled { saved.rows.push(saved_row(row, row.outcome)) }
+        let tag = row_tag(row, 0, 1)
+        if !tag.omitted { saved.rows.push(saved_row(row, tag.outcome)) }
     }
     for i in 0..s.queue.len() {
         let .Some(job) = s.queue.get(i) else { continue }
@@ -280,13 +288,15 @@ priv fn restore_queue(mut s: SolState, text: str, os: std.os.Os = std.os.target(
     restore_snapshot(mut s, move saved, os)
 }
 
-priv fn valid_inventory(children: Vec<ChildFile>, dirs: Vec<str>, os: std.os.Os) -> bool {
+priv fn valid_inventory(children: Vec<ChildFile>, dirs: Vec<str>, os: std.os.Os, staged: bool = false) -> bool {
     let names = std.Set.new<str>()
     for dir in dirs {
         if !add_inventory_name(mut names, os, dir) { return false }
     }
     for child in children {
         if std.tasks.scope_cancelled() { return false }
+        if staged && (!group_path(child.name) ||
+                      child.modified is .None || child.outcome == FILE_SKIPPED) { return false }
         if (child.cancelled && child.paused) || (child.paused && child.outcome != 0) ||
            (child.cancelled && child.outcome != 0 && child.outcome != FILE_FAILED) { return false }
         if !valid_outcome(child.outcome) || !add_inventory_name(mut names, os, child.name) { return false }
@@ -316,6 +326,12 @@ priv fn valid_saved_rows(rows: Vec<SavedTransfer>, os: std.os.Os, paged: bool) -
             }
         }
         let files = !r.children.is_empty() || !r.parts.is_empty()
+        // A directory stage is never a path from disk. Only the transfer
+        // engine can derive its name and confirm its identity on the server.
+        let staged = !r.folder_token.is_empty()
+        if staged && (!valid_part_key(r.folder_token) || r.stage_id.is_empty() ||
+                      !r.upload || r.protocol != "ftp" || r.encoding != "UTF-8" || r.policy != "overwrite" || !r.preserve_time ||
+                      !r.scanned || !files || !r.remaining_dirs.is_empty() || r.filters is .Some(_)) { return false }
         let interrupted = r.outcome == FILE_FAILED && r.incomplete_scan
         if r.scanned && (!r.started || (r.outcome != 0 && !interrupted)) { return false }
         // A sync comparison authorizes only the selected item. Retry
@@ -325,7 +341,7 @@ priv fn valid_saved_rows(rows: Vec<SavedTransfer>, os: std.os.Os, paged: bool) -
         // An unscanned job starts afresh. Only archived rows may carry
         // children without the inventory needed to resume them.
         if !r.scanned && (!r.remaining_dirs.is_empty() || (r.outcome == 0 && files)) { return false }
-        if (!r.children.is_empty() || !r.remaining_dirs.is_empty()) && !valid_inventory(r.children, r.remaining_dirs, os) { return false }
+        if (!r.children.is_empty() || !r.remaining_dirs.is_empty()) && !valid_inventory(r.children, r.remaining_dirs, os, staged) { return false }
         if !valid_plan(r, os) || !valid_stage_id(r.stage_id) || !valid_local_queue_path(os, r.local) || !valid_queue_path(r.remote) ||
             !valid_setting(r.user) || r.user.is_empty() || !valid_setting(r.host) || r.host.is_empty() ||
             r.host.contains("/") || r.host.contains("@") || r.port == 0 ||
@@ -349,7 +365,7 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os 
         let row = TransferRow {
             origin: row_origin(r.origin),
             extras: row_extras(if move r.filters is .Some(filters) { row_slot(move filters) } else { [] },
-                               if move r.plan is .Some(plan) { row_slot(move plan) } else { [] }, move r.remaining_dirs),
+                               if move r.plan is .Some(plan) { row_slot(move plan) } else { [] }, move r.remaining_dirs, r.folder_token),
             status: if r.outcome == FILE_FAILED { failure_hint(r.reason) } else { "" },
             op: if r.upload { .Upload } else { .Download },
             protocol: transport_kind(r.protocol), encoding: encoding_id(r.encoding, r.protocol), host: move r.host, port: r.port, user: move r.user,
@@ -464,6 +480,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
         // Cache the inventory total before the first waiting-queue paint.
         size = inventory_bytes(row.children)
         job.expanded = row.expanded
+        if staged_folder(row) { job.folder_token = row.extras[0].folder_token.clone() }
         job.resume_tree = .Some(FolderResume { files: row.children.clone(), dirs: remaining_dirs(row) })
     }
     if basename_of(source) != basename_of(dest) { job.target_name = basename_of(dest) }

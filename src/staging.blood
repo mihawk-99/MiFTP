@@ -479,7 +479,8 @@ priv fn seed_resume(mut cli: FtpClient, job: FileJob, stage: FileJob, upload: bo
 // discarding an existing FTP checkpoint, require a current LIST of its
 // own name. Directory-only servers can still confirm the entry. SFTP
 // already uses LSTAT. An unavailable LIST cannot prove the type.
-priv fn confirm_ftp_stage(mut cli: FtpClient, path: str, size: Option<u64>, listed: ListedPrefix = .Unknown) -> bool
+priv fn confirm_ftp_stage(mut cli: FtpClient, path: str, size: Option<u64>, listed: ListedPrefix = .Unknown,
+                          draft: bool = false) -> bool
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if cli.sftp != 0 { return true }
@@ -488,7 +489,7 @@ priv fn confirm_ftp_stage(mut cli: FtpClient, path: str, size: Option<u64>, list
     // Even a sibling reported missing at discovery can now be a dangling
     // link. Probe the saved name itself, never cache another name's result.
     let mode = ""
-    let policy: ListingPolicy = if size is .None { .MissingCheckpoint } else { .ExistingCheckpoint }
+    let policy: ListingPolicy = if size is .None { .MissingCheckpoint(draft) } else { .ExistingCheckpoint }
     let rows = move ftp_listing(mut cli, path, false, policy, mut mode)?
     if cli.list_unsupported { return false }
     if size is .None {
@@ -826,6 +827,9 @@ priv fn listed_prefix(queue: std.sync.Mutex<ReadyFiles>, job: FileJob) -> Listed
 }
 
 priv struct AttemptGuard {
+    // On a retry the data command may already have run on the server.
+    folder_attempted: bool = false
+    cancelled_identity: str = ""
     listed: ListedPrefix = .Unknown
     prefix_digest: str = ""
     check_missing: bool = false
@@ -932,6 +936,11 @@ priv fn batch_file(
     opts: EngineOptions, queue: std.sync.Mutex<ReadyFiles>, mut first: AttemptGuard,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     let before = attempt_local_guard(job, upload, mut first)?
+    // A folder draft is revalidated against its own recorded inventory.
+    // Avoid a second RETR through the ordinary replacement policy.
+    if upload && job.folder_upload is .Some(_) {
+        return checked_file(mut cli, job, slot, slots, current, true, opts, before, RemoteGuard {}, mut first)?
+    }
     if job.deferred_check {
         // The user may have edited either file while its row was paused.
         // A batch listing collected before Resume is no longer sufficient.
@@ -1176,6 +1185,10 @@ priv fn transfer_checked_file(
     upload: bool, opts: EngineOptions, before: Option<std.sys.Stat>, move guard: RemoteGuard, mut first: AttemptGuard,
 ) -> bool needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError } {
     validate_ftp_path(cli.cfg, job.remote_path)?
+    if upload && job.folder_upload is .Some(key) {
+        stage_folder_file(mut cli, job, slot, slots, current, before, key, opts.verify_sha256, mut first)?
+        return false
+    }
     if !job.comparison.is_empty() { check_sync_file(mut cli, job, upload, false, slots, slot)? }
     let stage = stage_job(job, upload)
     let offset = previous_stage(mut cli, stage, upload, mut first, slots, slot, upload)?
