@@ -127,6 +127,26 @@ BLOOD_NO_VERDICT_CACHE=1 MIFTP_MILLION_TESTS=1 blood --frozen test --release --s
 
 For a complete **Upload** action on the local pane, `a5a9e39` collects the selected paths and file details together. Six more pairs measured a million selected items with short synthetic names and the queue paused. The median time to enqueue the selection went from 109 to 82 ms. Capturing the same selection for a delete dialog took 142 and 108 ms. These timings exclude network, rendering and deletion. The measurements varied with machine load, including one earlier upload sample at 511 ms. To check all paths, sizes, folder flags and local identities, run `MIFTP_MILLION_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --release --show-output -k "File actions preserve selection"`.
 
+### Sorting by file type
+
+A pane sorted by type needs its custom order restored after a transfer refresh. MiFTP first orders filenames, then computes a type key once per entry. A stable sort preserves filename order within each type. Directories stay at the top in both directions.
+
+Six alternating pairs on Linux compared `b03cbb4` against the type sort change alone using Blood 0.0.23 release tests and 100,000 synthetic entries. Times are medians for the sort only. A refreshed list starts in ascending name order. Every run checked each adjacent pair against the original comparison, including links, directories and mixed-case extensions.
+
+| Initial order | Type ascending | Type descending |
+| --- | ---: | ---: |
+| Shuffled | 88.2 → 40.4 ms | 88.7 → 38.6 ms |
+| After refresh | 79.7 → 19.7 ms | 81.4 → 32.6 ms |
+
+The temporary keys increase allocation. Blood counted 0.8 MB allocated on the sorting thread before and 4.0–4.8 MB after for this fixture. This measures cumulative allocations. Listing, network time and rendering were outside the timer.
+
+To compare the earlier version, copy the new test in `src/sol_compare_tests.blood` to that checkout and run the following in both versions.
+
+~~~sh
+blood check
+BLOOD_NO_VERDICT_CACHE=1 MIFTP_LARGE_TESTS=1 blood --frozen test --release --show-output -k "File type sorting"
+~~~
+
 ### Checking the transfer path
 
 An unchanged folder identifier does not prove that the folders above it are still ordinary directories. Each worker rechecks the full local path before publication. On Linux, `eb5f236` uses `openat2` with `RESOLVE_NO_SYMLINKS` and checks the identity of the directory it opened. Systems without that operation check the path one component at a time. In five warm release runs pinned to one core, 100,000 checks of a six-level path took a median 252 ms, down from 872 ms with the component walk in `6783db7`. This measures a local operation on a warm filesystem. A rename can still race the final operation.

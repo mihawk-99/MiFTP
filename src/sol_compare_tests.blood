@@ -100,3 +100,34 @@ test "Measure directory comparison across disjoint panes" {
         }
     }
 }
+
+test "File type sorting keeps directory groups and name ties in both directions" {
+    provide { std.sys.Host } {
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 256u64 }
+        let suffix = [".Txt", ".jpg", ".tar.gz", ".PNG", ".pdf", ".tXt", ".7z", ".log", ".bin", ".csv", ".Δ", ""]
+        let items = Vec.with_capacity<RemoteEntry>(count)
+        for i in 0..count {
+            let k = (i*131071)%count
+            items.push(RemoteEntry { name: "report-$k${suffix[k%suffix.len()]}", is_dir: k%20 == 0, is_symlink: k%50 == 1 })
+        }
+        for refresh in [false, true] {
+            // A refresh delivers entries in ascending name order.
+            if refresh { sort_items(mut items) }
+            for reverse in [false, true] {
+                let pane = Browser { items: items.clone(), column: .Type, reverse }
+                let allocated = std.perf.heap_bytes()
+                let start = std.perf.now_ns()
+                order_items(mut pane)
+                let elapsed = (std.perf.now_ns()-start)/1000
+                let bytes = std.perf.heap_bytes()-allocated
+                assert pane.items.len() == count
+                for i in 1..count {
+                    assert entry_order(pane.items[i-1], pane.items[i], .Type, reverse) is .Less
+                }
+                if count > 256 {
+                    std.sys.Stdio.eprintln("Type sort $count refresh=$refresh reverse=$reverse $elapsed us $bytes bytes")
+                }
+            }
+        }
+    }
+}
