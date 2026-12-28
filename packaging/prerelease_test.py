@@ -9,13 +9,17 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
+import build_macos
+import retry_preview
 import sign_macos
 from portable import manifest
 from prerelease import ASSETS, prepare, publish, pushed, release_files
+from smoke_server import serving
 
 
 class Prerelease(unittest.TestCase):
@@ -183,7 +187,94 @@ class Prerelease(unittest.TestCase):
         self.assertEqual(self.steps, ["view", "create"])
 
 
+class RunnerRecovery(unittest.TestCase):
+    def setUp(self):
+        self.repo = "example/MiFTP"
+        self.run = dict(event="push", path=".github/workflows/prerelease.yml", id=23,
+                        status="completed", conclusion="failure", run_attempt=1, head_sha="a" * 40,
+                        head_repository={"full_name": self.repo})
+        self.missed = dict(run_id=23, id=88, status="completed", conclusion="cancelled",
+                           runner_id=0, runner_name="", steps=[])
+        self.reason = dict(annotation_level="failure",
+                           message="The job was not acquired by Runner of type hosted even after multiple attempts")
+
+    def exercise(self, jobs, event=None, current=None, reason=None):
+        def read(args):
+            if args[-1].endswith("/jobs?per_page=100"):
+                return json.dumps([{"jobs": [{"conclusion": "success"}]},
+                                   {"jobs": [*jobs, {"conclusion": "skipped"}]}])
+            if "/annotations?" in args[-1]:
+                return json.dumps([[reason or self.reason]])
+            self.assertEqual(args, ["gh", "api", "repos/example/MiFTP/actions/runs/23"])
+            return json.dumps(current or self.run)
+
+        with patch.object(retry_preview.subprocess, "check_output", side_effect=read), \
+                patch.object(retry_preview.subprocess, "run") as send:
+            retry_preview.recover(event or self.run, self.repo)
+        return send
+
+    def test_one_unassigned_job_retries_only_its_dependents_and_itself(self):
+        self.exercise([self.missed]).assert_called_once_with(
+            ["gh", "api", "--method", "POST", "repos/example/MiFTP/actions/jobs/88/rerun"], check=True)
+
+    def test_multiple_unassigned_jobs_reuse_successful_outputs(self):
+        self.exercise([self.missed, dict(self.missed, id=89)]).assert_called_once_with(
+            ["gh", "api", "--method", "POST", "repos/example/MiFTP/actions/runs/23/rerun-failed-jobs"],
+            check=True)
+
+    def test_no_retry_after_any_real_work_or_an_unrelated_cancellation(self):
+        for change in [dict(steps=[{"conclusion": "failure"}]), dict(runner_id=5),
+                       dict(runner_name="hosted"), dict(run_id=24), dict(status="in_progress")]:
+            self.exercise([self.missed, dict(self.missed, **change)]).assert_not_called()
+        self.exercise([self.missed], reason=dict(self.reason, message="Cancelled by user")).assert_not_called()
+        self.exercise([self.missed], reason=dict(self.reason, annotation_level="notice")).assert_not_called()
+        self.exercise([]).assert_not_called()
+
+    def test_ignore_manual_publisher_stale_duplicate_or_foreign_events(self):
+        for change in [dict(conclusion="success"), dict(conclusion="cancelled"), dict(event="workflow_dispatch"),
+                       dict(head_repository={"full_name": "other/MiFTP"}), dict(path="unrelated.yml"),
+                       dict(status="queued"), dict(run_attempt=0), dict(run_attempt=3)]:
+            self.exercise([self.missed], event=dict(self.run, **change)).assert_not_called()
+        for change in [dict(run_attempt=2), dict(status="queued"), dict(head_sha="b" * 40)]:
+            self.exercise([self.missed], current=dict(self.run, **change)).assert_not_called()
+        second = dict(self.run, run_attempt=2)
+        self.exercise([self.missed], event=second, current=second).assert_called_once()
+
+
+class SmokeServer(unittest.TestCase):
+    def test_shutdown_happens_on_the_polling_thread_and_errors_reach_ci(self):
+        server = Mock()
+        server.socket.getsockname.return_value = ("127.0.0.1", 2121)
+        entered = threading.Event()
+        threads = []
+
+        def poll(timeout, blocking):
+            threads.append(threading.get_ident())
+            entered.set()
+            raise OSError("test poll failure")
+
+        server.ioloop.loop.side_effect = poll
+        server.close_all.side_effect = lambda: threads.append(threading.get_ident())
+        with self.assertRaisesRegex(OSError, "test poll failure"):
+            with serving(server) as port:
+                self.assertEqual(port, 2121)
+                self.assertTrue(entered.wait(3))
+        server.close_all.assert_called_once()
+        self.assertNotEqual(threads[0], threading.get_ident())
+        self.assertEqual(threads[0], threads[1])
+
+
 class PublisherSigning(unittest.TestCase):
+    def test_new_runner_sdk_keeps_the_minimum_macos_version(self):
+        for value in ["11.0", "15.0", "15.0.0", "15.1", "26.0", "", "bad"]:
+            record = f"cmd LC_BUILD_VERSION\n    sdk 26.0\n  minos {value}\n"
+            with patch.object(build_macos, "output", return_value=record):
+                if value in ("11.0", "15.0", "15.0.0"):
+                    build_macos.check_deployment(Path("miftp"))
+                else:
+                    with self.assertRaises(ValueError):
+                        build_macos.check_deployment(Path("miftp"))
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)

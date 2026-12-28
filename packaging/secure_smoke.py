@@ -8,7 +8,6 @@ from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 from pathlib import Path
 import subprocess
-import threading
 
 import asyncssh
 from cryptography import x509
@@ -18,6 +17,8 @@ from pyftpdlib.authorizers import DummyAuthorizer
 from pyftpdlib.handlers import TLS_FTPHandler
 from pyftpdlib.ioloop import IOLoop
 from pyftpdlib.servers import FTPServer
+
+from smoke_server import serving
 
 HOST = "127.0.0.1"
 
@@ -57,15 +58,8 @@ def ftps(work, root, exercise):
             return super().ftp_USER(line)
 
     server = FTPServer((HOST, 0), Handler, ioloop=IOLoop())
-    port = server.socket.getsockname()[1]
-    thread = threading.Thread(target=server.serve_forever,
-                              kwargs={"timeout": .05, "handle_exit": False}, daemon=True)
-    thread.start()
-    try:
+    with serving(server) as port:
         exercise("--ftps", port, [], ["--ca-file", str(public)], attempts, "certificate verification failed")
-    finally:
-        server.close_all()
-        thread.join(3)
 
 
 async def sftp(work, root, exercise):

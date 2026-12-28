@@ -12,9 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 
 from build import VERSION, check_help
+from smoke_server import serving
 
 
 def check_font_rules(cmd, app, work, env):
@@ -115,11 +115,7 @@ def smoke_release(binary, secure=False, native=False):
                 return super().pre_process_command(line, cmd, arg)
 
         server = FTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
-        port = server.socket.getsockname()[1]
-        thread = threading.Thread(target=server.serve_forever,
-                                  kwargs={"timeout": .05, "handle_exit": False}, daemon=True)
-        thread.start()
-        try:
+        with serving(server) as port:
             args = ["-H", "127.0.0.1", "-P", str(port), "-u", "fixture", "-p", "loopback",
                     "-j", "1", "--verify", "--no-turbo", "--timeout", "8", "--retries", "0", "-q"]
             name = "MiFTP test 水.txt"
@@ -152,9 +148,6 @@ def smoke_release(binary, secure=False, native=False):
                     if (back / filename).read_bytes() != expected or ("RETR", mode) not in modes:
                         raise ValueError(f"{kind} download used the wrong mode or bytes for {filename}: {modes}")
                 print(f"PASS {binary.name} Auto, ASCII and Binary, including a split CRLF and native line endings")
-        finally:
-            server.close_all()
-            thread.join(3)
         if secure:
             from secure_smoke import check_protocols
             check_protocols(cmd, app, env, work, remote, back)

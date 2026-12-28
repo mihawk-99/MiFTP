@@ -39,6 +39,14 @@ def imports(path):
             yield name
 
 
+def check_deployment(path):
+    # The host SDK can change on a runner retry. Check the actual Mach-O
+    # minimum, including all bundled dylibs, before offering a macOS 15 file.
+    versions = re.findall(r"^\s*minos\s+(\d+(?:\.\d+)*)\s*$", output("otool", "-l", path), re.M)
+    if len(versions) != 1 or tuple(map(int, versions[0].split("."))) > (15, 0, 0):
+        raise ValueError(f"Cannot confirm macOS 15 support for {path.name}: {versions}")
+
+
 def find_dependency(name, owner, brew):
     if name.startswith("@loader_path/"):
         options = [owner.parent / name[13:]]
@@ -102,20 +110,21 @@ def relocate(stage, brew):
                 raise ValueError(f"Unexpected dependency path {resolved}")
 
 
-def intel_libraries(prefix, stage):
-    # Use the Apple SDK for libxml2. The other libraries are pinned Intel
-    # binaries in a private prefix, independent of the host Homebrew CPU.
+def pinned_libraries(prefix, stage, arch):
+    # Use the Apple SDK for libxml2 and a separate, locked prefix for
+    # everything else. Runner OS updates must not raise our deployment target.
+    subdir = {"x86_64": "osx-64", "arm64": "osx-arm64"}[arch]
     for record in sorted((prefix / "conda-meta").glob("*.json")):
         info = json.loads(record.read_text())
-        if info["subdir"] != "osx-64":
-            raise ValueError(f"Expected an Intel library, found {record}")
+        if info["subdir"] != subdir:
+            raise ValueError(f"Expected a {subdir} library, found {record}")
         notices = Path(info["extracted_package_dir"]) / "info/licenses"
         destination = stage / "share/licenses" / info["name"]
         shutil.copytree(notices, destination)
     libs = "SDL3 pangocairo-1.0 pango-1.0 cairo gio-2.0 gobject-2.0 glib-2.0 fontconfig ssl ssh2 crypto iconv".split()
     for name in libs:
         file = prefix / "lib" / f"lib{name}.dylib"
-        subprocess.run(["lipo", file, "-verify_arch", "x86_64"], check=True)
+        subprocess.run(["lipo", file, "-verify_arch", arch], check=True)
     return ["-I", prefix / "include", "-L", prefix / "lib", *("-l" + name for name in libs), "-lxml2"]
 
 
@@ -128,19 +137,17 @@ def apple_libraries():
     return brew, [*shlex.split(output("pkg-config", "--cflags", "--libs", *PACKAGES)), "-liconv"]
 
 
-def build(obj, target, arch, intel_prefix=None, signing_stage=None):
-    if platform.system() != "Darwin" or (not intel_prefix and arch != platform.machine()):
+def build(obj, target, arch, library_prefix=None, signing_stage=None):
+    if platform.system() != "Darwin" or (not library_prefix and arch != platform.machine()):
         raise ValueError(f"Expected a macOS {arch} toolchain")
-    if intel_prefix and arch != "x86_64":
-        raise ValueError("The Intel library prefix is only for x86_64")
     with tempfile.TemporaryDirectory(prefix="miftp-macos-") as tmp:
         stage = Path(tmp).resolve()
         (stage / "bin").mkdir()
         (stage / "lib").mkdir()
         exe = stage / "bin/miftp"
-        if intel_prefix:
-            prefix = intel_prefix.resolve(strict=True)
-            flags = intel_libraries(prefix, stage)
+        if library_prefix:
+            prefix = library_prefix.resolve(strict=True)
+            flags = pinned_libraries(prefix, stage, arch)
         else:
             prefix, flags = apple_libraries()
         subprocess.run(["xcrun", "clang", "-arch", arch, "-mmacosx-version-min=15.0", "-O2",
@@ -151,6 +158,9 @@ def build(obj, target, arch, intel_prefix=None, signing_stage=None):
         relocate(stage, prefix)
         package(stage, target, "macos", arch=arch)
         subprocess.run(["lipo", target, "-verify_arch", arch], check=True)
+        if library_prefix:
+            for file in [target, exe, *(stage / "lib").glob("*.dylib")]:
+                check_deployment(file)
         if signing_stage:
             shutil.copytree(stage, signing_stage)
 
@@ -160,7 +170,7 @@ if __name__ == "__main__":
     parser.add_argument("object", type=Path)
     parser.add_argument("target", type=Path)
     parser.add_argument("--arch", required=True, choices=("x86_64", "arm64"))
-    parser.add_argument("--intel-prefix", type=Path)
+    parser.add_argument("--library-prefix", "--intel-prefix", type=Path)
     parser.add_argument("--signing-stage", type=Path, help="Keep a separate copy for inside-out signing")
     args = parser.parse_args()
-    build(args.object, args.target, args.arch, args.intel_prefix, args.signing_stage)
+    build(args.object, args.target, args.arch, args.library_prefix, args.signing_stage)
