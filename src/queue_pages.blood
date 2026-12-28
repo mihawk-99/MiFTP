@@ -257,6 +257,17 @@ priv fn row_tag(row: TransferRow, i: u64, section: u8) -> RowTag {
              started: row.started || row.recovering, omitted: section == 1 && (row.archived || row.cancelled) }
 }
 
+// A small queue can still have thousands of inline child records. Larger
+// inventories already live in their own parts and need only a parent here.
+priv fn inline_inventory(rows: Vec<TransferRow>) -> u64 {
+    let count = 0u64
+    for row in rows {
+        count += row.remaining_dirs.len()
+        if row.children.len() <= PAGE_ROWS { count += row.children.len() }
+    }
+    count
+}
+
 // Running rows keep their original indices until the batch leaves. An
 // archived slot is a tombstone, so finishing one file won't shift pages.
 priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8)
@@ -301,6 +312,8 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             out.manifest.pages.push(move key)
         } else {
             let page = Vec.with_capacity<SavedTransfer>(if out.paged { end-first } else { 0u64 })
+            let base = out.manifest.pages.len()
+            let entries = 0u64
             let reusable = true
             for i in first..end {
                 let tag = row_tag(rows[i], i, section)
@@ -313,18 +326,32 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
                 if rows[i].scanned || !rows[i].children.is_empty() { reusable = false }
                 if !tag.omitted {
                     let item = save_large_row(mut out, mut rows[i], tag.outcome)?
-                    if out.paged { page.push(move item) } else { out.manifest.rows.push(move item) }
+                    if out.paged {
+                        // Keep row indices stable for cache invalidation, but
+                        // split a physical page before packing more folders.
+                        let fields = 1 + item.children.len() + item.remaining_dirs.len()
+                        if !page.is_empty() && entries + fields > PAGE_ROWS {
+                            let id = write_file_page(mut out, page)?
+                            out.manifest.pages.push(move id)
+                            page.clear()
+                            entries = 0
+                            reusable = false
+                        }
+                        entries += fields
+                        page.push(move item)
+                    } else { out.manifest.rows.push(move item) }
                 }
                 rows[i].checkpoint.tag = .Some(tag)
             }
             if out.paged && !page.is_empty() {
                 let id = write_file_page(mut out, page)?
                 if rows[first].checkpoint.keys.is_empty() { rows[first].checkpoint.keys = row_slot(PageKeys {}) }
-                rows[first].checkpoint.keys[0].page = id.clone()
-                // A folder page must also register its child pages.
-                rows[first].checkpoint.keys[0].count = if reusable { end - first } else { 0u64 }
-                if tracking && reusable { out.running.pages[n] = .Saved(id.clone()) }
                 out.manifest.pages.push(move id)
+                rows[first].checkpoint.keys[0].page = out.manifest.pages[base].clone()
+                // A folder range can span several pages and must also
+                // register all of its child pages on the next save.
+                rows[first].checkpoint.keys[0].count = if reusable { end - first } else { 0u64 }
+                if tracking && reusable { out.running.pages[n] = .Saved(out.manifest.pages[base].clone()) }
             }
         }
         first = end
@@ -335,6 +362,8 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
 // remove/split paths or change pause and priority. Selection and order do
 // not affect the serialized payload of the job.
 priv struct WaitingPages {
+    group: u64 = 0
+    remaining: u64 = 0
     start_utc: i64 = 0
     count: u64 = 0
     priority: u8 = 0
@@ -343,33 +372,32 @@ priv struct WaitingPages {
     children: Vec<str> = []
 }
 
-priv fn large_waiter(job: SolJob) -> bool {
-    job.paths.len() >= PAGE_ROWS || (job.resume_tree is .Some(tree) && tree.files.len() > PAGE_ROWS)
+// A resumed folder includes its child records and pending directories.
+// Budget these along with their parents. Otherwise a single shared page
+// could hold PAGE_ROWS folders with PAGE_ROWS children each.
+priv fn waiting_entries(job: SolJob) -> u64 {
+    let entries = job.paths.len()
+    if job.resume_tree is .Some(tree) { entries += tree.files.len() + tree.dirs.len() }
+    entries
+}
+
+priv fn same_waiter(job: SolJob) -> bool {
+    let cache: view WaitingPages = job.waiting_pages
+    cache.start_utc == job.start_utc && cache.count == waiting_entries(job) &&
+    cache.paused == job.paused && cache.priority == job.priority
 }
 
 priv fn reuse_waiting(out: QueueWriter, job: SolJob) -> bool {
     let cache: view WaitingPages = job.waiting_pages
-    if cache.start_utc != job.start_utc || cache.count != job.paths.len() || cache.paused != job.paused || cache.priority != job.priority ||
-       cache.headers.is_empty() { return false }
+    if cache.group != 0 || !same_waiter(job) || cache.headers.is_empty() { return false }
     for id in cache.headers { if !out.available.contains_str(id) { return false } }
     for id in cache.children { if !out.available.contains_str(id) { return false } }
     true
 }
 
-priv fn store_waiting(mut out: QueueWriter, mut small: Vec<TransferRow>, mut job: SolJob)
+priv fn store_waiting(mut out: QueueWriter, mut job: SolJob)
     needs { std.sys.Fs } fails { FtpError }
 {
-    if !out.paged || !large_waiter(job) {
-        for j in 0..job.paths.len() {
-            small.push(transfer_row(job, j))
-            if small.len() == PAGE_ROWS { store_rows(mut out, mut small, 2)?; small.clear() }
-        }
-        return
-    }
-    // Keep this batch on page boundaries even when another job in front
-    // finishes, so a changed queue offset never requires re-encoding it.
-    store_rows(mut out, mut small, 2)?
-    small.clear()
     if reuse_waiting(out, job) {
         for id in job.waiting_pages.headers {
             let _ = out.parts.insert(id.clone())
@@ -378,7 +406,7 @@ priv fn store_waiting(mut out: QueueWriter, mut small: Vec<TransferRow>, mut job
         for id in job.waiting_pages.children { let _ = out.parts.insert(id.clone()) }
         return
     }
-    let cache = WaitingPages { start_utc: job.start_utc, count: job.paths.len(), priority: job.priority, paused: job.paused }
+    let cache = WaitingPages { start_utc: job.start_utc, count: waiting_entries(job), priority: job.priority, paused: job.paused }
     let page = Vec.with_capacity<SavedTransfer>(std.num.min(job.paths.len(), PAGE_ROWS))
     for i in 0..job.paths.len() {
         let row = transfer_row(job, i)
@@ -395,20 +423,92 @@ priv fn store_waiting(mut out: QueueWriter, mut small: Vec<TransferRow>, mut job
     job.waiting_pages = move cache
 }
 
+// Keep intact pages aligned when an earlier job leaves. A short tail,
+// however, should absorb new arrivals instead of accumulating one page
+// for every drop that happened to reach a separate checkpoint.
+priv fn fits_drop(job: SolJob, count: u64) -> bool {
+    let entries = waiting_entries(job)
+    if job.paths.is_empty() || entries >= PAGE_ROWS || count + entries > PAGE_ROWS { return false }
+    let old: view WaitingPages = job.waiting_pages
+    count == 0 || old.group == 0 || old.headers.is_empty() || count + old.remaining <= PAGE_ROWS
+}
+
+// Several short drops share a page. Check membership and order, including
+// the interior of the page. Reusing it must never discard a pause, timer,
+// split, or a new job that happens to occupy the same slot.
+priv fn reuse_drops(mut out: QueueWriter, jobs: WaitingJobs, first: u64) -> u64 {
+    let .Some(head) = jobs.get(first) else { return first }
+    let cache: view WaitingPages = head.waiting_pages
+    if cache.group == 0 || cache.headers.len() != 1 || !out.available.contains_str(cache.headers[0]) { return first }
+    let remaining = cache.remaining
+    let end = first
+    while remaining > 0 {
+        let .Some(job) = jobs.get(end) else { return first }
+        let part: view WaitingPages = job.waiting_pages
+        if part.group != cache.group || part.remaining != remaining || !same_waiter(job) ||
+           part.count == 0 || part.count > remaining { return first }
+        remaining -= part.count
+        end += 1
+    }
+    if cache.remaining < PAGE_ROWS && jobs.get(end) is .Some(next) && fits_drop(next, cache.remaining) {
+        return first
+    }
+    let _ = out.parts.insert(cache.headers[0].clone())
+    out.manifest.pages.push(cache.headers[0].clone())
+    end
+}
+
+priv fn store_drops(mut out: QueueWriter, mut jobs: WaitingJobs, first: u64) -> u64
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let end = first
+    let count = 0u64
+    let rows = 0u64
+    while end < jobs.len() {
+        let .Some(job) = jobs.get(end) else { break }
+        if !fits_drop(job, count) { break }
+        count += waiting_entries(job)
+        rows += job.paths.len()
+        end += 1
+    }
+    if end == first { fail FtpError { msg: "Cannot write the waiting queue" } }
+    let page = Vec.with_capacity<SavedTransfer>(rows)
+    jobs.page_serial += 1
+    for i in first..end {
+        let .Some(slot) = batch_slot(jobs, i) else { fail FtpError { msg: "Cannot write the waiting queue" } }
+        let job: view SolJob = jobs.slots[slot]
+        let cache = WaitingPages { group: jobs.page_serial, remaining: count,
+            start_utc: job.start_utc, count: waiting_entries(job), priority: job.priority, paused: job.paused }
+        for j in 0..job.paths.len() { page.push(saved_row(transfer_row(job, j), 0)) }
+        count -= cache.count
+        jobs.slots[slot].waiting_pages = move cache
+    }
+    let id = write_file_page(mut out, page)?
+    let .Some(slot) = batch_slot(jobs, first) else { fail FtpError { msg: "Cannot write the waiting queue" } }
+    jobs.slots[slot].waiting_pages.headers.push(id.clone())
+    out.manifest.pages.push(move id)
+    end
+}
+
 priv fn store_backlog(mut out: QueueWriter, mut jobs: WaitingJobs)
     needs { std.sys.Fs } fails { FtpError }
 {
-    let small: Vec<TransferRow> = []
-    let count = jobs.len()
-    let failed = false
-    for _ in 0..count {
-        let .Some(job) = jobs.pop_front() else { break }
-        if !failed { failed = (try store_waiting(mut out, mut small, mut job)).is_err() }
-        // Always restore the full deque in order, even on an I/O error.
-        jobs.push_back(move job)
+    let i = 0u64
+    while i < jobs.len() {
+        let .Some(slot) = batch_slot(jobs, i) else { fail FtpError { msg: "Cannot write the waiting queue" } }
+        if !out.paged || jobs.slots[slot].paths.is_empty() {
+            for j in 0..jobs.slots[slot].paths.len() {
+                out.manifest.rows.push(saved_row(transfer_row(jobs.slots[slot], j), 0))
+            }
+            i += 1
+        } else if waiting_entries(jobs.slots[slot]) >= PAGE_ROWS {
+            store_waiting(mut out, mut jobs.slots[slot])?
+            i += 1
+        } else {
+            let end = reuse_drops(mut out, jobs, i)
+            i = if end > i { end } else { store_drops(mut out, mut jobs, i)? }
+        }
     }
-    if failed { fail FtpError { msg: "Cannot write the waiting queue" } }
-    store_rows(mut out, mut small, 2)?
 }
 
 // A page can disappear while this window owns the workspace. Rebuild
@@ -465,9 +565,14 @@ priv fn capture_snapshot(mut s: SolState, background: bool) -> QueueCommit needs
     let count = s.running.len() + s.offline.len() + s.failed.len() + s.succeeded.len()
     for i in 0..s.queue.len() {
         if s.queue.get(i) is .Some(job) {
-            count += job.paths.len()
-            if large_waiter(job) { count = PAGE_ROWS + 1; break }
+            let entries = waiting_entries(job)
+            count += entries
+            if entries >= PAGE_ROWS || count > PAGE_ROWS { count = PAGE_ROWS + 1; break }
         }
+    }
+    if count <= PAGE_ROWS {
+        count += inline_inventory(s.running) + inline_inventory(s.offline) +
+                 inline_inventory(s.failed) + inline_inventory(s.succeeded)
     }
     let writer = QueueWriter {
         budget: if background { 16777216u64 } else { 0u64 },

@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Waiting folder drops fit legal journal pages after reconnect" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-drop-folders") { dir =>
+            let s = SolState { queue_path: "$dir/queue.json", connected: true }
+            let large = std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1")
+            let count = if large { PAGE_ROWS+1 } else { 4u64 }
+            let children = if large { PAGE_ROWS } else { PAGE_ROWS/2 }
+            let prefix = if large { std.text.repeat("data/", 43) } else { "nested/" }
+            let files: Vec<ChildFile> = []
+            for i in 0..children {
+                files.push(ChildFile { name: "${prefix}leaf-$i.txt", size: i+1 })
+            }
+            for j in 0..count {
+                let job = queue_test_job(s, .Download, "/remote/folder-$j", "/local", 2)
+                job.recovering = true
+                job.resume_tree = .Some(FolderResume { files: files.clone(), dirs: [] })
+                s.queue.push_back(move job)
+            }
+            queue_changed(mut s)
+            periodic_save(mut s)
+            assert !s.queue_dirty && !s.queue_save_error && s.queue_parts.len() == count
+            queue_changed(mut s)
+            periodic_save(mut s)
+            assert !s.queue_dirty && !s.queue_save_error
+            let t = SolState {}
+            load_queue(mut t, s.queue_path)
+            assert t.offline.len() == count && t.offline[count-1].children.len() == children
+            assert t.offline[count-1].children[children-1].name == "${prefix}leaf-${children-1}.txt"
+            // The restored rows belong to the offline queue on the next save.
+            queue_changed(mut t)
+            periodic_save(mut t)
+            assert !t.queue_dirty && !t.queue_save_error && t.queue_parts.len() == count
+        }).is_ok()
+    }
+}

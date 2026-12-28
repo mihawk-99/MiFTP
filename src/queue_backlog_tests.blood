@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn many_drops(dir: str, count: u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } {
+    let s = SolState { queue_path: "$dir/queue.json",
+        cfg: ServerConfig { host: "127.0.0.1", port: 21, user: "anonymous", pass: "" } }
+    for i in 0..count {
+        s.queue.push_back(queue_test_job(s, .Upload, "/in/file-$i", "/out", 2))
+    }
+    queue_changed(mut s)
+    periodic_save(mut s)
+    let before = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    for i in 0..3 {
+        s.paused = !s.paused
+        queue_changed(mut s)
+        periodic_save(mut s)
+    }
+    let unchanged = std.perf.now_ns()-start
+    let bytes = std.perf.heap_bytes()-before
+    let next = std.perf.now_ns()
+    for i in 0..3 {
+        let .Some(job) = s.queue.pop_front() else { assert false; return }
+        assert job.paths == ["/in/file-$i"]
+        queue_changed(mut s)
+        periodic_save(mut s)
+    }
+    let elapsed = std.perf.now_ns()-next
+    if count > 10000 {
+        std.sys.Stdio.eprintln("Three saves over $count separate drops: ${unchanged/1000} us, ${bytes/1024} KiB allocated; after dispatch: ${elapsed/1000} us")
+    }
+    let t = SolState {}
+    load_queue(mut t, s.queue_path)
+    assert t.offline.len() == count-3 && t.offline[0].remote == "/out/file-3"
+    assert t.offline[count-4].local == "/in/file-${count-1}"
+    // Metadata and page identifiers only. No per-file paths or JSON for
+    // untouched groups, including after the top of the queue moves.
+    assert bytes < count*256
+}
+
+test "A backlog of separate drops reuses intact pages after dispatch" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        let count = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1539u64 }
+        assert (try std.test.with_temp_dir_in(root, "miftp-drops") { path => many_drops(path, count) }).is_ok()
+    }
+}
+
+test "Individually checkpointed drops share the tail page" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-tail") { path =>
+            let s = SolState { queue_path: "$path/queue.json", paused: true }
+            for i in 0..PAGE_ROWS+1 {
+                s.queue.push_back(queue_test_job(s, .Upload, "/in/file-$i", "/out", 2))
+            }
+            queue_changed(mut s)
+            periodic_save(mut s)
+            let .Some(head) = s.queue.front() else { assert false; return }
+            let fixed = head.waiting_pages.headers[0].clone()
+            for j in 0..32 {
+                s.queue.push_back(queue_test_job(s, .Upload, "/in/later-$j", "/out", 2))
+                queue_changed(mut s)
+                periodic_save(mut s)
+            }
+            assert s.queue_parts.contains_str(fixed)
+            assert s.queue_parts.len() == 2
+            let t = SolState {}
+            load_queue(mut t, s.queue_path)
+            assert t.offline.len() == PAGE_ROWS+33
+            for i in 0..32 { assert t.offline[PAGE_ROWS+1+i].remote == "/out/later-$i" }
+        }).is_ok()
+    }
+}

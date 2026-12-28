@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A small number of parents can contain more than a page of inventory.
+// Two sections deliberately share the same folder payloads and page IDs.
+test "Folder pages bound inline inventory in every section and survive a shifted alias" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-folder-rows") { dir =>
+            let s = SolState { queue_path: "$dir/queue.json" }
+            for n in 0..2 {
+                let row = transfer_row(queue_test_job(s, .Download, "/remote/folder-$n", "/local", 2), 0)
+                row.scanned = true
+                row.recovering = true
+                row.remaining_dirs = ["later"]
+                for i in 0..PAGE_ROWS/2 {
+                    row.children.push(ChildFile { name: "file-$i", size: i+1 })
+                }
+                s.running.push(row.clone())
+                s.offline.push(row.clone())
+                row.incomplete_scan = true
+                row.outcome = FILE_FAILED
+                archive_row(mut s, row.clone(), true, "Failed")
+                row.remaining_dirs = []
+                row.incomplete_scan = false
+                row.outcome = FILE_OK
+                for i in 0..row.children.len() { row.children[i].outcome = FILE_OK }
+                archive_row(mut s, move row, false, "Successful")
+            }
+            for _ in 0..2 {
+                queue_changed(mut s)
+                periodic_save(mut s)
+                assert !s.queue_dirty && !s.queue_save_error && s.queue_parts.len() == 6
+            }
+            let t = SolState {}
+            load_queue(mut t, s.queue_path)
+            assert t.offline.len() == 4 && t.failed.len() == 2 && t.succeeded.len() == 2
+            for i in 0..4 { assert t.offline[i].remote == "/remote/folder-${i%2}" }
+            // Remove the first alias and edit a second one. The original
+            // sibling is still referenced by the third restored row.
+            assert (try t.offline.remove(0)).is_ok()
+            t.offline[0].children[0].paused = true
+            dirty_children(mut t.offline[0], 0)
+            queue_changed(mut t)
+            periodic_save(mut t)
+            assert !t.queue_dirty && !t.queue_save_error
+            let u = SolState {}
+            load_queue(mut u, t.queue_path)
+            assert u.offline.len() == 3 && u.failed.len() == 2 && u.succeeded.len() == 2
+            assert u.offline[0].children[0].paused && !u.offline[2].children[0].paused
+            assert u.offline[1].remote == "/remote/folder-0" && u.offline[1].remaining_dirs == ["later"]
+            assert u.failed[1].incomplete_scan && u.failed[1].remaining_dirs == ["later"]
+            assert u.failed[1].children[PAGE_ROWS/2-1].size == PAGE_ROWS/2
+            assert u.succeeded[0].children[PAGE_ROWS/2-1].outcome == FILE_OK
+        }).is_ok()
+    }
+}

@@ -1,0 +1,131 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A flat reference list follows the requested edits. It has no job slots,
+// groups or page keys, and does not use the queue serializer as its oracle.
+@derive(Copy)
+priv struct ExpectedDrop {
+    id: u64
+    paused: bool = false
+    priority: u8 = 2
+    start_utc: i64 = 0
+}
+
+priv fn snapshot_drop(s: SolState, first: u64, count: u64) -> SolJob {
+    let job = new_job(s, .Upload)
+    job.destination = "/out"
+    for id in first..first+count {
+        job.paths.push("/in/item-$id")
+        job.sizes.push(id+17)
+        job.origins.push(.Some(QueueOrigin { dir: false, modified: .Some(id.to_i64()) }))
+    }
+    move job
+}
+
+priv fn compare_drops(path: str, expected: Vec<ExpectedDrop>) needs { std.tasks.Tasks, std.sys.Fs } {
+    let restored = SolState {}
+    load_queue(mut restored, path)
+    assert restored.offline.len() == expected.len() && restored.failed.is_empty() && restored.succeeded.is_empty()
+    for i in 0..expected.len() {
+        let item = expected[i]
+        let row: view TransferRow = restored.offline[i]
+        assert row.local == "/in/item-${item.id}" && row.remote == "/out/item-${item.id}" && row.op is .Upload
+        assert row.size == item.id+17 && row.origin is .Some(origin) && origin.modified == .Some(item.id.to_i64())
+        assert row.paused == item.paused && row.priority == item.priority && row.start_utc == item.start_utc
+    }
+}
+
+test "Shared drop pages preserve interior edits and later reorders across deferred publication" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-drop-state") { dir =>
+            let s = SolState { queue_path: "$dir/queue.json" }
+            let expected: Vec<ExpectedDrop> = []
+            for count in [1u64, 2, 1, 2, 510, 1, 513, 2, 510, 1, 2, 1] {
+                let first = expected.len()
+                s.queue.push_back(snapshot_drop(s, first, count))
+                for id in first..first+count { expected.push(ExpectedDrop { id }) }
+            }
+            queue_changed(mut s)
+            periodic_save(mut s)
+            compare_drops(s.queue_path, expected)
+            // Change only the middle of a shared page. Keep the same slot,
+            // length and paths. Delay publication until two further edits.
+            select_queue(mut s, 1, false, false)
+            select_queue(mut s, 2, false, true)
+            adjust_selected(mut s, .High, false)
+            assert schedule_rows(mut s, 1234)
+            for i in 1..3 { expected[i].priority = 3; expected[i].start_utc = 1234 }
+            let .Some(write) = move start_checkpoint(mut s, true, true) else { assert false; return }
+            adjust_selected(mut s, .Pause, false)
+            adjust_selected(mut s, .Last, false)
+            save_snapshot(mut write)
+            finish_checkpoint(mut s, move write)
+            assert s.queue_dirty && !s.queue_save_error
+            compare_drops(s.queue_path, expected)
+            for _ in 0..2 {
+                let .Ok(item) = try expected.remove_copy(1) else { assert false; return }
+                item.paused = true
+                expected.push(item)
+            }
+            periodic_save(mut s)
+            compare_drops(s.queue_path, expected)
+            assert release_due(mut s, 1234)
+            for i in expected.len()-2..expected.len() { expected[i].start_utc = 0 }
+            // Split a short job and shrink a separate large drop through
+            // both sides of the dedicated-page threshold.
+            adjust_waiting(mut s, 13, .Low)
+            let .Ok(leaf) = try expected.remove_copy(13) else { assert false; return }
+            leaf.priority = 1
+            expected.push(leaf)
+            for _ in 0..2 {
+                adjust_waiting(mut s, PAGE_ROWS+24, .Cancel)
+                assert (try expected.remove_copy(PAGE_ROWS+24)).is_ok()
+                periodic_save(mut s)
+                compare_drops(s.queue_path, expected)
+            }
+        }).is_ok()
+    }
+}
+
+test "A failed drop replacement and a missing page retain the last published queue" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-drop-retry") { dir =>
+            let s = SolState { queue_path: "$dir/queue.json" }
+            let expected: Vec<ExpectedDrop> = []
+            for i in 0..PAGE_ROWS+4 {
+                s.queue.push_back(snapshot_drop(s, i, 1))
+                expected.push(ExpectedDrop { id: i })
+            }
+            queue_changed(mut s)
+            periodic_save(mut s)
+            let .Some(head) = s.queue.front() else { assert false; return }
+            let key = head.waiting_pages.headers[0].clone()
+            assert (try std.sys.Fs.remove("${s.queue_path}.parts/$key")).is_ok()
+            // Replace an interior member with the same width and reuse its
+            // slot. The missing page still belongs to the previous commit.
+            let .Some(old) = take_batch(mut s, PAGE_ROWS+2) else { assert false; return }
+            assert old.paths == ["/in/item-${PAGE_ROWS+2}"]
+            s.queue.push_back(snapshot_drop(s, 9999, 1))
+            queue_changed(mut s)
+            let .Some(write) = move start_checkpoint(mut s, true, true) else { assert false; return }
+            assert (try std.sys.Fs.rename(s.queue_path, "$dir/prior")).is_ok()
+            assert (try std.sys.Fs.make_dir_all(s.queue_path)).is_ok()
+            adjust_waiting(mut s, 17, .Cancel)
+            save_snapshot(mut write)
+            finish_checkpoint(mut s, move write)
+            assert s.queue_dirty && s.queue_save_error
+            assert (try std.sys.Fs.remove_tree(s.queue_path)).is_ok()
+            assert (try std.sys.Fs.rename("$dir/prior", s.queue_path)).is_ok()
+            compare_drops(s.queue_path, expected)
+            assert (try expected.remove_copy(PAGE_ROWS+2)).is_ok()
+            expected.push(ExpectedDrop { id: 9999 })
+            assert (try expected.remove_copy(17)).is_ok()
+            periodic_save(mut s)
+            compare_drops(s.queue_path, expected)
+        }).is_ok()
+    }
+}
