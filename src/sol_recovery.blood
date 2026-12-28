@@ -19,8 +19,8 @@ priv struct SavedPlan {
 priv fn transfer_guard(job: SolJob, path: str) -> Vec<SavedPlan> {
     if job.guards.is_empty() { return [] }
     let .Some(pair) = job.guards.get_cloned_str(basename_of(path)) else { return [] }
-    [SavedPlan { parents: move pair.parents, local: move pair.local, remote: move pair.remote, path: move pair.path,
-                 local_root: job.local.clone(), remote_root: job.remote.clone(), folders_only: job.folders_only }]
+    row_slot(SavedPlan { parents: move pair.parents, local: move pair.local, remote: move pair.remote, path: move pair.path,
+                         local_root: job.local.clone(), remote_root: job.remote.clone(), folders_only: job.folders_only })
 }
 
 priv fn valid_plan(r: SavedTransfer, os: std.os.Os) -> bool {
@@ -156,7 +156,7 @@ priv fn saved_header(row: TransferRow, outcome: u8) -> SavedTransfer {
     SavedTransfer {
         origin: row.origin,
         schedule: if scheduled { .Some(SavedSchedule { start_utc: row.start_utc, paused: row.paused }) } else { .None },
-        filters: row.filters.clone(),
+        filters: row.filters.get_cloned(0),
         reason: if row.incomplete_scan { "Folder scan incomplete" }
                 else if outcome == FILE_FAILED { failure_hint(row.status) } else { "" },
         incomplete_scan: row.incomplete_scan, verify: row.verify, verify_existing: row.verify_existing,
@@ -188,7 +188,18 @@ priv fn queue_text(s: SolState) -> str {
 }
 
 priv fn valid_queue_path(path: str) -> bool {
-    path.starts_with("/") && valid_setting(path) && std.path.normalize(path) == path && listing_name(basename_of(path))
+    // Check each endpoint in place. Canonical absolute POSIX paths
+    // have no empty, "." or ".." components.
+    if !path.starts_with("/") || !valid_setting(path) { return false }
+    let start = 1u64
+    for i in 1..path.len() {
+        if path.byte(i) != '/' { continue }
+        let part: view str = path[start..i]
+        if part.is_empty() || part == "." || part == ".." { return false }
+        start = i + 1
+    }
+    let leaf: view str = path[start..]
+    !leaf.is_empty() && leaf != "." && leaf != ".."
 }
 
 // Check each component of slash-separated local paths both when
@@ -285,14 +296,14 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os 
         let recovering = r.started || (r.outcome == 0 && !r.stage_id.is_empty() && (r.policy == "resume" || r.policy == "skip"))
         let row = TransferRow {
             origin: r.origin,
-            filters: move r.filters,
+            filters: if move r.filters is .Some(filters) { row_slot(move filters) } else { [] },
             status: if r.outcome == FILE_FAILED { failure_hint(r.reason) } else { "" },
             op: if r.upload { .Upload } else { .Download },
             protocol: move r.protocol, encoding: move r.encoding, host: move r.host, port: r.port, user: move r.user,
             local: move r.local, remote: move r.remote, size: r.size, paused: r.paused,
             incomplete_scan: r.incomplete_scan, verify: r.verify || r.verify_existing, verify_existing: r.verify_existing,
             preserve_time: r.preserve_time,
-            plan: if move r.plan is .Some(plan) { [move plan] } else { [] }, stage_id: move r.stage_id,
+            plan: if move r.plan is .Some(plan) { row_slot(move plan) } else { [] }, stage_id: move r.stage_id,
             scanned: r.scanned, remaining_dirs: move r.remaining_dirs,
             policy: saved_policy(r.policy), children: move r.children, priority: r.priority, recovering, outcome: r.outcome,
         }
@@ -308,8 +319,8 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os 
     true
 }
 
-priv fn load_queue(mut s: SolState, path: str) needs { std.sys.Fs } {
-    let actual = load_state_file(mut s, path, .Queue)
+priv fn load_queue(mut s: SolState, path: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let actual = load_state_file(mut s, path, .Queue, restore_disk_queue)
     s.queue_path = move actual
     if !s.offline.is_empty() {
         let n = s.offline.len()
@@ -349,7 +360,7 @@ priv fn row_job(s: SolState, row: TransferRow) -> SolJob {
     let source = if upload { row.local.clone() } else { row.remote.clone() }
     let dest = if upload { row.remote.clone() } else { row.local.clone() }
     job.destination = browser_parent(dest)
-    job.filters = row.filters.clone() ?? TransferFilters {}
+    job.filters = row.filters.get_cloned(0) ?? TransferFilters {}
     job.priority = row.priority
     job.opts.conflict = row.policy
     job.opts.verify_existing = job.opts.verify_existing || row.verify_existing
@@ -422,7 +433,7 @@ priv fn append_restored_path(mut job: SolJob, mut row: TransferRow, options: Eng
        job.opts.verify_existing != (options.verify_existing || row.verify_existing) ||
        job.opts.preserve_mtime != row.preserve_time || !job.target_name.is_empty() ||
        job.guards.is_empty() != row.plan.is_empty() { return false }
-    if row.filters is .Some(filters) {
+    if row.filters.get_view(0) is .Some(filters) {
         if job.filters != filters { return false }
     } else if job.filters != (TransferFilters {}) { return false }
     if !row.plan.is_empty() {

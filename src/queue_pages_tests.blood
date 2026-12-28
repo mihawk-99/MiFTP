@@ -3,7 +3,7 @@
 
 namespace miftp
 
-priv fn failed_publication(root: str) needs { std.sys.Fs } {
+priv fn failed_publication(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
     let s = fixture()
     let path = "$root/queue.json"
     let folder = "$path.parts"
@@ -15,7 +15,7 @@ priv fn failed_publication(root: str) needs { std.sys.Fs } {
     for i in 0..1300 { s.running[0].children.push(ChildFile { name: "part$i", size: 120 }) }
     checkpoint_queue(mut s, true)
     assert !s.queue_dirty && s.queue_parts.len() == 3
-    let before = s.running[0].checkpoint.children.clone()
+    let before = s.running[0].checkpoint.keys[0].children.clone()
 
     // Keep the last manifest safe while a directory blocks the next
     // atomic rename. The second page changes, the others stay shared.
@@ -27,7 +27,7 @@ priv fn failed_publication(root: str) needs { std.sys.Fs } {
     queue_changed(mut s)
     checkpoint_queue(mut s, true)
     assert s.queue_dirty && s.queue_parts.len() == 3
-    let failed = s.running[0].checkpoint.children[1].clone()
+    let failed = s.running[0].checkpoint.keys[0].children[1].clone()
     assert !failed.is_empty() && failed != before[1]
     for id in before { assert read_part(path, id) is .Some(_) }
     assert (try std.sys.Fs.exists("$folder/keep")).ok() == .Some(true)
@@ -62,7 +62,7 @@ priv fn failed_publication(root: str) needs { std.sys.Fs } {
 }
 
 test "Failed manifest publication removes only new queue pages and permits retry" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => failed_publication(root) }).is_ok()
     }
 }
@@ -91,7 +91,7 @@ test "Queue recovery never discards a pending folder's paused children" {
 }
 
 test "Queue recovery requires at least one page for a version two manifest" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root =>
             let path = "$root/queue.json"
             assert (try std.sys.Fs.make_dir_all("$path.parts")).is_ok()
@@ -101,7 +101,30 @@ test "Queue recovery requires at least one page for a version two manifest" {
     }
 }
 
-priv fn reject_last_page(root: str) needs { std.sys.Fs } {
+test "Queue recovery rejects malformed UTF-8 in a manifest or a correctly hashed page" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-utf8") { dir =>
+            let path = "$dir/queue.json"
+            let bad = std.bytes.Bytes.with_capacity(64)
+            bad.push_str("{\"rows\":[],\"note\":\"")
+            bad.push_byte(255)
+            bad.push_str("\"}")
+            assert (try std.sys.Fs.write_atomic(path, bad.view_of())).is_ok()
+            let s = fixture()
+            load_queue(mut s, path)
+            assert s.queue_path == "$path.new" && !s.queue_dirty
+            let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, 64) else { assert false; return }
+            assert page_hash(raw.view_of()) == page_hash(bad.view_of())
+            assert (try std.sys.Fs.make_dir_all("$path.parts")).is_ok()
+            let key = page_hash(bad.view_of())
+            assert (try std.sys.Fs.write_atomic("$path.parts/$key", bad.view_of())).is_ok()
+            assert read_part(path, key) is .None
+        }).is_ok()
+    }
+}
+
+priv fn reject_last_page(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
     let s = fixture()
     s.queue_path = "$root/queue.json"
     s.connected = true
@@ -122,7 +145,7 @@ priv fn reject_last_page(root: str) needs { std.sys.Fs } {
 }
 
 test "Queue recovery keeps the first page private if the last one fails" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => reject_last_page(root) }).is_ok()
     }
 }
@@ -142,11 +165,11 @@ priv fn cached_folder(root: str) -> SolState needs { std.sys.Fs } {
 }
 
 test "Cached queue pages are recreated after a missing page or folder" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root =>
             let s = cached_folder(root)
             let folder = "${s.queue_path}.parts"
-            let id = s.running[0].checkpoint.children[0].clone()
+            let id = s.running[0].checkpoint.keys[0].children[0].clone()
             assert (try std.sys.Fs.remove("$folder/$id")).is_ok()
             checkpoint_queue(mut s, true)
             assert !s.queue_dirty && read_part(s.queue_path, id) is .Some(_)
@@ -165,7 +188,7 @@ test "Cached queue pages reject unexpected replacements before committing a new 
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root =>
             let s = cached_folder(root)
             let .Ok(before) = try std.sys.Fs.read_regular_bounded_nofollow(s.queue_path, 4096) else { assert false; return }
-            let file = "${s.queue_path}.parts/${s.running[0].checkpoint.children[0]}"
+            let file = "${s.queue_path}.parts/${s.running[0].checkpoint.keys[0].children[0]}"
             assert (try std.sys.Fs.write_atomic(file, "unrelated")).is_ok()
             checkpoint_queue(mut s, true)
             assert s.queue_dirty
@@ -181,12 +204,45 @@ test "Cached queue page repairs still belong to the previous manifest on a faile
     provide { std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root =>
             let s = cached_folder(root)
-            let id = s.running[0].checkpoint.children[0].clone()
+            let id = s.running[0].checkpoint.keys[0].children[0].clone()
             assert (try std.sys.Fs.remove("${s.queue_path}.parts/$id")).is_ok()
             assert (try std.sys.Fs.rename(s.queue_path, "$root/before")).is_ok()
             assert (try std.sys.Fs.make_dir_all(s.queue_path)).is_ok()
             checkpoint_queue(mut s, true)
             assert s.queue_dirty && read_part(s.queue_path, id) is .Some(_)
+        }).is_ok()
+    }
+}
+
+test "Queue recovery restores paired pages in order and rejects a damaged second page" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-pages") { dir =>
+            let path = "$dir/queue.json"
+            let writer = QueueWriter {
+                path: path.clone(), paged: true, available: std.Map.new<str, std.sys.Stat>(),
+                manifest: SavedQueue { version: 2, rows: [] },
+            }
+            for i in 0..129 {
+                let row = TransferRow {
+                    op: .Upload, host: "test", user: "anonymous", port: 21, local: "/a/$i", remote: "/b/$i",
+                }
+                let .Ok(key) = try write_file_page(mut writer, [saved_row(row, 0)]) else { assert false; return }
+                writer.manifest.pages.push(move key)
+            }
+            assert (try std.sys.Fs.write_atomic(path, std.json.encode(writer.manifest))).is_ok()
+            let s = fixture()
+            load_queue(mut s, path)
+            assert s.offline.len() == 129 && s.queue_parts.len() == 129
+            for i in 0..129 { assert s.offline[i].local == "/a/$i" }
+
+            // A valid digest with an invalid body still invalidates all earlier pages.
+            let .Ok(broken) = try write_part(mut writer, "[]") else { assert false; return }
+            writer.manifest.pages[127] = move broken
+            assert (try std.sys.Fs.write_atomic(path, std.json.encode(writer.manifest))).is_ok()
+            let t = fixture()
+            load_queue(mut t, path)
+            assert t.queue_path == "$path.new" && t.offline.is_empty() && t.queue_parts.is_empty()
         }).is_ok()
     }
 }

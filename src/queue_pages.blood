@@ -23,6 +23,12 @@ priv struct RowTag {
 
 priv struct RowCheckpoint {
     tag: Option<RowTag> = .None
+    // At most one entry. Only a page's first row and a folder with
+    // child pages need keys. Keep the tag inline for fast comparisons.
+    keys: Vec<PageKeys> = []
+}
+
+priv struct PageKeys {
     page: str = ""
     count: u64 = 0
     children: Vec<str> = []
@@ -39,8 +45,9 @@ priv struct QueueWriter {
 
 priv fn dirty_children(mut row: TransferRow, index: u64) {
     row.checkpoint.tag = .None
+    if row.checkpoint.keys.is_empty() { return }
     let n = index/PAGE_ROWS
-    if n < row.checkpoint.children.len() { row.checkpoint.children[n] = "" }
+    if n < row.checkpoint.keys[0].children.len() { row.checkpoint.keys[0].children[n] = "" }
 }
 
 priv fn page_hash(data: [u8]) -> str {
@@ -167,19 +174,20 @@ priv fn save_large_row(mut out: QueueWriter, mut row: TransferRow, outcome: u8) 
     needs { std.sys.Fs } fails { FtpError }
 {
     if row.children.len() <= PAGE_ROWS { return saved_row(row, outcome) }
+    if row.checkpoint.keys.is_empty() { row.checkpoint.keys = row_slot(PageKeys {}) }
     let header = saved_header(row, outcome)
     let first = 0u64
     while first < row.children.len() {
         let n = first/PAGE_ROWS
-        if n >= row.checkpoint.children.len() { row.checkpoint.children.push("") }
-        let key = row.checkpoint.children[n].clone()
+        if n >= row.checkpoint.keys[0].children.len() { row.checkpoint.keys[0].children.push("") }
+        let key = row.checkpoint.keys[0].children[n].clone()
         if key.is_empty() || !out.available.contains_str(key) {
             let files: Vec<ChildFile> = []
             for i in first..std.num.min(first + PAGE_ROWS, row.children.len()) {
                 files.push(save_child(row.children[i]))
             }
             key = write_part(mut out, std.json.encode(files))?
-            row.checkpoint.children[n] = key.clone()
+            row.checkpoint.keys[0].children[n] = key.clone()
         } else { let _ = out.parts.insert(key.clone()) }
         header.parts.push(move key)
         first += PAGE_ROWS
@@ -211,8 +219,9 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             }
             if empty { first = end; continue }
         }
-        let key = rows[first].checkpoint.page.clone()
-        let same = out.paged && out.available.contains_str(key) && rows[first].checkpoint.count == end - first
+        let key = if out.paged && rows[first].checkpoint.keys.get_view(0) is .Some(keys) &&
+                     keys.count == end - first { keys.page.clone() } else { "" }
+        let same = !key.is_empty() && out.available.contains_str(key)
         // History only grows at the end. A removal anywhere in this
         // page shifts its last member or replaces it with a new row.
         if same && section >= 3 {
@@ -228,11 +237,16 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             let _ = out.parts.insert(key.clone())
             out.manifest.pages.push(move key)
         } else {
-            rows[first].checkpoint.page = ""
             let page = Vec.with_capacity<SavedTransfer>(if out.paged { end-first } else { 0u64 })
             let reusable = true
             for i in first..end {
                 let tag = row_tag(rows[i], i, section)
+                // A shift can move a former page head into the interior.
+                // Large folders still need their own child page keys.
+                if !rows[i].checkpoint.keys.is_empty() {
+                    if i != first && rows[i].children.len() <= PAGE_ROWS { rows[i].checkpoint.keys = [] }
+                    else { rows[i].checkpoint.keys[0].page = "" }
+                }
                 if rows[i].scanned || !rows[i].children.is_empty() { reusable = false }
                 if !tag.omitted {
                     let item = save_large_row(mut out, mut rows[i], tag.outcome)?
@@ -242,11 +256,12 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             }
             if out.paged && !page.is_empty() {
                 let id = write_file_page(mut out, page)?
-                rows[first].checkpoint.page = id.clone()
+                if rows[first].checkpoint.keys.is_empty() { rows[first].checkpoint.keys = row_slot(PageKeys {}) }
+                rows[first].checkpoint.keys[0].page = id.clone()
                 // A folder page must also register its child pages.
-                rows[first].checkpoint.count = if reusable { end - first } else { 0u64 }
+                rows[first].checkpoint.keys[0].count = if reusable { end - first } else { 0u64 }
                 out.manifest.pages.push(move id)
-            } else { rows[first].checkpoint.page = "" }
+            }
         }
         first = end
     }
@@ -422,7 +437,7 @@ priv fn read_part(path: str, key: str) -> Option<str> needs { std.sys.Fs } {
         if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return .None }
     }
     let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow("$path.parts/$key", PAGE_LIMIT) else { return .None }
-    let .Ok(text) = try bytes.to_str() else { return .None }
+    let .Ok(text) = try std.bytes.Bytes.into_str(move bytes) else { return .None }
     if page_hash(text) != key { return .None }
     .Some(move text)
 }
@@ -451,26 +466,54 @@ priv fn restore_page(mut pending: SolState, path: str, move rows: Vec<SavedTrans
     restore_snapshot(mut pending, SavedQueue { rows: move rows })
 }
 
+priv fn decode_queue_page(data: str) -> Option<Vec<SavedTransfer>> {
+    let .Ok(page) = move (try std.json.decode<Vec<SavedTransfer>>(data)) else { return .None }
+    if page.is_empty() || page.len() > PAGE_ROWS { return .None }
+    .Some(move page)
+}
+
+priv fn restore_manifest_pages(mut pending: SolState, path: str, keys: Vec<str>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let parallel = keys.len() >= 128 && std.tasks.Tasks.width() > 1
+    let next = 0u64
+    while next < keys.len() {
+        let .Some(data) = restore_part(mut pending, path, keys[next]) else { return false }
+        next += 1
+        // Decode at most one ordinary page ahead. Read and verify every
+        // page on this worker and always apply rows in manifest order.
+        if parallel && next < keys.len() && data.len() <= 1048576 {
+            scope {
+                let decoded = fork { decode_queue_page(data) }
+                let following: Option<Vec<SavedTransfer>> =
+                    if restore_part(mut pending, path, keys[next]) is .Some(raw) { decode_queue_page(raw) } else { .None }
+                let .Some(first) = move std.tasks.Task.join_ok(move decoded) else { return false }
+                let .Some(second) = move following else { return false }
+                if !restore_page(mut pending, path, move first) || !restore_page(mut pending, path, move second) { return false }
+            }
+            next += 1
+        } else {
+            let .Some(page) = decode_queue_page(data) else { return false }
+            if !restore_page(mut pending, path, move page) { return false }
+        }
+    }
+    true
+}
+
 priv fn append_restored(mut dest: Vec<TransferRow>, move rows: Vec<TransferRow>) {
     if dest.is_empty() { dest = move rows }
     else { for row in move rows { dest.push(move row) } }
 }
 
-priv fn restore_disk_queue(mut s: SolState, path: str, text: str) -> bool needs { std.sys.Fs } {
+priv fn restore_disk_queue(mut s: SolState, path: str, text: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let .Ok(saved) = move (try std.json.decode<SavedQueue>(text)) else { return false }
     if saved.version == 1 { return restore_snapshot(mut s, move saved) }
     if saved.version != 2 || (!saved.pages.is_empty() && !saved.rows.is_empty()) { return false }
     let .Ok(st) = try std.sys.Fs.lstat("$path.parts") else { return false }
     if !(st.kind is .Dir) { return false }
-    // Convert one page at a time. Keep the final rows private until the
-    // last page validates, so a damaged tail cannot leak into a .new queue.
+    // Keep rows private until the last page validates so a damaged
+    // tail cannot leak into a .new queue.
     let pending = SolState {}
     if !saved.rows.is_empty() && !restore_page(mut pending, path, move saved.rows) { return false }
-    for key in saved.pages {
-        let .Some(data) = restore_part(mut pending, path, key) else { return false }
-        let .Ok(page) = move (try std.json.decode<Vec<SavedTransfer>>(data)) else { return false }
-        if page.is_empty() || page.len() > PAGE_ROWS || !restore_page(mut pending, path, move page) { return false }
-    }
+    if !restore_manifest_pages(mut pending, path, saved.pages) { return false }
     if pending.queue_parts.is_empty() { return false }
     append_restored(mut s.offline, move pending.offline)
     append_restored(mut s.failed, move pending.failed)

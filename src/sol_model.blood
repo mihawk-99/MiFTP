@@ -45,21 +45,28 @@ priv struct Site {
     keyring: bool = false
 }
 
+// Optional row data needs a single allocation only when present.
+// A vector literal reserves four entries, even for a single sync plan.
+priv fn row_slot<T>(move value: T) -> Vec<T> {
+    let slot = Vec.with_capacity<T>(1)
+    slot.push(move value)
+    slot
+}
+
 priv struct TransferRow {
-    start_utc: i64 = 0
     completed_in: u64 = 0
     origin: Option<QueueOrigin> = .None
     search: PathMatches = PathMatches {}
     selected: bool = false
     expanded: bool = false
-    filters: Option<TransferFilters> = .None
     checkpoint: RowCheckpoint = RowCheckpoint {}
     incomplete_scan: bool = false
     verify: bool = false
     verify_existing: bool = false
     preserve_time: bool = true
-    // At most one sync plan. Keep its two TreeItems out of ordinary rows
-    // and the empty slots left as a large batch moves into history.
+    // Each vector holds at most one value. Ordinary files and the empty
+    // slots left in a large batch as it moves into history need neither.
+    filters: Vec<TransferFilters> = []
     plan: Vec<SavedPlan> = []
     stage_id: str = ""
     tab_id: u64 = 0
@@ -79,7 +86,6 @@ priv struct TransferRow {
     cancelled: bool = false
     child_cancelled: bool = false
     recovering: bool = false
-    children: Vec<ChildFile> = []
     scanned: bool = false
     remaining_dirs: Vec<str> = []
     rank: u64 = 0
@@ -90,6 +96,9 @@ priv struct TransferRow {
     progress: f64 = 0.0
     speed: str = ""
     transferred: u64 = 0
+    // Keep the fields read on every checkpoint close together.
+    children: Vec<ChildFile> = []
+    start_utc: i64 = 0
     size: u64 = 0
 }
 
@@ -103,7 +112,7 @@ priv fn transfer_header(job: SolJob, i: u64) -> TransferRow {
     TransferRow {
         origin: selection_origin(job, i), expanded: job.expanded,
         selected: job.picks.contains(i),
-        filters: if has_exclusions(job.filters) { .Some(job.filters.clone()) } else { .None },
+        filters: if has_exclusions(job.filters) { row_slot(job.filters.clone()) } else { [] },
         op: job.op, tab_id: job.tab_id, host: job.cfg.host.clone(), port: job.cfg.port,
         user: job.cfg.user.clone(), protocol: job.cfg.protocol.clone(), encoding: job.cfg.encoding.clone(),
         preserve_time: job.opts.preserve_mtime,

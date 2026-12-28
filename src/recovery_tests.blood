@@ -290,7 +290,7 @@ test "An interrupted folder keeps its discovery stack and completed children thr
     assert row.children[1].outcome == 0 && !row.children[1].active
 }
 
-priv fn page_roundtrip(root: str) needs { std.sys.Fs } {
+priv fn page_roundtrip(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
     let s = fixture()
     s.connected = true
     s.queue_path = "$root/queue.json"
@@ -302,12 +302,12 @@ priv fn page_roundtrip(root: str) needs { std.sys.Fs } {
     }
     checkpoint_queue(mut s, true)
     assert !s.queue_dirty && s.queue_parts.len() == 3
-    let before = s.running[0].checkpoint.children.clone()
+    let before = s.running[0].checkpoint.keys[0].children.clone()
     s.running[0].children[801].outcome = FILE_OK
     dirty_children(mut s.running[0], 801)
     s.queue_dirty = true
     checkpoint_queue(mut s, true)
-    let after = s.running[0].checkpoint.children
+    let after = s.running[0].checkpoint.keys[0].children
     assert !s.queue_dirty && after[0] == before[0] && after[2] == before[2] && after[1] != before[1]
     assert (try std.sys.Fs.exists("$root/queue.json.parts/${before[1]}")).ok() == .Some(false)
     let other = fixture()
@@ -345,18 +345,54 @@ priv fn page_roundtrip(root: str) needs { std.sys.Fs } {
     enqueue(mut many, .Upload, move paths, "/data")
     checkpoint_queue(mut many, true)
     assert many.queue_parts.len() == 3
-    let original = many.running[0].checkpoint.page.clone()
+    for i in 0..many.running.len() {
+        assert many.running[i].checkpoint.keys.len() == (if i % PAGE_ROWS == 0 { 1u64 } else { 0u64 })
+        assert many.running[i].filters.is_empty()
+    }
+    let original = many.running[0].checkpoint.keys[0].page.clone()
     adjust_waiting(mut many, 1200, .Pause)
     checkpoint_queue(mut many, true)
-    assert many.running[0].checkpoint.page == original
+    assert many.running[0].checkpoint.keys[0].page == original
     let restored = fixture()
     load_queue(mut restored, many.queue_path)
     assert restored.offline.len() == 1500 && restored.offline[1200].paused
     assert !restored.offline[1201].paused
+    // After a shift former page heads must not accumulate stale keys.
+    restored.offline[7].filters = row_slot(TransferFilters { folders: ".cache", files: "*.tmp" })
+    // Both folders will lead a page after the first removal. Only the
+    // larger folder needs cached child pages after it moves off the boundary.
+    for i in [PAGE_ROWS + 1, 2*PAGE_ROWS + 1] {
+        restored.offline[i].scanned = true
+        restored.offline[i].recovering = true
+        let count = if i < 2*PAGE_ROWS { 1u64 } else { PAGE_ROWS + 1 }
+        for n in 0..count {
+            restored.offline[i].children.push(ChildFile { name: "leaf$n", size: 1 })
+        }
+    }
+    for _ in 0..3 {
+        let _ = try restored.offline.remove(0)
+        queue_changed(mut restored)
+        checkpoint_queue(mut restored, true)
+        assert !restored.queue_dirty
+        for i in 0..restored.offline.len() {
+            let row: view TransferRow = restored.offline[i]
+            if row.children.len() > PAGE_ROWS {
+                assert row.checkpoint.keys[0].children.len() == 2
+                assert row.checkpoint.keys[0].page.is_empty() == (i % PAGE_ROWS != 0)
+            } else { assert row.checkpoint.keys.is_empty() == (i % PAGE_ROWS != 0) }
+        }
+    }
+    let shifted = fixture()
+    load_queue(mut shifted, restored.queue_path)
+    assert shifted.offline.len() == 1497 && shifted.offline[1197].paused
+    assert shifted.offline[4].filters == restored.offline[4].filters && shifted.offline[4].filters.cap() == 1
+    assert shifted.offline[3].filters.is_empty() && shifted.offline[5].filters.is_empty()
+    assert shifted.offline[PAGE_ROWS-2].children[0].name == "leaf0"
+    assert shifted.offline[2*PAGE_ROWS-2].children[PAGE_ROWS].name == "leaf$PAGE_ROWS"
 }
 
 test "Queue checkpoints replace only changed pages and reject corrupt page data" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pages") { root => page_roundtrip(root) }).is_ok()
     }
 }
@@ -449,7 +485,7 @@ test "Reset layout preserves connection, capacity and direction preferences and 
     assert t.prefs.timeout == 105 && t.prefs.port_wait == 8
 }
 
-priv fn waiting_checkpoint_test(root: str, count: u64) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn waiting_checkpoint_test(root: str, count: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
     let s = fixture()
     s.connected = true
     s.paused = true
@@ -483,13 +519,13 @@ priv fn waiting_checkpoint_test(root: str, count: u64) needs { std.sys.Fs, std.s
 }
 
 test "Waiting batches retain exact order and changed priorities across repeated checkpoints" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1500u64 }
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-pending") { root => waiting_checkpoint_test(root, n) }).is_ok()
     }
 }
 
-priv fn waiting_write_failure(root: str) needs { std.sys.Fs } {
+priv fn waiting_write_failure(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
     let s = fixture()
     s.connected = true
     s.paused = true
@@ -523,12 +559,12 @@ priv fn waiting_write_failure(root: str) needs { std.sys.Fs } {
 }
 
 test "A blocked checkpoint leaves every waiting job in order and retries all child pages" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-queue") { root => waiting_write_failure(root) }).is_ok()
     }
 }
 
-priv fn queue_window_test(root: str) needs { std.sys.Fs } {
+priv fn queue_window_test(root: str) needs { std.tasks.Tasks, std.sys.Fs } {
     let path = "$root/miftp/queue.json"
     let main = fixture()
     let second = fixture()
@@ -560,7 +596,7 @@ priv fn queue_window_test(root: str) needs { std.sys.Fs } {
 }
 
 test "French recovery messages preserve both paths including placeholder characters" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-notice") { root =>
             let s = fixture()
             s.prefs.french = true
@@ -575,7 +611,7 @@ test "French recovery messages preserve both paths including placeholder charact
 }
 
 test "Concurrent desktop queues retain their locks across checkpoint replacement" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         assert (try std.test.with_temp_dir_in("/tmp", "miftp-windows") { root => queue_window_test(root) }).is_ok()
     }
 }
@@ -642,4 +678,19 @@ test "Windows queue recovery binds a saved sync plan to its original drive" {
     assert restore_queue(mut t, text, .Windows)
     let restored = row_job(t, t.offline[0])
     assert restored.approved && restored.local == "E:/photos" && restored.remote == "/backups"
+}
+
+test "Queue recovery checks canonical paths without allocating for each transfer" {
+    for prefix in ["", "/", "//", "/valid/", "/./", "/../", "/中/", "/a//b/", "/a/./b/", "/a/../b/", "/.hidden/"] {
+        for leaf in ["", ".", "..", "...", "text", "a/b", "a/", "a/.", "a/..", "tab\t", "line\n", "a\rb", "a\0b", "\\", "é"] {
+            let path = "$prefix$leaf"
+            let valid = path.starts_with("/") && valid_setting(path) && std.path.normalize(path) == path && listing_name(basename_of(path))
+            assert valid_queue_path(path) == valid
+        }
+    }
+    let paths: Vec<str> = []
+    for i in 0..1024 { paths.push("/local/étoile/documents/long-file-name-$i.txt") }
+    let before = std.perf.heap_allocs()
+    for path in paths { assert valid_queue_path(path) }
+    assert std.perf.heap_allocs() - before < 64
 }
