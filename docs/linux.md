@@ -95,6 +95,8 @@ MiFTP chooses this automatically for eligible new folders with at least 128 regu
 
 Keep other writers out of the temporary folder. FTP cannot lock a name between a check and a write or rename. If the app closes, open it again with the same account and resume the queue. MiFTP checks the saved inventory and compares the contents of previously uploaded files before sending missing ones. If a file is incomplete or has changed, MiFTP leaves it in place. Review the path in the error, move the conflicting file aside if appropriate and retry. A cancelled transfer can leave a temporary folder on the server.
 
+When you reconnect or choose **Retry all**, separate files from different local folders can share FTP connections and directory listings if they have the same destination and compatible settings. You can still select, pause or cancel each file separately. A local file that has turned into a folder is flagged for review.
+
 ## Test
 
 See [the listing compatibility checks](compatibility.md), [desktop transfers compared with FileZilla](benchmarks.md), [large queue measurements](scale.md) and [packaging and signature checks](packaging.md).

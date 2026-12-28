@@ -382,6 +382,55 @@ class FolderUpload(unittest.TestCase):
         self.check_tree()
         self.assertEqual(self.commands["RNTO"], 256)
 
+    def test_restored_files_share_remote_listing_across_local_folders(self):
+        self.target.mkdir()
+        initial = json.loads(self.queue.read_text())
+        base, = initial["rows"]
+        rows = []
+        for i, path in enumerate(sorted(self.source.iterdir())):
+            directory = self.source / f"source-{i}"
+            directory.mkdir()
+            source = path.rename(directory / path.name)
+            info = source.stat()
+            rows.append(dict(base, local=str(source), remote="/photos/" + path.name,
+                             origin=dict(dir=False, modified=info.st_mtime_ns), size=info.st_size,
+                             started=True, policy="resume"))
+        initial["rows"] = rows
+        self.queue.write_text(json.dumps(initial))
+        # A changed source fails just that row. A new directory in a
+        # formerly selected file's place must not be uploaded recursively.
+        changed = Path(rows[39]["local"])
+        changed.write_bytes(b"changed after interruption")
+        replaced = Path(rows[179]["local"])
+        replaced.unlink()
+        replaced.mkdir()
+        (replaced / "unselected").write_bytes(b"stay local")
+        client = self.launch()
+
+        def settled():
+            saved = read_queue(self.queue)
+            return len(saved) == len(rows) and all(r["outcome"] for r in saved)
+
+        wait_for(client, settled, "uploads from separate local folders", timeout=30)
+        history = {r["local"]: r for r in read_queue(self.queue)}
+        self.assertEqual(len(history), len(rows))
+        for row in rows:
+            source = Path(row["local"])
+            remote = self.target / source.name
+            result = history[str(source)]
+            self.assertEqual(result["remote"], row["remote"])
+            if source in (changed, replaced):
+                self.assertEqual(result["outcome"], 4)
+                self.assertFalse(remote.exists())
+            else:
+                self.assertEqual(result["outcome"], 1)
+                self.assertEqual(remote.read_bytes(), source.read_bytes())
+                self.assertEqual(remote.stat().st_mtime_ns, row["origin"]["modified"])
+        self.assertEqual(len(list(self.target.iterdir())), 254)
+        self.assertEqual(self.commands["STOR"], 254)
+        self.assertLess(self.commands["USER"], 16, self.commands)
+        self.assertLess(self.commands["LIST"] + self.commands["MLSD"], 32, self.commands)
+
     def test_ambiguous_missing_reply_keeps_per_file_publication(self):
         def refuse(handler, cmd, arg):
             if cmd == "MLST" and not Path(handler.fs.ftp2fs(arg)).exists():

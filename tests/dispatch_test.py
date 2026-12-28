@@ -4,6 +4,7 @@
 """Time independent desktop transfers, including startup and the final saved history."""
 
 import argparse
+from collections import Counter
 import json
 import logging
 import os
@@ -21,15 +22,16 @@ from pyftpdlib.ioloop import IOLoop
 from pyftpdlib.servers import FTPServer, ThreadedFTPServer
 
 from restart_test import BINARY, stop
-from scale_test import page
+from scale_test import page, write_paged_queue
 
 
-def run(root, binary, workers, count, delay, upload, require_full):
+def run(root, binary, workers, count, delay, upload, require_full, known_files=False):
     queue = root / "config/miftp/queue.json"
     remote = root / "remote"
     queue.parent.mkdir(parents=True)
     remote.mkdir()
     arrivals = []
+    commands = Counter()
     active = peak = 0
     lock = threading.Lock()
     filled = threading.Event()
@@ -44,6 +46,8 @@ def run(root, binary, workers, count, delay, upload, require_full):
 
         def pre_process_command(self, line, cmd, arg):
             nonlocal active, peak
+            if known_files:
+                commands[cmd] += 1
             if cmd == command:
                 with lock:
                     arrivals.append(time.monotonic())
@@ -63,6 +67,8 @@ def run(root, binary, workers, count, delay, upload, require_full):
                         active -= 1
             return super().pre_process_command(line, cmd, arg)
 
+    if count > 14000:
+        Handler.passive_ports = range(20000, 20256)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         Handler.authorizer.add_anonymous(str(remote), perm="elradfmwMT")
@@ -75,8 +81,9 @@ def run(root, binary, workers, count, delay, upload, require_full):
         expected, rows = {}, []
         for i in range(count):
             name = f"file-{i:03}"
-            data = bytes([i % 256]) * 2048
-            # Different local parents prevent merging on restore.
+            data = i.to_bytes(4, "little") * 512
+            # Different local parents and unknown source types keep the
+            # default rows independent. The file-only case can share work.
             local = root / "local" / f"group-{i:03}" / name
             local.parent.mkdir(parents=True)
             source, target = (local, remote / name) if upload else (remote / name, local)
@@ -85,7 +92,14 @@ def run(root, binary, workers, count, delay, upload, require_full):
             rows.append(dict(host="127.0.0.1", port=port, user="anonymous", protocol="ftp",
                              local=str(local), remote="/" + name, upload=upload, size=len(data), priority=2,
                              paused=False, started=True, outcome=0, verify=False, policy="resume"))
-        queue.write_text(json.dumps(dict(version=1, rows=rows)))
+            if known_files:
+                stamp = (1600000000 + i) * 10**9
+                os.utime(source, ns=(stamp, stamp))
+                rows[-1]["origin"] = dict(dir=False, modified=stamp)
+        if count > 512:
+            write_paged_queue(queue, rows)
+        else:
+            queue.write_text(json.dumps(dict(version=1, rows=rows)))
         env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
                    XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"),
                    SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
@@ -100,7 +114,13 @@ def run(root, binary, workers, count, delay, upload, require_full):
                 assert child.poll() is None, f"Desktop exited early with {child.returncode}"
                 # Finished rows can move to a content-addressed page even
                 # when the starting manifest fit inline. Check page digests
-                # once per snapshot, outside the 3 ms polling loop.
+                # once per snapshot. Avoid repeatedly reading a large
+                # history while uploads are still reaching the server.
+                if count > 512 and len(arrivals) < count:
+                    last = arrivals[-1] if arrivals else start
+                    if time.monotonic() < min(deadline, last + 20):
+                        time.sleep(.03)
+                        continue
                 snapshot = queue.read_bytes()
                 if snapshot != previous:
                     manifest = json.loads(snapshot)
@@ -121,12 +141,20 @@ def run(root, binary, workers, count, delay, upload, require_full):
                 time.sleep(.003)
             errors = [(r["remote"], r.get("reason", "")) for r in saved if r["outcome"] != 1]
             assert not errors, (peak, len(arrivals), errors[:2])
-            assert sorted(row["local"] for row in saved) == sorted(row["local"] for row in rows)
+            assert sorted((r["local"], r["remote"]) for r in saved) == sorted((r["local"], r["remote"]) for r in rows)
+            if known_files:
+                assert set(remote.iterdir()) == set(expected)
+                for r in rows:
+                    dst = remote / r["remote"].lstrip("/")
+                    assert not dst.is_symlink() and dst.stat().st_mtime_ns == r["origin"]["modified"]
             assert len(arrivals) == count, (len(arrivals), count)
             assert peak <= workers and (not require_full or peak == workers), (peak, workers)
             for target, data in expected.items():
                 assert target.read_bytes() == data, target
             assert not list(root.rglob("*.part"))
+            if known_files:
+                print(f"{binary} {count} files, {commands['USER']} logins, "
+                      f"{commands['MLSD'] + commands['LIST']} listings, {end-start:.4f} s")
             return peak, (arrivals[workers - 1] - arrivals[0]) * 1000, (end - start) * 1000
         finally:
             stop(child)
@@ -143,11 +171,16 @@ def main():
     parser.add_argument("--files", type=int, default=12)
     parser.add_argument("--delay-ms", type=int, default=0, help="Delay each STOR or RETR request")
     parser.add_argument("--require-full", action="store_true", help="Hold requests until the worker limit is reached")
+    parser.add_argument("--known-files", action="store_true",
+                        help="Restore files from distinct local folders into one FTP directory (upload only)")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--direction", choices=("upload", "download", "both"), default="both")
     args = parser.parse_args()
-    if not (1 <= args.workers <= 128 and args.workers <= args.files <= 512 and args.runs >= 1 and 0 <= args.delay_ms <= 5000):
-        parser.error("Use 1–128 workers, at least as many files (up to 512), a positive run count and a 0–5000 ms delay")
+    if args.known_files and (args.direction != "upload" or args.require_full or args.delay_ms):
+        parser.error("--known-files needs --direction upload without --require-full or --delay-ms")
+    limit = 100000 if args.known_files else 512
+    if not (1 <= args.workers <= 128 and args.workers <= args.files <= limit and args.runs >= 1 and 0 <= args.delay_ms <= 5000):
+        parser.error(f"Use 1–128 workers, at least as many files (up to {limit}), a positive run count and a 0–5000 ms delay")
     logging.disable(logging.CRITICAL)
     for direction in ("download", "upload"):
         if args.direction not in ("both", direction):
@@ -157,7 +190,7 @@ def main():
             for binary in (reversed(results) if n % 2 else results):
                 with tempfile.TemporaryDirectory(prefix="miftp-dispatch-") as folder:
                     sample = run(Path(folder), binary, args.workers, args.files, args.delay_ms / 1000,
-                                 direction == "upload", args.require_full)
+                                 direction == "upload", args.require_full, args.known_files)
                     results[binary].append(sample)
         for binary, runs in results.items():
             peaks, fill, total = zip(*runs)

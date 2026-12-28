@@ -6,112 +6,105 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/anomalyco/blood"><img src="docs/artwork/badges/blood.svg" alt="Programming language — Blood"></a>
-  <a href="docs/linux.md#build-and-install"><img src="docs/artwork/badges/platform.svg" alt="Platform — Linux"></a>
-  <a href="#your-first-transfer"><img src="docs/artwork/badges/controls.svg" alt="Controls — Drag and drop"></a>
-  <a href="#the-transfer-queue"><img src="docs/artwork/badges/transfers.svg" alt="Transfer 1 to 128 files at once"></a>
-  <a href="LICENSE"><img src="docs/artwork/badges/license.svg" alt="License — GNU GPL v3 only"></a>
+  <strong>A free, open-source desktop client for FTP, FTPS and SFTP</strong><br>
+  Manage multiple servers, transfer entire folders and pick up where you left off.
 </p>
 
 <p align="center">
-  <strong>A free, open-source FTP, FTPS and SFTP client for Linux</strong><br>
-  Created by <a href="https://github.com/mihawk-99">mihawk-99</a> &nbsp;·&nbsp; <a href="https://x.com/Mihawk9_9">@Mihawk9_9 on X</a>
+  <a href="https://github.com/anomalyco/blood"><img src="docs/artwork/badges/blood.svg" alt="Written in Blood"></a>
+  <a href="#your-first-transfer"><img src="docs/artwork/badges/controls.svg" alt="Drag and drop"></a>
+  <a href="#the-transfer-queue"><img src="docs/artwork/badges/transfers.svg" alt="1 to 128 simultaneous transfers"></a>
+  <a href="LICENSE"><img src="docs/artwork/badges/license.svg" alt="GNU GPL version 3 only"></a>
 </p>
 
 <p align="center">
-  <a href="README.fr.md" lang="fr">Français</a> &nbsp;·&nbsp;
-  <a href="docs/linux.md#build-and-install">Linux setup</a> &nbsp;·&nbsp;
-  <a href="#your-first-transfer">First transfer</a> &nbsp;·&nbsp;
-  <a href="#the-transfer-queue">Transfer queue</a> &nbsp;·&nbsp;
-  <a href="#common-questions">Common questions</a> &nbsp;·&nbsp;
-  <a href="docs/desktop.md">Desktop guide</a>
+  <a href="docs/linux.md#build-and-install"><strong>Install&nbsp;MiFTP</strong></a> &nbsp;·&nbsp;
+  <a href="#your-first-transfer">Quick&nbsp;start</a> &nbsp;·&nbsp;
+  <a href="docs/desktop.md">User&nbsp;guide</a> &nbsp;·&nbsp;
+  <a href="docs/benchmarks.md">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="README.fr.md" lang="fr">Français</a>
 </p>
 
-MiFTP puts **your local files on the left** and **the server’s files on the right**. Drag the selected `backup.zip` into **Downloads** to save a copy on your computer. The original stays on the server.
-
-<a href="docs/sol.png">
-  <img src="docs/sol.png" width="100%" alt="MiFTP with the local Downloads folder on the left, backup.zip selected on the server on the right, and the transfer queue below.">
+<a href="docs/progress.png">
+  <img src="docs/progress.png" width="100%" alt="MiFTP uploading a backup. The computer is on the left, the server is on the right, and three files in the queue show individual speeds and time remaining.">
 </a>
 
 <p align="center">
-  <a href="docs/sol.png">Sol blue</a> &nbsp;·&nbsp;
-  <a href="docs/classic.png">Classic light</a> &nbsp;·&nbsp;
-  <a href="docs/progress.png">Transfers in progress</a>
+  <a href="docs/sol.png">Sol&nbsp;blue</a> &nbsp;·&nbsp;
+  <a href="docs/classic.png">Classic&nbsp;light</a> &nbsp;·&nbsp;
+  <a href="docs/manager.png">Site&nbsp;Manager</a> &nbsp;·&nbsp;
+  <a href="docs/synchronize.png">Folder&nbsp;comparison</a>
 </p>
 
 ## Your first transfer
 
-Follow the [Linux setup guide](docs/linux.md#build-and-install), then open **MiFTP** from your applications menu.
+MiFTP puts **your computer on the left** and **the server on the right**. You can browse both sides while files transfer in the background.
 
-1. **Connect.** Choose **FTP**, **FTPS** or **SFTP** from the protocol menu to the right of **Quickconnect**. Enter the host, login details and port your provider gave you, then click **Quickconnect**. [Connection help](docs/desktop.md#connect)
-2. **Open a folder on each side.** Double-click a folder under **Local site** on your computer and another under **Remote site** on the server.
-3. **Drag a file or folder.** Drag left to right to **upload**, or right to left to **download**. Finished copies appear under **Successful transfers**.
+1. **Connect to a server.** Choose FTP, FTPS or SFTP beside **Quickconnect**. Enter the address, port and sign-in details from your provider, then click **Quickconnect**.
+2. **Open your folders.** Choose a folder under **Local site** and another under **Remote site**. Hold <kbd>Ctrl</kbd> to select individual files or <kbd>Shift</kbd> to select a range.
+3. **Drag to copy.** Drag right to upload or left to download. You can also [drag files from your file manager](docs/desktop.md#move-copy-and-delete) into **Remote site**. The originals stay in place.
 
-> [!TIP]
-> MiFTP remembers your last connection. Click **Quickconnect** to return and enter your password if asked. To save several servers, open [Site Manager](docs/manager.png) with <kbd>Ctrl</kbd> + <kbd>S</kbd>.
+MiFTP remembers your last successful connection. Use [Site Manager](docs/desktop.md#site-manager) to save more servers, choose a starting folder for each one and open them in [separate tabs](docs/tabs.png).
 
 ## The transfer queue
 
-Keep browsing while files copy. The queue at the bottom shows [progress and speed for each file](docs/progress.png).
+Track each file’s progress, speed and time remaining. Finished copies appear under **Successful transfers**.
 
-| Task | What to do |
-|---|---|
-| Copy several files | <kbd>Ctrl</kbd> + click to pick files or <kbd>Shift</kbd> + click for a range. Drag the selection. |
-| Select a range with the mouse | Drag down the **Filesize** column. Then drag a selected **filename** to the other side. |
-| Find a file | Click inside a file list and type the first letters of its name. Repeat one letter to cycle through matches. |
-| Find a transfer | Type part of its name in [Search transfers](docs/queue-filter.png). |
-| Pause one file | Click pause on its row. If you started a folder transfer, [expand the folder](docs/child-controls.png) first. Other files keep moving. |
-| Resume after closing | Reopen MiFTP and reconnect to the same account. |
-| Retry failed files | Open **Failed transfers** and choose **Retry all**. |
+| What you want to do | How to do it |
+| --- | --- |
+| Find one file in a large batch | Enter part of its name in [Search transfers](docs/queue-filter.png). |
+| Pause a file while the others continue | [Expand its folder](docs/child-controls.png) and pause that file’s row. |
+| Continue after an interruption | Reopen MiFTP and reconnect to the same account to [restore unfinished transfers](docs/desktop.md#recover-unfinished-transfers). |
+| Retry only the files that failed | Open **Failed transfers** and choose **Retry all**. |
 
-**Copying thousands of small files?** MiFTP copies up to 16 files at once by default. Before starting, connect and open **Transfer → [Transfer settings](docs/settings.png)**. Choose **[Find optimized settings](docs/desktop.md#find-optimized-settings)** or set **Maximum simultaneous transfers** to a number from 1 to 128.
+### Large uploads
 
-**Need more room for long names?** Drag the middle divider. Double-click it to give both sides the same width. Hover over a shortened name to read it in full.
+MiFTP starts with a limit of **16 simultaneous transfers**. Open **Transfer → [Transfer settings](docs/settings.png)** to choose a limit from 1 to 128. With a server connected, [Find optimized settings](docs/desktop.md#find-optimized-settings) tests your connection and saves separate recommendations for uploads and downloads.
 
-## Schedule a copy
+> **One million files in under ten minutes.** In two local FTP tests, MiFTP uploaded a folder of one million small files in **9 min 37 s** and **9 min 30 s**. Each test used eight simultaneous transfers with 1 KiB files, then checked every name, byte and modification date. [See the test setup and full results](docs/benchmarks.md#sustained-speed).
 
-To start later, select the files and press <kbd>Ctrl</kbd> + <kbd>J</kbd>. [Pick a time or a delay](docs/schedule.png), then click **Schedule**.
+## Keep folders in sync
 
-To copy new files regularly, open both folders and choose **Transfer → [Recurring sync…](docs/repeat.png)**. Pick a direction and interval, leave **New only** on to keep existing copies, then choose **Save and run**.
+[Compare two folders](docs/sync.md) before copying. Review which files are new, which have changed and which would be replaced. Choose **New only** to leave existing files untouched, or [exclude files and folders](docs/desktop.md#exclusion-filters) you never want to transfer.
 
-Keep MiFTP open with the server connected in the active tab. To review differences before copying, open the [folder comparison](docs/sync.md) with <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd>.
+[Schedule a transfer](docs/scheduling.md) for later or set up a [recurring sync](docs/sync.md#repeat-a-sync) for regular updates. Keep MiFTP open with the server connected in the active tab.
 
 ## Common questions
 
 <details>
-<summary><strong>What if the file already exists?</strong></summary>
+<summary><strong>Can I bring over my saved sites?</strong></summary>
 
-Choose **Rename / keep both** to give the incoming copy a numbered name. **Skip existing** leaves the destination untouched. Choose **Replace** only if you want to overwrite the existing file.
-
-</details>
-
-<details>
-<summary><strong>Can I import my FileZilla sites?</strong></summary>
-
-Yes. Open **Site Manager → Import**, choose your FileZilla XML file and [review the list](docs/import-sites.png). Passwords stay out of the import. [See which connections are supported](docs/desktop.md#import-and-export-sites).
+Yes. In **Site Manager**, choose **Import** and select a MiFTP or FileZilla export. [Review the sites](docs/import-sites.png) before saving them. MiFTP leaves passwords out of the import. [Import and export guide](docs/desktop.md#import-and-export-sites)
 
 </details>
 
 <details>
-<summary><strong>Can I drag files into Dolphin?</strong></summary>
+<summary><strong>What happens if a file already exists?</strong></summary>
 
-Yes. Drag files from **Remote site** into a local Dolphin folder. For other file managers, right-click the selection, choose **Prepare desktop copy** and wait for **Desktop copy ready** before dragging. [More about desktop drops](docs/desktop.md#move-copy-and-delete).
+Choose **Rename / keep both** to save a numbered copy or **Skip existing** to leave the destination untouched. Choose **Replace** only when you want to overwrite it. [Compare all conflict options](docs/desktop.md#when-a-file-already-exists)
 
 </details>
 
 <details>
-<summary><strong>Why can’t I connect to the server?</strong></summary>
+<summary><strong>How can I check that the copy matches the original?</strong></summary>
 
-Check the server address, port and connection type against the details your provider or administrator gave you. The message log above the folders shows what went wrong. [Check your connection settings](docs/desktop.md#connect).
+Turn on **Verify SHA-256** in [Transfer settings](docs/desktop.md#transfer-settings). MiFTP compares the contents before putting the copy in place. If the server cannot calculate the checksum, MiFTP reads the remote file back, which uses extra bandwidth.
+
+</details>
+
+<details>
+<summary><strong>How do I connect with an SSH key?</strong></summary>
+
+Select **SFTP** in Site Manager. Choose a private key or [use your SSH agent](docs/agent.png). Check the server fingerprint with your provider before accepting it. [Connection guide](docs/desktop.md#connect)
 
 </details>
 
 <p align="center"><img src="docs/artwork/butterfly-line.svg" width="100%" alt=""></p>
 
 <p align="center">
-  <a href="docs/desktop.md#work-with-files">Shortcuts</a> &nbsp;·&nbsp;
-  <a href="https://github.com/mihawk-99/MiFTP/issues">Report a problem</a> &nbsp;·&nbsp;
+  <a href="docs/desktop.md#work-with-files">Keyboard shortcuts</a> &nbsp;·&nbsp;
+  <a href="https://github.com/mihawk-99/MiFTP/issues">Report an issue</a> &nbsp;·&nbsp;
   <a href="assets/sol/README.md">Artwork</a> &nbsp;·&nbsp;
   <a href="LICENSE">GNU GPL v3</a><br>
-  © 2026 <a href="https://github.com/mihawk-99">Mihawk</a>
+  © 2026 <a href="https://github.com/mihawk-99">Mihawk</a> &nbsp;·&nbsp; <a href="https://x.com/Mihawk9_9">@Mihawk9_9</a>
 </p>

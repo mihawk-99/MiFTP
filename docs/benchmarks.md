@@ -5,6 +5,25 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 28 · Restoring uploads from many local folders
+
+When many separate files are waiting for the same FTP destination, MiFTP can now share one set of workers and one view of the destination across local folders. Each row keeps its own source path, size, date, selection and outcome. This test starts with a saved desktop queue, one 2 KiB file per local folder and eight workers. It measures process startup through the final saved history, including sign-in. The server is pyftpdlib 2.0.1 on isolated loopback.
+
+| Saved files | Build | Runs | Median time | Logins per run | Directory listings per run |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 512 | Previous (`98d049e`) | 5 | 12.90 s | 1,025 | 3,848–3,940 |
+| 512 | Updated (`fbd83980392a`) | 5 | 1.08 s | 10 | 8 |
+| 100,000 | Updated (`fbd83980392a`) | 2 | 73.79 s | 10 | 8 |
+
+The 512-file runs alternated client order. The updated build took 0.46–1.88 seconds and the previous build took 10.33–16.07 seconds under varying load. The two large runs took 74.15 and 73.43 seconds. The test checked every local and remote path, saved outcome, byte and modification date. A separate test replaced one source with a directory and edited another. The desktop flagged both rows, uploaded the remaining 254 and left the unselected directory alone. There was no FileZilla comparison for restoring MiFTP’s queue.
+
+Only compatible rows with known regular files and distinct destination names share work across local folders. A different account, destination, policy, priority, schedule or saved transfer identity starts a separate batch. Folder jobs, renamed files, synchronization plans, filtered transfers and entries with unknown source types retain their previous grouping rules.
+
+```sh
+python3 tests/dispatch_test.py ./miftp ./previous --direction upload --known-files --workers 8 --files 512 --runs 5
+python3 tests/dispatch_test.py ./miftp --direction upload --known-files --workers 8 --files 100000 --runs 2
+```
+
 ## December 28 · Uploading large folders of small files
 
 On the Linux desktop, MiFTP can upload an eligible new folder to a temporary sibling and publish it with one rename. The queue saves the file inventory and the identities of the temporary directories before the first upload. A final check covers the names, types, sizes and modification dates. [Using the folder upload and recovering after an interruption](linux.md#uploading-large-folders-from-the-desktop) explains when this applies.
@@ -35,7 +54,14 @@ On an unmodified Linux build of ftpsrv (SHA-256 prefix `d5280ad620dd`), the rele
 
 ### Sustained speed
 
-In a single million-file run, the release build averaged **1,734 files per second** from the desktop command to publication. The data transfers took 557.06 seconds. The complete upload took 576.85 seconds, or **583.12 seconds** including the final queue save. The client's peak resident memory was **475.75 MiB**. The server recorded 1,000,000 uploads, 1,000,000 timestamp updates and one rename. Neither comparison client ran the million-file workload.
+Two Linux builds each uploaded a new folder of one million 1 KiB files once, using eight simultaneous transfers on the same local FTP server. Each run recorded exactly 1,000,000 uploads, 1,000,000 timestamp updates and one directory rename. The harness independently verified every path, file content and modification date. Neither comparison client ran this workload.
+
+| MiFTP build (SHA-256 prefix) | Data transfers | Desktop command to publication | Including final queue save | Files/s to publication | Peak resident memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `7fc73d18887a` | 557.06 s | 576.85 s | 583.12 s | 1,734 | 475.75 MiB |
+| `fbd83980392a` | 551.81 s | 570.14 s | 578.15 s | 1,754 | 480.62 MiB |
+
+The second run used the build with the queue restoration change described above. A single run per build cannot establish a speed difference between these builds.
 
 In the first 200,000-file run on the release build (`7fc73d18887a`), the first 20,000 transfers took 10.80 seconds and the final 20,000 took 11.16. FileZilla took 15.86 and 301.13 seconds respectively. These intervals run from the first data request and between successive completion milestones. They exclude the final directory rename.
 

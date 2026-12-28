@@ -27,6 +27,7 @@ Two optimized Linux builds with Blood 0.0.23 matched byte for byte (SHA-256 pref
 - [x] [Publish a new folder in one rename](linux.md#uploading-large-folders-from-the-desktop) after checking the local sources and the full remote inventory. Save the queue before sending any file. Keep cancellation, pause and retry available while the folder is staged.
 - [x] Recover from a forced shutdown halfway through 100,000 files and near the start of a million-file upload. Verify completed payloads before reusing them. Check every queue entry and destination after restart.
 - [x] [Compare Linux desktop uploads with FileZilla 3.72.1](benchmarks.md#december-28--uploading-large-folders-of-small-files) and test a second server. Exercise replacements on servers that omit Unix permissions from machine-readable listings.
+- [x] [Restore 100,000 files from 100,000 different local folders](benchmarks.md#december-28--restoring-uploads-from-many-local-folders) with ten logins and eight directory listings. Keep each source path and date on its own queue row. This follow-up build (`fbd83980392a`) passed 841 Blood checks with 40 conditional skips, the same 20 integration suites and the 128-worker test.
 - [ ] Reduce the time spent checking trees with many small directories and measure real LAN and WAN transfers. FileZilla still won on the 210-folder layout and a server with a 2 ms delay per command.
 
 ### December 28 · Large listings and transfer limits

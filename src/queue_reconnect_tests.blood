@@ -3,6 +3,104 @@
 
 namespace miftp
 
+test "Restored uploads from different local folders share a destination without losing row identity" {
+    let s = fixture()
+    s.connected = true
+    let base = transfer_row(queue_test_job(s, .Upload, "/one/a", "/inbox", 2), 0)
+    base.origin = row_origin(.Some(QueueOrigin { dir: false, modified: .Some(137) }))
+    for i in 0..1024 {
+        let row = base.clone()
+        row.local = "/input/$i/f-$i"
+        row.remote = "/inbox/f-$i"
+        row.selected = i == 513
+        row.size = 10+i
+        s.offline.push(move row)
+    }
+    restore_connected_queue(mut s)
+    assert s.queue.len() == 1 && s.offline.is_empty()
+    let .Some(job) = s.queue.pop_front() else { assert false; return }
+    assert job.paths.len() == 1024
+    for i in 0..job.paths.len() {
+        let row = transfer_row(job, i)
+        assert row.local == "/input/$i/f-$i" && row.remote == "/inbox/f-$i"
+        assert row.size == 10+i && row.selected == (i == 513) && row.origin == base.origin
+    }
+}
+
+test "Restored uploads stop at duplicate targets, unknown sources and directory boundaries" {
+    for variant in 0..10 {
+        let s = fixture()
+        s.connected = true
+        let row = transfer_row(queue_test_job(s, .Upload, "/one/a", "/inbox", 2), 0)
+        row.origin = row_origin(.Some(QueueOrigin { dir: false }))
+        let next = row.clone()
+        next.local = "/two/b"
+        next.remote = "/inbox/b"
+        match variant {
+            0 => { next.local = "/two/a"; next.remote = "/inbox/a" },
+            1 => next.origin = RowOrigin {},
+            2 => row.origin = RowOrigin {},
+            3 => next.origin.dir = true,
+            4 => row.origin.dir = true,
+            5 => next.remote = "/inbox/renamed",
+            6 => next.remote = "/another/b",
+            7 => next.paused = true,
+            8 => { row.protocol = .Some(.Sftp); next.protocol = row.protocol; s.cfg.protocol = "sftp" },
+            _ => {
+                row.extras = row_extras(row_slot(TransferFilters { files: "*.log" }), [], [])
+                next.extras = row.extras.clone()
+            },
+        }
+        s.offline.push(move row)
+        s.offline.push(move next)
+        restore_connected_queue(mut s)
+        assert s.offline.is_empty() && s.queue.len() == 2
+    }
+}
+
+test "Mixed file uploads do not absorb a later folder from the first source directory" {
+    let s = fixture()
+    s.connected = true
+    for path in ["/one/a", "/two/b", "/one/folder", "/three/c"] {
+        let row = transfer_row(queue_test_job(s, .Upload, path, "/inbox", 2), 0)
+        row.origin = row_origin(.Some(QueueOrigin { dir: path == "/one/folder" }))
+        s.offline.push(move row)
+    }
+    restore_connected_queue(mut s)
+    assert s.queue.len() == 3
+    assert s.queue.get(0) is .Some(known) && known.paths == ["/one/a", "/two/b"]
+    assert s.queue.get(1) is .Some(folder) && folder.paths == ["/one/folder"]
+    assert s.queue.get(2) is .Some(last) && last.paths == ["/three/c"]
+}
+
+test "Filtering and splitting restored uploads keeps each source and saved timestamp" {
+    let s = fixture()
+    s.connected = true
+    for i in 0..5 {
+        let row = transfer_row(queue_test_job(s, .Upload, "/source-$i/doc-$i", "/inbox", 2), 0)
+        row.size = 32+i
+        row.stage_id = "123-456"
+        row.origin = row_origin(.Some(QueueOrigin { dir: false, modified: .Some(i.to_i64()) }))
+        s.offline.push(move row)
+    }
+    restore_connected_queue(mut s)
+    assert s.queue.len() == 1
+    apply_query(mut s, "/source-3/*", .All)
+    assert s.queue_search.order == [3u64]
+    queue_key(mut s, 'a', true, false, false)
+    assert queue_marked(s) == 1 && queue_selected(s, 3)
+    let .Some(job) = s.queue.pop_front() else { assert false; return }
+    let picked = split_picked(mut job)
+    assert job.paths == ["/source-0/doc-0", "/source-1/doc-1", "/source-2/doc-2", "/source-4/doc-4"]
+    assert picked.paths == ["/source-3/doc-3"]
+    let row = transfer_row(picked, 0)
+    assert row.selected && row.local == "/source-3/doc-3" && row.remote == "/inbox/doc-3"
+    assert row.stage_id == "123-456" && row.size == 35 && row.origin.modified == 3
+    let last = transfer_row(job, 3)
+    assert !last.selected && last.local == "/source-4/doc-4" && last.remote == "/inbox/doc-4"
+    assert last.stage_id == "123-456" && last.size == 36 && last.origin.modified == 4
+}
+
 test "Reconnect a flat queue without changing paths, selections or ordering" {
     provide { std.sys.Host } {
         let s = fixture()

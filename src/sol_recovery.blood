@@ -521,10 +521,24 @@ priv fn connected_job(s: SolState, row: TransferRow) -> Option<SolJob> {
     .None
 }
 
+// Known local files can share the remote inventory even when they came
+// from different folders. Track eligibility as rows arrive so this takes
+// constant time per row and never needs a filesystem pass on the UI thread.
+priv struct RestoreGroup {
+    names: std.Set<str> = std.Set.new<str>()
+    files: bool = false
+    mixed: bool = false
+}
+
+priv fn share_upload_listing(row: TransferRow) -> bool {
+    row.op is .Upload && row.protocol is .Some(.Ftp) && row.origin.present && !row.origin.dir &&
+    !row.scanned && row_plan(row) is .None && row_filters(row) is .None
+}
+
 // Only the first member of each restored batch needs a new job with a
 // cloned session and credentials. While this pass runs, the same account
 // and filename encoding always resolve to the same connected tab.
-priv fn append_restored_path(mut job: SolJob, mut row: TransferRow, options: EngineOptions, mut names: std.Set<str>) -> bool {
+priv fn append_restored_path(mut job: SolJob, mut row: TransferRow, options: EngineOptions, mut group: RestoreGroup) -> bool {
     if job.op != row.op || !same_server(row, job.cfg) || !same_encoding(row, job.cfg) ||
        job.resume_tree is .Some(_) || (row.scanned && row.recovering) ||
        job.opts.conflict != row.policy || job.priority != row.priority ||
@@ -544,9 +558,19 @@ priv fn append_restored_path(mut job: SolJob, mut row: TransferRow, options: Eng
     let upload = row.op is .Upload
     let source: view str = if upload { row.local } else { row.remote }
     let dest: view str = if upload { row.remote } else { row.local }
-    let .Some(name) = direct_child_name(job.source_parent, source) else { return false }
-    let .Some(target) = direct_child_name(job.destination, dest) else { return false }
-    if name != target || !names.insert_str_view(name) { return false }
+    let .Some(name) = direct_child_name(job.destination, dest) else { return false }
+    let files = group.files && share_upload_listing(row)
+    if group.mixed && !files { return false }
+    let different = false
+    if direct_child_name(job.source_parent, source) is .Some(original) {
+        if original != name { return false }
+    } else {
+        if !files || basename_of(source) != name { return false }
+        different = true
+    }
+    if !group.names.insert_str_view(name) { return false }
+    group.files = files
+    group.mixed = group.mixed || different
     if row_plan(row) is .Some(p) {
         job.guards.insert_str_view(name, restored_guard(p, row.op))
     }
@@ -569,9 +593,9 @@ priv fn restore_connected_queue(mut s: SolState) {
     let current: Vec<SolJob> = []
     // Separate drops can target the same name. Keep their order across a
     // restart or Retry all, since each batch needs one meter per target.
-    let names = std.Set.new<str>()
+    let group = RestoreGroup {}
     for row in move rows {
-        if !current.is_empty() && append_restored_path(mut current[0], mut row, s.opts, mut names) { continue }
+        if !current.is_empty() && append_restored_path(mut current[0], mut row, s.opts, mut group) { continue }
         let .Some(next) = connected_job(s, row) else {
             append_folder(mut s.queue_folders.offline, s.offline.len(), row)
             s.offline.push(move row)
@@ -579,9 +603,11 @@ priv fn restore_connected_queue(mut s: SolState) {
         }
         if move (try current.pop()) is .Ok(job) {
             s.queue.push_back(move job)
-            names.clear()
+            group.names.clear()
         }
-        let _ = names.insert(basename_of(next.paths[0]))
+        group.files = share_upload_listing(row)
+        group.mixed = false
+        let _ = group.names.insert(basename_of(next.paths[0]))
         current.push(move next)
     }
     if move (try current.pop()) is .Ok(job) { s.queue.push_back(move job) }
