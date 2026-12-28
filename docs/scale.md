@@ -26,11 +26,16 @@ run_scale --files 100000 --crash
 run_scale --files 100000 --flat --crash
 run_scale --files 1000000 --crash --timeout 1200
 run_scale --files 1000000 --flat --crash --timeout 1200
+run_scale --files 100000 --flat --direction download --crash
 ```
 
 The default workload restores one folder job with 500 short, unique text files per subfolder. The flat workload restores one queue row per file in a single directory. The latter stresses top-level progress tracking and uses more memory per file. A fresh network namespace per invocation keeps accumulated TCP connections from affecting later runs.
 
+Use `--direction upload` or `--direction download` to test one direction with two copies of the tree and a single history. A download-only run creates the source files directly in the temporary server directory. The default run still uploads and then downloads the same tree.
+
 ## Measurement and verification
+
+With `--ui`, each maximum includes the time when SDL received the redraw request, in seconds since SDL initialization. The slowest dispatch and the slowest completed frame can come from different requests. The count over 100 ms measures delayed requests, so one long pause can affect several samples.
 
 Each direction starts a new desktop client with an empty destination, its own configuration, standard passive FTP, Turbo disabled and a limit of 16 workers. Timing runs from process launch until the harness observes a complete saved queue. It includes startup, scanning, transfers and history persistence. The harness polls about every 50 ms and reads the top-level outcomes, which adds overhead for flat selections.
 

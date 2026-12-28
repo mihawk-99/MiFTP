@@ -175,14 +175,16 @@ def ui_metrics(path, launch_ns):
             continue
         queued, dispatched, drawn = map(int, line.split())
         assert queued <= dispatched <= drawn
-        result.append(((dispatched - queued) / 1e6, (drawn - queued) / 1e6))
+        result.append(((dispatched - queued) / 1e6, (drawn - queued) / 1e6, queued / 1e9))
     assert result, "No completed UI samples. Try a longer run."
     assert first is not None and first >= 0, "No first frame"
     pairs = [f"first frame {first:.1f} ms"]
     for i, title in enumerate(("dispatch", "frame")):
         values = sorted(x[i] for x in result)
         median, tail = [values[math.ceil(len(values) * p) - 1] for p in (.5, .95)]
-        pairs.append(f"{title} p50/p95/max {median:.1f}/{tail:.1f}/{max(values):.1f} ms")
+        peak = max(result, key=lambda sample: sample[i])
+        pairs.append(f"{title} p50/p95/max {median:.1f}/{tail:.1f}/{peak[i]:.1f} ms at {peak[2]:.3f} s")
+    pairs.append(f"{sum(frame > 100 for _, frame, _ in result)}/{len(result)} frames over 100 ms")
     return f"UI ({len(result)} samples) " + ", ".join(pairs)
 
 
@@ -269,7 +271,16 @@ def interrupt_transfer(command, env, journal, flat, timeout):
         stop(child)
 
 
-def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=600, crash=False):
+def seed_tree(local, remote, count, flat, direction):
+    source = remote if direction == "download" else local
+    for i in range(count):
+        p = source / "tree" / name(i, flat)
+        if i == 0 or (i % 500 == 0 and not flat):
+            p.parent.mkdir(parents=True)
+        p.write_bytes(content(i))
+
+
+def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=600, crash=False, direction="both"):
     env = dict(os.environ, HOME=str(root),
                XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"),
                SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software",
@@ -284,14 +295,11 @@ def run(root, port, count, workers, flat, binary=MIFTP_BIN, ui=False, timeout=60
     for directory in source, remote, dest:
         directory.mkdir()
     print(f"Generating {count:,} files for {workers} simultaneous transfers")
-    for i in range(count):
-        p = source / "tree" / name(i, flat)
-        if i == 0 or (i % 500 == 0 and not flat):
-            p.parent.mkdir(parents=True)
-        p.write_bytes(content(i))
-
-    for upload in (True, False):
-        direction = "upload" if upload else "download"
+    seed_tree(source, remote, count, flat, direction)
+    directions = ("upload", "download") if direction == "both" else (direction,)
+    for direction in directions:
+        upload = direction == "upload"
+        env.pop("MIFTP_SCALE_FD", None)
         # Each job has its own history. Replacing an earlier manifest by
         # hand would itself strand pages and mask the client's behavior.
         config = root / f"config-{direction}" / "miftp"
@@ -388,7 +396,7 @@ def isolated(options):
             "--setenv", "PATH", "/usr/bin:/clients", "--setenv", "HOME", "/bench",
             "--setenv", "LANG", "C.UTF-8", "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
             "python3", "-u", "/tests/scale_test.py", "--binary", "/clients/miftp",
-            "--files", str(options.files), "--workers", str(options.workers),
+            "--files", str(options.files), "--workers", str(options.workers), "--direction", options.direction,
             "--timeout", str(options.timeout), "--scratch", "/bench",
             *(["--flat"] if options.flat else []), *(["--ui"] if options.ui else []),
             *(["--crash"] if options.crash else []),
@@ -400,6 +408,8 @@ if __name__ == "__main__":
     args = argparse.ArgumentParser()
     args.add_argument("--files", type=int, default=5000)
     args.add_argument("--workers", type=int, default=16)
+    args.add_argument("--direction", choices=("both", "upload", "download"), default="both",
+                      help="Test one direction in isolation, or upload then download the same tree (default)")
     args.add_argument("--flat", action="store_true", help="One queue row for every selected file")
     args.add_argument("--crash", action="store_true", help="Kill the desktop at a partial checkpoint and verify recovery")
     args.add_argument("--isolated", action="store_true", help="Run in a private bubblewrap network and filesystem")
@@ -420,6 +430,6 @@ if __name__ == "__main__":
         try:
             wait_port(port)
             run(Path(folder).resolve(), port, options.files, options.workers, options.flat,
-                options.binary.resolve(), options.ui, options.timeout, options.crash)
+                options.binary.resolve(), options.ui, options.timeout, options.crash, options.direction)
         finally:
             stop(server)

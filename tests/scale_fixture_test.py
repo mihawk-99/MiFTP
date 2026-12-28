@@ -28,6 +28,38 @@ class ScaleFixture(unittest.TestCase):
                     scale.interrupt_transfer([], {}, journal, True, 1)
                 launch.return_value.kill.assert_not_called()
 
+    def test_slowest_frame_and_dispatch_may_be_different_samples(self):
+        with tempfile.TemporaryDirectory() as root:
+            samples = Path(root) / "events"
+            samples.write_text("first 25000000\n"
+                               "200000000 350000000 355000000\n"
+                               "400000000 401000000 650000000\n"
+                               "800000000 802000000 815000000\n")
+            text = scale.ui_metrics(samples, 10000000)
+            self.assertIn("first frame 15.0 ms", text)
+            self.assertIn("dispatch p50/p95/max 2.0/150.0/150.0 ms at 0.200 s", text)
+            self.assertIn("frame p50/p95/max 155.0/250.0/250.0 ms at 0.400 s", text)
+            self.assertIn("2/3 frames over 100 ms", text)
+
+    def test_single_direction_seeds_only_the_source_tree(self):
+        for direction in ("upload", "download", "both"):
+            with self.subTest(direction=direction), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                local, server, output = root / "local", root / "server", root / "download"
+                for path in local, server, output:
+                    path.mkdir()
+                for flat in (False, True):
+                    with self.subTest(flat=flat):
+                        # In the download-only case the peer is populated
+                        # without measuring a preliminary upload.
+                        origin = server if direction == "download" else local
+                        other = local if direction == "download" else server
+                        scale.seed_tree(local, server, 513, flat, direction)
+                        scale.check_tree(origin / "tree", 513, flat)
+                        self.assertFalse((other / "tree").exists())
+                        self.assertFalse((output / "tree").exists())
+                        (origin / "tree").rename(root / f"checked-{flat}")
+
     def test_mixed_inline_and_paged_checkpoints(self):
         with tempfile.TemporaryDirectory() as root:
             journal = Path(root) / "queue.json"
