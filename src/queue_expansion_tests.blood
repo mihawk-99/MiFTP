@@ -1,0 +1,207 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Sparse expansions keep tail navigation and visible targets aligned" {
+    provide { std.sys.Host, Sol } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 1024u64 }
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 900)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        for group in 0..5 {
+            let s = fixture()
+            let v = layout_custom(1280, 900, s.prefs)
+            sync_rows(mut s, v)
+            let rows = Vec.with_capacity<TransferRow>(n)
+            for i in 0..n {
+                if i == 7 || i == n-2 { rows.push(recovered_inventory(s)) }
+                else { rows.push(TransferRow { op: .Download, host: "", port: 21, local: "/a", remote: "/b" }) }
+            }
+            if group == 0 { s.succeeded = move rows; s.chosen_tab = .Successful }
+            else if group == 1 { s.failed = move rows; s.chosen_tab = .Failed }
+            else if group == 2 { s.offline = move rows }
+            else {
+                s.running = move rows
+                sync_queue_rows(mut s)
+                if group == 4 { s.queue.push_back(row_job(s, recovered_inventory(s))) }
+            }
+            let count = if group == 4 { n+1 } else { n }
+            let hits: Vec<Target> = []
+            queue_key(mut s, KEY_END, false, false, false)
+            let flat = std.perf.now_ns()
+            for _ in 0..32 {
+                queue_key(mut s, KEY_UP, false, false, false)
+                queue_key(mut s, KEY_END, false, false, false)
+                assert queue_lines(s) == count
+            }
+            let took = std.perf.now_ns()-flat
+            expand_transfer(mut s, n-2)
+            expand_transfer(mut s, 7)
+            queue_key(mut s, KEY_END, false, false, false)
+            assert queue_lines(s) == count+6 && s.queue_top+s.queue_visible == count+6
+            assert visible_folders(s).len() + s.queue_folders.offline.len() == 2
+            queue_view(c, v, s, mut hits)
+            let open = std.perf.now_ns()
+            for _ in 0..32 {
+                queue_key(mut s, KEY_UP, false, false, false)
+                queue_key(mut s, KEY_END, false, false, false)
+                assert queue_lines(s) == count+6
+            }
+            let elapsed = std.perf.now_ns()-open
+            for _ in 0..12 {
+                hits.clear()
+                queue_view(c, v, s, mut hits)
+            }
+            let paint = std.perf.now_ns()-open-elapsed
+            assert queue_selected(s, count-1) && queue_marked(s) == 1
+            assert fit_target(hits, .QueueItem(count-1)).w > 0.0
+            // The viewport begins inside a child list and ends on the
+            // next parent. Buttons still use logical transfer indices.
+            hits.clear()
+            unfiltered_lines(c, s, mut hits, n+4, n+6, 0.0, queue_columns(1280.0, s.prefs.transfer_cols))
+            assert fit_target(hits, .QueueItem(n-1)).y == LINE_H
+            let controls = 0u64
+            for h in hits {
+                if h.action is .ChildControl { parent, index, .. } {
+                    assert parent == n-2 && index == 2
+                    controls += 1
+                }
+            }
+            assert controls == (if group >= 3 { 2u64 } else { 0u64 })
+            if n > 10000 {
+                let tab = if group == 0 { "successful" } else if group == 1 { "failed" }
+                          else if group == 2 { "offline" } else if group == 3 { "live" } else { "mixed" }
+                std.sys.Stdio.eprintln("Expanded $tab at $count parents, 64 keys + counts flat=${took/1000}us open=${elapsed/1000}us 12 paints=${paint/1000}us")
+            }
+        }
+    }
+}
+
+priv fn check_folder_lines(s: SolState, children: Vec<u64>) {
+    assert tab_count(s, s.chosen_tab) == children.len()
+    let offset = 0u64
+    for i in 0..children.len() {
+        assert unfiltered_parent_line(s, i) == offset
+        if !(s.chosen_tab is .Waiting) || i < s.pending_rows.len() {
+            for line in offset..offset+1+children[i] {
+                let (index, first) = first_parent(visible_folders(s), children.len(), line)
+                assert index == i && first == offset
+            }
+        }
+        offset += 1+children[i]
+    }
+    assert queue_lines(s) == offset
+}
+
+test "Sparse expansions follow discovery, rank changes and out of order completions" {
+    let s = fixture()
+    let flat = TransferRow { op: .Download, host: "", port: 21, local: "/a", remote: "/b" }
+    s.running = [flat.clone(), flat.clone(), recovered_inventory(s), flat.clone(), recovered_inventory(s)]
+    sync_queue_rows(mut s)
+    for i in [4u64, 1, 2] { expand_transfer(mut s, i) }
+    check_folder_lines(s, [0, 0, 3, 0, 3])
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch {
+        id: 0, first: 0, count: 5, children: [ChildSlot {}], meter: std.sync.Shared.new(TransferMeter {}),
+    })
+    for i in 0..2 {
+        post_notice(notices, ChildNotice {
+            batch: 0, row: 1, worker: 0, page: .Some(FolderResume {
+                files: [ChildFile { name: "file-$i", size: 1 }], dirs: [],
+            }),
+        })
+        collect_notices(mut s, mut live, notices)
+        check_folder_lines(s, [0, i+1, 3, 0, 3])
+    }
+    for batch in move live { release_monitor(move batch) }
+    adjust_waiting(mut s, 4, .First)
+    update_pending_rows(mut s, RowChanges {})
+    check_folder_lines(s, [3, 0, 2, 3, 0])
+    s.running[0].outcome = FILE_OK
+    s.running[3].outcome = FILE_OK
+    update_pending_rows(mut s, RowChanges { finished: [3u64, 0] })
+    check_folder_lines(s, [3, 2, 3])
+    archive_transfer(mut s, false, "")
+    check_folder_lines(s, [])
+    s.chosen_tab = .Successful
+    check_folder_lines(s, [0, 0, 2, 3, 3])
+    select_queue(mut s, 2, false, false)
+    remove_selected(mut s)
+    check_folder_lines(s, [0, 0, 3, 3])
+}
+
+test "Sparse expansions stay with saved folders through mixed selections, retry, reorder and removal" {
+    provide { Sol } {
+        let s = fixture()
+        let flat = TransferRow { op: .Download, host: "", port: 21, local: "/a", remote: "/b" }
+        s.running = [recovered_inventory(s)]
+        sync_queue_rows(mut s)
+        let job = queue_test_job(s, .Download, "/data/a", "/tmp", 2)
+        job.paths.push("/data/b")
+        s.queue.push_back(move job)
+        s.queue.push_back(row_job(s, recovered_inventory(s)))
+        s.offline = [flat.clone(), recovered_inventory(s), flat.clone()]
+        for i in [0u64, 3, 5] { expand_transfer(mut s, i) }
+        check_folder_lines(s, [3, 0, 0, 3, 0, 3, 0])
+        for i in [6u64, 3, 0, 5, 2, 6] {
+            select_queue(mut s, i, false, false)
+            for j in 0..7 { assert queue_selected(s, j) == (i == j) }
+        }
+        adjust_waiting(mut s, 5, .First)
+        check_folder_lines(s, [3, 0, 0, 3, 3, 0, 0])
+        select_queue(mut s, 4, false, false)
+        adjust_selected(mut s, .Last, false)
+        check_folder_lines(s, [3, 0, 0, 3, 0, 0, 3])
+        remove_waiting(mut s, 3)
+        check_folder_lines(s, [3, 0, 0, 3, 0, 3])
+        activate(mut s, .QueueTab(.Failed), false)
+        s.failed = [recovered_inventory(s), flat.clone(), recovered_inventory(s)]
+        s.failed[0].incomplete_scan = true
+        expand_transfer(mut s, 2)
+        expand_transfer(mut s, 0)
+        check_folder_lines(s, [3, 0, 3])
+        retry_row(mut s, 0)
+        check_folder_lines(s, [3, 0, 0, 3, 0, 3, 3])
+        activate(mut s, .ClearQueue, false)
+        check_folder_lines(s, [3])
+        activate(mut s, .QueueTab(.Failed), false)
+        check_folder_lines(s, [0, 3])
+        activate(mut s, .ClearHistory, false)
+        check_folder_lines(s, [])
+    }
+}
+
+test "Sparse expansions keep both history and queue positions through automatic dispatch" {
+    let s = fixture()
+    s.running = Vec.with_capacity<TransferRow>(PAGE_ROWS)
+    for i in 0..PAGE_ROWS {
+        if i == 1 { s.running.push(recovered_inventory(s)) }
+        else { s.running.push(TransferRow { op: .Download, host: "", port: 21, local: "/a", remote: "/b" }) }
+    }
+    sync_queue_rows(mut s)
+    expand_transfer(mut s, 1)
+    archive_transfer(mut s, false, "")
+    assert queue_lines(s) == 0
+    s.queue.push_back(row_job(s, recovered_inventory(s)))
+    expand_transfer(mut s, 0)
+    s.chosen_tab = .Successful
+    queue_key(mut s, KEY_END, false, false, false)
+    let top = s.queue_top
+    assert top + s.queue_visible == PAGE_ROWS+3
+    let .Some(job) = next_ready(mut s) else { assert false; return }
+    begin_job(mut s, move job, true)
+    refresh_matches(mut s)
+    assert s.queue_top == top && queue_lines(s) == PAGE_ROWS+3 && queue_selected(s, PAGE_ROWS-1)
+    assert s.queue_folders.live.len() == 1 && s.queue_folders.succeeded.len() == 1
+    archive_transfer(mut s, false, "")
+    assert s.queue_top == top && queue_lines(s) == PAGE_ROWS+7
+    expand_transfer(mut s, 1)
+    assert unfiltered_parent_line(s, PAGE_ROWS) == PAGE_ROWS && queue_lines(s) == PAGE_ROWS+4
+}

@@ -244,8 +244,13 @@ priv fn archive_row(mut s: SolState, move row: TransferRow, failed: bool, status
     if row.archived { return }
     archive_details(mut s.delivery, mut row, failed, status)
     queue_changed(mut s)
-    if archive_failed(row, failed) { s.failed.push(move row) }
-    else { s.succeeded.push(move row) }
+    if archive_failed(row, failed) {
+        append_folder(mut s.queue_folders.failed, s.failed.len(), row)
+        s.failed.push(move row)
+    } else {
+        append_folder(mut s.queue_folders.succeeded, s.succeeded.len(), row)
+        s.succeeded.push(move row)
+    }
 }
 
 // Keep the offset stable while the worker still owns this batch.
@@ -264,9 +269,14 @@ priv fn sync_queue_rows(mut s: SolState) {
     s.queue_search.dirty = true
     s.queue_order_dirty = false
     s.pending_rows.clear()
+    s.queue_folders.live.clear()
     for i in 0..s.running.len() {
         if s.running[i].archived { continue }
-        if s.running[i].outcome == 0 || !s.running[i].children.is_empty() { s.pending_rows.push(i); continue }
+        if s.running[i].outcome == 0 || !s.running[i].children.is_empty() {
+            if !s.queue_sorted { append_folder(mut s.queue_folders.live, s.pending_rows.len(), s.running[i]) }
+            s.pending_rows.push(i)
+            continue
+        }
         archive_finished(mut s, i)
     }
     if s.queue_sorted {
@@ -275,6 +285,7 @@ priv fn sync_queue_rows(mut s: SolState) {
         s.pending_rows.sort_by { a, b =>
             if ranks[a] < ranks[b] { .Less } else if ranks[a] > ranks[b] { .Greater } else { .Equal }
         }
+        for i in 0..s.pending_rows.len() { append_folder(mut s.queue_folders.live, i, s.running[s.pending_rows[i]]) }
     }
 }
 
@@ -294,9 +305,11 @@ priv fn archive_transfer(mut s: SolState, failed: bool, status: str) {
     let whole = whole_history(s, failed)
     let rows = std.mem.replace(mut s.running, [])
     if whole is .Some(tab) {
-        for row in mut rows {
-            row.completed_in = s.queue_run
-            archive_details(mut s.delivery, mut row, failed, status)
+        for i in 0..rows.len() {
+            rows[i].completed_in = s.queue_run
+            archive_details(mut s.delivery, mut rows[i], failed, status)
+            if tab is .Failed { append_folder(mut s.queue_folders.failed, i, rows[i]) }
+            else { append_folder(mut s.queue_folders.succeeded, i, rows[i]) }
         }
         if tab is .Failed { s.failed = move rows } else { s.succeeded = move rows }
         queue_changed(mut s)
@@ -307,13 +320,18 @@ priv fn archive_transfer(mut s: SolState, failed: bool, status: str) {
         }
     }
     s.pending_rows.clear()
+    s.queue_folders.live.clear()
     if s.chosen_tab is .Waiting && s.queue.is_empty() && s.offline.is_empty() { s.queue_top = 0 }
 }
 
-priv fn waiting_count(s: SolState) -> u64 {
+priv fn waiting_count(s: SolState, include_children: bool = false) -> u64 {
     let n = s.pending_rows.len() + s.offline.len()
+    if include_children { n += child_lines(s.queue_folders.live) + child_lines(s.queue_folders.offline) }
     for i in 0..s.queue.len() {
-        if s.queue.get(i) is .Some(job) { n += job.paths.len() }
+        if s.queue.get(i) is .Some(job) {
+            n += job.paths.len()
+            if include_children { n += expanded_files(job) }
+        }
     }
     n
 }
@@ -473,6 +491,9 @@ priv fn remove_waiting(mut s: SolState, row: u64) {
         if !job.paths.is_empty() { s.queue.push_back(move job) }
         offset = end
     }
-    if row >= offset && row - offset < s.offline.len() { let _ = try s.offline.remove(row - offset) }
+    if row >= offset && row - offset < s.offline.len() {
+        assert (try s.offline.remove(row - offset)).is_ok()
+        remove_parent(mut s.queue_folders.offline, row-offset)
+    }
     end_cancelled_run(mut s)
 }

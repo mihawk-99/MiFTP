@@ -1,0 +1,115 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Only open folders with children take a slot. Keep each table's positions
+// local so finishing a live row never shifts offline or history positions.
+@derive(Copy)
+priv struct FolderSpan {
+    parent: u64
+    through: u64  // cumulative child lines, including this folder
+}
+
+priv struct QueueFolders {
+    live: Vec<FolderSpan> = []
+    offline: Vec<FolderSpan> = []
+    failed: Vec<FolderSpan> = []
+    succeeded: Vec<FolderSpan> = []
+}
+
+priv fn visible_folders(s: SolState) -> view Vec<FolderSpan> {
+    if s.chosen_tab is .Waiting { return s.queue_folders.live }
+    if s.chosen_tab is .Failed { return s.queue_folders.failed }
+    s.queue_folders.succeeded
+}
+
+// In parent coordinates, seek the next open folder. In line coordinates,
+// seek the first folder whose last child reaches the viewport.
+priv fn folder_position(spans: Vec<FolderSpan>, at: u64, lines: bool) -> u64 {
+    let lo = 0u64
+    let hi = spans.len()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        let last = spans[mid].parent + if lines { spans[mid].through } else { 0 }
+        if last < at { lo = mid+1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn lines_before(spans: Vec<FolderSpan>, i: u64) -> u64 {
+    if i == 0 { 0 } else { spans[i-1].through }
+}
+
+priv fn child_lines(spans: Vec<FolderSpan>) -> u64 {
+    lines_before(spans, spans.len())
+}
+
+priv fn first_parent(spans: Vec<FolderSpan>, rows: u64, line: u64) -> (u64, u64) {
+    let i = folder_position(spans, line, true)
+    let extra = lines_before(spans, i)
+    let next = if i < spans.len() { spans[i].parent } else { rows }
+    let parent = std.num.min(next, line-extra)
+    (parent, parent+extra)
+}
+
+// Saved jobs are already grouped by batch. A resumed tree has its own
+// job and contributes its children after its header.
+priv fn unfiltered_parent_line(s: SolState, index: u64) -> u64 {
+    let spans = visible_folders(s)
+    if !(s.chosen_tab is .Waiting) || index <= s.pending_rows.len() {
+        return index + lines_before(spans, folder_position(spans, index, false))
+    }
+    let extra = child_lines(spans)
+    let base = s.pending_rows.len()
+    for j in 0..s.queue.len() {
+        let .Some(job) = s.queue.get(j) else { break }
+        base += job.paths.len()
+        if base > index { return index+extra }
+        extra += expanded_files(job)
+    }
+    index + extra + lines_before(s.queue_folders.offline, folder_position(s.queue_folders.offline, index-base, false))
+}
+
+priv fn append_folder(mut spans: Vec<FolderSpan>, parent: u64, row: TransferRow) {
+    if !row.expanded || row.children.is_empty() { return }
+    let through = child_lines(spans) + row.children.len()
+    spans.push(FolderSpan { parent, through })
+}
+
+// Reordering and removing rows can change a table's parent positions.
+// Ordinary appends only need the new row, even in a large history.
+priv fn rebuild_folders(mut spans: Vec<FolderSpan>, rows: Vec<TransferRow>) {
+    if spans.is_empty() { return }
+    spans.clear()
+    for i in 0..rows.len() { append_folder(mut spans, i, rows[i]) }
+}
+
+priv fn set_folder(mut spans: Vec<FolderSpan>, parent: u64, count: u64) {
+    let i = folder_position(spans, parent, false)
+    let before = lines_before(spans, i)
+    let found = i < spans.len() && spans[i].parent == parent
+    let old = if found { spans[i].through-before } else { 0u64 }
+    if old == count { return }
+    for j in i..spans.len() { spans[j].through = spans[j].through-old+count }
+    if count == 0 { assert (try spans.remove(i)).is_ok() }
+    else if !found { assert (try spans.insert(i, FolderSpan { parent, through: before+count })).is_ok() }
+}
+
+priv fn remove_parent(mut spans: Vec<FolderSpan>, parent: u64) {
+    set_folder(mut spans, parent, 0)
+    for span in mut spans { if span.parent > parent { span.parent -= 1 } }
+}
+
+// A folder can be opened before discovery supplies its first page. Find
+// that parent once. Later pages only inspect the open folders.
+priv fn grow_folder(mut s: SolState, row: u64) {
+    let count = s.running[row].children.len()
+    for i in 0..s.queue_folders.live.len() {
+        let parent = s.queue_folders.live[i].parent
+        if s.pending_rows[parent] == row { set_folder(mut s.queue_folders.live, parent, count); return }
+    }
+    for i in 0..s.pending_rows.len() {
+        if s.pending_rows[i] == row { set_folder(mut s.queue_folders.live, i, count); return }
+    }
+}

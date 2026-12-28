@@ -337,20 +337,8 @@ priv fn queue_parent(s: SolState, index: u64) -> view TransferRow {
 
 priv fn queue_lines(s: SolState) -> u64 {
     if filtering(s.queue_search) { return s.queue_search.lines.len() }
-    let count = tab_count(s, s.chosen_tab)
-    if !s.queue_expanded { return count }
-    let top = if s.chosen_tab is .Waiting { s.pending_rows.len() } else { count }
-    for i in 0..top {
-        let row = queue_parent(s, i)
-        if row.expanded { count += row.children.len() }
-    }
-    if s.chosen_tab is .Waiting {
-        for j in 0..s.queue.len() {
-            if s.queue.get(j) is .Some(job) { count += expanded_files(job) }
-        }
-        for row in s.offline { if row.expanded { count += row.children.len() } }
-    }
-    count
+    if s.chosen_tab is .Waiting { return waiting_count(s, true) }
+    tab_count(s, s.chosen_tab) + child_lines(visible_folders(s))
 }
 
 // A saved result describes the previous run. Recovery must still confirm
@@ -424,10 +412,7 @@ priv fn unfiltered_lines(c: Canvas, s: SolState, mut hits: Vec<Target>, start: u
                          cols: QueueColumns) needs { Sol } {
     let y = first_y
     let rows = if s.chosen_tab is .Waiting { s.pending_rows.len() } else { tab_count(s, s.chosen_tab) }
-    // Each collapsed row occupies exactly one line. Seek straight to the
-    // viewport, leaving the offset at the end if it starts in waiting jobs.
-    let begin = if s.queue_expanded { 0u64 } else { std.num.min(rows, start) }
-    let offset = begin
+    let (begin, offset) = first_parent(visible_folders(s), rows, start)
     for i in begin..rows {
         if offset >= end { break }
         let parent = queue_parent(s, i)
@@ -461,8 +446,8 @@ priv fn unfiltered_lines(c: Canvas, s: SolState, mut hits: Vec<Target>, start: u
         }
         base += job.paths.len()
     }
-    let skip = if !s.queue_expanded && start > offset { start-offset } else { 0u64 }
-    offset += skip
+    let (skip, skipped) = first_parent(s.queue_folders.offline, s.offline.len(), start-std.num.min(start, offset))
+    offset += skipped
     for i in skip..s.offline.len() {
         if offset >= end { break }
         let parent: view TransferRow = s.offline[i]

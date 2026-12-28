@@ -129,6 +129,7 @@ priv fn adjust_waiting(mut s: SolState, index: u64, command: RowCommand) {
         if command is .First | .Last && (try s.offline.remove(i)).ok() is .Some(row) {
             if command is .First { let _ = try s.offline.insert(0, move row) }
             else { s.offline.push(move row) }
+            rebuild_folders(mut s.queue_folders.offline, s.offline)
         }
     }
     queue_changed(mut s)
@@ -211,26 +212,16 @@ priv fn apply_controls(mut s: SolState, live: Vec<LiveBatch>, notices: std.sync.
     s.queue_edits = false
 }
 
-priv fn open_children(rows: Vec<TransferRow>) -> bool {
-    for row in rows {
-        if row.expanded && !row.children.is_empty() { return true }
-    }
-    false
-}
-
 priv fn expanded_files(job: SolJob) -> u64 {
     if job.expanded && job.resume_tree is .Some(tree) { return tree.files.len() }
     0
 }
 
-priv fn expansion_changed(mut s: SolState, opening: bool) {
-    // Check for other open folders only on collapse, never on repaint.
-    s.queue_expanded = opening || open_children(s.running) || open_children(s.failed) ||
-                       open_children(s.succeeded) || open_children(s.offline)
-    if !s.queue_expanded {
-        for j in 0..s.queue.len() {
-            if s.queue.get(j) is .Some(job) && expanded_files(job) > 0 { s.queue_expanded = true; break }
-        }
+priv fn expansion_changed(mut s: SolState) {
+    // Invalidate mouse targets. The logical parent order did not change.
+    if std.mem.replace(mut s.waiting_mark, .None) is .Some(mark) && mark.revision == s.queue_revision {
+        mark.revision += 1
+        s.waiting_mark = .Some(move mark)
     }
     s.queue_revision += 1
     invalidate_history(mut s.queue_search)
@@ -251,7 +242,7 @@ priv fn expand_saved(mut s: SolState, index: u64) {
                 if k == j { item.expanded = opening }
                 s.queue.push_back(move item)
             }
-            expansion_changed(mut s, opening)
+            expansion_changed(mut s)
             return
         }
         base += job.paths.len()
@@ -260,7 +251,8 @@ priv fn expand_saved(mut s: SolState, index: u64) {
     if i >= s.offline.len() || s.offline[i].children.is_empty() { return }
     let opening = !s.offline[i].expanded
     s.offline[i].expanded = opening
-    expansion_changed(mut s, opening)
+    set_folder(mut s.queue_folders.offline, i, if opening { s.offline[i].children.len() } else { 0 })
+    expansion_changed(mut s)
 }
 
 priv fn expand_transfer(mut s: SolState, index: u64) {
@@ -276,16 +268,20 @@ priv fn expand_transfer(mut s: SolState, index: u64) {
         return
     }
     let row = queue_parent(s, index)
-    let children = !row.children.is_empty()
+    let children = row.children.len()
     let opening = !row.expanded
-    if s.chosen_tab is .Waiting && index < s.pending_rows.len() {
+    let count = if opening { children } else { 0u64 }
+    if s.chosen_tab is .Waiting {
         let i = s.pending_rows[index]
-        s.running[i].expanded = !s.running[i].expanded
-    } else if s.chosen_tab is .Failed && index < s.failed.len() {
-        s.failed[index].expanded = !s.failed[index].expanded
-    } else if s.chosen_tab is .Successful && index < s.succeeded.len() {
-        s.succeeded[index].expanded = !s.succeeded[index].expanded
+        s.running[i].expanded = opening
+        set_folder(mut s.queue_folders.live, index, count)
+    } else if s.chosen_tab is .Failed {
+        s.failed[index].expanded = opening
+        set_folder(mut s.queue_folders.failed, index, count)
+    } else {
+        s.succeeded[index].expanded = opening
+        set_folder(mut s.queue_folders.succeeded, index, count)
     }
     // A folder opened during discovery can gain its first children later.
-    if children { expansion_changed(mut s, opening) }
+    if children > 0 { expansion_changed(mut s) }
 }

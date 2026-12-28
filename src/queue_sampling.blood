@@ -132,15 +132,25 @@ priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
     // A settled folder remains in pending_rows but leaves the Paused
     // results. Shifting just the removed flat rows would retain its hit.
     if n < finished.len() && s.queue_search.mode is .Paused { shift = false }
-    if s.queue_sorted || shift {
+    if s.queue_sorted || shift || !s.queue_folders.live.is_empty() {
         // Keep the user's order. Only inspect slots in the changed range.
         let first = finished[0]
         let last = finished[n-1]
         let removed: Vec<u64> = []
         let position = 0u64
+        let skipped = 0u64
+        let folder = 0u64
         s.pending_rows.retain { i =>
             let keep = i < first || i > last || !s.running[i].archived
-            if shift && !keep { removed.push(position) }
+            if !keep {
+                if shift { removed.push(position) }
+                skipped += 1
+            } else if folder < s.queue_folders.live.len() && s.queue_folders.live[folder].parent == position {
+                // Folders with children stay pending until batch archival.
+                // Only the number of flat parents above them can change.
+                s.queue_folders.live[folder].parent -= skipped
+                folder += 1
+            }
             position += 1
             keep
         }
