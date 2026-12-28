@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A real page write waits for the desktop to accept another edit. The
+// timeout keeps a regression from hanging the test on a single scheduler.
+priv layer Fs.HoldQueuePage(entered: std.sync.WaitFlag, proceed: std.sync.WaitFlag): std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if path.ends_with(".parts") && !entered.is_set() {
+            entered.notify_all()
+            let _ = proceed.wait_timeout(2000000000)
+            if !proceed.is_set() { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        }
+        std.sys.Fs.make_dir_all(path)?
+    }
+    ..
+}
+
+priv fn hold_save(mut d: Desktop, mut s: SolState, entered: std.sync.WaitFlag, proceed: std.sync.WaitFlag)
+    needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    provide { Fs.HoldQueuePage(entered, proceed) } {
+        desktop_checkpoint(mut d, mut s) { mut app =>
+            if entered.is_set() && !proceed.is_set() && app.running[601].paused { proceed.notify_all() }
+        }
+    }
+}
+
+test "Desktop accepts a pause while a queue page is waiting for storage" {
+    provide { Sol, SolTest, TestEvents, std.sys.Host, std.tasks.PoolTasks } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"Queue journal", 960, 640, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        let (art, sky_path) = startup_art()
+        let d = Desktop { window: win, renderer, art, sky_path, hand: 0, beam: 0, start: std.perf.now_ns() }
+        defer drop_art(d.art)
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-save-input") { path =>
+            let s = delta_state(path, 1025)
+            s.prefs.light = true
+            assert resize(mut d, mut s)
+            let entered = std.sync.WaitFlag.new()
+            let proceed = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move entered)
+            defer std.sync.WaitFlag.close(move proceed)
+            apply_query(mut s, "601.bin", .Queued)
+            d.dirty = true
+            assert present(mut d, s)
+            let r = fit_target(d.hits, .PauseItem { index: 601, resume: false })
+            assert r.w > 0.0
+            let ev: SdlEvent = std.Default.default()
+            ev.kind = 0x401
+            ev.a = 0x010101
+            ev.b = std.f32.to_bits(((r.x+5.0)*d.layout.scale).to_f32())
+            ev.c = std.f32.to_bits(((r.y+5.0)*d.layout.scale).to_f32())
+            assert TestEvents.push(mut ev)
+            hold_save(mut d, mut s, entered, proceed)
+            assert entered.is_set() && proceed.is_set()
+            assert s.running[601].paused && s.queue_dirty && !s.queue_save_error
+            assert !includes_parent(s.queue_search, 601)
+            let first = SolState {}
+            load_queue(mut first, s.queue_path)
+            assert first.offline.len() == 1025 && !first.offline[601].paused
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty
+            let last = SolState {}
+            load_queue(mut last, s.queue_path)
+            assert last.offline.len() == 1025 && last.offline[601].paused
+        }).is_ok()
+    }
+}
+
+test "Buffered publication failure keeps the prior journal and the next revision" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-async-fail") { path =>
+            let s = delta_state(path, 1200)
+            periodic_save(mut s)
+            adjust_waiting(mut s, 100, .Pause)
+            s.queue_saved = 0
+            let .Some(job) = move start_checkpoint(mut s, false, true) else { assert false; return }
+            assert job.writer.buffer.len() == 1
+            let key = job.writer.buffer[0].key.clone()
+            assert (try std.sys.Fs.rename(s.queue_path, "$path/prior")).is_ok()
+            assert (try std.sys.Fs.make_dir_all(s.queue_path)).is_ok()
+            adjust_waiting(mut s, 1024, .Pause)
+            save_snapshot(mut job)
+            finish_checkpoint(mut s, move job)
+            assert s.queue_dirty && s.queue_save_error
+            assert (try std.sys.Fs.exists("${s.queue_path}.parts/$key")).ok() == .Some(false)
+            assert (try std.sys.Fs.remove_tree(s.queue_path)).is_ok()
+            assert (try std.sys.Fs.rename("$path/prior", s.queue_path)).is_ok()
+            let original = SolState {}
+            load_queue(mut original, s.queue_path)
+            assert original.offline.len() == 1200 && !original.offline[100].paused && !original.offline[1024].paused
+            periodic_save(mut s)
+            let retried = SolState {}
+            load_queue(mut retried, s.queue_path)
+            assert retried.offline.len() == 1200 && retried.offline[100].paused && retried.offline[1024].paused
+        }).is_ok()
+    }
+}
+
+priv fn hold_pending_dispatch(mut d: Desktop, mut s: SolState, entered: std.sync.WaitFlag, proceed: std.sync.WaitFlag)
+    needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    provide { Fs.HoldQueuePage(entered, proceed) } {
+        pump_with_controls(mut d, mut s) { mut app =>
+            if app.pending is .Some(_) { proceed.notify_all() }
+        }
+    }
+}
+
+test "Desktop save returns pending transfers before processing subsequent input" {
+    provide { Sol, SolTest, TestEvents, std.sys.Host, std.tasks.PoolTasks } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"Queue journal", 960, 640, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        let (art, sky_path) = startup_art()
+        let d = Desktop { window: win, renderer, art, sky_path, hand: 0, beam: 0, start: std.perf.now_ns() }
+        defer drop_art(d.art)
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-save-pending") { path =>
+            let s = fixture()
+            s.connected = true
+            s.prefs.light = true
+            s.remote.path = "/remote"
+            s.queue_path = "$path/queue.json"
+            for i in 0..1025 {
+                s.offline.push(TransferRow { op: .Download, host: "127.0.0.1", port: 21, user: "anonymous",
+                        local: "/local/$i", remote: "/archive/$i" })
+            }
+            queue_changed(mut s)
+            assert resize(mut d, mut s)
+            defer destroy_layers(d)
+            select_row(mut s.local, 4, s.local_rows)
+            let entered = std.sync.WaitFlag.new()
+            let proceed = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move entered)
+            defer std.sync.WaitFlag.close(move proceed)
+            let ev: SdlEvent = std.Default.default()
+            ev.kind = 0x300
+            ev.b = 13
+            assert TestEvents.push(mut ev)
+            ev.b = 0x4000003e // F5 would replace the undispatched upload with Refresh.
+            assert TestEvents.push(mut ev)
+            hold_pending_dispatch(mut d, mut s, entered, proceed)
+            assert entered.is_set() && proceed.is_set() && !s.queue_save_error
+            assert s.pending is .Some(job) && job.op is .Upload
+            let waiting = false
+            while Sol.poll(mut ev) {
+                if ev.kind == 0x300 && ev.b == 0x4000003e { waiting = true }
+            }
+            assert waiting
+        }).is_ok()
+    }
+}

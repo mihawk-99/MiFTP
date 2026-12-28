@@ -70,7 +70,14 @@ priv fn reuse_running(mut out: QueueWriter, n: u64) -> bool {
     }
 }
 
+priv struct BufferedPart {
+    key: str
+    bytes: std.bytes.Bytes
+}
+
 priv struct QueueWriter {
+    buffer: Vec<BufferedPart> = []
+    budget: u64 = 0
     running: RunningIndex = RunningIndex {}
     path: str
     paged: bool
@@ -97,30 +104,41 @@ priv fn write_part(mut out: QueueWriter, data: [u8]) -> str needs { std.sys.Fs }
     if data.len > PAGE_LIMIT { fail FtpError { msg: "Queue page too large" } }
     let key = page_hash(data)
     if out.parts.insert(key.clone()) && !out.available.contains_str(key) {
-        let folder = "${out.path}.parts"
-        if (try std.sys.Fs.make_dir_all(folder)).is_err() ||
-           !((try std.sys.Fs.lstat(folder)).ok() is .Some(st) && st.kind is .Dir) {
-            fail FtpError { msg: "Cannot write a queue page" }
-        }
-        // A previous crash can leave an unreferenced page here. Reuse a
-        // matching page and keep it outside this attempt's rollback list.
-        let path = "$folder/$key"
-        match try std.sys.Fs.lstat(path) {
-            .Ok(_) => {
-                if read_part(out.path, key) is .None { fail FtpError { msg: "Invalid existing queue page" } }
-            },
-            .Err(e) => {
-                if !(e.kind is .NotFound) || (try std.sys.Fs.write_atomic(path, data)).is_err() {
-                    fail FtpError { msg: "Cannot write a queue page" }
-                }
-                out.created.push(key.clone())
-            },
-        }
-        let .Ok(st) = try std.sys.Fs.lstat(path) else { fail FtpError { msg: "Missing queue page" } }
-        if !(st.kind is .File) || st.len != data.len { fail FtpError { msg: "Unexpected queue page" } }
-        out.available.insert_str_view(key, st)
+        // Buffer small periodic deltas for the desktop writer. A bulk
+        // rewrite retains the streaming path and its bounded memory use.
+        if data.len() <= out.budget {
+            let bytes = std.bytes.Bytes.with_capacity(data.len())
+            bytes.push_bytes(data)
+            out.buffer.push(BufferedPart { key: key.clone(), bytes: move bytes })
+            out.budget -= data.len()
+        } else { install_part(mut out, key, data)? }
     }
     key
+}
+
+priv fn install_part(mut out: QueueWriter, key: str, data: [u8]) needs { std.sys.Fs } fails { FtpError } {
+    let folder = "${out.path}.parts"
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() ||
+       !((try std.sys.Fs.lstat(folder)).ok() is .Some(st) && st.kind is .Dir) {
+        fail FtpError { msg: "Cannot write a queue page" }
+    }
+    // A previous crash can leave an unreferenced page here. Reuse a
+    // matching page and keep it outside this attempt's rollback list.
+    let path = "$folder/$key"
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => {
+            if read_part(out.path, key) is .None { fail FtpError { msg: "Invalid existing queue page" } }
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) || (try std.sys.Fs.write_atomic(path, data)).is_err() {
+                fail FtpError { msg: "Cannot write a queue page" }
+            }
+            out.created.push(key.clone())
+        },
+    }
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { fail FtpError { msg: "Missing queue page" } }
+    if !(st.kind is .File) || st.len != data.len { fail FtpError { msg: "Unexpected queue page" } }
+    out.available.insert_str_view(key, st)
 }
 
 // Every v2 page remains an array of SavedTransfer objects. Ordinary files
@@ -421,20 +439,29 @@ priv fn available_pages(s: SolState) -> std.Map<str, std.sys.Stat> needs { std.s
     pages
 }
 
-priv fn discard_new_pages(s: SolState, ids: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn discard_new_pages(path: str, prior: std.Map<str, std.sys.Stat>, ids: Vec<str>) -> bool needs { std.sys.Fs } {
     if ids.is_empty() { return true }
-    let path = s.queue_path
     if !((try std.sys.Fs.lstat("$path.parts")).ok() is .Some(st) && st.kind is .Dir) { return false }
     let clean = true
     for id in ids {
         // A repaired page is still referenced by the previous manifest.
-        if s.queue_parts.contains_str(id) { continue }
+        if prior.contains_str(id) { continue }
         if read_part(path, id) is .None || (try std.sys.Fs.remove("$path.parts/$id")).is_err() { clean = false }
     }
     clean
 }
 
-priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } {
+// The saved metadata and encoded pages belong to one revision. Only this
+// immutable snapshot crosses to the file writer. No live rows or controls
+// are borrowed while the desktop responds to new input.
+priv struct QueueCommit {
+    writer: QueueWriter
+    prior: std.Map<str, std.sys.Stat>
+    saved: bool = false
+    cleaned: bool = true
+}
+
+priv fn capture_snapshot(mut s: SolState, background: bool) -> QueueCommit needs { std.sys.Fs } fails { FtpError } {
     let count = s.running.len() + s.offline.len() + s.failed.len() + s.succeeded.len()
     for i in 0..s.queue.len() {
         if s.queue.get(i) is .Some(job) {
@@ -443,18 +470,28 @@ priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } 
         }
     }
     let writer = QueueWriter {
+        budget: if background { 16777216u64 } else { 0u64 },
         path: s.queue_path.clone(), paged: count > PAGE_ROWS, available: available_pages(s)?,
         manifest: SavedQueue { paused: s.paused, rows: [] },
     }
     // desktop_workspace holds this queue's exclusive lock until exit.
     // On any failed page write or manifest rename, roll back only pages
     // created by this attempt. The prior manifest still owns its pages.
-    let published = false
-    defer {
-        if !published && !discard_new_pages(s, writer.created) {
-            log_line(mut s, true, tr(s, "Could not remove all unpublished queue pages."))
+    try {
+        capture_pages(mut s, mut writer)?
+    } catch {
+        FtpError { msg } => {
+            if !discard_new_pages(s.queue_path, s.queue_parts, writer.created) {
+                log_line(mut s, true, tr(s, "Could not remove all unpublished queue pages."))
+            }
+            fail FtpError { msg }
         }
     }
+    s.running_index = std.mem.replace(mut writer.running, RunningIndex {})
+    QueueCommit { writer: move writer, prior: std.mem.replace(mut s.queue_parts, std.Map.new<str, std.sys.Stat>()) }
+}
+
+priv fn capture_pages(mut s: SolState, mut writer: QueueWriter) needs { std.sys.Fs } fails { FtpError } {
     // A failed publication discards this index. Missing parts are rebuilt
     // from the live rows even when the corresponding page was unchanged.
     if writer.paged {
@@ -468,20 +505,29 @@ priv fn write_snapshot(mut s: SolState) needs { std.sys.Fs } fails { FtpError } 
     store_rows(mut writer, mut s.failed, 3)?
     store_rows(mut writer, mut s.succeeded, 4)?
     if !writer.parts.is_empty() { writer.manifest.version = 2 }
+}
+
+priv fn publish_snapshot(mut writer: QueueWriter, prior: std.Map<str, std.sys.Stat>)
+    needs { std.sys.Fs } fails { FtpError }
+{
+    let buffer = std.mem.replace(mut writer.buffer, [])
+    for part in move buffer { install_part(mut writer, part.key, part.bytes.view_of())? }
     let data = std.json.encode(writer.manifest)
     if data.len() > 268435456 || (try std.sys.Fs.write_atomic(writer.path, data)).is_err() {
         fail FtpError { msg: "Could not publish queue checkpoint" }
     }
-    published = true
-    for key in s.queue_parts.keys_view() {
+    for key in prior.keys_view() {
         if writer.parts.contains_str(key) { continue }
         let path = "${writer.path}.parts/$key"
         if writer.available.remove(key.clone()) is .Some(st) && (try std.sys.Fs.lstat(path)).ok() == .Some(st) {
             let _ = try std.sys.Fs.remove(path)
         }
     }
-    s.queue_parts = move writer.available
-    s.running_index = move writer.running
+}
+
+priv fn save_snapshot(mut job: QueueCommit) needs { std.sys.Fs } {
+    job.saved = (try publish_snapshot(mut job.writer, job.prior)).is_ok()
+    if !job.saved { job.cleaned = discard_new_pages(job.writer.path, job.prior, job.writer.created) }
 }
 
 priv fn read_part(path: str, key: str) -> Option<str> needs { std.sys.Fs } {

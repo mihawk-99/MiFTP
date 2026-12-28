@@ -635,24 +635,71 @@ priv fn scroll_file_drag(mut d: Desktop, mut s: SolState, now: u64) {
     }
 }
 
-priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    save_preferences(mut d, mut s)
-    save_rules(mut s)
-    update_desktop_copy(mut s)
-    if std.os.target() is .Linux { poll_outgoing(mut d, mut s) }
-    if poll_profile_picker(mut s) { d.dirty = true }
+// When the writer is busy, mouse and timer events can still change
+// the visible rows. Refresh the filter before painting new targets.
+priv fn refresh_desktop_queue(mut d: Desktop, mut s: SolState) needs { Sol } {
     if s.next_start != 0 && release_due(mut s, schedule_now()) { d.dirty = true }
     let searching = s.queue_search.scanning
     let previous = s.queue_search.lines.len()
     refresh_matches(mut s)
     if searching && (!s.queue_search.scanning ||
        (previous < s.queue_top+s.queue_visible && previous != s.queue_search.lines.len())) { d.dirty = true }
-    checkpoint_queue(mut s, false)
+}
+
+// Return to the owner of a newly requested action before taking more
+// input. During a save a second event could replace an undispatched job.
+priv fn desktop_action_pending(s: SolState) -> bool {
+    s.quit || s.cancel || s.stop_test || s.optimize || s.pending is .Some(_)
+}
+
+// A manifest is published atomically, before the next dispatch or forced
+// save can begin. Keep the real panes and controls live until that point.
+// No input can race the writer's copy or clear edits newer than its snapshot.
+priv fn desktop_checkpoint(mut d: Desktop, mut s: SolState, controls: (mut SolState) -> ())
+    needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let .Some(job) = move start_checkpoint(mut s, false, true) else { return }
+    let pending = std.sync.Mutex.new(move job)
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    scope {
+        let task = fork {
+            pending.with { mut item => save_snapshot(mut item) }
+            ready.notify_all()
+        }
+        let _ = ready.wait_timeout(1000000)
+        while !ready.is_set() && !desktop_action_pending(s) {
+            paint_and_wait(mut d, mut s, true)
+            if !s.quit && !s.cancel { refresh_desktop_queue(mut d, mut s) }
+            controls(mut s)
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    let failed = s.queue_save_error
+    finish_checkpoint(mut s, std.sync.Mutex.into_inner(move pending))
+    if s.queue_save_error != failed { d.dirty = true }
+}
+
+priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    pump_with_controls(mut d, mut s) { mut _ => }
+}
+
+priv fn pump_with_controls(mut d: Desktop, mut s: SolState, controls: (mut SolState) -> ())
+    needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    save_preferences(mut d, mut s)
+    save_rules(mut s)
+    update_desktop_copy(mut s)
+    if std.os.target() is .Linux { poll_outgoing(mut d, mut s) }
+    if poll_profile_picker(mut s) { d.dirty = true }
+    refresh_desktop_queue(mut d, mut s)
+    desktop_checkpoint(mut d, mut s, controls)
+    if desktop_action_pending(s) { return }
     scroll_file_drag(mut d, mut s, std.perf.now_ns())
     paint_and_wait(mut d, mut s)
 }
 
-priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let flags = Sol.flags(d.window)
     tick_tip(mut d, std.perf.now_ns())
     let animate = !s.still && !s.prefs.light && s.prefs.log && (flags & 0x200) != 0 && (flags & 0x40) == 0
@@ -668,13 +715,13 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs,
         }
     }
     let ev: SdlEvent = std.Default.default()
-    let wait_ms = if s.queue_search.scanning { 0i32 }
+    let wait_ms = if saving { 8i32 } else if s.queue_search.scanning { 0i32 }
                   else if !s.queue_notice.is_empty() || d.outgoing is .Some(_) { 10i32 }
                   else if animate || s.drag is .Some(_) || s.measuring { 33i32 }
                   else if s.busy is .Idle { 300i32 } else { 50i32 }
     // SDL's native wait holds the only scheduler slot on a single CPU.
     // Lend it to pending work, then poll without blocking the scheduler.
-    let received = if (!s.queue_notice.is_empty() || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
+    let received = if (saving || !s.queue_notice.is_empty() || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
         let _ = try std.tasks.sleep(std.time.millis(if animate { 33 } else { 8 }))
         Sol.poll(mut ev)
     } else { Sol.wait(mut ev, tip_wait(d.tip, wait_ms, std.perf.now_ns())) }
@@ -686,7 +733,7 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs,
             // Repaint before the next activation. A single SDL event drain
             // can contain Escape and a click over the former Upload command.
             if menu != s.menu || ((modal || modal_open(s)) && (ev.kind == 0x300 || ev.kind == 0x401)) { break }
-            if s.quit || s.cancel || s.stop_test || s.optimize || s.pending is .Some(_) || !Sol.poll(mut ev) { break }
+            if desktop_action_pending(s) || !Sol.poll(mut ev) { break }
         }
     }
 }

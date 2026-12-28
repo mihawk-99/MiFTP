@@ -330,14 +330,42 @@ priv fn load_queue(mut s: SolState, path: str) needs { std.sys.Fs, std.tasks.Tas
     }
 }
 
-priv fn checkpoint_queue(mut s: SolState, force: bool) needs { std.sys.Fs } {
-    if !s.queue_dirty || s.queue_path.is_empty() { return }
+priv fn start_checkpoint(mut s: SolState, force: bool, background: bool) -> Option<QueueCommit> needs { std.sys.Fs } {
+    if !s.queue_dirty || s.queue_path.is_empty() { return .None }
     let now = std.perf.now_ns()
-    if !force && s.queue_saved > 0 && now - s.queue_saved < 1500000000 { return }
+    if !force && s.queue_saved > 0 && now - s.queue_saved < 1500000000 { return .None }
     s.queue_saved = now
     if (try std.sys.Fs.make_dir_all(parent_remote_dir(s.queue_path))).is_ok() &&
-       (try write_snapshot(mut s)).is_ok() {
+       move (try capture_snapshot(mut s, background)) is .Ok(job) {
+        // Edits made during publication must survive its acknowledgement.
         s.queue_dirty = false
+        .Some(move job)
+    } else {
+        checkpoint_message(mut s, false)
+        .None
+    }
+}
+
+priv fn finish_checkpoint(mut s: SolState, move job: QueueCommit) {
+    let QueueCommit { writer, prior, saved, cleaned } = move job
+    if !cleaned { log_line(mut s, true, tr(s, "Could not remove all unpublished queue pages.")) }
+    if saved { s.queue_parts = move writer.available }
+    else {
+        s.queue_parts = move prior
+        s.running_index = RunningIndex {}
+        s.queue_dirty = true
+    }
+    checkpoint_message(mut s, saved)
+}
+
+priv fn checkpoint_queue(mut s: SolState, force: bool) needs { std.sys.Fs } {
+    let .Some(job) = move start_checkpoint(mut s, force, false) else { return }
+    save_snapshot(mut job)
+    finish_checkpoint(mut s, move job)
+}
+
+priv fn checkpoint_message(mut s: SolState, saved: bool) {
+    if saved {
         if s.queue_save_error {
             s.queue_save_error = false
             let note = if s.paused { tr(s, "Queue saved. Resume when ready.") } else { tr(s, "Queue saved.") }
