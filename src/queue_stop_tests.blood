@@ -96,3 +96,65 @@ test "Clearing waiting jobs retires the stopped run from the next completion rev
         assert s.failed.len() == 1 && s.chosen_tab is .Successful
     }
 }
+
+test "Indexed batches release cleared slots and account for outstanding desktop copies" {
+    provide { Sol } {
+        for clear in [false, true] {
+            let s = fixture()
+            s.delivery = DesktopCopy { directory: "/drop", left: 3 }
+            let group = queue_test_job(s, .Download, "/src/a", "/drop", 2)
+            group.paths.push("/src/b")
+            s.queue.push_back(move group)
+            s.queue.push_back(queue_test_job(s, .Download, "/src/a", "/else", 2))
+            s.queue.push_front(queue_test_job(s, .Upload, "/src/a", "/drop", 2))
+            if clear { activate(mut s, .ClearQueue, false) }
+            else {
+                queue_key(mut s, 'a', true, false, false)
+                queue_key(mut s, 127, false, false, false)
+            }
+            assert s.delivery.failed && s.delivery.left == 1
+            assert s.queue.is_empty() && s.queue.slots.is_empty() && s.queue.free.is_empty()
+            s.queue.push_back(queue_test_job(s, .Upload, "/src/fresh", "/else", 2))
+            assert waiting_count(s) == 1 && queue_marked(s) == 0
+        }
+    }
+}
+
+
+test "Clearing many waiting jobs releases their storage outside the desktop event handler" {
+    provide { Sol, SolTest, std.sys.Host, std.tasks.PoolTasks } {
+        assert SolTest.hint(c"SDL_VIDEO_DRIVER", c"dummy")
+        assert Sol.init(0x20)
+        defer Sol.quit()
+        let win = Sol.window(c"Queue journal", 960, 640, 0x20)
+        assert win != 0
+        defer Sol.destroy_window(win)
+        let renderer = Sol.renderer(win, 0)
+        assert renderer != 0
+        defer Sol.destroy_renderer(renderer)
+        let (art, sky_path) = startup_art()
+        let d = Desktop { window: win, renderer, art, sky_path, hand: 0, beam: 0, start: std.perf.now_ns() }
+        defer drop_art(d.art)
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 4097u64 }
+        for menu in [true, false] {
+            let s = fixture()
+            for i in 0..n { s.queue.push_back(queue_test_job(s, .Upload, "/source/$i", "/dest", 2)) }
+            queue_key(mut s, 'a', true, false, false)
+            let before = std.perf.rss_bytes() ?? 0
+            let start = std.perf.now_ns()
+            if menu { activate(mut s, .ClearQueue, false) } else { queue_key(mut s, 127, false, false, false) }
+            let elapsed = std.perf.now_ns() - start
+            assert s.queue.is_empty() && waiting_count(s) == 0
+            assert s.queue.slots.is_empty() && s.retired_jobs.len() == 1
+            s.queue.push_back(queue_test_job(s, .Upload, "/source/fresh", "/dest", 2))
+            let begin = std.perf.now_ns()
+            desktop_checkpoint(mut d, mut s) { mut _ => }
+            let retire_time = std.perf.now_ns() - begin
+            assert s.retired_jobs.is_empty() && s.queue.len() == 1 && waiting_count(s) == 1
+            if n > 10000 {
+                let after = std.perf.rss_bytes() ?? 0
+                std.sys.Stdio.eprintln("Clear queue via menu=$menu: ${elapsed/1000} us, worker and pump ${retire_time/1000} us, ${before/1024} to ${after/1024} KiB")
+            }
+        }
+    }
+}

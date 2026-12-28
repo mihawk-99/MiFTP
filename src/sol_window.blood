@@ -652,19 +652,36 @@ priv fn desktop_action_pending(s: SolState) -> bool {
     s.quit || s.cancel || s.stop_test || s.optimize || s.pending is .Some(_)
 }
 
+// A large clear can free hundreds of MiB. Give detached batches to the
+// same worker even when a new checkpoint is not due.
+priv struct DesktopSave {
+    job: Option<QueueCommit>
+    retired: Vec<WaitingJobs>
+}
+
 // A manifest is published atomically, before the next dispatch or forced
 // save can begin. Keep the real panes and controls live until that point.
 // No input can race the writer's copy or clear edits newer than its snapshot.
 priv fn desktop_checkpoint(mut d: Desktop, mut s: SolState, controls: (mut SolState) -> ())
     needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
-    let .Some(job) = move start_checkpoint(mut s, false, true) else { return }
-    let pending = std.sync.Mutex.new(move job)
+    if s.queue.is_empty() && s.queue.slots.len() > 2048 { discard_batches(mut s) }
+    let job = start_checkpoint(mut s, false, true)
+    if job is .None && s.retired_jobs.is_empty() { return }
+    let pending = std.sync.Mutex.new(DesktopSave {
+        job: move job, retired: std.mem.replace(mut s.retired_jobs, []),
+    })
     let ready = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move ready)
     scope {
         let task = fork {
-            pending.with { mut item => save_snapshot(mut item) }
+            pending.with { mut item =>
+                if std.mem.replace(mut item.job, .None) is .Some(save) {
+                    save_snapshot(mut save)
+                    item.job = .Some(move save)
+                }
+                item.retired = []
+            }
             ready.notify_all()
         }
         let _ = ready.wait_timeout(1000000)
@@ -676,7 +693,8 @@ priv fn desktop_checkpoint(mut d: Desktop, mut s: SolState, controls: (mut SolSt
         std.tasks.Task.join_ok(move task)
     }
     let failed = s.queue_save_error
-    finish_checkpoint(mut s, std.sync.Mutex.into_inner(move pending))
+    let done = std.sync.Mutex.into_inner(move pending)
+    if move done.job is .Some(save) { finish_checkpoint(mut s, move save) }
     if s.queue_save_error != failed { d.dirty = true }
 }
 

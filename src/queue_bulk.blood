@@ -3,6 +3,24 @@
 
 namespace miftp
 
+priv fn all_batches_picked(q: WaitingJobs) -> bool {
+    for i in 0..q.len() {
+        if q.get(i) is .Some(job) && job.picks.len() != job.paths.len() { return false }
+    }
+    true
+}
+
+// Dropping the whole backlog can release its storage directly. Desktop
+// copies still need the same accounting as a sequence of single removals.
+priv fn discard_batches(mut s: SolState) {
+    for i in 0..s.queue.len() {
+        if s.delivery.left == 0 { break }
+        if s.queue.get(i) is .Some(job) { drop_cancelled(mut s.delivery, job, job.paths.len()) }
+    }
+    let old = std.mem.replace(mut s.queue, WaitingJobs {})
+    if old.slots.len() > 2048 || old.lines > 2048 { s.retired_jobs.push(move old) }
+}
+
 // Partition each waiting batch once. A selection of 100,000 paths must
 // never clone or compact the original vector once per selected file.
 priv fn split_picked(mut job: SolJob) -> SolJob {
@@ -56,6 +74,7 @@ priv fn take_picked(mut q: WaitingJobs) -> Option<u64> {
 
 priv fn adjust_selected(mut s: SolState, command: RowCommand, resume: bool) {
     if !(s.chosen_tab is .Waiting) { return }
+    if command is .Cancel && all_batches_picked(s.queue) { discard_batches(mut s) }
     let reorder = command is .First | .Last
     for i in s.pending_rows {
         if s.running[i].cancelled || s.running[i].outcome != 0 { continue }
