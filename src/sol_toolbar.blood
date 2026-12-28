@@ -27,20 +27,21 @@ priv fn menu_strip(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) nee
     }
 }
 
-priv fn tool_icon(c: Canvas, p: Palette, x: f64, y: f64, a: Action, enabled: bool) needs { Sol } {
+priv fn tool_icon(c: Canvas, p: Palette, x: f64, y: f64, a: Action, enabled: bool, light: bool) needs { Sol } {
     let cr = c.cr
-    let blue = if enabled { p.focus } else { p.muted }
-    let green: u32 = if enabled { 0x18b859 } else { p.muted }
-    let red: u32 = if enabled { 0xe45569 } else { p.muted }
+    let muted = if enabled { p.muted } else { p.control }
+    let blue = if enabled { p.focus } else { muted }
+    let green: u32 = if !enabled { muted } else if light { 0x138343 } else { 0x18b859 }
+    let red: u32 = if !enabled { muted } else if light { 0xcb3548 } else { 0xe45569 }
     match a {
         .MenuBar(_) => {
             for i in 0..3 {
                 let xx = x + i.to_f64()*7.0 - 7.0
-                fill(cr, box(xx - 2.5, y - 9.0, 5.0, 14.0), 0.7, p.muted, 1.0)
+                fill(cr, box(xx - 2.5, y - 9.0, 5.0, 14.0), 0.7, muted, 1.0)
                 fill(cr, box(xx - 2.0, y - 8.0, 4.0, 5.5), 0.0, if i == 1 { green } else { blue }, 1.0)
-                segment(cr, xx, y + 4.0, xx, y + 9.0, p.muted, 1.5)
+                segment(cr, xx, y + 4.0, xx, y + 9.0, muted, 1.5)
             }
-            segment(cr, x - 10.0, y + 9.0, x + 10.0, y + 9.0, p.muted, 1.5)
+            segment(cr, x - 10.0, y + 9.0, x + 10.0, y + 9.0, muted, 1.5)
         },
         .Toggle(.Queue) => {
             icon(cr, .Right, x, y - 4.2, 20.0, green)
@@ -49,8 +50,8 @@ priv fn tool_icon(c: Canvas, p: Palette, x: f64, y: f64, a: Action, enabled: boo
         .Toggle(_) => {
             let r = box(x - 9.0, y - 8.0, 18.0, 16.0)
             fill(cr, r, 1.0, p.body, 1.0)
-            outline(cr, r, 1.0, p.muted, 1.0)
-            fill(cr, box(x - 9.0, y - 8.0, 18.0, 3.0), 0.4, p.muted, 1.0)
+            outline(cr, r, 1.0, muted, 1.0)
+            fill(cr, box(x - 9.0, y - 8.0, 18.0, 3.0), 0.4, muted, 1.0)
             if a is .Toggle(.Log) {
                 for i in 0..3 {
                     let yy = y - 2.0 + i.to_f64()*3.5
@@ -65,7 +66,7 @@ priv fn tool_icon(c: Canvas, p: Palette, x: f64, y: f64, a: Action, enabled: boo
         },
         .RefreshAll => icon(cr, .Refresh, x, y, 22.0, blue),
         .Pause => {
-            icon(cr, .Sliders, x + 4.0, y, 15.0, p.muted)
+            icon(cr, .Sliders, x + 4.0, y, 15.0, muted)
             segment(cr, x - 7.0, y - 8.0, x - 7.0, y + 8.0, green, 2.0)
             segment(cr, x - 3.0, y - 8.0, x - 3.0, y + 8.0, blue, 2.0)
         },
@@ -87,14 +88,14 @@ priv fn tool_icon(c: Canvas, p: Palette, x: f64, y: f64, a: Action, enabled: boo
         .Compare => {
             for i in 0..5 {
                 let yy = y - 7.0 + i.to_f64()*3.6
-                segment(cr, x - 9.0, yy, x - 1.0, yy, if i == 1 { red } else { p.muted }, 2.2)
-                segment(cr, x + 1.0, yy, x + 9.0, yy, if i == 3 { green } else { p.muted }, 2.2)
+                segment(cr, x - 9.0, yy, x - 1.0, yy, if i == 1 { red } else { muted }, 2.2)
+                segment(cr, x + 1.0, yy, x + 9.0, yy, if i == 3 { green } else { muted }, 2.2)
             }
         },
         .Hidden => icon(cr, .Eye, x, y, 21.0, blue),
         .Sync => icon(cr, .Link, x, y, 20.0, green),
         .Page(.Search) => {
-            outline(cr, box(x - 8.0, y - 8.0, 13.5, 13.5), 7.0, p.muted, 2.2)
+            outline(cr, box(x - 8.0, y - 8.0, 13.5, 13.5), 7.0, muted, 2.2)
             segment(cr, x + 4.5, y + 4.5, x + 10.0, y + 10.0, blue, 3.0)
         },
         _ => icon(cr, .Sliders, x, y, 19.0, blue),
@@ -129,14 +130,24 @@ priv fn toolbar(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs 
             .Compare | .Sync => s.connected,
             _ => true,
         }
-        if s.hover == a || on {
-            fill(c.cr, r, 4.0, if s.hover == a { p.hovered } else if s.prefs.light { 0xd5d6d8 } else { p.selected }, 1.0)
-            outline(c.cr, inset(r, 0.5), 4.0, p.border, 1.0)
+        // The Site Manager and saved sites menu have distinct hit areas.
+        let manager = box(r.x, r.y, 30.0, r.h)
+        let tool = if i == 0 { box(r.x + manager.w, r.y, r.w - manager.w, r.h) } else { r }
+        let over_manager = i == 0 && s.hover == .Page(.Manager)
+        let hover = enabled && (s.hover == a || over_manager)
+        if hover || on {
+            let area = if over_manager { manager } else { tool }
+            fill(c.cr, area, 4.0, if hover { p.hovered } else { p.selected }, 1.0)
+            outline(c.cr, inset(area, 0.5), 4.0, if hover { p.focus } else { p.border }, 1.0)
         }
-        tool_icon(c, p, r.x + 14.5, y, a, enabled)
-        if i == 0 { ui_text(c, "▾", box(x + 32.0, y - 12.0, 23.0, 24.0), p.text, .Center) }
-        if enabled { target(mut hits, r, a) }
-        if i == 0 { target(mut hits, box(r.x, r.y, 30.0, r.h), .Page(.Manager)) }
+        tool_icon(c, p, r.x + 14.5, y, a, enabled, s.prefs.light)
+        // Keep the pressed state visible under the pointer and in grayscale.
+        if on { fill(c.cr, box(r.x + 7.0, r.y + r.h - 3.5, r.w - 14.0, 2.0), 1.0, p.accent, 1.0) }
+        if i == 0 {
+            ui_text(c, "▾", tool, p.text, .Center)
+            target(mut hits, manager, .Page(.Manager))
+        }
+        if enabled { target(mut hits, tool, a) }
         x += r.w + 0.8
     }
     let bottom = v.toolbar.y + v.toolbar.h - 0.5
@@ -163,24 +174,31 @@ priv fn quickconnect(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) n
     let extra = std.f64.clamp(v.w - 1280.0, 0.0, 300.0)
     let widths = [133.0 + extra*0.65, 103.0 + extra*0.35, 102.0, std.f64.max(65.0, ui_width(c, "65535") + 18.0)]
     let captions = [0.0f64; 4]
-    let space = v.w - (109.0 + 28.0 + 12.0 + 90.0) - 10.0
+    // At compact widths reclaim unused spacing before shortening a host.
+    // Account for the widest protocol so switching it never moves a field.
+    let gap = if v.w < 1040.0 { 7.0 } else { 10.0 }
+    let protocol_w = if v.w < 1040.0 { std.f64.clamp(ui_width(c, "FTPS·I  ▾") + 12.0, 72.0, 90.0) } else { 90.0 }
+    let space = v.w - (109.0 + 28.0 + 12.0 + protocol_w) - 10.0
     for i in 0..fields.len() {
         captions[i] = ui_width(c, labels[i]) + 6.0
-        space -= captions[i] + 10.0
+        space -= captions[i] + gap
         if i > 0 { space -= widths[i] }
     }
-    widths[0] = std.f64.clamp(space, 84.0, widths[0])
+    let share = std.f64.clamp((widths[0] - space)*0.5, 0.0, 14.0)
+    widths[1] -= share
+    widths[2] -= share
+    widths[0] = std.f64.clamp(space + 2.0*share, 84.0, widths[0])
     let x = 5.0f64
     for i in 0..fields.len() {
         quick_field(c, s, mut hits, x, y, widths[i], labels[i], captions[i], fields[i])
-        x += captions[i] + widths[i] + 10.0
+        x += captions[i] + widths[i] + gap
     }
     let op = if s.busy is .Connect { Action.Cancel } else if s.connected { Action.Disconnect } else { Action.Connect }
     let name = if s.busy is .Connect { tr(s, "Cancel") } else if s.connected { tr(s, "Disconnect") } else if s.prefs.french { tr(s, "Connect") } else { tr(s, "Quickconnect") }
     button(c, s, mut hits, box(x, y, 109.0, 33.0), name, op, true)
     button(c, s, mut hits, box(x + 109.0, y, 28.0, 33.0), "▾", .MenuBar(.Sites), false)
     let name = if s.cfg.protocol == "ftps-implicit" { "FTPS·I" } else { to_upper_ascii(s.cfg.protocol) }
-    let protocol = box(x + 149.0, y, 90.0, 33.0)
+    let protocol = box(x + 149.0, y, protocol_w, 33.0)
     if s.connected { ui_text(c, name, protocol, palette(s).accent, .Center) }
     else { button(c, s, mut hits, protocol, "$name  ▾", .MenuBar(.Transport), false) }
     let bottom = v.quick.y + v.quick.h - 0.5

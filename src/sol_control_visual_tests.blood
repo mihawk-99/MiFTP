@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn linear_channel(value: f64) -> f64 {
+    if value <= 0.04045 { value/12.92 } else { std.f64.pow((value + 0.055)/1.055, 2.4) }
+}
+
+priv fn luminance(color: u32) -> f64 {
+    0.2126*linear_channel(red(color)) + 0.7152*linear_channel(green(color)) + 0.0722*linear_channel(blue(color))
+}
+
+priv fn contrast(fg: u32, bg: u32) -> f64 {
+    let a = luminance(fg)
+    let b = luminance(bg)
+    (std.f64.max(a, b) + 0.05)/(std.f64.min(a, b) + 0.05)
+}
+
+test "Sol controls keep helper text readable against hover and selection" {
+    for light in [false, true] {
+        let s = fixture()
+        s.prefs.light = light
+        let p = palette(s)
+        for bg in [p.body, p.header, p.input, p.window, p.hovered, p.selected] {
+            assert contrast(p.muted, bg) >= 4.5
+        }
+        assert contrast(p.highlight, p.accent) >= 4.5
+        for bg in [p.window, p.header, p.input, p.body] {
+            assert contrast(p.control, bg) >= 3.0
+            assert contrast(p.focus, bg) >= 3.0
+        }
+    }
+}
+
+test "Sol controls distinguish editable outlines from structural separators" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        // Sample one straight, fully covered pixel along the upper edge.
+        let a = Sol.surface(0, 1, 1)
+        let b = Sol.surface(0, 1, 1)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        let field = canvas(a, art, 1.0)
+        let line = canvas(b, art, 1.0)
+        defer { drop_canvas(field); drop_canvas(line) }
+        let hits: Vec<Target> = []
+        let bounds = box(-22.0, 0.0, 44.0, 33.0)
+        for light in [false, true] {
+            let s = fixture()
+            s.prefs.light = light
+            tint(line.cr, palette(s).border, 1.0)
+            Sol.paint(line.cr)
+            text_field(field, s, mut hits, bounds, .Host, "")
+            assert !equal_focus_frames(a, b)
+            button(field, s, mut hits, bounds, "OK", .Connect, false)
+            assert !equal_focus_frames(a, b)
+            s.connected = true
+            text_field(field, s, mut hits, bounds, .Host, "")
+            assert equal_focus_frames(a, b)
+        }
+    }
+}
+
+test "Sol controls preserve a distinct keyboard outline beside a hovered field" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        // Compare the border only, excluding the text and insertion point.
+        let a = Sol.surface(0, 100, 3)
+        let b = Sol.surface(0, 100, 3)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        let hits: Vec<Target> = []
+        let r = box(1.0, 0.0, 94.0, 32.0)
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let focus = canvas(a, art, scale)
+            let hover = canvas(b, art, scale)
+            defer { drop_canvas(focus); drop_canvas(hover) }
+            for light in [false, true] {
+                let s = fixture()
+                s.prefs.light = light
+                s.field = .Host
+                text_field(focus, s, mut hits, r, .Host, "")
+                s.field = .None
+                s.hover = .Edit(.Host)
+                text_field(hover, s, mut hits, r, .Host, "")
+                assert !equal_focus_frames(a, b)
+            }
+        }
+    }
+}
+
+test "Sol controls keep toggled toolbar actions visible under the pointer" {
+    provide { Sol, SolTest, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let a = Sol.surface(0, 1024, 140)
+        let b = Sol.surface(0, 1024, 140)
+        defer { Sol.drop_surface(a); Sol.drop_surface(b) }
+        let hits: Vec<Target> = []
+        let v = layout_for(960, 636)
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let on = canvas(a, art, scale)
+            let off = canvas(b, art, scale)
+            defer { drop_canvas(on); drop_canvas(off) }
+            for light in [false, true] {
+                let s = fixture()
+                s.prefs.light = light
+                for action in [Action.Toggle(.Log), .Page(.Manager)] {
+                    for frame in [on, off] { tint(frame.cr, palette(s).window, 1.0); Sol.paint(frame.cr) }
+                    s.hover = action
+                    s.prefs.log = true
+                    hits.clear()
+                    toolbar(on, v, s, mut hits)
+                    assert hit(hits, 16.0, 45.0).action == .Page(.Manager)
+                    assert hit(hits, 45.0, 45.0).action == .MenuBar(.Sites)
+                    if action is .Toggle(_) { s.prefs.log = false } else { s.hover = .None }
+                    toolbar(off, v, s, mut hits)
+                    assert !equal_focus_frames(a, b)
+                }
+            }
+        }
+    }
+}
+
+test "Sol controls show a short host beside a five digit port at compact widths" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1920, 240)
+        defer Sol.drop_surface(surface)
+        let v = layout_for(960, 636)
+        for scale in [0.88f64, 1.0, 1.25, 1.5, 2.0] {
+            let c = canvas(surface, art, scale)
+            defer drop_canvas(c)
+            for fr in [false, true] {
+                let s = fixture()
+                s.prefs.french = fr
+                let hits: Vec<Target> = []
+                quickconnect(c, v, s, mut hits)
+                for (field, text) in [(Field.Host, "ftp.example.org"), (Field.User, "alex"), (Field.Port, "65535")] {
+                    assert field_bounds(fit_target(hits, .Edit(field))).w >= ui_width(c, text)
+                }
+                let protocol = fit_target(hits, .MenuBar(.Transport))
+                assert protocol.x + protocol.w <= v.w && protocol.w >= ui_width(c, "FTPS·I  ▾") + 4.0
+            }
+        }
+    }
+}
