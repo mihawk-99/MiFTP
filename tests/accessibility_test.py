@@ -150,6 +150,22 @@ class AccessibilityTest(DesktopTest):
         for size in (32, 48, 128):
             self.assertGreater(white.get(size, 0), size*size//50, white)
 
+    def test_toolbar_hint(self):
+        # Animations are disabled in start(). A stationary pointer still
+        # needs to wake the window, and Escape must dismiss the hint.
+        self.start(1440, 900, 1)
+        strip = (200, 70, 456, 96)
+        clean = self.capture(None).crop(strip)
+        self.tool("mousemove", "--window", self.window, "212", "46")
+
+        def visible(image):
+            changed = ImageChops.difference(image.crop(strip), clean).getbbox()
+            return changed and changed[2] - changed[0] > 160 and changed[3] - changed[1] > 15
+
+        self.capture("refresh-hint", until=visible)
+        self.tool("key", "Escape")
+        self.capture("dismissed-hint", until=lambda image: not visible(image))
+
     def test_small_display(self):
         w, h = self.start(1024, 640, 1)
         self.assertLessEqual(w, 1024)

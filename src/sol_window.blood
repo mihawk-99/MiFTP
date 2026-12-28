@@ -16,6 +16,7 @@ priv struct Desktop {
     // SDL may have read the Shift/Ctrl release before we process the
     // preceding click. Apply modifier changes in event order.
     modifiers: u16 = 0
+    tip: HoverTip = HoverTip {}
     pressed_row: str = ""
     pressed_control: Option<Rect> = .None
     drag_handle: u64 = 0
@@ -124,6 +125,7 @@ priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
         prepare_sky(mut d.sky, v, d.art.sky, d.base, scale, s.prefs.light)
         base.sky = d.sky
         draw_dashboard(base, v, s, mut d.hits)
+        if d.tip.visible { draw_tip(base, v, s, d.hits, d.tip) }
         if std.os.target() is .Linux && d.reader != 0 {
             let summary = if base.reader == 0 { "" } else { reader_frame(base.reader, s, v, d.hits) }
             Sol.atspi_set(d.reader, terminated(summary), showing, s.prefs.french)
@@ -294,6 +296,7 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
     }
     let target = hit(d.hits, x, y)
     let a = target.action
+    if ev.kind == 0x400 && ev.a == 0 { track_tip(mut d, s, target, x, y, std.perf.now_ns()) }
     if a != s.hover {
         s.hover = a
         d.dirty = true
@@ -406,6 +409,8 @@ priv fn pointer(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol } {
 }
 
 priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sys.Fs } {
+    if ev.kind != 0x400 && (ev.kind >= 0x300 || ev.kind == 0x20d || ev.kind == 0x20f ||
+                            ev.kind == 0x206 || ev.kind == 0x207 || ev.kind == 0x213 || ev.kind == 0x214) { clear_tip(mut d) }
     // SDL sends a drop as a sequence. Never accept only the files that
     // happened to arrive outside the queue handoff.
     if ev.kind >= 0x1000 && ev.kind <= 0x1004 {
@@ -617,6 +622,7 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
 
 priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let flags = Sol.flags(d.window)
+    tick_tip(mut d, std.perf.now_ns())
     let animate = !s.still && !s.prefs.light && s.prefs.log && (flags & 0x200) != 0 && (flags & 0x40) == 0
     if d.dirty || animate {
         let unloaded = d.art.sky == 0
@@ -639,7 +645,7 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs,
     let received = if (!s.queue_notice.is_empty() || !(s.busy is .Idle) || s.measuring) && std.tasks.Tasks.width() == 1 {
         let _ = try std.tasks.sleep(std.time.millis(if animate { 33 } else { 8 }))
         Sol.poll(mut ev)
-    } else { Sol.wait(mut ev, wait_ms) }
+    } else { Sol.wait(mut ev, tip_wait(d.tip, wait_ms, std.perf.now_ns())) }
     if received {
         loop {
             event(mut d, mut s, ev)

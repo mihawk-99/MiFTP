@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Entering an icon arms the delay. In a long row, the pointer may
+// settle anywhere, including near the edge of the display.
+@derive(Copy)
+priv struct HoverTip {
+    action: Action = .None
+    x: f64 = 0.0
+    y: f64 = 0.0
+    due: u64 = 0
+    visible: bool = false
+}
+
+priv fn clear_tip(mut d: Desktop) {
+    if d.tip.visible { d.dirty = true }
+    d.tip = HoverTip {}
+}
+
+priv fn track_tip(mut d: Desktop, s: SolState, target: Target, x: f64, y: f64, now: u64) {
+    let a = target.action
+    if modal_open(s) || s.menu is .Some(_) || s.drag is .Some(_) || !s.queue_notice.is_empty() ||
+       a is .None | .Pane(_) | .Split(_) | .Scroll(_) | .QueueScroll | .Edit(_) {
+        clear_tip(mut d)
+        return
+    }
+    // Controls with no hint need no timer and no extra frame.
+    let row = a is .Row { .. } | .QueueItem(_)
+    if d.tip.action == a && inside(target.bounds, d.tip.x, d.tip.y) &&
+       (!row || (std.f64.abs(d.tip.x-x) < 6.0 && std.f64.abs(d.tip.y-y) < 6.0)) { return }
+    clear_tip(mut d)
+    if !row && action_hint(s, a).is_empty() { return }
+    d.tip = HoverTip { action: a, x, y, due: now + 500000000 }
+}
+
+// Wake for the hint even when animations are disabled. A queue search
+// or another pending event can still request an earlier frame.
+priv fn tip_wait(tip: HoverTip, idle_ms: i32, now: u64) -> i32 {
+    if tip.due == 0 { return idle_ms }
+    if now >= tip.due { return 0 }
+    std.num.min(idle_ms, ((tip.due-now+999999)/1000000).to_i32())
+}
+
+priv fn tick_tip(mut d: Desktop, now: u64) {
+    if d.tip.due != 0 && now >= d.tip.due {
+        d.tip.due = 0
+        d.tip.visible = true
+        d.dirty = true
+    }
+}
+
+priv fn transfer_tip(s: SolState, index: u64) -> Vec<str> {
+    // Do not display an account, raw server reply or command text.
+    let lines: Vec<str> = []
+    if s.chosen_tab is .Waiting {
+        let .Some(choice) = choose_waiting(s, index) else { return [] }
+        lines.push(terminal.sanitize_visible(choice.local))
+        lines.push(terminal.sanitize_visible(choice.remote))
+    } else {
+        if index >= tab_count(s, s.chosen_tab) { return [] }
+        let row = queue_parent(s, index)
+        lines.push(terminal.sanitize_visible(row.local))
+        lines.push(terminal.sanitize_visible(row.remote))
+        if s.chosen_tab is .Failed { lines.push(tr(s, failure_hint(row.status))) }
+    }
+    move lines
+}
+
+priv fn tip_lines(c: Canvas, v: Layout, s: SolState, action: Action) -> Vec<str> needs { Sol } {
+    if action is .QueueItem(index) {
+        let lines = transfer_tip(s, index)
+        if lines.len() < 2 { return [] }
+        let cols = queue_columns(v.w, s.prefs.transfer_cols)
+        if lines.len() == 2 && ui_width(c, lines[0]) <= cols.local-30.0 &&
+           ui_width(c, lines[1]) <= cols.remote-9.0 { return [] }
+        lines[0] = "${tr(s, "Local site:")} ${lines[0]}"
+        lines[1] = "${tr(s, "Remote site:")} ${lines[1]}"
+        return move lines
+    }
+    let text = action_hint(s, action)
+    if text.is_empty() { return [] }
+    if action is .Row { pane, .. } {
+        let local = pane is .Local
+        let r = if local { v.local } else { v.remote }
+        if ui_width(c, text) <= columns(r, local, s.prefs).name - 32.0 { return [] }
+    }
+    [move text]
+}
+
+priv fn tip_box(v: Layout, target: Rect, pointer: f64, width: f64, count: u64) -> Rect {
+    let w = std.f64.min(width + 24.0, v.w - 16.0)
+    let h = 10.0 + count.to_f64()*21.0
+    let below = target.y + target.h + 6.0
+    let y = if below + h <= v.h - 8.0 { below } else { target.y - 6.0 - h }
+    let x = std.f64.clamp(pointer - 12.0, 8.0, v.w - w - 8.0)
+    box(x, std.f64.max(8.0, y), w, h)
+}
+
+// This is paint only. It cannot cover a button in the hit list or
+// change keyboard focus. Re-check the current target after every redraw.
+priv fn draw_tip(c: Canvas, v: Layout, s: SolState, hits: Vec<Target>, tip: HoverTip) needs { Sol } {
+    if !tip.visible || s.hover != tip.action || modal_open(s) || s.menu is .Some(_) ||
+       s.drag is .Some(_) || !s.queue_notice.is_empty() { return }
+    let anchor = hit(hits, tip.x, tip.y)
+    if anchor.action != tip.action { return }
+    let lines = tip_lines(c, v, s, tip.action)
+    if lines.is_empty() { return }
+    let width = 0.0f64
+    for line in lines { width = std.f64.max(width, ui_width(c, line)) }
+    let r = tip_box(v, anchor.bounds, tip.x, width, lines.len())
+    let p = palette(s)
+    fill(c.cr, box(r.x+1.0, r.y+3.0, r.w, r.h), 5.0, INK, 0.18)
+    fill(c.cr, r, 4.0, if s.prefs.light { WHITE } else { p.header }, 1.0)
+    outline(c.cr, inset(r, 0.5), 4.0, if s.prefs.light { p.muted } else { p.focus }, 1.0)
+    for i in 0..lines.len() {
+        let line = box(r.x+12.0, r.y+5.0+i.to_f64()*21.0, r.w-24.0, 21.0)
+        ui_text(c, lines[i], line, if i == 2 { p.error } else { p.text }, .MiddleEllipsis)
+    }
+}

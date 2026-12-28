@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Hover tips wait for the pointer and never take focus or clicks from toolbar controls" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 1280, 760)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let d = Desktop { window: 0, renderer: 0, art, hand: 0, beam: 0, start: 0 }
+        let s = fixture()
+        let a = Action.RefreshAll
+        for light in [false, true] {
+            s.prefs.light = light
+            s.still = true
+            draw_dashboard(c, d.layout, s, mut d.hits)
+            let r = fit_target(d.hits, a)
+            let x = r.x + 10.0
+            let y = r.y + 10.0
+            let n = d.hits.len()
+            mouse_event(mut d, mut s, 0x400, 0, x, y)
+            assert d.tip.action == a && d.tip.due > 0 && !d.tip.visible
+            d.dirty = false
+            let due = d.tip.due
+            mouse_event(mut d, mut s, 0x400, 0, x+1.0, y)
+            assert d.tip.due == due
+            assert tip_wait(d.tip, 300, due-172200000) == 173 && tip_wait(d.tip, 20, due-172200000) == 20
+            assert tip_wait(d.tip, 300, due-1) == 1 && tip_wait(d.tip, 300, due) == 0
+            tick_tip(mut d, due-1)
+            assert !d.dirty && !d.tip.visible
+            tick_tip(mut d, due)
+            assert d.dirty && d.tip.visible
+            assert tip_lines(c, d.layout, s, a)[0].contains("F5")
+            draw_tip(c, d.layout, s, d.hits, d.tip)
+            assert Sol.status(surface) == 0 && d.hits.len() == n && hit(d.hits, x, y).action == a
+            assert s.hover == a && s.active is .Local && !s.queue_focus
+            if std.sys.Env.var("MIFTP_TEST_DIR") is .Some(dir) {
+                let path = if light { "$dir/tip-light.png" } else { "$dir/tip-dark.png" }
+                assert Sol.save_png(surface, terminated(path)) == 0
+                preview_license(path)
+            }
+            mouse_event(mut d, mut s, 0x20d, 0, x, y)
+            assert !d.tip.visible && d.tip.due == 0
+        }
+        let target = Target { action: .Edit(.Password), bounds: d.layout.quick }
+        track_tip(mut d, s, target, 5.0, 20.0, 1)
+        assert d.tip.due == 0
+        s.page = .Settings
+        track_tip(mut d, s, Target { action: a, bounds: d.layout.toolbar }, 5.0, 35.0, 1)
+        assert d.tip.due == 0
+    }
+}
+
+test "Hover tips show clipped filenames and transfer paths without echoing a server reply" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let surface = Sol.surface(0, 920, 560)
+        defer Sol.drop_surface(surface)
+        let c = canvas(surface, art, 1.0)
+        defer drop_canvas(c)
+        let v = layout_for(920, 560)
+        let s = fixture()
+        let name = "archive-${std.text.repeat("2026-", 12)}é水.mov"
+        s.local.items[0].name = name.clone()
+        let a = Action.Row { pane: .Local, index: 0 }
+        assert tip_lines(c, v, s, a) == [name.clone()]
+        assert tip_lines(c, v, s, .Row { pane: .Local, index: 1 }).is_empty()
+        let job = queue_test_job(s, .Download, "/data/$name", "/tmp", 2)
+        job.cfg.user = "account-not-for-display"
+        job.cfg.pass = "do-not-echo"
+        s.failed = transfer_rows(job)
+        s.failed[0].status = "Server refused do-not-echo"
+        s.queue.push_back(move job)
+        for fr in [false, true] {
+            s.prefs.french = fr
+            for tab in [TransferTab.Waiting, .Failed] {
+                s.chosen_tab = tab
+                let lines = tip_lines(c, v, s, .QueueItem(0))
+                assert lines.len() == if tab is .Waiting { 2 } else { 3 }
+                assert lines[0].ends_with("/tmp/$name") && lines[1].ends_with("/data/$name")
+                for line in lines { assert !line.contains("do-not-echo") && !line.contains("account-not-for-display") }
+                assert tip_lines(c, v, s, .QueueItem(2)).is_empty()
+            }
+        }
+        for x in [0.0f64, 917.0] {
+            for y in [0.0f64, 510.0] {
+                let anchor = box(x, y, 22.0, 30.0)
+                let r = tip_box(v, anchor, x, 1750.0, 3)
+                assert r.x >= 8.0 && r.x+r.w <= v.w-8.0 && r.y >= 8.0 && r.y+r.h <= v.h-8.0
+                assert r.y >= y+anchor.h || r.y+r.h <= y
+            }
+        }
+    }
+}
