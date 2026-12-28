@@ -2669,6 +2669,133 @@ class PublicationTest(unittest.TestCase):
                 self.assertIn(changes[0].name, result.stderr)
                 changes[0].unlink()
 
+    def test_disallowed_publication_listing_cleans_only_the_identified_upload(self):
+        write(self.client, b"client", MIDDLE)
+        self.client.chmod(0o600)
+        target = self.target
+        for profile in ("listed", "direct", "verified"):
+            disputes = {"absent": "", "short": "type=file;size=1;", "directory": "type=dir;",
+                        "different-id": "type=file;unique=other;", "different-time": "type=file;modify=20250101000000;",
+                        "after-chmod": "type=file;unix.mode=0644;"}
+            for case in ("mlsd", "list", "no-id", "replaced", "edited", "missing", *disputes):
+                with self.subTest(profile=profile, case=case):
+                    write(target, b"original", EARLY)
+                    target.chmod(0o600)
+                    stages, refusals, commands = [], [], []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            if profile != "listed":
+                                return super().ftp_FEAT(line)
+                            self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n MFMT\r\n211 End")
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            commands.append(cmd)
+                            return super().process_command(cmd, *args, **kwargs)
+
+                        def on_file_received(self, path):
+                            stages.append(Path(path))
+                            stages[-1].chmod(0o644)
+
+                        def ftp_MLST(self, path):
+                            if stages and Path(path) == target:
+                                return self.respond("550 Permission denied.")
+                            if stages and (case == "no-id" or case == "missing" and refusals):
+                                self._current_facts = [f for f in self._current_facts if f != "unique"]
+                            return super().ftp_MLST(path)
+
+                        def ftp_MLSD(self, path):
+                            if not stages or case == "list" or case == "after-chmod" and "SITE CHMOD" not in commands:
+                                return super().ftp_MLSD(path)
+                            if case in disputes:
+                                rows = f"type=file;size=8; {target.name}\r\n"
+                                if disputes[case]:
+                                    rows += f"{disputes[case]} {stages[-1].name}\r\n"
+                                return self.push_dtp_data(rows.encode(), cmd="MLSD")
+                            if not refusals and case in ("replaced", "edited"):
+                                stage = stages[0]
+                                copy = stage if case == "edited" else stage.with_name("replacement")
+                                write(copy, b"edited" if case == "edited" else b"client", stage.stat().st_mtime)
+                                copy.chmod(stage.stat().st_mode & 0o777)
+                                if copy != stage:
+                                    copy.replace(stage)
+                            refusals.append(path)
+                            return self.respond("550 Permission denied.")
+
+                        def ftp_LIST(self, path):
+                            if (not stages or (case != "list" and case not in disputes)
+                                    or case == "after-chmod" and "SITE CHMOD" not in commands):
+                                return super().ftp_LIST(path)
+                            refusals.append(path)
+                            return self.respond("550 Permission denied.")
+
+                    keep = case not in ("mlsd", "list")
+                    with server(self.remote, Handler) as run:
+                        flags = ["--verify-existing"] if profile == "verified" else []
+                        result = run(*flags, "--retries", "1" if keep else "0", "upload", self.client, "/")
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertEqual(target.read_bytes(), b"original", result)
+                    self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                    self.assertTrue(refusals, result)
+                    self.assertNotIn("RNTO", commands)
+                    self.assertEqual(len(stages), 1, result)
+                    self.assertEqual(commands.count("DELE"), int(not keep), commands)
+                    self.assertEqual(stages[0].exists(), keep, result)
+                    if keep:
+                        self.assertEqual(stages[0].read_bytes(), b"edited" if case == "edited" else b"client")
+                        self.assertIn(stages[0].name, result.stderr)
+                        stages[0].unlink()
+
+    def test_new_upload_retries_after_denied_publication_listing(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for profile in ("chmod", "mlst"):
+            self.client.chmod(0o600 if profile == "chmod" else 0o644)
+            for case in ("mlsd", "list", "changed"):
+                with self.subTest(profile=profile, case=case):
+                    stages, commands, refused = [], [], []
+
+                    class Handler(FTPHandler):
+                        def ftp_FEAT(self, line):
+                            if profile == "chmod":
+                                return super().ftp_FEAT(line)
+                            self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n MFMT\r\n211 End")
+
+                        def process_command(self, cmd, *args, **kwargs):
+                            commands.append(cmd)
+                            if stages and cmd == "MLST" and Path(args[0]) == target:
+                                return self.respond("550 Permission denied.")
+                            if stages and not refused and cmd == ("MLSD" if case == "mlsd" else "LIST"):
+                                if case == "changed":
+                                    write(stages[0], b"edited", MIDDLE)
+                                refused.append(cmd)
+                                return self.respond("550 Permission denied.")
+                            return super().process_command(cmd, *args, **kwargs)
+
+                        def on_file_received(self, path):
+                            stages.append(Path(path))
+                            stages[-1].chmod(0o644)
+
+                    with server(self.remote, Handler) as run:
+                        result = run("--retries", "1", "upload", self.client, "/")
+                    retry = case != "changed"
+                    self.assertTrue(refused, result)
+                    self.assertEqual(result.returncode, int(not retry), (result, commands))
+                    self.assertEqual(len(stages), 1 + int(retry), commands)
+                    self.assertEqual(commands.count("SITE CHMOD"), len(stages) if profile == "chmod" else 0)
+                    self.assertEqual(commands.count("DELE"), int(retry), commands)
+                    self.assertEqual(commands.count("RNTO"), int(retry), commands)
+                    if retry:
+                        self.assertEqual(list(self.remote.iterdir()), [target])
+                        self.assertEqual(target.read_bytes(), b"client")
+                        self.assertEqual(target.stat().st_mode & 0o777, self.client.stat().st_mode & 0o777)
+                        target.unlink()
+                    else:
+                        self.assertFalse(target.exists())
+                        self.assertEqual(stages[0].read_bytes(), b"edited")
+                        self.assertIn(stages[0].name, result.stderr)
+                        stages[0].unlink()
+
     def test_legacy_list_replacement_preserves_modes(self):
         write(self.client, b"client", MIDDLE)
         target = self.target

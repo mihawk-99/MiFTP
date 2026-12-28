@@ -133,6 +133,18 @@ priv fn confirm_listed_stage(mut cli: FtpClient, path: str, previous: RemoteEntr
     true
 }
 
+// A denied MLSD supplied no rows. If only LIST was denied, MLSD
+// must still have reported this stage without a known contradiction.
+priv fn undisputed_primary(check: ListingCheck, name: str, prior: RemoteEntry, chmod: Option<u32> = .None) -> bool {
+    let .Some(rows) = check.denied_primary else { return true }
+    for row in rows {
+        if row.name != name { continue }
+        if chmod is .Some(expected) && access_bits(row.mode) is .Some(bits) && bits != expected { return false }
+        return !conflicting_upload(prior, row)
+    }
+    false
+}
+
 priv fn unconfirmed_stage(mut owned: bool, file: str, detail: str = "") -> FtpError {
     owned = false
     let reason = if detail.is_empty() { "" } else { ". $detail" }
@@ -154,8 +166,17 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mu
         let found = false
         let mode: Option<u32> = .None
         let check = ListingCheck { by_name: true }
-        let entries = try { publication_views(mut cli, path, stage.name, mut check)? }
-                      catch { FtpError { msg } => fail unconfirmed_stage(mut owned, file, msg) }
+        let entries = try { publication_views(mut cli, path, stage.name, mut check)? } catch {
+            FtpError { msg } => {
+                // Cleanup still requires the previous MLST and the
+                // uploaded bytes, even when the primary view agrees.
+                if cli.listing_denied && stage.previous is .Some(saved) && saved.stamp is .Remote(_) && saved.size_known &&
+                   previous is .Some(last) && undisputed_primary(check, stage.name, last, if changed { stage.mode } else { .None }) {
+                    fail FtpError { msg }
+                }
+                fail unconfirmed_stage(mut owned, file, msg)
+            }
+        }
         for e in move entries {
             if e.name == stage.name {
                 if e.is_symlink || e.is_dir || (previous is .Some(saved) &&
@@ -198,6 +219,7 @@ priv fn check_listed_stage(mut cli: FtpClient, path: str, stage: ListedStage, mu
 // the final inventory without opening a second data channel per file.
 priv enum UploadCheck {
     Ready
+    Observed(UploadSnapshot)
     Listed(ListedStage)
     Length
     Inspected(UploadSnapshot)
@@ -208,7 +230,7 @@ priv fn upload_still_matches(mut cli: FtpClient, stage: FileJob, proof: UploadCh
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     match proof {
-        .Ready | .Listed(_) => true,
+        .Ready | .Observed(_) | .Listed(_) => true,
         .Length => optional_size(mut cli, stage.remote_path)? == .Some(stage.size),
         .Inspected(expected) => upload_snapshot(mut cli, stage.remote_path)? is .Some(current) && current == expected,
         .Legacy(expected) => remote_child(mut cli, stage.remote_path, false)? is .Some(current) && current == expected,
@@ -226,7 +248,14 @@ priv fn verified_pair(mut cli: FtpClient, path: str, saved: RemoteEntry, exact: 
     let sibling = basename_of(saved.name)
     let target: Option<RemoteEntry> = .None
     let matched = false
-    for e in move publication_entries(mut cli, path, sibling)? {
+    let check = ListingCheck {}
+    let entries = try { publication_views(mut cli, path, sibling, mut check)? } catch {
+        FtpError { msg } => {
+            if !undisputed_primary(check, sibling, saved) { fail unconfirmed_stage(mut owned, saved.name, msg) }
+            fail FtpError { msg }
+        }
+    }
+    for e in move entries {
         if e.name == name { target = .Some(move e) }
         else if e.name == sibling {
             if exact { matched = e == saved; continue }
@@ -284,7 +313,10 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
                     fail FtpError { msg: "Cannot retain remote permissions. The original file was kept." }
                 }
             }
-            if !before_hash { return .Ready }
+            if !before_hash {
+                if cli.sftp == 0 && cli.feat.unix_mode { return .Observed(UploadSnapshot { entry, unique }) }
+                return .Ready
+            }
             if cli.sftp != 0 || cli.feat.unix_mode { return .Inspected(UploadSnapshot { entry, unique }) }
             return .Legacy(move entry)
         }
@@ -316,9 +348,9 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
             previous = .Some(move entry)
         }
     } else if cli.feat.mlst {
-        if !(upload_info(mut cli, stage.remote_path)? is .Some(entry) && entry.size == job.size) {
-            fail FtpError { msg: bad }
-        }
+        let .Some(saved) = upload_snapshot(mut cli, stage.remote_path)? else { fail FtpError { msg: bad } }
+        if saved.entry.size != job.size { fail FtpError { msg: bad } }
+        return .Observed(move saved)
     } else if optional_size(mut cli, stage.remote_path)? is .Some(size) {
         if size != job.size { fail FtpError { msg: bad } }
     } else { list = true }

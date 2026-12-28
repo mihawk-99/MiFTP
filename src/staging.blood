@@ -283,11 +283,22 @@ priv fn finish_upload_metadata(mut cli: FtpClient, stage: FileJob, job: FileJob,
     catch { FtpError { msg } => fail upload_finish_error(mut cli, stage, before, slots, slot, mut owned, msg) }
 }
 
+// A denied listing cannot establish who now owns a temporary name.
+// Keep the pre-refusal MLST for the bounded readback and final stat.
+priv fn denied_stage_version(proof: UploadCheck) -> Option<UploadSnapshot> {
+    if proof is .Observed(saved) && saved.entry.stamp is .Remote(_) { return .Some(saved.clone()) }
+    if proof is .Listed(stage) && stage.previous is .Some(e) && e.stamp is .Remote(_) && e.size_known {
+        return .Some(UploadSnapshot { entry: e.clone(), unique: listing_unique(e) })
+    }
+    .None
+}
+
 priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
                        guard: RemoteGuard, mut proof: UploadCheck, slots: TransferSlots, slot: FileMeter,
                        first: AttemptGuard, mut owned: bool)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio, std.sys.Fs } fails { FtpError }
 {
+    cli.listing_denied = false
     if !job.previous_hash.is_empty() {
         check_edit_target(mut cli, job, stage.remote_path)?
         // An editor checks the entire previous revision before replacing it.
@@ -517,8 +528,10 @@ priv fn release_checked_upload(mut cli: FtpClient, stage: FileJob, before: Optio
     let identified = match proof {
         .Inspected(saved) => !saved.entry.modify.is_empty(),
         .Legacy(entry) => !entry.modify.is_empty(),
-        .Ready | .Length | .Listed(_) => false,
+        .Ready | .Observed(_) | .Length | .Listed(_) => false,
     }
+    if cli.listing_denied && !(proof is .Inspected(saved) && saved.entry.stamp is .Remote(_)) &&
+       !(proof is .Legacy(entry) && entry.stamp is .Remote(_)) { return false }
     // Another writer can edit a verified file in place during a later
     // destination check or failed rename, keeping even Unique and Modify.
     // An editor may also save again locally. Retain its approved draft.
@@ -819,8 +832,12 @@ priv fn checked_file(
             // clean up a prefix proven to belong to this transfer.
             let uncertain = if sending {
                 !discard_interrupted_upload(cli.cfg, cli.feat, stage, before, slots, slot, "")
+            } else if cli.listing_denied {
+                let version = denied_stage_version(pending)
+                version is .None || file_stopped(slot) ||
+                    (try discard_unpublished(mut cli, stage, before, slots, slot, .Copied(stage.size, version))).ok() != .Some(true)
             } else {
-                let complete = sent && pending is .Ready
+                let complete = sent && (pending is .Ready || pending is .Observed(_))
                 let proof = if complete { PartialProof.Complete } else { seeded.clone() }
                 if complete && cli.io_buf.len() == stage.size {
                     let hash = std.crypto.Sha256.new()

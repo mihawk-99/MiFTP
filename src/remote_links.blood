@@ -10,6 +10,9 @@ namespace miftp
 priv struct ListingCheck {
     by_name: bool = false
     disputed: std.Set<str> = std.Set.new<str>()
+    // A refused LIST cannot erase evidence supplied by MLSD. Retain
+    // only the two publication names, only for the failed lookup.
+    denied_primary: Option<Vec<RemoteEntry>> = .None
 }
 
 priv fn check_name(check: ListingCheck, folder: str, name: str) fails { FtpError } {
@@ -196,7 +199,13 @@ priv fn read_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str,
         if move ftp_listing(mut cli, folder, true, policy, mut mode, true, name, sibling)? is .Some(entries) {
             on_primary(entries)
             let legacy_mode = ""
-            if move ftp_listing(mut cli, folder, false, .Required, mut legacy_mode, true, name, sibling)? is .Some(legacy) {
+            let legacy = try { ftp_listing(mut cli, folder, false, .Required, mut legacy_mode, true, name, sibling)? } catch {
+                FtpError { msg } => {
+                    if cli.listing_denied && !sibling.is_empty() { check.denied_primary = .Some(move entries) }
+                    fail FtpError { msg }
+                }
+            }
+            if move legacy is .Some(legacy) {
                 check_listing(folder, mut entries, legacy, mut check)?
                 if mode.is_empty() { mode = move legacy_mode }
             }
