@@ -1,0 +1,81 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Transfer progress bounds combined file sizes without changing individual jobs" {
+    let meter = TransferMeter {}
+    let jobs: Vec<FileJob> = [
+        FileJob { local_path: "/a", remote_path: "/a", size: std.u64.MAX },
+        FileJob { local_path: "/b", remote_path: "/b", size: 1 },
+    ]
+    assert measure_batch(meter, jobs) == std.u64.MAX
+    assert jobs[1].size == 1
+}
+
+test "Transfer progress retains the upper bound during discovery and resumed skips" {
+    let slot = FileMeter {}
+    expect_file(slot, std.u64.MAX)
+    expect_file(slot, 1)
+    credit_existing(slot, std.u64.MAX)
+    credit_existing(slot, 1)
+    let read = read_meter(slot)
+    assert read.total == std.u64.MAX && read.existing == std.u64.MAX
+    assert slot.remaining.load(.Relaxed) == 2
+}
+
+test "Transfer progress combines concurrent batch readings without wrapping" {
+    let accum = TransferTotals {}
+    for size in [std.u64.MAX, 1u64] {
+        add_reading(mut accum, FileReading { total: size, done: 0, existing: size, outcome: FILE_SKIPPED, started: 0 })
+    }
+    assert accum.total == std.u64.MAX && accum.existing == std.u64.MAX
+}
+
+test "Transfer progress can print a large skipped prefix in the terminal" {
+    provide { std.sys.Host } {
+        let meter = TransferMeter {}
+        expect_file(meter.batch, std.u64.MAX)
+        credit_existing(meter.batch, std.u64.MAX / 2)
+        print_progress(meter, 0, 0, 1, 2)
+    }
+}
+
+test "Transfer progress bounds enormous speed and ETA samples" {
+    assert fmt_speed(std.u64.MAX, 1000000000).ends_with("147573952589676.4 Mbps)")
+    assert !fmt_speed(std.u64.MAX, 1000000).is_empty()
+    assert eta_seconds(std.u64.MAX, 1, 4000000000) == 0
+}
+
+test "Transfer progress gives exact tenths at extreme sizes and reversible meter increments" {
+    let n = std.u64.MAX
+    assert progress_tenths(n, n) == 1000
+    assert progress_tenths(n - 1, n) == 999
+    assert progress_tenths(n/2, n) == 499
+    assert progress_tenths(n/2+1, n) == 500
+    assert progress_tenths(n/3, n) == 333
+    let meter = FileMeter {}
+    credit_existing(meter, n - 7)
+    let actual = add_meter_bytes(meter.existing, 100)
+    assert actual == 7 && read_meter(meter).existing == n
+    let _ = meter.existing.fetch_sub(actual, .Relaxed)
+    assert read_meter(meter).existing == n - 7
+}
+
+test "Transfer progress credits concurrent prefixes exactly up to the display limit" {
+    provide { std.tasks.PoolTasks } {
+        let slot = FileMeter {}
+        let start = std.u64.MAX - 128
+        credit_existing(slot, start)
+        let total = 0u64
+        scope {
+            let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..32 {
+                let task = fork { add_meter_bytes(slot.existing, 7) }
+                tasks.push_linear(move task)
+            }
+            for task in move tasks { total += std.tasks.Task.join_ok(move task) }
+        }
+        assert total == 128 && read_meter(slot).existing == std.u64.MAX
+    }
+}

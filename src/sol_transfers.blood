@@ -255,8 +255,8 @@ priv fn refresh_batch(mut rows: Vec<TransferRow>, batch: LiveBatch, now: u64, co
             // Settled rows cannot change. Reconcile all remaining meters,
             // including any that finished before the scanner exposed them.
             let sum = batch_totals(meter)
-            sum.done += sample.done
-            sum.existing += sample.existing
+            sum.done = add_size(sum.done, sample.done)
+            sum.existing = add_size(sum.existing, sample.existing)
             for i in sample.pending {
                 include_reading(mut sum, mut rows[batch.first+i], row_reading(meter, i), now, complete)
             }
@@ -284,9 +284,9 @@ priv fn add_reading(mut totals: TransferTotals, reading: FileReading) {
     totals.finished += reading.finished
     totals.scan_results += reading.scan_results
     totals.scanning = totals.scanning || reading.scanning
-    totals.total += reading.total
-    totals.done += reading.done
-    totals.existing += reading.existing
+    totals.total = add_size(totals.total, reading.total)
+    totals.done = add_size(totals.done, reading.done)
+    totals.existing = add_size(totals.existing, reading.existing)
 }
 
 priv fn file_rate_text(finished: u64, elapsed: u64, french: bool = false) -> str {
@@ -318,7 +318,8 @@ priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: Transfe
     update_pending_rows(mut s, move changes)
     let TransferTotals { total, done, existing, .. } = totals
     s.elapsed = (now - start)/1000000000
-    s.progress = if total > 0 { std.f64.min(0.999, (done + existing).to_f64()/total.to_f64()) } else { 0.0 }
+    let handled = add_size(done, existing)
+    s.progress = if total > 0 { std.f64.min(0.999, handled.to_f64()/total.to_f64()) } else { 0.0 }
     if now > start { s.speed = short_speed(done, now - start) }
     s.recent_rate = if s.paused { RateWindow { since: now, base: done, last: done } }
                     else { next_rate(s.recent_rate, start, now, done) }
@@ -327,7 +328,7 @@ priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: Transfe
                 else if slots.waiting_for_port.load(.Relaxed) > 0 { tr(s, "Waiting for available FTP ports") }
                 else if n == 0 { tr(s, "Preparing transfers") } else { tr(s, "Transferring") }
     let rate = file_rate_text(totals.finished - totals.scan_results, now - start, s.prefs.french)
-    let left = total - std.num.min(total, done + existing)
+    let left = total - std.num.min(total, handled)
     let eta = if totals.scanning { tr(s, "Scanning…") } else if done == 0 || s.paused { "" }
               else if s.prefs.live_speed { transfer_eta(left, s.recent_rate.bytes, s.recent_rate.duration, s.prefs.french) }
               else { transfer_eta(left, done, now - start, s.prefs.french) }
@@ -622,7 +623,8 @@ priv fn transfer_eta(left: u64, bytes: u64, ns: u64, french: bool) -> str {
 
 priv fn eta_seconds(left: u64, bytes: u64, ns: u64) -> u64 {
     if bytes == 0 || left == 0 { return 0 }
-    std.f64.ceil(left.to_f64()/bytes.to_f64()*(ns.to_f64()/1000000000.0)).to_u64()
+    let seconds = std.f64.ceil(left.to_f64()/bytes.to_f64()*(ns.to_f64()/1000000000.0))
+    if seconds >= std.u64.MAX.to_f64() { 0u64 } else { seconds.to_u64() }
 }
 
 priv fn eta_label(seconds: u64, french: bool) -> str {

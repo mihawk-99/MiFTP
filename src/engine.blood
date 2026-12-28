@@ -122,15 +122,28 @@ priv fn file_meter(meter: TransferMeter, remote: str) -> view FileMeter {
     meter.batch
 }
 
+// Aggregate server-reported sizes can exceed the counter width. Bound
+// only the display total, and return the actual increment so rollback can
+// undo a resumed prefix without subtracting another worker's bytes.
+priv fn add_meter_bytes(counter: std.sync.Atomic<u64>, bytes: u64) -> u64 {
+    if bytes == 0 { return 0 }
+    loop {
+        let prior = counter.load(.Relaxed)
+        let next = add_size(prior, bytes)
+        let (_, ok) = counter.compare_exchange(prior, next, .Release, .Relaxed)
+        if ok { return next - prior }
+    }
+}
+
 priv fn expect_file(slot: FileMeter, size: u64) {
-    let _ = slot.total.fetch_add(size, .Relaxed)
+    let _ = add_meter_bytes(slot.total, size)
     let _ = slot.remaining.fetch_add(1, .Relaxed)
 }
 
 priv fn measure_batch(meter: TransferMeter, jobs: Vec<FileJob>) -> u64 {
     let total = 0u64
     for j in jobs {
-        total += j.size
+        total = add_size(total, j.size)
         if !meter.rows.is_empty() { expect_file(file_meter(meter, j.remote_path), j.size) }
     }
     meter.batch.total.store(total, .Release)
@@ -138,7 +151,7 @@ priv fn measure_batch(meter: TransferMeter, jobs: Vec<FileJob>) -> u64 {
 }
 
 priv fn credit_existing(slot: FileMeter, bytes: u64) {
-    let _ = slot.existing.fetch_add(bytes, .Relaxed)
+    let _ = add_meter_bytes(slot.existing, bytes)
 }
 
 priv fn start_file(slot: FileMeter, now: u64) {
@@ -197,8 +210,8 @@ priv fn batch_reading(meter: TransferMeter) -> FileReading {
     let sum = read_meter(meter.batch)
     for i in 0..meter.rows.len() {
         let part = read_meter(meter.rows[i])
-        sum.done += part.done
-        sum.existing += part.existing
+        sum.done = add_size(sum.done, part.done)
+        sum.existing = add_size(sum.existing, part.existing)
     }
     sum
 }
@@ -394,22 +407,32 @@ pub fn scan_remote_download(
     }
 }
 
+priv fn progress_tenths(done: u64, total: u64) -> u64 {
+    if done >= total { return 1000 }
+    if done <= std.u64.MAX/1000 { return (done * 1000) / total }
+    // Compare done to ceil(total * fraction / 1000) without forming
+    // a product wider than the byte count.
+    let low = 0u64
+    let high = 1000u64
+    while high - low > 1 {
+        let mid = (low + high)/2
+        let threshold = (total/1000)*mid + ((total%1000)*mid + 999)/1000
+        if done < threshold { high = mid } else { low = mid }
+    }
+    low
+}
+
 /// Emit one live progress line to stderr.
 priv fn print_progress(meter: TransferMeter, started_ns: u64, active: u64, done_files: u64, total_files: u64)
     needs { std.sys.Stdio }
 {
     let snapshot = batch_reading(meter)
     let transferred = snapshot.done
-    let done = transferred + snapshot.existing
+    let done = add_size(transferred, snapshot.existing)
     let total = snapshot.total
     let now = std.perf.now_ns()
     let elapsed = if now > started_ns { now - started_ns } else { 1_000_000 }
-    let pct_x10: u64 = if total > 0 {
-        let p = (done * 1000) / total
-        if p > 1000 { 1000 } else { p }
-    } else {
-        1000
-    }
+    let pct_x10 = progress_tenths(done, total)
     let pw = pct_x10 / 10
     let pf = pct_x10 % 10
     let spd = fmt_speed(transferred, elapsed)
