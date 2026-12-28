@@ -82,12 +82,12 @@ priv fn claim_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
                 ready.paused.push(move file)
                 continue
             }
-            // An overlapping login predates this file's refusal. Do not
-            // consume its retry with another reply from the same burst.
-            // A recursive scanner may own the only permitted session.
-            // Avoid spending another login until it finishes, except
-            // when the producer needs a worker to drain the ready queue.
-            if file.login_retries > 0 && (pending || (login && !ready.draining && meter.scanning.load(.Acquire))) {
+            // A login already in flight predates this file's refusal.
+            // The scanner may hold the only session. Let it take retries
+            // and untouched files after a refusal unless the producer
+            // needs a fresh worker to drain the queue.
+            if (pending && file.login_retries > 0) ||
+               (login && (file.login_retries > 0 || ready.exhausted) && !ready.draining && meter.scanning.load(.Acquire)) {
                 ready.files.push_front(move file)
                 break
             }
@@ -424,7 +424,6 @@ priv fn download_listing(mut cli: FtpClient, dir: str, retries: u64, slots: Tran
     let check = ListingCheck {}
     let entries = scan_notified(mut cli, .List, dir, retries, slots, mut check, { =>
         startup.peers.notify_all()
-        true
     }) { rows =>
         if !startup.peers.is_set() { warm_download(rows, meter, slots) }
     }?

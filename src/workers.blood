@@ -318,10 +318,15 @@ priv fn file_worker(
             if (try std.tasks.sleep(std.time.millis(5))).is_err() { break }
             continue
         }
+        // A late refusal can lower the cap while other logins still own
+        // all remaining slots. Keep the healthy peer for their handoffs.
+        let waiting = session is .Some(_) && pool.opening.load(.Acquire) != 0
         if !reserved && pending.is_empty() && !take_transfer(slots, meter.quota, pool.upload, borrow || session is .Some(_)) {
-            release_session(startup, move session, borrowed, final_loan)
-            borrowed = false
-            session = .None
+            if !waiting {
+                release_session(startup, move session, borrowed, final_loan)
+                borrowed = false
+                session = .None
+            }
             if (try std.tasks.sleep(std.time.millis(12))).is_err() { break }
             continue
         }
@@ -379,8 +384,10 @@ priv fn file_worker(
         let wanted = if job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
                      else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
+        // Even at a fixed worker count, a recursive scan can occupy the
+        // last allowed login. Let it take a refused file's remaining try.
         opening = extra == 0 && session is .None && !job.suspended &&
-                  job.login_retries < opts.max_retries && slots.adaptive.load(.Acquire)
+                  job.login_retries < opts.max_retries && (slots.adaptive.load(.Acquire) || (!pool.upload && scanning))
         if opening { let _ = pool.opening.fetch_add(1, .Release) }
         let _ = pool.next.fetch_add(1, .Release)
         let first = saved ?? AttemptGuard {}
@@ -435,9 +442,12 @@ priv fn file_worker(
                         .Err(FtpError { msg }) => {
                             session = .None
                             error = msg
-                            if slots.adaptive.load(.Acquire) && busy_login(msg) {
-                                refused_login(lane(slots, meter.quota, pool.upload), std.perf.now_ns(),
-                                              attempts + job.login_retries + 1)
+                            if busy_login(msg) {
+                                let adaptive = slots.adaptive.load(.Acquire)
+                                if adaptive {
+                                    refused_login(lane(slots, meter.quota, pool.upload), std.perf.now_ns(),
+                                                  attempts + job.login_retries + 1)
+                                }
                                 if !opening && meter.scanning.load(.Acquire) {
                                     // Even with no retry left, let untouched files use
                                     // the scanner when a full queue blocks discovery.
@@ -447,8 +457,7 @@ priv fn file_worker(
                                     handoff = true
                                     break
                                 }
-                                attempts += 1
-                                continue
+                                if adaptive { attempts += 1; continue }
                             }
                             observe_failure(slots, meter.quota, pool.upload, msg)
                             if port_pressure(error) {

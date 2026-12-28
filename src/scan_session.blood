@@ -107,11 +107,11 @@ priv fn scan_with_check(mut cli: FtpClient, kind: ScanRequest, path: str, retrie
                         mut check: ListingCheck) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    scan_notified(mut cli, kind, path, retries, slots, mut check, { => false }) { _ => }?
+    scan_notified(mut cli, kind, path, retries, slots, mut check, { => }) { _ => }?
 }
 
 priv fn scan_notified(mut cli: FtpClient, kind: ScanRequest, path: str, retries: u64, slots: TransferSlots,
-                      mut check: ListingCheck, retire_session: () -> bool, on_primary: Vec<RemoteEntry> -> ()) -> Vec<RemoteEntry>
+                      mut check: ListingCheck, on_retry: () -> (), on_primary: Vec<RemoteEntry> -> ()) -> Vec<RemoteEntry>
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let n = 0u64
@@ -131,9 +131,10 @@ priv fn scan_notified(mut cli: FtpClient, kind: ScanRequest, path: str, retries:
                     continue
                 }
                 if n >= retries || !transient_connection(msg) { fail FtpError { msg } }
-                // Overlapped workers can occupy every other login. Drop
-                // this single-selection FTP session before reconnecting.
-                if retire_session() { let _ = try std.sys.Net.shutdown_write(cli.ctrl_fd) }
+                on_retry()
+                // A 425 can leave the failed scanner holding the only
+                // FTP login, even when no workers have started.
+                if cli.cfg.protocol == "ftp" { let _ = try std.sys.Net.shutdown_write(cli.ctrl_fd) }
                 n += 1
                 if !retry_delay(n) { fail FtpError { msg: "Cancelled" } }
                 let fresh = scan_connection(cli.cfg, cli.feat, retries - n)?

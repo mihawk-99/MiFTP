@@ -41,14 +41,18 @@ def run(host, port, *args, failure=None, env=None):
 @contextmanager
 def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=None,
         incomplete=None, sessions=None, refresh_error=None, login_limit=None, features=False,
-        wait_for_logins=0, slow_nested=False, lose_peer=False):
+        wait_for_logins=0, slow_nested=False, lose_peer=False, staggered=False):
     events = []
     refused = threading.Event()
     lost = threading.Event()
     scanned = threading.Event()
+    downloaded = threading.Event()
 
     class Handler(FTPHandler):
         authorizer = DummyAuthorizer()
+
+        def on_file_sent(self, file):
+            downloaded.set()
 
         def on_connect(self):
             if delay:
@@ -59,11 +63,20 @@ def ftp(root, address, *, delay=0, delay_download=0, epsv_error=None, allo_code=
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
             if cmd == "USER" and login_limit and events.count("USER") > login_limit[0] and not scanned.is_set():
-                if lose_peer:
+                if staggered:
+                    # Force the scanner to be between files while its
+                    # peers still own the remaining login reservations.
+                    attempt = events.count("USER")
+                    if attempt == wait_for_logins:
+                        refused.set()
+                    if not downloaded.wait(3):
+                        return self.respond("451 Expected the scanner to download a file")
+                    time.sleep(.05 if attempt == 2 else .25)
+                if lose_peer or slow_nested:
                     if events.count("USER") >= wait_for_logins:
                         refused.set()
                     if not refused.wait(3):
-                        return self.respond("451 Expected two concurrent refusals")
+                        return self.respond("451 Expected concurrent refusals")
                 self.respond(login_limit[1])
                 self.close_when_done()
                 if events.count("USER") >= wait_for_logins:
@@ -475,11 +488,11 @@ def busy_logins(tmp):
     print("PASS adaptive transfers keep healthy sessions after login limits")
 
 
-def busy_retry_listing(tmp, limit):
+def busy_retry_listing(tmp, limit, nested=False):
     # On 425 the scanner is still logged in beside its pending peer.
     # On 421 a late peer can claim the scanner's only login during backoff.
     root = tmp / "server"
-    source = root / "batch"
+    source = root / "batch" / ("sub" if nested else "")
     source.mkdir(parents=True)
     for i in range(3):
         (source / str(i)).write_bytes(str(i).encode())
@@ -498,7 +511,7 @@ def busy_retry_listing(tmp, limit):
         def pre_process_command(self, line, cmd, arg):
             events.append(cmd)
             if cmd == "USER":
-                if events.count("USER") == 2:
+                if not nested and events.count("USER") == 2:
                     peer.set()
                     if limit == 1:
                         disconnected.wait(2)
@@ -507,7 +520,9 @@ def busy_retry_listing(tmp, limit):
                     self.close_when_done()
                     return
                 active.add(self)
-            if cmd == "LIST" and arg == "/batch" and events.count("LIST") == 2:
+            if nested and line == "LIST /batch/sub" and events.count("LIST") == 3:
+                return self.respond("425 Cannot open nested data channel")
+            if not nested and line == "LIST /batch" and events.count("LIST") == 2:
                 if not peer.wait(2):
                     return self.respond("451 Expected a concurrent login")
                 if limit == 2:
@@ -522,20 +537,21 @@ def busy_retry_listing(tmp, limit):
     thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
     thread.start()
     try:
-        run("127.0.0.1", server.socket.getsockname()[1], "--retries", "1", "-j", "2", "download", "/batch", tmp)
+        run("127.0.0.1", server.socket.getsockname()[1], "--retries", "1",
+            "-j", "1" if nested else "2", "download", "/batch", tmp)
     finally:
         server.close_all()
         thread.join(timeout=2)
         assert not thread.is_alive()
-    assert events.count("LIST") == 3 and events.count("RETR") == 3, events
+    assert events.count("LIST") == (4 if nested else 3) and events.count("RETR") == 3, events
     assert events.index("RETR") > max(i for i, cmd in enumerate(events) if cmd == "LIST"), events
-    assert all(p.read_bytes() == (tmp / "batch" / p.name).read_bytes() for p in source.iterdir())
+    assert all(p.read_bytes() == (tmp / p.relative_to(root)).read_bytes() for p in source.iterdir())
     print("PASS a retried listing can reclaim its login with a server limit of", limit)
 
 
-def busy_download_start(tmp):
-    # Let every concurrent login fail before the complete inventory
-    # releases the scanner. None may use a previous refusal's retry.
+def busy_download_start(tmp, staggered=False):
+    # Refusals can arrive together before LIST finishes, or staggered
+    # after RETR. No overlapping login may spend another file's retry.
     base = tmp / "overlap"
     root = base / "server"
     source = root / "batch"
@@ -543,14 +559,15 @@ def busy_download_start(tmp):
     for i in range(8):
         (source / str(i)).write_bytes(bytes([i]) * 1024)
     with ftp(root, "127.0.0.1", login_limit=(1, "421 No session available"),
-             features=True, wait_for_logins=8) as (port, events):
+             features=True, wait_for_logins=8, staggered=staggered) as (port, events):
         run("127.0.0.1", port, "--retries", "1", "-j", "8", "download", "/batch", base)
     assert events.count("USER") == events.count("RETR") == 8, events
     assert all(p.read_bytes() == (base / "batch" / p.name).read_bytes() for p in source.iterdir())
-    print("PASS simultaneous refusals preserve the download scanner and retry budgets")
+    print("PASS", "staggered" if staggered else "simultaneous",
+          "refusals preserve the download scanner and retry budgets")
 
 
-def busy_nested_download(tmp):
+def busy_nested_download(tmp, fixed=False):
     root = tmp / "server"
     source = root / "batch"
     (source / "sub").mkdir(parents=True)
@@ -558,11 +575,33 @@ def busy_nested_download(tmp):
     (source / "sub/next").write_bytes(b"next")
     with ftp(root, "127.0.0.1", login_limit=(1, "421 No session available"),
              features=True, wait_for_logins=2, slow_nested=True) as (port, events):
-        run("127.0.0.1", port, "--retries", "1", "-j", "1", "download", "/batch", tmp)
+        mode = ["--fixed-workers"] if fixed else []
+        run("127.0.0.1", port, "--retries", "1", "-j", "1", *mode, "download", "/batch", tmp)
     assert events.count("USER") == 2 and events.count("RETR") == 2, events
     assert (tmp / "batch/first").read_bytes() == b"first"
     assert (tmp / "batch/sub/next").read_bytes() == b"next"
     print("PASS busy workers wait for a nested scan to release its only session")
+
+
+def busy_without_retries(tmp, workers, fixed):
+    # Only the first wave of refused files has used its attempt. Hold
+    # new logins while the sole session finishes the nested listing.
+    root = tmp / "server"
+    source = root / "batch"
+    (source / "sub").mkdir(parents=True)
+    for i in range(workers + 2):
+        (source / str(i)).write_bytes(str(i).encode())
+    (source / "sub/next").write_bytes(b"next")
+    with ftp(root, "127.0.0.1", login_limit=(1, "421 No session available"),
+             features=True, wait_for_logins=workers + 1, slow_nested=True) as (port, events):
+        mode = ["--fixed-workers"] if fixed else []
+        run("127.0.0.1", port, *mode, "--retries", "0", "-j", str(workers), "download", "/batch", tmp,
+            failure="421 No session available")
+    assert events.count("USER") == workers + 1 and events.count("RETR") == 3, events
+    copies = [p for p in (tmp / "batch").rglob("*") if p.is_file()]
+    assert len(copies) == 3 and (tmp / "batch/sub/next").is_file()
+    assert all(p.read_bytes() == (root / p.relative_to(tmp)).read_bytes() for p in copies)
+    print("PASS exhausted logins leave untouched files for the scanner", workers, "fixed" if fixed else "adaptive")
 
 
 def busy_lost_peer(tmp):
@@ -630,8 +669,14 @@ def main():
         busy_logins(tmp / "busy")
         for limit in (1, 2):
             busy_retry_listing(tmp / f"retry-{limit}", limit)
+        busy_retry_listing(tmp / "retry-nested", 1, nested=True)
         busy_download_start(tmp / "warm-busy")
+        busy_download_start(tmp / "late-busy", staggered=True)
         busy_nested_download(tmp / "nested-busy")
+        busy_nested_download(tmp / "nested-fixed", fixed=True)
+        for workers in (1, 2, 8):
+            for fixed in (False, True):
+                busy_without_retries(tmp / f"exhausted-{workers}-{fixed}", workers, fixed)
         if "--large-admission" in sys.argv:
             busy_large_download(tmp / "large-busy")
             busy_lost_peer(tmp / "lost-peer")
