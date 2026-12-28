@@ -554,6 +554,26 @@ priv fn finish_discovery(slot: FileMeter, complete: bool, files: u64) {
     finish_file(slot, complete, files > 0)
 }
 
+// The complete listing has already been reconciled and sized. Keep only
+// the fields used by scan_source, with each name stored once as its key.
+priv struct ListedSource {
+    is_dir: bool
+    is_symlink: bool
+    size: u64
+    modify: str
+    mode: str
+}
+
+priv fn index_sources(move rows: Vec<RemoteEntry>) -> std.Map<str, ListedSource> {
+    let entries = std.Map.new<str, ListedSource>()
+    for item in move rows {
+        let source = ListedSource { is_dir: item.is_dir, is_symlink: item.is_symlink, size: item.size,
+                                    modify: move item.modify, mode: move item.mode }
+        entries.insert(move item.name, move source)
+    }
+    move entries
+}
+
 priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots,
                       notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport, move initial: Option<FtpClient>,
                       startup: UploadStart)
@@ -569,7 +589,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
     let scanner: Vec<FtpClient> = Vec.new_linear()
     scanner.push_linear(move cli)
     defer { for client in move scanner { FtpClient.close(move client) } }
-    let entries = std.Map.new<str, RemoteEntry>()
+    let entries = std.Map.new<str, ListedSource>()
     if upload {
         let parents = std.Set.new<str>()
         for path in job.paths {
@@ -586,7 +606,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
             let folder = if job.source_parent.is_empty() { job.remote.clone() } else { job.source_parent.clone() }
             require_remote_folder(mut scanner[0], folder)?
             if job.resume_tree is .None {
-                for item in scan_directory(mut scanner[0], .List, folder, job.opts.max_retries, slots)? { entries.insert_str_view(item.name, item.clone()) }
+                entries = index_sources(move scan_directory(mut scanner[0], .List, folder, job.opts.max_retries, slots)?)
             }
         }
     }
@@ -640,7 +660,7 @@ priv fn produce_files(job: SolJob, queue: std.sync.Mutex<ReadyFiles>, meter: Tra
     }
 }
 
-priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: std.Map<str, RemoteEntry>,
+priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: std.Map<str, ListedSource>,
                     queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter, slots: TransferSlots, startup: UploadStart,
                     notices: std.sync.Mutex<ChildBoard>, mut report: ScanReport)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
@@ -670,7 +690,7 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
         }
         size = st.len
         local_ns = .Some(st.modified.ns)
-    } else if (parent_remote_dir(path) == job.remote || parent_remote_dir(path) == job.source_parent) && entries.get_cloned_str(basename_of(path)) is .Some(e) {
+    } else if (parent_remote_dir(path) == job.remote || parent_remote_dir(path) == job.source_parent) && entries.get_view_str(basename_of(path)) is .Some(e) {
         if e.is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $path" } }
         dir = e.is_dir
         size = e.size
