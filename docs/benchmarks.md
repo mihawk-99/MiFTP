@@ -87,6 +87,28 @@ python3 tests/performance_test.py ./before ./after --cli --case burst --directio
 
 The fixture has no server-side hash command. With `--verify`, the harness requires one additional read per file. The `seconds` field includes the verification reads. The `payload_s` field ends at the last first pass, which may overlap earlier readbacks from other workers. Reported throughput counts each file once. Use `--cli` or `--no-filezilla` for verification or more than ten simultaneous transfers. Desktop comparisons with FileZilla retain a shared limit of ten.
 
+## Small files on servers with limited metadata
+
+A server may advertise MLST, the command for checking one file, yet return no size for a temporary upload. If the replacement already needs a directory listing to check permissions, MiFTP now checks both the temporary file and the original in that same fresh listing. A reported size mismatch, missing temporary file, symbolic link or changed destination still stops the replacement.
+
+The table shows medians for 16 files of 8 KiB on a private pyftpdlib 2.0.1 server with two workers and a 40 ms delay per command. Blood 0.0.23 built both versions with `--opt 3`. The upload comparison used five alternating pairs based on `8779159`, with executable SHA-256 prefixes `1f0a6fc80da4` and `2bfdde999cb2`. The download comparison used six pairs based on `5f9b463` with and without the listing-session reuse in `1519300`. The tests checked every file.
+
+| Workload | Before | After |
+|---|---:|---:|
+| Replace 16 files, whole command | 5.17 s | 3.85 s |
+| First upload through final publication | 4.54 s | 3.22 s |
+| MLSD and LIST commands per replacement batch | 34 of each | 18 of each |
+| Download a folder, whole command | 1.44 s | 1.32 s |
+| Download time before first payload | 825 ms | 622 ms |
+| First through last download payload | 611 ms | 690 ms |
+
+Downloads started sooner and the login count fell from three to two. The first transfer can begin while the second connection is still opening. The measured interval between the first and last payload grew. With no artificial delay, 300 downloads took 129 vs 138 ms initially and 127 vs 126 ms in a ten-pair repeat. These trials establish no consistent speedup on a low-latency connection.
+
+~~~sh
+python3 tests/performance_test.py ./before ./after --cli --case partial --direction upload --workers 2 --runs 5
+python3 tests/performance_test.py ./before ./after --cli --case delay --case small --direction download --workers 2 --runs 6
+~~~
+
 ## Desktop comparison with connection reuse
 
 On December 27, 2026, MiFTP `76b121b` (optimized binary `bd4710a55fa7`) and FileZilla 3.72.1 completed 60 more loopback trials using pyftpdlib 2.2.0. The harness checked 7,596 files. Each number is the median elapsed time in seconds over three trials per client. Upload time includes the final timestamp or rename. Download time ends when the last data channel completes.

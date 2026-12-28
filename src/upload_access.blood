@@ -240,6 +240,18 @@ priv fn verify_staged_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, b
     let list = guard.mode is .Some(_)
     if cli.feat.size {
         if cli.file_size(stage.remote_path)? != job.size { fail FtpError { msg: bad } }
+    } else if cli.feat.mlst && list {
+        // This replacement needs LIST for the destination's permissions.
+        // Keep a definite MLST conflict, but let that same final listing
+        // confirm the stage if MLST is denied or omits its byte count.
+        let probe = probe_mlst(mut cli, stage.remote_path)?
+        if probe is .Missing { fail FtpError { msg: bad } }
+        if probe is .Found(entry) {
+            if entry.is_dir || entry.is_symlink {
+                fail FtpError { msg: "Cannot verify file details for ${stage.remote_path}" }
+            }
+            if entry.size_known && entry.size != job.size { fail FtpError { msg: bad } }
+        }
     } else if cli.feat.mlst {
         if !(upload_info(mut cli, stage.remote_path)? is .Some(entry) && entry.size == job.size) {
             fail FtpError { msg: bad }

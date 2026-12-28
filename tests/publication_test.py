@@ -2391,6 +2391,54 @@ class PublicationTest(unittest.TestCase):
                     self.assertTrue(stages[0].exists(), result)
                     stages[0].unlink()
 
+    def test_incomplete_mlst_uses_one_live_pair_for_replacement(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        for case in ("no-size", "denied", "changed", "short", "link", "missing"):
+            with self.subTest(case=case):
+                write(target, b"original", EARLY)
+                target.chmod(0o644)
+                commands = []
+
+                class Handler(FTPHandler):
+                    def ftp_FEAT(self, line):
+                        self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n MFMT\r\n211 End")
+
+                    def process_command(self, cmd, *args, **kwargs):
+                        commands.append(cmd)
+                        return super().process_command(cmd, *args, **kwargs)
+
+                    def on_file_received(self, path):
+                        Path(path).chmod(0o644)
+
+                    def ftp_MLST(self, path):
+                        if not path.endswith(".part"):
+                            return super().ftp_MLST(path)
+                        if case == "denied":
+                            return self.respond("550 Permission denied.")
+                        if case == "missing":
+                            return self.respond("550 No such file or directory.")
+                        if case == "changed":
+                            write(target, b"edited", LATE)
+                        facts = {"short": "type=file;size=1;", "link": "type=slink;"}.get(case, "type=file;")
+                        self.respond(f"250-Listing\r\n {facts} {self.fs.fs2ftp(path)}\r\n250 End")
+
+                with server(self.remote, Handler) as run:
+                    result = run("upload", self.client, "/")
+                ok = case in ("no-size", "denied")
+                self.assertEqual(result.returncode, int(not ok), result)
+                self.assertEqual(target.read_bytes(), b"client" if ok else b"edited" if case == "changed" else b"original")
+                after = commands[commands.index("STOR") + 1:]
+                self.assertEqual(after.count("RNTO"), int(ok), after)
+                self.assertIn("MLST", after)
+                if ok:
+                    self.assertEqual(after.count("MLSD"), 1, after)
+                    self.assertEqual(after.count("LIST"), 1, after)
+                    self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+                    self.assertEqual(target.stat().st_mtime, MIDDLE)
+                for path in self.remote.glob("*.part"):
+                    path.unlink()
+
     def test_legacy_list_replacement_preserves_modes(self):
         write(self.client, b"client", MIDDLE)
         target = self.target

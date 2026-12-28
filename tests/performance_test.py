@@ -34,6 +34,7 @@ CASES = {"small": (300, 8192, 0, 0), "delay": (16, 8192, .04, 0),
          "mixed": (12, 0, .04, 0),  # Sizes vary by file in trial().
          "ftps": (300, 8192, 0, 0),
          "listonly": (16, 8192, .04, 0),
+         "partial": (16, 8192, .04, 0),
          "epsv": (16, 8192, .04, 0), "allo": (16, 8192, .04, 0), "private": (16, 8192, .04, 0),
          "limited": (1, 9 * MIB, 0, 4 * MIB), "smoke": (8, 4096, 0, 0)}
 
@@ -100,7 +101,14 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False):
             else:
                 super().ftp_EPSV(line)
 
+        def ftp_MLST(self, path):
+            if case == "partial" and path.endswith(".part"):
+                return self.respond(f"250-Listing\r\n type=file; {self.fs.fs2ftp(path)}\r\n250 End")
+            return super().ftp_MLST(path)
+
         def ftp_FEAT(self, line):
+            if case == "partial":
+                return self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n MFMT\r\n211 End")
             if case == "listonly":
                 return self.respond("211-Features\r\n MFMT\r\n211 End")
             return super().ftp_FEAT(line)
@@ -221,7 +229,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     count, size, delay, rate = CASES[case]
     source, target = (local, remote) if upload else (remote, local)
     (source / "payload").mkdir()
-    if case == "private":
+    if case in ("private", "partial"):
         (target / "payload").mkdir()
     names = [f"payload/{i:06d}.bin" for i in range(count)]
     sizes = [size] * count
@@ -234,10 +242,10 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         filename = source / names[i]
         filename.write_bytes(hashlib.shake_256(str(i).encode()).digest(sizes[i]))
         os.utime(filename, (1600000000 + i, 1600000000 + i))
-        if case == "private":
+        if case in ("private", "partial"):
             existing = target / "payload" / filename.name
             existing.write_bytes(b"old")
-            existing.chmod(0o600)
+            existing.chmod(0o600 if case == "private" else 0o644)
     stats = dict(commands=Counter(), finished=0, connections=set())
     # This endpoint has no XSHA256. Verification reads every file back
     # over FTP, including uploads before their temporary names are published.
@@ -332,6 +340,8 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             raise AssertionError(f"Content mismatch: {name}")
         if case == "private" and (target / name).stat().st_mode & 0o777 != 0o600:
             raise AssertionError(f"Private permissions lost: {name}")
+        if case == "partial" and (target / name).stat().st_mode & 0o777 != 0o644:
+            raise AssertionError(f"Replacement permissions lost: {name}")
     seconds = stats["last"] - stats["first"]
     if upload:
         if stats.get("published", 0) < stats["last"]:
@@ -401,6 +411,8 @@ def main():
         args.error("Alternate conflict policies require --cli")
     if not opts.cli and "private" in (opts.case or []):
         args.error("Private replacement trials require --cli to avoid desktop conflict prompts")
+    if "partial" in (opts.case or []) and (not opts.cli or opts.direction != ["upload"]):
+        args.error("Partial MLST trials require --cli --direction upload")
     if "listonly" in (opts.case or []) and (not opts.cli or opts.direction != ["upload"]):
         args.error("LIST-only trials require --cli --direction upload to check timestamps")
     import pyftpdlib
