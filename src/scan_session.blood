@@ -34,13 +34,22 @@ priv fn scan_checked(cfg: ServerConfig, feat: ServerFeatures, retries: u64, mut 
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let n = 0u64
+    move scan_login(cfg, feat, retries, mut n, mut prompt)?
+}
+
+// Reconnecting is part of the interrupted directory operation. A refused
+// login uses one of that operation's attempts and advances its backoff.
+priv fn scan_login(cfg: ServerConfig, feat: ServerFeatures, retries: u64, mut used: u64,
+                   mut prompt: Option<SshHostPin>) -> FtpClient
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
     loop {
         match move (try connect_checked(cfg, feat, mut prompt)) {
             .Ok(cli) => return move cli,
             .Err(FtpError { msg }) => {
-                if n >= retries || !transient_connection(msg) { fail FtpError { msg } }
-                n += 1
-                if !retry_delay(n) { fail FtpError { msg: "Cancelled" } }
+                if used >= retries || (!transient_connection(msg) && !busy_login(msg)) { fail FtpError { msg } }
+                used += 1
+                if !retry_delay(used) { fail FtpError { msg: "Cancelled" } }
             },
         }
     }
@@ -137,7 +146,8 @@ priv fn scan_notified(mut cli: FtpClient, kind: ScanRequest, path: str, retries:
                 if cli.cfg.protocol == "ftp" { let _ = try std.sys.Net.shutdown_write(cli.ctrl_fd) }
                 n += 1
                 if !retry_delay(n) { fail FtpError { msg: "Cancelled" } }
-                let fresh = scan_connection(cli.cfg, cli.feat, retries - n)?
+                let prompt: Option<SshHostPin> = .None
+                let fresh = scan_login(cli.cfg, cli.feat, retries, mut n, mut prompt)?
                 FtpClient.close(std.mem.replace(mut cli, move fresh))
             },
         }

@@ -469,6 +469,17 @@ def busy_logins(tmp):
     # A late refusal must still let the remaining worker take the last file.
     upload_start(tmp / "late", 2, "busy")
     upload_start(tmp / "late-fixed", 2, "busy", fixed=True)
+    # A fixed worker with no reusable peer still has one retry for a
+    # server limit. An ordinary login rejection must remain terminal.
+    root = tmp / "cold"
+    root.mkdir()
+    source = tmp / "sample"
+    source.write_bytes(b"upload")
+    for reply, attempts in (("530 Too many connections", 3), ("530 Login refused", 2)):
+        with ftp(root, "127.0.0.1", login_limit=(1, reply)) as (port, events):
+            run("127.0.0.1", port, "--fixed-workers", "--retries", "1", "-j", "1",
+                "upload", source, "/", failure=reply)
+        assert events.count("USER") == attempts and "STOR" not in events, events
     # Only the first two sessions can log in. Keeping these sessions
     # healthy is the only way to finish the whole folder.
     for upload in (True, False):
@@ -550,6 +561,53 @@ def busy_retry_listing(tmp, limit, nested=False):
     assert events.index("RETR") > max(i for i, cmd in enumerate(events) if cmd == "LIST"), events
     assert all(p.read_bytes() == (tmp / p.relative_to(root)).read_bytes() for p in source.iterdir())
     print("PASS a retried listing can reclaim its login with a server limit of", limit)
+
+
+def scan_retry_budget(tmp):
+    # One failed LIST and one failed reconnect use both retries. The
+    # successful reconnect may finish the listing, but never start over.
+    root = tmp / "server"
+    (root / "batch").mkdir(parents=True)
+    (root / "batch/item").write_bytes(b"contents")
+    for i, (reply, failure) in enumerate((
+        ("421 Busy", "425 Listing unavailable"),
+        ("530 Too many connections", None),
+        ("530 Login refused", "530 Login refused"),
+    )):
+        events = []
+
+        class Handler(FTPHandler):
+            authorizer = DummyAuthorizer()
+
+            def pre_process_command(self, line, cmd, arg):
+                events.append(cmd)
+                if cmd == "USER" and events.count("USER") == 2:
+                    self.respond(reply)
+                    self.close_when_done()
+                    return
+                if line == "LIST /batch" and (events.count("LIST") == 2 or reply == "421 Busy"):
+                    return self.respond("425 Listing unavailable")
+                super().pre_process_command(line, cmd, arg)
+
+        Handler.authorizer.add_user("client", "loopback-test", str(root), perm="elr")
+        server = FTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
+        thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+        thread.start()
+        target = tmp / str(i)
+        target.mkdir()
+        try:
+            run("127.0.0.1", server.socket.getsockname()[1], "--retries", "2", "-j", "1",
+                "download", "/batch", target, failure=failure)
+        finally:
+            server.close_all()
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+        attempts = 2 if reply == "530 Login refused" else 3
+        assert events.count("USER") == events.count("LIST") == attempts, events
+        assert events.count("RETR") == (0 if failure else 1), events
+        if not failure:
+            assert (target / "batch/item").read_bytes() == b"contents"
+    print("PASS interrupted listings and failed logins share the scanner retry budget")
 
 
 def busy_download_start(tmp, staggered=False, fixed=False, retries=1):
@@ -679,6 +737,7 @@ def main():
         for limit in (1, 2):
             busy_retry_listing(tmp / f"retry-{limit}", limit)
         busy_retry_listing(tmp / "retry-nested", 1, nested=True)
+        scan_retry_budget(tmp / "retry-budget")
         busy_download_start(tmp / "warm-busy")
         busy_download_start(tmp / "late-busy", staggered=True)
         busy_download_start(tmp / "late-fixed", staggered=True, fixed=True)
