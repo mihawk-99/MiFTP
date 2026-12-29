@@ -21,6 +21,15 @@ priv shareable extern service SecureIO {
     fn win_peer_address(socket: u64, mut addr: std.os.SockAddrIn, mut length: u32) -> i32 = "getpeername"
     @target(os: "linux")
     fn ack_control(fd: i32) = "miftp_ack_control"
+    @target(os: "windows")
+    fn win_prepare(socket: u64) -> i32 = "miftp_win_prepare"
+    @target(os: "windows")
+    fn win_send(socket: u64, @ptr data: [u8], size: i32) -> i32 = "miftp_win_send"
+    @target(os: "windows")
+    fn win_recv(socket: u64, @ptr mut data: [u8], size: i32) -> i32 = "miftp_win_recv"
+    @target(os: "windows")
+    fn win_wait(socket: u64, read: bool, write: bool) -> i32 = "miftp_win_wait"
+    @target(os: "linux", os: "macos")
     fn set_interval(socket: u64, upload: bool) -> i32 = "miftp_data_timeout"
     @target(os: "linux", os: "macos")
     fn stop_socket(fd: i32, how: i32) -> i32 = "shutdown"
@@ -142,10 +151,17 @@ priv fn await_socket(start: u64, timeout: u64, wait_ms: i64 = 1)
 priv fn await_secure(fd: std.os.Fd, read: bool, write: bool, protocol: str, start: u64, timeout: u64)
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
-    if std.os.target() is .Windows || (!read && !write) {
-        // A Windows socket handle is not a POSIX descriptor. libssh2
-        // may return EAGAIN without setting a block direction.
+    if !read && !write {
+        // libssh2 may return EAGAIN without setting a block direction.
         await_socket(start, timeout)?
+    } else if std.os.target() is .Windows {
+        check_socket_wait(start, timeout)?
+        let rc = std.os.with_win32_socket(fd.borrow()) { socket =>
+            SecureIO.win_wait(socket, read, write)
+        } ?? -2
+        if rc < 0 { fail FtpError { msg: "$protocol socket wait failed (Winsock ${-rc})" } }
+        if rc == 0 { await_socket(start, timeout)? }
+        check_socket_wait(start, timeout)?
     } else {
         check_socket_wait(start, timeout)?
         let events = if read && write { std.os.POLLIN | std.os.POLLOUT }
@@ -254,18 +270,19 @@ priv fn negotiate_tls(fd: std.os.Fd, ctx: u64, host: str, control: u64, timeout:
     tls
 }
 
-// Limit blocking on a data socket to one short interval. Keep kernel
-// wakeups for ready data, so each tiny file does not incur a polling delay.
-// FTPS and SFTP already use nonblocking I/O.
-priv fn watch_data_socket(fd: std.os.Fd, tls: u64, upload: bool)
+// Both the control and data connections must check the same stop flags
+// and inactivity limit, including during the initial FTP greeting.
+priv fn watch_ftp_socket(fd: std.os.Fd)
     needs { SecureIO } fails { FtpError }
 {
-    if tls != 0 { return }
-    let rc = if std.os.target() is .Windows {
-        std.os.with_win32_socket(fd.borrow()) { socket => SecureIO.set_interval(socket, upload) } ?? -1
-    } else { SecureIO.set_interval(fd.borrow().raw_fd().to_u64(), upload) }
-    if rc != 0 {
-        fail FtpError { msg: "Cannot set the FTP data timeout" }
+    if std.os.target() is .Windows {
+        let rc = std.os.with_win32_socket(fd.borrow()) { socket => SecureIO.win_prepare(socket) } ?? -1
+        if rc != 0 { fail FtpError { msg: "Cannot configure nonblocking FTP socket" } }
+    } else {
+        let handle = fd.borrow().raw_fd().to_u64()
+        if SecureIO.set_interval(handle, false) != 0 || SecureIO.set_interval(handle, true) != 0 {
+            fail FtpError { msg: "Cannot set the FTP data timeout" }
+        }
     }
 }
 
@@ -311,6 +328,25 @@ priv fn read_wire(fd: std.os.Fd, tls: u64, mut buf: std.bytes.Bytes, limit: u64,
 {
     let start = std.perf.now_ns()
     if tls == 0 {
+        if std.os.target() is .Windows {
+            if limit == 0 { return 0 }
+            let at = buf.len()
+            let cap = std.num.min(limit, 262144)
+            buf.resize(at + cap, 0)
+            errdefer buf.truncate(at)
+            loop {
+                if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+                let rc = std.os.with_win32_socket(fd.borrow()) { socket =>
+                    SecureIO.win_recv(socket, mut buf.slice_mut(at, at + cap), cap.to_i32())
+                } ?? -2
+                if rc >= 0 {
+                    buf.truncate(at + rc.to_u64())
+                    return rc.to_u64()
+                }
+                if rc != -1 { fail FtpError { msg: "Socket receive failed: Winsock ${-rc}" } }
+                await_secure(fd, true, false, "FTP", start, timeout)?
+            }
+        }
         loop {
             match (try std.sys.Net.recv_upto(fd, mut buf, limit)) {
                 .Ok(got) => return got,
@@ -355,6 +391,23 @@ priv fn write_wire(fd: std.os.Fd, tls: u64, buf: std.bytes.Bytes, slot: FileMete
     while off < buf.len() {
         if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
         if tls == 0 {
+            if std.os.target() is .Windows {
+                let end = std.num.min(buf.len(), off + 1048576)
+                let rc = std.os.with_win32_socket(fd.borrow()) { socket =>
+                    SecureIO.win_send(socket, buf.view_range(off, end), (end - off).to_i32())
+                } ?? -2
+                if rc > 0 {
+                    off += rc.to_u64()
+                    start = std.perf.now_ns()
+                } else if rc == -1 {
+                    await_secure(fd, false, true, "FTP", start, timeout)?
+                } else if rc == 0 {
+                    fail FtpError { msg: "Socket closed while sending" }
+                } else {
+                    fail FtpError { msg: "Socket send failed: Winsock ${-rc}" }
+                }
+                continue
+            }
             match (try std.sys.Net.send_from(fd, buf, off)) {
                 .Ok(n) => {
                     if n == 0 { fail FtpError { msg: "Socket closed while sending" } }

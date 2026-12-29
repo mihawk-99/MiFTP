@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
 import threading
@@ -43,6 +44,22 @@ def round_trip():
 
         class LiveDirectoryHandler(FTPHandler):
             authorizer = auth
+
+            def ftp_RETR(self, path):
+                if Path(path).name != "cancel.bin":
+                    return super().ftp_RETR(path)
+                # Leave the data channel silent until the desktop cancels.
+                self.respond("150 Opening data connection")
+                channel = self.data_channel
+                listed.add("stalled")
+                if channel and select.select([channel.socket], [], [], 6)[0]:
+                    try:
+                        if not channel.socket.recv(1):
+                            listed.add("cancelled")
+                    except ConnectionResetError:
+                        listed.add("cancelled")
+                    channel.close()
+                self.respond("426 Transfer aborted")
 
             def pre_process_command(self, line, cmd, arg):
                 super().pre_process_command(line, cmd, arg)
@@ -289,6 +306,18 @@ def desktop_transfers(window, profile, local, remote, port, listed):
     key("End", "Return")
     wait_for(lambda: contents(target) == uploaded | moved | {"proof.bin": b"confirmed"},
              "download from /data/stable next to a growing log")
+    key("c", "Return")
+    wait_for(lambda: "stalled" in listed, "starting stalled download")
+    time.sleep(.35)
+    if "cancelled" in listed:
+        raise RuntimeError("Windows closed the connection before Cancel")
+    start = time.monotonic()
+    key("Escape")
+    wait_for(lambda: "cancelled" in listed, "closing the stalled data socket")
+    elapsed = time.monotonic() - start
+    if elapsed >= 2 or (target / "cancel.bin").exists():
+        raise RuntimeError(f"Cancel was slow or published the stalled download ({elapsed:.2f}s)")
+    print(f"PASS Windows desktop Cancel closed a stalled data channel in {elapsed:.2f}s")
 
 
 def desktop(profile, remote, port, listed):
@@ -298,6 +327,7 @@ def desktop(profile, remote, port, listed):
     (remote / "data/stable").chmod(0o755)
     (remote / "data/status.log").write_bytes(b"live")
     (remote / "data/stable/proof.bin").write_bytes(b"confirmed")
+    (remote / "data/stable/cancel.bin").write_bytes(b"never published")
     for directory, names in [(local, ("alpha.bin", "da.dat", "día β.bin", "dough 水.bin", "end.bin")),
                              (remote, ("victory.bin", "wán.bin", "x água.bin", "yard.bin"))]:
         for name in names:
@@ -353,6 +383,9 @@ def inside(secure):
                         raise RuntimeError(f"Bundled desktop artwork check failed on {driver}")
             finally:
                 del os.environ["SDL_VIDEO_DRIVER"]
+        from smoke_server import delayed_round_trip
+        profile = Path(os.environ["WINEPREFIX"]) / "drive_c/users/fixture"
+        delayed_round_trip(wine, profile, drive)
         round_trip()
         if secure:
             profile = Path(os.environ["WINEPREFIX"]) / "drive_c/users/fixture"
@@ -391,6 +424,7 @@ def run(root, app, tools, secure):
         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
         "--ro-bind", etc, "/etc", "--ro-bind", "/etc/fonts", "/etc/fonts",
         "--ro-bind", app, "/app", "--ro-bind", Path(__file__).resolve(), "/test/client.py",
+        "--ro-bind", Path(__file__).resolve().parents[1] / "packaging/smoke_server.py", "/test/smoke_server.py",
         "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
         "--dir", "/tmp/.X11-unix", "--dir", "/var/lib/xkb",
         "--bind", home, "/home/fixture", "--bind", runtime, "/run/fixture", "--chdir", "/test",

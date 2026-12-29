@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Run inside a disposable directory. No connection or listener is needed.
+// Run inside a disposable directory. The Windows socket probe uses loopback.
 #include "../native/platform.c"
 #include <assert.h>
 #include <stdio.h>
@@ -108,17 +108,84 @@ static void check_windows_hosts(void)
 }
 #endif
 
+#ifdef _WIN32
 static void check_timeout(void)
 {
-#ifdef _WIN32
     WSADATA data;
     assert(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+    WSASetLastError(WSAETIMEDOUT);
+    assert(win_io_result(SOCKET_ERROR) == -WSAETIMEDOUT);
+    WSASetLastError(WSAECONNRESET);
+    assert(win_io_result(SOCKET_ERROR) == -WSAECONNRESET);
+    WSASetLastError(WSAEWOULDBLOCK);
+    assert(win_io_result(SOCKET_ERROR) == -1);
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener != INVALID_SOCKET);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int length = sizeof addr;
+    assert(bind(listener, (struct sockaddr *)&addr, length) == 0);
+    assert(getsockname(listener, (struct sockaddr *)&addr, &length) == 0);
+    assert(listen(listener, 1) == 0);
     SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd != INVALID_SOCKET);
+    assert(connect(fd, (struct sockaddr *)&addr, length) == 0);
+    SOCKET peer = accept(listener, NULL, NULL);
+    assert(peer != INVALID_SOCKET);
+    assert(closesocket(listener) == 0);
+    assert(miftp_win_prepare(fd) == 0);
+    int bytes = 0;
+    length = sizeof bytes;
+    assert(getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&bytes, &length) == 0);
+    assert(length == sizeof bytes && bytes >= 1024 * 1024);
+    uint8_t byte = 0;
+    assert(miftp_win_recv(fd, &byte, 1) == -1);
+    assert(miftp_win_wait(fd, 1, 0) == 0);
+    assert(miftp_win_wait(fd, 0, 1) == 1);
+    assert(send(peer, "x", 1, 0) == 1);
+    assert(shutdown(peer, SD_SEND) == 0);
+    // A final byte must be returned before EOF even if both are ready.
+    for (int i = 0; i < 2; ++i) {
+        int ready = 0;
+        for (int attempt = 0; !ready && attempt < 500; ++attempt)
+            ready = miftp_win_wait(fd, 1, 0);
+        assert(ready == 1);
+        assert(miftp_win_recv(fd, &byte, 1) == 1 - i && byte == 'x');
+    }
+    // The other half of the socket is open. Fill it until backpressure,
+    // then compare everything accepted, including any partial writes.
+    static uint8_t block[65536];
+    for (size_t i = 0; i < sizeof block; i++) block[i] = (uint8_t)i;
+    int sent = 0;
+    while (sent < 64 * 1024 * 1024) {
+        int n = miftp_win_send(fd, block, sizeof block);
+        if (n == -1) break;
+        assert(n > 0 && n <= (int)sizeof block);
+        sent += n;
+        if (n < (int)sizeof block) break;
+    }
+    assert(sent > 0 && sent < 64 * 1024 * 1024);
+    assert(shutdown(fd, SD_SEND) == 0);
+    int received = 0;
+    for (;;) {
+        int n = recv(peer, (char *)block, sizeof block, 0);
+        if (n == 0) break;
+        assert(n > 0);
+        for (int i = 0; i < n; i++) assert(block[i] == (uint8_t)(received + i));
+        received += n;
+    }
+    assert(received == sent);
+    assert(closesocket(peer) == 0 && closesocket(fd) == 0);
+    assert(miftp_win_send(INVALID_SOCKET, &byte, 1) < -1);
+    assert(miftp_win_recv(INVALID_SOCKET, &byte, 1) < -1);
+    assert(WSACleanup() == 0);
+}
 #else
+static void check_timeout(void)
+{
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0);
-#endif
 #if defined(__linux__) && defined(TCP_QUICKACK)
     // A fresh socket cannot race with incoming data resetting this hint.
     int quick = 0;
@@ -131,30 +198,14 @@ static void check_timeout(void)
     for (int sending = 0; sending <= 1; ++sending) {
         int option = sending ? SO_SNDTIMEO : SO_RCVTIMEO;
         assert(miftp_data_timeout(fd, sending) == 0);
-#ifdef _WIN32
-        DWORD value = 0;
-        int length = sizeof value;
-        assert(getsockopt(fd, SOL_SOCKET, option, (char *)&value, &length) == 0);
-        assert(length == sizeof value && value == 30000);
-        if (sending) {
-            int bytes = 0;
-            length = sizeof bytes;
-            assert(getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&bytes, &length) == 0);
-            assert(length == sizeof bytes && bytes >= 1024 * 1024);
-        }
-#else
         struct timeval value = {0};
         socklen_t length = sizeof value;
         assert(getsockopt(fd, SOL_SOCKET, option, &value, &length) == 0);
         assert(length == sizeof value && !value.tv_sec && value.tv_usec >= 100000 && value.tv_usec < 200000);
-#endif
     }
-#ifdef _WIN32
-    assert(closesocket(fd) == 0 && WSACleanup() == 0);
-#else
     assert(close(fd) == 0);
-#endif
 }
+#endif
 
 int main(void)
 {

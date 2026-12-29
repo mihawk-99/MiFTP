@@ -67,7 +67,6 @@ def check_imports(sources, target):
         "SSL_ctrl": f"{c_long} (i64, i32, {c_long}, ptr)",
         "SSL_CTX_ctrl": f"{c_long} (i64, i32, {c_long}, i64)",
         "SSL_get_verify_result": f"{c_long} (i64)",
-        "miftp_data_timeout": "i32 (i64, i8)",
         "miftp_rename_new": "i32 (ptr, ptr)",
         "miftp_set_mode": "i32 (ptr, i32)",
         "miftp_local_space": "i32 (ptr, ptr, ptr, ptr)",
@@ -81,12 +80,17 @@ def check_imports(sources, target):
     layouts = {"readdir_ex": attrs, "statvfs": ", ".join(["i64"] * 11)}
     # On LP64 stat_ex forwards the same SftpAttrs as readdir_ex by reference.
     if windows:
+        expected["miftp_win_prepare"] = "i32 (i64)"
+        expected["miftp_win_send"] = "i32 (i64, ptr, i32)"
+        expected["miftp_win_recv"] = "i32 (i64, ptr, i32)"
+        expected["miftp_win_wait"] = "i32 (i64, i8, i8)"
         expected["miftp_dialog_taskbar"] = "void (i64)"
         expected["miftp_load_windows_key"] = "i64 (ptr, ptr)"
         expected["miftp_free_windows_key"] = "void (i64, i64)"
         expected["libssh2_userauth_publickey_frommemory"] = "i32 (i64, ptr, i64, i64, i64, i64, i64, ptr)"
         layouts["stat_ex"] = attrs
     else:
+        expected["miftp_data_timeout"] = "i32 (i64, i8)"
         expected["libssh2_userauth_publickey_fromfile_ex"] = "i32 (i64, ptr, i32, i64, ptr, ptr)"
     imports = {}
     records = {}

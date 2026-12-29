@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 from build import VERSION, check_help
-from smoke_server import serving
+from smoke_server import delayed_round_trip, serving
 
 
 def check_font_rules(cmd, app, work, env):
@@ -73,7 +73,14 @@ def smoke_release(binary, secure=False, native=False):
         if installed.suffix == ".AppImage":
             cmd.append("--appimage-extract-and-run")
 
-        def run(*args):
+        def run(*args, failure=None):
+            if failure:
+                result = subprocess.run([*cmd, *args], cwd=app, timeout=60, env=env, capture_output=True,
+                                        encoding="utf-8", errors="replace")
+                output = result.stdout + result.stderr
+                if result.returncode != 1 or failure not in output:
+                    raise ValueError(f"Expected {failure}, got exit {result.returncode} and {output[-2048:]}")
+                return output
             return subprocess.check_output([*cmd, *args], cwd=app, timeout=60, env=env,
                                            encoding="utf-8", errors="replace")
 
@@ -148,6 +155,8 @@ def smoke_release(binary, secure=False, native=False):
                     if (back / filename).read_bytes() != expected or ("RETR", mode) not in modes:
                         raise ValueError(f"{kind} download used the wrong mode or bytes for {filename}: {modes}")
                 print(f"PASS {binary.name} Auto, ASCII and Binary, including a split CRLF and native line endings")
+        if sys.platform == "win32":
+            delayed_round_trip(run, work)
         if secure:
             from secure_smoke import check_protocols
             check_protocols(cmd, app, env, work, remote, back)

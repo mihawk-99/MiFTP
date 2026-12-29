@@ -237,25 +237,62 @@ void miftp_ack_control(int fd)
 }
 #endif
 
-// A blocking FTP data socket gets one 100 ms interval per call. Windows
-// reports an expired interval as WSAETIMEDOUT, not as a retryable
-// EWOULDBLOCK, so there it has to outlast an ordinary stall.
+#ifdef _WIN32
+// Never retry a timed-out blocking Winsock operation. Use nonblocking
+// sockets throughout and let Blood enforce inactivity and cancellation.
+int miftp_win_prepare(uint64_t handle)
+{
+    SOCKET fd = (SOCKET)handle;
+    u_long on = 1;
+    if (ioctlsocket(fd, FIONBIO, &on) != 0) return -1;
+
+    // The default 64 KiB buffer holds a single write. The socket then
+    // stays unwritable until the peer acknowledges all of it, which a
+    // delayed ACK can hold back for 100 ms. Keep several writes queued.
+    const int bytes = 1024 * 1024;
+    int current = 0, size = sizeof current;
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&current, &size) != 0 || current < bytes)
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof bytes);
+    return 0;
+}
+
+// A single nonblocking syscall, without a runtime readiness wait or a
+// 64 KiB split. Only -1 means retry. Preserve the other Winsock errors.
+static int win_io_result(int rc)
+{
+    if (rc != SOCKET_ERROR) return rc;
+    int error = WSAGetLastError();
+    if (error == WSAEWOULDBLOCK || error == WSAEINTR) return -1;
+    return error > 1 ? -error : -2;
+}
+
+int miftp_win_recv(uint64_t handle, uint8_t *buf, int size)
+{
+    return win_io_result(recv((SOCKET)handle, (char *)buf, size, 0));
+}
+
+int miftp_win_send(uint64_t handle, const uint8_t *buf, int size)
+{
+    return win_io_result(send((SOCKET)handle, (const char *)buf, size, 0));
+}
+
+int miftp_win_wait(uint64_t handle, uint8_t reading, uint8_t writing)
+{
+    WSAPOLLFD fd = { (SOCKET)handle, 0, 0 };
+    if (reading) fd.events |= POLLRDNORM;
+    if (writing) fd.events |= POLLWRNORM;
+    // A hangup can still have unread bytes. Retry the operation for EOF
+    // or the real error. Yield the worker after one quiet millisecond.
+    int rc = win_io_result(WSAPoll(&fd, 1, 1));
+    return rc == -1 ? 0 : rc;
+}
+#else
+// POSIX reports EWOULDBLOCK after this short interval.
 int miftp_data_timeout(uint64_t handle, uint8_t sending)
 {
     int option = sending ? SO_SNDTIMEO : SO_RCVTIMEO;
-#ifdef _WIN32
-    if (sending) {
-        // The default 64 KiB buffer holds a single write. The socket then
-        // stays unwritable until the peer acknowledges all of it, which a
-        // delayed ACK can hold back for 100 ms. Keep several writes queued.
-        const int bytes = 1024 * 1024;
-        (void)setsockopt((SOCKET)handle, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof bytes);
-    }
-    DWORD ms = 30000;
-    return setsockopt((SOCKET)handle, SOL_SOCKET, option, (const char *)&ms, sizeof ms);
-#else
     if (handle > INT_MAX) return -1;
     struct timeval interval = {0, 100000};
     return setsockopt((int)handle, SOL_SOCKET, option, &interval, sizeof interval);
-#endif
 }
+#endif
