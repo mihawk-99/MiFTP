@@ -39,6 +39,40 @@ test "Upload schedule prefers a verified sibling without reordering other work" 
     assert ready.files.is_empty() && pop_ready(mut ready, "group0") is .None
 }
 
+test "A predicted child is only a hint within its own ready row and directory" {
+    let ready = ReadyFiles {}
+    for i in 0..4 {
+        let file = scheduled_sibling(i, "photo")
+        file.remote_path = "/draft/$i"
+        if i == 2 { file.suspended = true }
+        ready.files.push_back(move file)
+    }
+    assert pop_ready(mut ready, "photo", "/draft/3") is .Some(a) && a.child_index == 0
+    assert pop_ready(mut ready, "photo", "/draft/1") is .Some(b) && b.child_index == 1
+    assert pop_ready(mut ready, "photo", "/draft/3") is .Some(c) && c.child_index == 2
+    assert pop_ready(mut ready, "photo", "/draft/0") is .Some(d) && d.child_index == 3
+    assert ready.files.is_empty()
+}
+
+test "Predictions follow interleaved indices, respect directory boundaries and release on claim" {
+    let ready = ReadyFiles {}
+    for index in [15u64, 8u64, 2u64] {
+        let file = scheduled_sibling(index, "shared")
+        file.remote_path = if index == 8 { "/other/8" } else { "/draft/$index" }
+        ready.files.push_back(move file)
+    }
+    let queue = std.sync.Mutex.new(move ready)
+    let current = scheduled_sibling(0, "shared")
+    current.remote_path = "/draft/0"
+    assert next_sibling(queue, current, "shared") == "/draft/15"
+    assert next_sibling(queue, current, "shared") == "/draft/2"
+    assert next_sibling(queue, current, "shared").is_empty()
+    let released = std.sync.Mutex.into_inner(move queue)
+    assert pop_ready(mut released, "shared", "/draft/2") is .Some(a) && a.child_index == 2
+    assert pop_ready(mut released, "") is .Some(b) && b.child_index == 15
+    assert released.probed.is_empty()
+}
+
 test "Upload schedule respects other rows and suspended, restored or retried children" {
     for barrier in 0..7 {
         let ready = ReadyFiles {}

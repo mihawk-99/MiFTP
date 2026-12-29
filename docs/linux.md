@@ -55,6 +55,9 @@ Use a remote path starting with `/` to choose a location from the server root. A
 # Resume a download with a shared 20 MiB/s download cap
 ./miftp -H ftp.example.org -P 21 --resume --download-limit 20480 download /shared/my_folder ./local_dst
 
+# Publish a new folder of small files in one step when supported
+./miftp -H ftp.example.org -j 8 --batch-folders upload ./photos /shared
+
 # Use standard FTP or test a writable folder with a 256 MiB round trip
 ./miftp -H ftp.example.org -P 21 --no-turbo -j 16 --newer upload ./file.bin /shared
 ./miftp -H ftp.example.org -P 21 -j 16 -s 8 bench /shared 256
@@ -65,6 +68,10 @@ Use a remote path starting with `/` to choose a location from the server root. A
 ./miftp --ssh-agent -H files.example.org -u alice ls /
 ./miftp --sftp -H files.example.org -u alice --identity "$HOME/.ssh/id_ed25519" ls /
 ```
+
+By default, command-line uploads publish each file as it finishes. Use `--batch-folders` for a new folder with at least 128 files of up to 64 KiB each. On compatible FTP servers, MiFTP uploads into a temporary folder, checks the inventory, then renames the folder into place. Existing folders, filters, verification, speed limits and unsupported servers keep the usual per-file behavior.
+
+If you interrupt a batch, a temporary folder named `miftp-….part-dir` may remain. Check the destination before retrying. The command line starts a fresh batch each time. Use the desktop queue for resumable folder uploads.
 
 Run `./miftp --version` to check your build or `./miftp --help` to see all options. Both work offline. Put `--` before a path that starts with a dash, as in `./miftp -H ftp.example.org ls -- -archive`. MiFTP checks the command and number of paths before connecting.
 

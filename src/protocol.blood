@@ -31,12 +31,19 @@ pub linear struct FtpClient {
     // Specific server dialect. A TURBO advertisement alone does not
     // imply ftpsrv's MLST link handling or early data-channel shutdown.
     priv ftpsrv_turbo: bool = false
+    priv early_receiver: bool = false
     priv range_view: RangeView = RangeView {}
     priv listing_denied: bool = false
     priv close_probes: u8 = 4
     priv epsv_unsupported: bool = false
     priv reserved_port: u16 = 0
     priv reserved_ns: u64 = 0
+    priv reserved_child: str = ""
+    // One credit per completed upload, up to two unused predictions.
+    // A consumed hint pays for itself. A busy server with late replies
+    // gets at most one extra status request per 32 subsequent files.
+    priv probe_budget: u64 = 64
+    priv dated_stage: bool = false
     priv allo_unsupported: bool = false
     priv compressed: bool = false
     priv compression_refused: bool = false
@@ -243,6 +250,11 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
         }
         cli.ftpsrv_turbo = !proxy && cli.feat.turbo && cli.feat.pretr &&
                               banner.text.starts_with("220-Welcome to ftpsrv.elf running on pid ")
+        // A compatible server can advertise the same features and first
+        // greeting line but accept the socket before LIST. Sending EOF
+        // there can discard the connection while the command is in flight.
+        cli.early_receiver = cli.ftpsrv_turbo && banner.text.contains("\n220-Version: ") &&
+                             banner.text.contains(" (built ") && banner.text.ends_with(")\n220 Service is ready")
         if cli.feat.clnt {
             let identified = cli.optional_command("CLNT MiFTP")?
             if identified.code == 421 || identified.code == 530 { fail FtpError { msg: "FTP session expired" } }
@@ -271,6 +283,18 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
     }
     let _ = init_res
     move cli
+}
+
+// Only use command groups on a clean direct login that has accepted
+// explicit MLST facts. Sub-millisecond peers do not justify the
+// extra bookkeeping and retain the ordinary request/reply sequence.
+priv fn direct_bulk_session(cli: FtpClient) -> bool {
+    cli.control_delay_ns >= 500000 && cli.cfg.protocol == "ftp" && cli.cfg.proxy.kind == "direct" && cli.cfg.encoding == "UTF-8" &&
+    !cli.cfg.compress && !cli.cfg.active && cli.tls_ctx == 0 && !cli.compressed &&
+    cli.feat.probed && cli.feat.epsv && cli.feat.mlsd && cli.feat.mlst && cli.feat.size &&
+    cli.feat.request_mode && cli.feat.unix_mode && !cli.facts_pending && !cli.feat.turbo && !cli.feat.pret &&
+    !cli.epsv_unsupported && !cli.control_lost && !cli.incomplete_space && !cli.unfinished_checks &&
+    !cli.awaiting_completion && cli.rx_pos == cli.rx_buf.len()
 }
 
 // A peer taking fresh downloads often issues only EPSV and RETR. If
@@ -407,6 +431,19 @@ pub fn FtpClient.send_command(mut cli: FtpClient, cmd: str) -> FtpReply
     cli.command_for(cmd, FileMeter {})?
 }
 
+priv fn check_command(cmd: str, verbose: bool) needs { std.sys.Stdio } fails { FtpError } {
+    if cmd.contains("\r") || cmd.contains("\n") || cmd.contains("\0") {
+        fail FtpError { msg: "Unsupported control character in FTP command" }
+    }
+    if verbose {
+        if cmd.starts_with("PASS ") {
+            std.sys.Stdio.eprintln(">> PASS ********")
+        } else {
+            std.sys.Stdio.eprintln(">> $cmd")
+        }
+    }
+}
+
 // Associate only interruptible, read-only probes with a row. A command
 // interrupted while awaiting a reply leaves this login unusable.
 priv fn FtpClient.write_request(mut cli: FtpClient, cmd: str, slot: FileMeter)
@@ -416,18 +453,10 @@ priv fn FtpClient.write_request(mut cli: FtpClient, cmd: str, slot: FileMeter)
     if cli.sftp != 0 { fail FtpError { msg: "FTP command unavailable over SFTP" } }
     // A prepared port belongs only to the very next passive operation.
     cli.reserved_port = 0
+    cli.reserved_child = ""
     if cli.unfinished_checks { fail FtpError { msg: "FTP session expired" } }
     if cli.incomplete_space { fail FtpError { msg: "Incomplete FTP storage reply" } }
-    if cmd.contains("\r") || cmd.contains("\n") || cmd.contains("\0") {
-        fail FtpError { msg: "Unsupported control character in FTP command" }
-    }
-    if cli.cfg.verbose {
-        if cmd.starts_with("PASS ") {
-            std.sys.Stdio.eprintln(">> PASS ********")
-        } else {
-            std.sys.Stdio.eprintln(">> $cmd")
-        }
-    }
+    check_command(cmd, cli.cfg.verbose)?
     let wire = std.bytes.Bytes.with_capacity(cmd.len() + 2)
     wire.push_str(cmd)
     if cli.cfg.encoding != "UTF-8" && !cmd.starts_with("USER ") && !cmd.starts_with("PASS ") {
@@ -575,12 +604,13 @@ priv fn open_parallel_data(mut cli: FtpClient, command: str, label: str = "STOR"
     let data = passive_data(cli, port)?
     {
         errdefer std.sys.Net.close_quiet(move data)
-        if label == "RETR" { prepare_receiver(cli, data) }
+        if label == "RETR" && cli.early_receiver { prepare_receiver(cli, data) }
         let reply = cli.command_reply(command, FileMeter {})?
         if reply.code != 150 && reply.code != 125 {
             fail FtpError { msg: "$label rejected: ${reply.text}" }
         }
     }
+    if label == "RETR" && !cli.early_receiver { prepare_receiver(cli, data) }
     move data
 }
 
@@ -658,7 +688,7 @@ priv fn start_data(mut cli: FtpClient, command: str, label: str, upload: bool, o
         if bulk && !cli.cfg.active && std.os.target() is .Linux {
             SecureIO.bulk_receiver(pending.borrow().raw_fd())
         }
-        if !upload && cli.ftpsrv_turbo { prepare_receiver(cli, pending) }
+        if !upload && cli.early_receiver { prepare_receiver(cli, pending) }
         if offset != 0 {
             let restart = cli.send_command("REST $offset")?
             if restart.code != 350 { fail FtpError { msg: "REST failed: ${restart.text}" } }
@@ -668,7 +698,7 @@ priv fn start_data(mut cli: FtpClient, command: str, label: str, upload: bool, o
             fail FtpError { msg: "$label rejected: ${reply.text}" }
         }
     }
-    if !upload && !cli.ftpsrv_turbo { prepare_receiver(cli, pending) }
+    if !upload && !cli.early_receiver { prepare_receiver(cli, pending) }
     connected_data(cli, move pending)?
 }
 
@@ -975,6 +1005,10 @@ priv fn hash_remote_size(mut cli: FtpClient, path: str, expected: Option<u64>, s
     digest
 }
 
+priv fn dated_reply(reply: FtpReply, date: str, path: str) -> bool {
+    reply.code == 213 && (reply.text == "213 Modify=$date; $path." || reply.text == "213 Modify=$date; $path")
+}
+
 pub fn FtpClient.set_mtime(mut cli: FtpClient, path: str, epoch_sec: i64)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
@@ -991,6 +1025,7 @@ pub fn FtpClient.set_mtime(mut cli: FtpClient, path: str, epoch_sec: i64)
     }
     let ts = epoch_to_mfmt_utc(epoch_sec)
     let reply = cli.send_command("MFMT $ts $path")?
+    cli.dated_stage = dated_reply(reply, ts, path)
     if !reply.ok() {
         fail FtpError { msg: "Cannot preserve modification time (${reply.code}). Check permissions or disable timestamp preservation." }
     }
@@ -1133,7 +1168,7 @@ priv fn request_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: L
         errdefer { cli.control_lost = true }
         passive_data(cli, port)?
     }
-    if cli.ftpsrv_turbo { prepare_receiver(cli, pending) }
+    if cli.early_receiver { prepare_receiver(cli, pending) }
     let r = try {
         if move early is .Some(response) { move response }
         else if port != 0 { cli.read_reply()? }
@@ -1192,7 +1227,7 @@ priv fn request_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: L
         fail FtpError { msg: "$cmd failed: ${r.text}" }
     }
 
-    if !cli.ftpsrv_turbo { prepare_receiver(cli, pending) }
+    if !cli.early_receiver { prepare_receiver(cli, pending) }
     let data_fd = connected_data(cli, move pending)?
     let data_tls = try {
         negotiate_tls(data_fd, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
@@ -1651,7 +1686,19 @@ priv fn transfer_payload(
                       prefer_control_view(cli) && cli.directory_status.transfer && cli.directory_status.confirmed &&
                       !cli.directory_status.disabled && !cli.cfg.active && cli.cfg.proxy.kind == "direct" &&
                       !cli.feat.pret && !cli.feat.turbo && !cli.cfg.compress && !cli.compressed
-        let data = if overlap { open_parallel_data(mut cli, request)? } else {
+        // Reuse the immediately preceding status only for that exact
+        // private child. A delayed claim, retry or other command expires it.
+        let child = p.must_create && p.upload && p.offset == 0 && !p.ranged && !path.is_empty() &&
+                    cli.reserved_child == path && cli.reserved_port != 0 && direct_bulk_session(cli) &&
+                    std.perf.now_ns() - cli.reserved_ns < 2000000
+        cli.reserved_child = ""
+        // The server can create the draft before connect returns. A
+        // failed open must recheck the draft, never repeat a blind STOR.
+        if child {
+            cli.probe_budget += 32
+            created = true
+        }
+        let data = if overlap || child { open_parallel_data(mut cli, request)? } else {
             start_data(mut cli, request, cmd, p.upload, if p.ranged { 0 } else { p.offset },
                        if p.must_create { path } else { "" }, !p.ranged, bulk)?
         }
@@ -1909,6 +1956,110 @@ priv fn empty_destination(mut cli: FtpClient, path: str, probe: UploadProbe) -> 
     true
 }
 
+// Write one buffer, then consume one complete reply per command. The
+// caller must retire the session if any command is left outstanding.
+priv fn write_commands(mut cli: FtpClient, first: str, second: str, third: str = "", fourth: str = "")
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if cli.sftp != 0 || cli.cfg.encoding != "UTF-8" || cli.unfinished_checks || cli.incomplete_space ||
+       cli.control_lost || cli.awaiting_completion || cli.rx_pos != cli.rx_buf.len() {
+        fail FtpError { msg: "FTP session expired" }
+    }
+    cli.reserved_port = 0
+    cli.reserved_child = ""
+    let wire = std.bytes.Bytes.with_capacity(first.len() + second.len() + third.len() + fourth.len() + 8)
+    for i in 0..4 {
+        let cmd: view str = if i == 0 { first } else if i == 1 { second } else if i == 2 { third } else { fourth }
+        if cmd.is_empty() { continue }
+        check_command(cmd, cli.cfg.verbose)?
+        wire.push_str(cmd)
+        wire.push_byte('\r')
+        wire.push_byte('\n')
+    }
+    errdefer { cli.control_lost = true }
+    write_wire(cli.ctrl_fd, cli.control_tls, wire, FileMeter {}, cli.cfg.timeout)?
+}
+
+priv fn folder_probes(mut cli: FtpClient, path: str, other: str, prepare: bool = false) -> (MlstProbe, MlstProbe)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if !cli.long_rtt || !direct_bulk_session(cli) ||
+       !status_directory(path) || (!other.is_empty() && !status_directory(other)) {
+        let a = probe_mlst(mut cli, path)?
+        let b = if other.is_empty() { MlstProbe.List } else { probe_mlst(mut cli, other)? }
+        return (move a, move b)
+    }
+    errdefer { cli.control_lost = true; cli.unfinished_checks = true }
+    let read = if other.is_empty() { "" } else { "MLST $other" }
+    write_commands(mut cli, "MLST $path", read, if prepare { "EPSV" } else { "" })?
+    let reply = cli.command_reply("MLST", FileMeter {})?
+    let a = parse_probe(mut cli, path, move reply)?
+    let b = if other.is_empty() { MlstProbe.List } else {
+        let next = cli.command_reply("MLST", FileMeter {})?
+        parse_probe(mut cli, other, move next)?
+    }
+    if prepare { ready_for_next(mut cli) }
+    if cli.control_lost || cli.rx_pos != cli.rx_buf.len() { fail FtpError { msg: "Incomplete FTP reply for $path" } }
+    (move a, move b)
+}
+
+priv fn set_child_time(mut cli: FtpClient, path: str, stamp: i64, sibling: str, key: UploadDirectoryKey)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let date = epoch_to_mfmt_utc(stamp)
+    let check = if sibling.is_empty() { "" } else {
+        cli.probe_budget -= 32
+        "STAT $sibling"
+    }
+    let started = std.perf.now_ns()
+    let refresh = !sibling.is_empty() && (cli.folder_left == 0 ||
+                  started - cli.folder_checked_ns + cli.control_delay_ns + 5000000 >= 1000000000)
+    let parent = if refresh { parent_remote_dir(sibling) } else { "" }
+    write_commands(mut cli, "MFMT $date $path", if refresh { "MLST $parent" } else { "" }, check, "EPSV")?
+    errdefer { cli.control_lost = true; cli.unfinished_checks = true }
+    let reply = cli.command_reply("MFMT", FileMeter {})?
+    if !query_complete(reply) { fail FtpError { msg: "Incomplete FTP reply for $path" } }
+    if refresh {
+        let header = cli.command_reply("MLST", FileMeter {})?
+        if header.code != 250 { fail FtpError { msg: "Cannot verify upload folder: $parent" } }
+        let entry = mlst_entry(header, parent)?
+        if !entry.is_dir || entry.is_symlink || listing_unique(entry) != key.identity ||
+           (!entry.mode.is_empty() && access_bits(entry.mode) != .Some(key.mode)) {
+            fail FtpError { msg: "Upload folder changed: $parent" }
+        }
+        cli.folder_checked_ns = started
+        cli.folder_left = 64
+    }
+    let missing = false
+    if !check.is_empty() {
+        let status = cli.command_reply(check, FileMeter {})?
+        if !query_complete(status) { cli.control_lost = true; fail FtpError { msg: "Incomplete FTP status for $sibling" } }
+        missing = ftp_reports_missing(cli.feat, status)
+    }
+    let when = std.perf.now_ns()
+    ready_for_next(mut cli)
+    if missing && when - started <= cli.control_delay_ns + 5000000 &&
+       std.perf.now_ns() - when < 500000 && cli.reserved_port != 0 && !cli.control_lost { cli.reserved_child = sibling.clone() }
+    // This fast path is enabled only after an exact response. A
+    // different dialect mid-group may indicate a shifted reply.
+    if !dated_reply(reply, date, path) {
+        fail FtpError { msg: "Cannot preserve modification time (${reply.code}). Check permissions or disable timestamp preservation." }
+    }
+}
+
+priv fn ready_for_next(mut cli: FtpClient) needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } {
+    let .Ok(reply) = try cli.command_reply("EPSV", FileMeter {}) else { cli.control_lost = true; return }
+    if !query_complete(reply) || (reply.ok() && reply.code != 229) || cli.rx_pos != cli.rx_buf.len() {
+        cli.control_lost = true
+    } else if reply.code == 229 {
+        let .Some(port) = parse_epsv_port(reply.text) else { cli.control_lost = true; return }
+        cli.reserved_port = port
+        cli.reserved_ns = std.perf.now_ns()
+    } else if reply.code == 500 || reply.code == 502 || reply.code == 504 {
+        cli.epsv_unsupported = true
+    }
+}
+
 // After a completed STOR, group MFMT with the two reads it already needs.
 // Both names and the source must still pass their checks before RNFR.
 priv fn check_timed_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, timestamp: i64) -> (FtpReply, FtpReply)
@@ -1924,8 +2075,7 @@ priv fn check_timed_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, tim
     // Drain both reads after a complete refusal. Only a synchronized
     // control channel can be used to verify ownership during cleanup.
     if !query_complete(set) || (set.ok() && set.code != 213 && set.code != 200 && set.code != 250) ||
-       (set.code == 213 && set.text != "213 Modify=$date; ${stage.remote_path}." &&
-        set.text != "213 Modify=$date; ${stage.remote_path}") {
+       (set.code == 213 && !dated_reply(set, date, stage.remote_path)) {
         fail FtpError { msg: "Cannot preserve modification time (${set.code}). Check permissions or disable timestamp preservation." }
     }
     if size_reply(cli.command_reply("SIZE", watch)?)? != stage.size {

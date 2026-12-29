@@ -54,8 +54,10 @@ priv fn folder_token(folder: UploadFolder, root: ScanDir, id: str, parent: Folde
 }
 
 priv fn can_group_upload(job: SolJob, meter: TransferMeter, root: ScanDir) -> bool {
-    meter.stage_journal && !meter.rows.is_empty() && !meter.stage_id.is_empty() &&
-    root.must_create && root.target is .None && job.opts.conflict is .Overwrite &&
+    ((meter.stage_journal && !meter.rows.is_empty() && !meter.stage_id.is_empty() && root.must_create) ||
+     (job.batch_folders && meter.rows.is_empty() && job.approved && !meter.stage_journal && !meter.reuse_stage && !job.recovering &&
+      !job.cut && job.guards.is_empty() && job.replacements.is_empty() && job.resume_tree is .None)) &&
+    root.target is .None && job.opts.conflict is .Overwrite &&
     job.opts.upload_kib == 0 && !(queued_transfer_type(job) is .Ascii) &&
     !job.opts.verify_sha256 && !job.opts.verify_existing && job.opts.preserve_mtime &&
     job.cfg.protocol == "ftp" && job.cfg.encoding == "UTF-8" && job.feat.mfmt &&
@@ -168,7 +170,8 @@ priv fn confirm_folder_session(mut cli: FtpClient, job: FileJob, key: UploadDire
     if cli.folder_left == 0 || now - cli.folder_checked_ns >= 1000000000 ||
        cli.folder_identity != key.identity || job.suspended {
         let parent = parent_remote_dir(job.remote_path)
-        if !(probe_mlst(mut cli, parent)? is .Found(entry) && entry.is_dir && !entry.is_symlink &&
+        let (item, _) = folder_probes(mut cli, parent, "", true)?
+        if !(item is .Found(entry) && entry.is_dir && !entry.is_symlink &&
              listing_unique(entry) == key.identity && (entry.mode.is_empty() || access_bits(entry.mode) == .Some(key.mode))) {
             fail FtpError { msg: "Upload folder changed: $parent" }
         }
@@ -181,7 +184,7 @@ priv fn confirm_folder_session(mut cli: FtpClient, job: FileJob, key: UploadDire
 
 priv fn stage_folder_file(mut cli: FtpClient, job: FileJob, slot: FileMeter, slots: TransferSlots,
                           current: std.sync.Atomic<u64>, before: Option<std.sys.Stat>, key: UploadDirectoryKey,
-                          verify: bool, mut first: AttemptGuard)
+                          verify: bool, mut first: AttemptGuard, queue: Option<view std.sync.Mutex<ReadyFiles>>)
     needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let .Some(st) = before else { fail FtpError { msg: "Missing upload source" } }
@@ -198,6 +201,7 @@ priv fn stage_folder_file(mut cli: FtpClient, job: FileJob, slot: FileMeter, slo
     // report a dangling link as missing, even after a complete scan.
     // Apply the existing checkpoint rule to each such name before STOR.
     let recheck = retry || job.suspended || job.reuse_stage || !job.must_create
+    if recheck { cli.reserved_child = "" }
     if recheck {
         if upload_snapshot(mut cli, job.remote_path)? is .Some(found) {
             if job.must_create && !retry { fail FtpError { msg: error } }
@@ -249,7 +253,15 @@ priv fn stage_folder_file(mut cli: FtpClient, job: FileJob, slot: FileMeter, slo
     }
     if !dated {
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-        cli.set_mtime(job.remote_path, whole_seconds(st.modified.ns))?
+        let epoch = whole_seconds(st.modified.ns)
+        if !complete && !verify && !recheck && cli.dated_stage && literal_folder_status(cli, job.remote_path) && direct_bulk_session(cli) &&
+           !cli.feat.allo && cli.feat.mfmt {
+            cli.probe_budget = std.num.min(cli.probe_budget + 1, 64)
+            let sibling = if job.wide_folder && cli.probe_budget >= 32 && queue is .Some(q) {
+                next_sibling(q, job, key.identity)
+            } else { "" }
+            set_child_time(mut cli, job.remote_path, epoch, sibling, key)?
+        } else { cli.set_mtime(job.remote_path, epoch)? }
         if !complete && verify {
             let .Some(written) = upload_snapshot(mut cli, job.remote_path)? else { fail FtpError { msg: error } }
             if written.entry.size != job.size { fail FtpError { msg: error } }

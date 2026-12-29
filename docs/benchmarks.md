@@ -5,6 +5,85 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 29 · Publishing a new folder of small files
+
+MiFTP can upload a new folder to a temporary name, check the finished inventory, then publish it with one rename. This is automatic for eligible desktop jobs. For a command-line upload, use [`--batch-folders`](linux.md). The usual command-line mode continues to publish one file at a time.
+
+### 100,000 files, 1 KiB each
+
+On the simulated 1 ms, 1 Gbit/s route, the grouped upload took **45% less time** than the previous per-file mode and **6.7% less time** than lftp by median elapsed time. It finished first in all three rounds. All clients preserved every modification time. A separate restart test checked a desktop queue interrupted after 50,000 completed uploads.
+
+| Command-line client | Round 1 | Round 2 | Round 3 | Median | Peak active transfers |
+|---|---:|---:|---:|---:|---:|
+| MiFTP with `--batch-folders` | 70.11 s | 74.56 s | 74.61 s | **74.56 s** | 8 |
+| lftp 4.9.3, parallel mirror | 78.36 s | 83.98 s | 79.94 s | 79.94 s | 8 |
+| [MiFTP 2e36c8b](https://github.com/mihawk-99/MiFTP/commit/2e36c8b18e0893468fa1d456ca2dbc4ecba53142), per file | 136.75 s | 135.83 s | 138.01 s | 136.75 s | 8 |
+
+The transfer settings matter. MiFTP issued one final folder rename instead of 100,000 individual renames. lftp wrote straight to the destination. Both approaches used one data transfer for each file. The grouped upload still checked the source, the temporary folder, each new name and the final inventory. A late reply or a change in the destination can require extra checks.
+
+### Desktop, 300 files of 8 KiB each
+
+From an already connected Linux desktop on the simulated 40 ms, 100 Mbit/s route, MiFTP reduced the median upload time by **35%**. The download times of the two MiFTP builds were within 5 ms of each other.
+
+| Desktop client | Upload | Download |
+|---|---:|---:|
+| MiFTP | **6.81 s** | 5.19 s |
+| FileZilla 3.72.1 | 6.95 s | 5.33 s |
+| MiFTP 2e36c8b | 10.47 s | 5.19 s |
+
+Each cell is the median of three trials with up to eight simultaneous transfers. We used `ready_s`, from the keyboard command until all final names, sizes and modification times were visible. The driver checks every 20 ms. A server can finish writing its socket before the last bytes reach the PC, so the server's send time alone can understate download time.
+
+We repeated the same 300-file desktop action on the 1 ms, 1 Gbit/s route, including a comparison with a single active transfer. The server recorded the number of data sessions used in each run.
+
+| Desktop client | One session, upload | One session, download | Eight sessions, upload | Eight sessions, download |
+|---|---:|---:|---:|---:|
+| MiFTP | **1.252 s** | **1.109 s** | **0.377 s** | **0.212 s** |
+| FileZilla 3.72.1 | 1.736 s | 1.330 s | 0.436 s | 0.354 s |
+| RustFXP 0.1.4 Quick | 36.125 s | 36.045 s | — | — |
+
+The Quick profile used one session. We ran it alongside the eight-session trials and then repeated MiFTP and FileZilla with one session each. RustFXP logged in as a guest with the same file permissions and a private folder. Each value is the median of three runs. This comparison measures how each client handles many short transfers on this server. For single files, see [the large upload results](#december-29--uploading-to-an-empty-folder).
+
+### Seven command-line clients, 256 files of 1 KiB each
+
+The simulated route had a 40 ms round trip and a 100 Mbit/s limit. MiFTP finished the upload **14% sooner** than lftp. On download the gap between rclone and MiFTP was just 32 ms. Three runs are too few to take a small difference like that as a dependable lead.
+
+| Client | Upload | Download | Times kept on upload / download |
+|---|---:|---:|---:|
+| MiFTP with grouped uploads | **6.468 s** | 4.889 s | 256 / 256 |
+| lftp 4.9.3 | 7.531 s | 4.986 s | 256 / 256 |
+| curl 8.24.0 | 14.644 s | 5.488 s | 0 / 0 |
+| rclone 1.76.1 | 15.360 s | **4.857 s** | 256 / 256 |
+| GNU ftp 2.8 | 41.637 s | 31.351 s | 0 / 0 |
+| tnftp 20260211 | 41.692 s | 52.079 s | 0 / 256 |
+| NcFTP 3.3.0 | 52.383 s | 42.452 s | 256 / 256 |
+
+Each cell is the median of three fresh invocations. Where supported, the driver requested eight parallel transfers. GNU ftp, tnftp and the NcFTP tools transferred one file at a time. The last column counts matching modification times to the second with the listed commands. Other options can change that behavior. All 42 transfers of the full folder passed the byte checks.
+
+### Reproduce the comparisons
+
+The [command-line driver](../tests/ftp_clients_test.py) starts each client with a fresh profile and includes startup, login, transfer, publication and exit. Outside the timer, it checks both file trees, compares each file against the original SHA-256 digest and counts matching timestamps. An incomplete or incorrect transfer gets no time. The [desktop driver](../tests/performance_test.py) uses a private display, verifies the files and also supports RustFXP 0.1.4 with `--rustfxp /path/to/rustFXP` for plain FTP desktop actions.
+
+These tests used optimized Linux x86-64 binaries, a Ryzen 7 5700X3D and pyftpdlib 2.0.1 inside isolated loopback networks with a 1500-byte MTU. The 100,000-file and 40 ms desktop runs used four physical cores. The 1 ms desktop trials and the smaller CLI comparison used two. Other tests ran on separate cores. Each comparison rotated the launch order and ran one client at a time. The measurements include the local server's processing overhead. The 100,000-file driver was interrupted after four results and resumed in the same order. The table includes all nine completed runs. The 1 ms desktop build also included a timing fix for Turbo connections. These comparisons used standard FTP. Real disks, competing traffic and server implementations can change the order.
+
+```sh
+python3 tests/ftp_clients_test.py ./miftp lftp ./miftp-2e36c8b \
+  --batch-client miftp --direction upload --files 100000 --size 1024 \
+  --link ethernet --workers 8 --runs 3 --timeout 460
+
+python3 tests/ftp_clients_test.py ./miftp lftp rclone curl ncftp ftp tnftp \
+  --batch-client miftp --files 256 --size 1024 --link broadband \
+  --workers 8 --runs 3 --timeout 155
+
+python3 tests/performance_test.py --action --case small --link broadband \
+  --filezilla-plain --workers 8 --runs 3 ./miftp ./miftp-2e36c8b
+
+python3 tests/performance_test.py --action --case small --link ethernet \
+  --filezilla-plain --workers 8 --runs 3 ./miftp --rustfxp /path/to/rustFXP
+
+python3 tests/performance_test.py --action --case small --link ethernet \
+  --filezilla-plain --workers 1 --runs 3 ./miftp
+```
+
 ## December 29 · Uploading to an empty folder
 
 From an already connected Linux desktop, MiFTP finished before RustFXP in **11 of 12** uploads and before FileZilla in **12 of 12**. Each row shows median time from the transfer shortcut until the final file had the expected name, length and modification time. Lower is faster.

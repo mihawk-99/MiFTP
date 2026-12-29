@@ -483,7 +483,7 @@ priv fn file_worker(
             final_loan = loan == SCAN_FINAL
         }
         let item = if session is .Some(active) {
-            claim_file(queue, meter, speculative || peer, false, active.folder_identity)
+            claim_file(queue, meter, speculative || peer, false, active.folder_identity, active.reserved_child)
         } else { claim_file(queue, meter, speculative || peer, true) }
         // A cold worker may have reserved a slot after the last reply
         // but before claim_file acquired the queue lock. No file has
@@ -796,7 +796,10 @@ priv fn file_worker(
                 match result {
                     .Ok(skip) => {
                         late_conflict = false
-                        session = .Some(move cli)
+                        // A completed child may have been followed by a failed
+                        // passive-port reservation. Its own reply remains final.
+                        if cli.control_lost { FtpClient.close(move cli); session = .None }
+                        else { session = .Some(move cli) }
                         skipped = skip
                         if !skip { served = true }
                         ok = true
@@ -1153,6 +1156,7 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
             summary.errors.push(reason)
         }
         if move report.folder_upload is .Some(flight) {
+            let draft = if job.batch_folders { flight.folder.stage.clone() } else { "" }
             let row: view FileMeter = row_meter(meter, 0)
             let omitted = queue.with { mut ready => std.mem.replace(mut ready.omitted, std.Map.new<u64, str>()) }
             let partial = !omitted.is_empty()
@@ -1177,6 +1181,7 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
                 summary.skipped_files = 0
                 summary.restored_files = 0
                 if summary.errors.is_empty() { summary.errors.push("Upload folder was not published.") }
+                if !draft.is_empty() { summary.errors.push("Check the destination and $draft before retrying.") }
             }
             finish_discovery(row, complete, 0)
             summary.elapsed_ns = std.perf.now_ns() - started

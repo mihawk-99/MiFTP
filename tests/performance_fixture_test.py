@@ -4,13 +4,102 @@
 
 """Exercise the benchmark safeguards without ever configuring the test machine."""
 
+import json
+import os
 import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import ftp_clients_test as compare
 import performance_test as bench
+
+
+class ClientComparison(unittest.TestCase):
+    def test_rotation_includes_each_eligible_client_once_per_run(self):
+        clients = ["./miftp", "curl", "aria2c", "busybox", "lftp"]
+        self.assertEqual(list(compare.schedule(clients, "upload", 256, 2)), [
+            (1, "./miftp"), (1, "curl"), (1, "lftp"), (2, "curl"), (2, "lftp"), (2, "./miftp")])
+        self.assertEqual(list(compare.schedule(["axel", "wget"], "upload", 1, 3)), [])
+        self.assertEqual(list(compare.schedule(["busybox", "tnftp"], "download", 1, 1)),
+                         [(1, "busybox"), (1, "tnftp")])
+
+    def test_curl_feeds_a_large_manifest_on_stdin(self):
+        args, data = compare.curl_command("ftp://127.0.0.1:31000", 20000, True, 8)
+        self.assertLess(len(args), 20)
+        self.assertIn("--parallel", args)
+        self.assertEqual(data.count(b"upload-file = "), 20000)
+        self.assertEqual(data.count(b"url = "), 20000)
+        self.assertIn(b"/payload/019999.dat", data)
+
+    def test_client_timing_requires_a_complete_server_interval(self):
+        stats = dict(first=10, last=30, commands={"RETR": 2}, connections={1: 10, 2: 11}, peak=2, inflight=0)
+        self.assertEqual(compare.timings(stats, 5, 31),
+                         dict(setup_s=5, data_s=20, tail_s=1, commands={"RETR": 2}, sessions=2, peak=2))
+        stats["inflight"] = 1
+        self.assertEqual(compare.timings(stats, 5, 31), dict(setup_s=5, commands={"RETR": 2}, sessions=2))
+        with self.assertRaisesRegex(RuntimeError, "No timed transfer"):
+            compare.timings(stats, 15, 31)
+
+    def test_results_require_the_original_bytes_and_the_exact_tree(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            src, dst = root / "src", root / "dst"
+            for side in (src, dst):
+                side.mkdir()
+                (side / "payload").write_bytes(b"from")
+                os.utime(side / "payload", (100, 100))
+            expected = {"payload": (compare.digest(src / "payload"), 100)}
+            self.assertEqual(compare.verify(src, dst, expected, 4), 1)
+            os.utime(dst / "payload", (101, 101))
+            self.assertEqual(compare.verify(src, dst, expected, 4), 0)
+            extra = dst / ".part"
+            extra.touch()
+            with self.assertRaisesRegex(RuntimeError, "Unexpected file tree"):
+                compare.verify(src, dst, expected, 4)
+            extra.unlink()
+            (dst / "payload").write_bytes(b"same")
+            with self.assertRaisesRegex(RuntimeError, "File mismatch"):
+                compare.verify(src, dst, expected, 4)
+            (src / "payload").write_bytes(b"same")
+            with self.assertRaisesRegex(RuntimeError, "File mismatch"):
+                compare.verify(src, dst, expected, 4)
+
+    def test_rustfxp_uses_only_the_temporary_loopback_site(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            local = home / "local"
+            self.assertEqual(bench.rustfxp(home, local, 21543), ["/clients/rustFXP", "--show", "quick"])
+            config = json.loads((home / "RustFXP/config.json").read_bytes())
+            self.assertEqual(config["last_local"], str(local))
+            self.assertEqual(config["prefs"], dict(transfer_mode="Binary", preserve_times=True))
+            self.assertEqual(len(config["history"]), 1)
+            site = config["history"][0]
+            self.assertEqual((site["host"], site["port"], site["anonymous"]), ("127.0.0.1", 21543, True))
+
+    def test_rustfxp_unsupported_modes_are_refused_before_launch(self):
+        args = ["benchmark", "--rustfxp", "/bin/true", "--case", "small"]
+        for extra in ([], ["--cli"], ["--action", "--verify"], ["--action", "--process-server"],
+                      ["--action", "--case", "ftps"], ["--action", "--sequence", "2"]):
+            with self.subTest(extra=extra), patch("sys.argv", args + extra), patch("sys.stderr"), \
+                    patch("subprocess.Popen") as popen, self.assertRaises(SystemExit) as error:
+                bench.main()
+            self.assertEqual(error.exception.code, 2)
+            popen.assert_not_called()
+
+    def test_external_clients_start_only_inside_the_shaped_namespace(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = compare.isolated_command(root, dict(link="routed", cc=None), "curl", None, root, None)
+            self.assertTrue((root / ".private").is_file())
+            self.assertIn("--unshare-all", result)
+            self.assertIn("--clearenv", result)
+            self.assertIn("--die-with-parent", result)
+            self.assertIn(os.readlink("/proc/self/ns/net"), result)
+            code = [item for item in result if isinstance(item, str) and item.startswith("import ")]
+            self.assertIn("p.shape_link(", code[0])
+            self.assertIn("c.trial(", code[1])
 
 
 class IsolatedLink(unittest.TestCase):

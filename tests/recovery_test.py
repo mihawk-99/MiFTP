@@ -30,7 +30,14 @@ class FTP(socketserver.StreamRequestHandler):
             s.logins += 1
             self.connection.recv(1)
             return
-        self.wfile.write(b"220 test\r\n")
+        if s.fault == "turbo-fin" and s.greeting != "generic":
+            self.wfile.write(b"220-Welcome to ftpsrv.elf running on pid 42\r\n")
+            if s.greeting == "complete":
+                self.wfile.write(b"220-Version: test (built Dec 29 2026 01:02:03)\r\n220 Service is ready\r\n")
+            else:
+                self.wfile.write(b"220 Ready.\r\n")
+        else:
+            self.wfile.write(b"220 test\r\n")
         try:
             for line in self.rfile:
                 cmd, _, arg = line.decode().rstrip("\r\n").partition(" ")
@@ -41,7 +48,8 @@ class FTP(socketserver.StreamRequestHandler):
                     # Deliberately omit XSHA256. --verify must read back the file.
                     reply = "211-Features\r\n SIZE\r\n MKDP\r\n MLSD\r\n211 End"
                     if s.fault == "turbo-fin":
-                        reply = "211-Features\r\n TURBO\r\n SIZE\r\n MLSD\r\n211 End"
+                        ranges = "" if s.greeting == "generic" else " PRETR\r\n"
+                        reply = f"211-Features\r\n TURBO\r\n{ranges} SIZE\r\n MLSD\r\n211 End"
                     if s.fault == "times":
                         reply = "211-Features\r\n SIZE\r\n MKDP\r\n MLST type*;size*;modify*;\r\n211 End"
                     if s.fault in ("full", "quota"):
@@ -243,12 +251,18 @@ def run(server, root, fault, direction="upload", *options):
 
 
 def check_turbo_fin(server, root):
-    server.early_fin = []
-    server.accepted_fin = set()
-    run(server, root, "turbo-fin", "download", "--no-turbo", "--retries", "0")
-    assert not server.early_fin, server.early_fin
-    assert server.accepted_fin == {"MLSD", "LIST", "RETR"}, server.accepted_fin
-    print("PASS Turbo receivers close their write side after the preliminary reply")
+    for greeting in ("generic", "short", "complete"):
+        server.greeting = greeting
+        server.early_fin = []
+        server.accepted_fin = set()
+        run(server, root, "turbo-fin", "download", "--no-turbo", "--retries", "0")
+        expected = {"MLSD", "LIST", "RETR"}
+        if greeting == "complete":
+            assert set(server.early_fin) == expected, server.early_fin
+        else:
+            assert not server.early_fin, (greeting, server.early_fin)
+        assert server.accepted_fin == expected, server.accepted_fin
+    print("PASS only the full ftpsrv greeting allows early receiver half-close")
 
 
 def check_limits(server, root):

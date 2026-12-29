@@ -52,6 +52,9 @@ priv fn ReadyQueue.take_sibling(mut q: ReadyQueue, offset: u64) -> Option<FileJo
 // A producer enumerates each tree while a fixed number of persistent
 // sessions drain it. Only a priority change needs to reorder existing work.
 priv struct ReadyFiles {
+    // A scheduling hint only. No worker takes a second job or reserves
+    // another slot while waiting for its current file to finish.
+    probed: std.Set<u64> = std.Set.new<u64>()
     // An empty identity never authorizes removal of a remote name.
     omitted: std.Map<u64, str> = std.Map.new<u64, str>()
     files: ReadyQueue = ReadyQueue {}
@@ -131,30 +134,59 @@ priv fn file_cancelled(slot: FileMeter) -> bool { slot.cancelled.load(.Acquire) 
 
 // Only look ahead within the same fresh upload row. A paused child, a
 // retry, another row or a restored inventory always keeps its position.
-priv fn sibling_offset(files: ReadyQueue, identity: str) -> u64 {
+priv fn next_sibling(queue: std.sync.Mutex<ReadyFiles>, current: FileJob, identity: str) -> str {
+    let parent = parent_remote_dir(current.remote_path)
+    queue.with { mut ready =>
+        let path = ""
+        for i in 0..std.num.min(ready.files.len(), SIBLING_WINDOW) {
+            let .Some(job) = ready.files.get(i) else { break }
+            if job.row != current.row || !job.wide_folder || !job.must_create || job.suspended ||
+               job.reuse_stage || job.login_retries != 0 { break }
+            let .Some(key) = job.folder_upload else { break }
+            // A grouped transfer has one row, but different branches
+            // are interleaved. Child indices need not be increasing.
+            if key.identity == identity && job.remote_path.len() <= 512 && !ready.probed.contains(job.child_index) &&
+               literal_status_path(job.remote_path) && parent == parent_remote_dir(job.remote_path) {
+                path = job.remote_path.clone()
+                let _ = ready.probed.insert(job.child_index)
+                break
+            }
+        }
+        move path
+    }
+}
+
+priv fn sibling_offset(files: ReadyQueue, identity: str, preferred: str) -> u64 {
+    let chosen: Option<u64> = .None
     let .Some(head) = files.front() else { return 0 }
     for i in 0..std.num.min(files.len(), SIBLING_WINDOW) {
         let .Some(job) = files.get(i) else { break }
         if job.row != head.row || !job.wide_folder || !job.must_create || job.suspended ||
            job.reuse_stage || job.login_retries != 0 { break }
         let .Some(parent) = job.folder_upload else { break }
-        if parent.identity == identity { return i }
+        if parent.identity == identity {
+            if preferred.is_empty() || preferred == job.remote_path { return i }
+            if chosen is .None { chosen = .Some(i) }
+        }
     }
-    0
+    chosen ?? 0
 }
 
-priv fn pop_ready(mut ready: ReadyFiles, identity: str) -> Option<FileJob> {
-    if identity.is_empty() { return ready.files.pop_front() }
-    let offset = sibling_offset(ready.files, identity)
-    ready.files.take_sibling(offset)
+priv fn pop_ready(mut ready: ReadyFiles, identity: str, preferred: str = "") -> Option<FileJob> {
+    let offset = if identity.is_empty() { 0u64 } else { sibling_offset(ready.files, identity, preferred) }
+    let job = ready.files.take_sibling(offset)
+    if !ready.probed.is_empty() && job is .Some(file) && file.wide_folder && file.folder_upload is .Some(_) {
+        let _ = ready.probed.remove(file.child_index)
+    }
+    move job
 }
 
 priv fn claim_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
-                   first_only: bool = false, login: bool = false, identity: str = "") -> Option<FileJob> {
+                   first_only: bool = false, login: bool = false, identity: str = "", preferred: str = "") -> Option<FileJob> {
     queue.with { mut ready =>
         reprioritize(mut ready, meter)
         let selected: Option<FileJob> = .None
-        while pop_ready(mut ready, identity) is .Some(file) {
+        while pop_ready(mut ready, identity, preferred) is .Some(file) {
             let slot = row_meter(meter, file.row)
             if deferred_file(slot) {
                 ready.paused.push(move file)
@@ -656,6 +688,19 @@ priv fn enter_download_folder(root: ScanDir, path: str, mut entered: Option<std.
 // The eligible scanner must be handed off before a producer can block on
 // a full ready queue. A width of one reuses the established session
 // without opening extra connections in advance.
+// A LIST-only server still has a synchronized binary login after
+// scanning a single absolute path. Keep this limited to the direct
+// handoff for that file, never a browser pool or an interrupted job.
+priv fn reusable_plain_scan(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
+    !job.recovering && job.resume_tree is .None && !meter.reuse_stage && !job.cut && job.guards.is_empty() &&
+    job.paths.len() == 1 && job.opts.conflict is .Overwrite && cli.cfg == job.cfg && cli.feat == job.feat &&
+    cli.cfg.protocol == "ftp" && !cli.cfg.active && cli.cfg.proxy.kind == "direct" && !cli.cfg.compress &&
+    !cli.feat.turbo && !cli.feat.pret && !cli.feat.mlst && !cli.feat.mlsd && cli.feat.epsv &&
+    cli.feat.size && cli.feat.mdtm && !cli.listing_denied && !cli.list_unsupported &&
+    !cli.control_lost && !cli.incomplete_space && !cli.awaiting_completion && !cli.unfinished_checks &&
+    cli.rx_pos == cli.rx_buf.len() && loan_paths(job)
+}
+
 priv fn reusable_scan(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bool {
     job.paths.len() == 1 && (reusable_session(cli, job, meter) ||
         (reusable_range_login(cli) && job.opts.prefer_turbo && loan_paths(job) &&
@@ -1059,23 +1104,35 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
                 require_space(report.capacity, add_size(report.accounted, inventory_bytes(page.files)), true)?
             }
             let parent = folder_identity(root.local)?
-            let stage = folder_stage(meter.stage_id, root)
+            if prepare && page.dirs.is_empty() && !startup.ready.is_set() && !startup.peers.is_set() &&
+               meter.preparing.load(.Acquire) == 0 && direct_bulk_session(scanner[0]) {
+                prepare_scan(meter, slots, true, std.num.min(page.files.len(), flow_limit(slots, meter.quota, true)))
+            }
+            // An explicit CLI batch has no persistent queue. It must
+            // never adopt an old draft, even with the same source path.
+            let stage = if meter.rows.is_empty() {
+                let (pid, nonce) = std.sys.Fs.temp_seed(root.local)
+                folder_stage("$pid-$nonce", root)
+            } else { folder_stage(meter.stage_id, root) }
             if move begin_upload_folder(mut scanner[0], root.local, root.remote, stage)? is .Some(folder) {
                 if !branches.is_empty() {
                     prepare_upload_tree(mut scanner[0], folder, mut branches, slot, meter, slots, startup)?
                     page.dirs = []
                 }
-                child_root.remote = stage
-                token = folder_token(folder, root, meter.stage_id, parent, page.files, local_files, branches)
+                child_root.remote = stage.clone()
+                child_root.must_create = true
+                if !meter.rows.is_empty() {
+                    token = folder_token(folder, root, meter.stage_id, parent, page.files, local_files, branches)
+                }
                 report.folder_upload = .Some(FolderUpload { folder, sources: move local_files, parent, branches: move branches })
                 // Keep the parent open through the final inventory and rename.
                 expect_file(slot, 0)
             }
         }
-        if token.is_empty() { page.files.truncate(immediate) }
+        if report.folder_upload is .None { page.files.truncate(immediate) }
         if report.capacity is .Some(_) { reserve_size(mut report, inventory_bytes(page.files), upload)? }
         if candidate && !prepare {
-            if token.is_empty() {
+            if report.folder_upload is .None {
                 identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots, startup.peers)?
             } else { prepare = true }
         }
@@ -1093,7 +1150,7 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
                     prepare_scan(meter, slots, true, std.num.min(page.files.len(), flow_limit(slots, meter.quota, true)))
                 }
             }
-            if upload && relative.is_empty() && token.is_empty() {
+            if upload && relative.is_empty() && report.folder_upload is .None {
                 identity = enter_upload_folder(mut scanner[0], dir.remote, root.must_create, dir.target, retries, slots, startup.peers)?
             }
         }
@@ -1514,7 +1571,8 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
         if !item.must_create && !job.recovering && has_existing_rules(job.filters) &&
            !decide_file(job, mut item, meter, notices, mut report)? { return }
         if meter.preparing.load(.Acquire) == 0 && item.remote_path.starts_with("/") &&
-           (reusable_scan(scanner[0], job, meter) || reuse_sftp_scan(scanner[0], job, meter)) {
+           (reusable_scan(scanner[0], job, meter) || reuse_sftp_scan(scanner[0], job, meter) ||
+            reusable_plain_scan(scanner[0], job, meter)) {
             prepare_scan(meter, slots, upload, 1)
         }
         submitted = true

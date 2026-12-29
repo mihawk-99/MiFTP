@@ -49,6 +49,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
       --exclude-dirs GLOBS  Skip matching folders and their contents
       --match-case          Respect case in exclusion patterns
       --fixed-workers       Disable adaptive backoff during transfers
+      --batch-folders       Publish eligible new upload folders in one rename
       --no-turbo            Disable parallel FTP ranges and SFTP writers
       --bytes               Print exact byte counts for ls
       --transfer-type TYPE  FTP/FTPS: binary (default), ascii or auto by filename
@@ -236,6 +237,7 @@ priv fn run_bench(
 }
 
 priv struct Launch {
+    batch_folders: bool = false
     exact_sizes: bool = false
     timeout_given: bool = false
     retries_given: bool = false
@@ -269,6 +271,7 @@ priv fn connection_mode(cfg: ServerConfig, feat: ServerFeatures, opts: EngineOpt
 }
 
 priv fn parse_options(args: Vec<str>) -> Launch {
+    let batch_folders = false
     let exact_sizes = false
     let timeout_given = false
     let retries_given = false
@@ -430,6 +433,8 @@ priv fn parse_options(args: Vec<str>) -> Launch {
             filters.sensitive = true
         } else if a == "--fixed-workers" {
             opts.adaptive = false
+        } else if a == "--batch-folders" {
+            batch_folders = true
         } else if a == "--no-turbo" {
             opts.prefer_turbo = false
         } else if a == "--bytes" {
@@ -480,7 +485,7 @@ priv fn parse_options(args: Vec<str>) -> Launch {
     if !pass_given && (requested_ssh || cfg.user != "anonymous") { cfg.pass = "" }
     let error = if requested_ssh && requested_tls { "Choose either SFTP or FTPS for one connection." } else { option_error }
     if !port_given { cfg.port = protocol_port(cfg.protocol) }
-    Launch { cfg, exact_sizes, filters, timeout_given, retries_given, type_given, wait_given, opts, pos, error,
+    Launch { cfg, exact_sizes, batch_folders, filters, timeout_given, retries_given, type_given, wait_given, opts, pos, error,
              host_given, workers_given, upload_workers_given, download_workers_given, streams_given, login_given, help, version }
 }
 
@@ -488,7 +493,12 @@ priv fn parse_options(args: Vec<str>) -> Launch {
 priv fn parse_command(args: Vec<str>, os: std.os.Os = std.os.target()) -> Launch {
     let launch = parse_options(args)
     let pos = launch.pos
-    if launch.help || launch.version || !launch.error.is_empty() || pos.is_empty() { return launch }
+    if launch.help || launch.version || !launch.error.is_empty() { return launch }
+    if launch.batch_folders && (pos.is_empty() || pos[0] != "upload") {
+        launch.error = "--batch-folders applies only to upload."
+        return launch
+    }
+    if pos.is_empty() { return launch }
     let cmd = pos[0]
     let n = pos.len()
     if cmd == "check-desktop" {
@@ -596,6 +606,7 @@ priv fn run_cli(launch: Launch) -> u8
                 }
             }
             let job = SolJob {
+                batch_folders: launch.batch_folders,
                 filters: launch.filters.clone(), op: if upload { .Upload } else { .Download }, cfg: cfg.clone(), feat, opts,
                 local: if upload { browser_parent(pos[1]) } else { pos[2].clone() },
                 remote: if upload { remote.clone() } else { parent_remote_dir(remote) },

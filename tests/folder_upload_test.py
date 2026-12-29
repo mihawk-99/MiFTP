@@ -129,6 +129,160 @@ class FolderUpload(unittest.TestCase):
             self.assertEqual(dst.read_bytes(), src.read_bytes(), name)
             self.assertEqual(dst.stat().st_mtime_ns, src.stat().st_mtime_ns, name)
 
+    def upload_batch(self, *extra, workers=1, batch=True):
+        cmd = self.command[:self.command.index("-j")]
+        if batch:
+            cmd += ["--batch-folders"]
+        return subprocess.run([*cmd, "-j", str(workers), "-q", *extra, "upload", self.source, "/"],
+                              cwd=self.source.parent, env=self.env, capture_output=True, text=True, timeout=20)
+
+    def test_cli_batch_publishes_once_after_all_files_are_ready(self):
+        result = self.upload_batch(workers=4)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertFalse(self.exposed)
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.assertEqual(len(set(self.stores)), 256)
+        self.check_tree()
+
+    def test_cli_per_file_mode_remains_the_default(self):
+        result = self.upload_batch(batch=False)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(self.commands["RNTO"], 256)
+        self.check_tree()
+
+    def test_cli_batch_merges_an_existing_folder_without_replacing_it(self):
+        self.target.mkdir()
+        extra = self.target / "unrelated"
+        extra.write_bytes(b"keep")
+        result = self.upload_batch()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(extra.read_bytes(), b"keep")
+        self.assertEqual(self.commands["RNTO"], 256)
+        extra.unlink()
+        self.check_tree()
+
+    def test_cli_batch_rejects_a_changed_file_before_the_folder_rename(self):
+        changed = []
+
+        def shorten(handler, cmd, arg):
+            if cmd == "MFMT" and self.commands[cmd] == 4:
+                file = self.site / arg.split(" ", 1)[1].lstrip("/")
+                file.write_bytes(b"changed")
+                changed.append(file)
+
+        self.hook = shorten
+        result = self.upload_batch()
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(changed[0].read_bytes(), b"changed")
+        self.assertIn(changed[0].parent.name, result.stderr + result.stdout)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.commands["RNFR"], 0)
+
+    def test_slow_link_batch_keeps_fresh_name_checks(self):
+        # Delay only the independent login samples that select the WAN
+        # path. Capture the command order without timing assertions.
+        order = []
+
+        def observe(handler, cmd, arg):
+            if cmd in ("USER", "TYPE"):
+                time.sleep(.022)
+            order.append(cmd)
+
+        self.hook = observe
+        result = self.upload_batch()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("MFMT STAT EPSV", " ".join(order))
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.assertFalse(self.exposed)
+        self.check_tree()
+
+    def test_slow_link_batch_discards_a_delayed_passive_reply(self):
+        pending = []
+        protected = []
+
+        def insert(handler, cmd, arg):
+            if cmd in ("USER", "TYPE"):
+                time.sleep(.022)
+            if cmd == "STAT" and self.commands["MFMT"] > 1 and not protected:
+                path = self.site / arg.lstrip("/")
+                if not path.exists():
+                    pending.append(path)
+            if cmd == "EPSV" and pending and not protected:
+                # The previous status has gone out, but the port has not.
+                time.sleep(.1)
+                protected.append(pending[-1])
+                protected[0].write_bytes(b"independent file")
+
+        self.hook = insert
+        result = self.upload_batch()
+        self.assertEqual(len(protected), 1)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(protected[0].read_bytes(), b"independent file")
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.commands["RNTO"], 0)
+
+    def test_slow_link_batch_limits_unusable_predictions(self):
+        grouped = []
+        previous = []
+
+        def delay(handler, cmd, arg):
+            if cmd in ("USER", "TYPE"):
+                time.sleep(.022)
+            if cmd == "EPSV" and previous[-1:] == ["STAT"]:
+                # The result for the next name has expired. Its worker
+                # must check again, then back off on future predictions.
+                grouped.append(cmd)
+                time.sleep(.012)
+            previous.append(cmd)
+
+        self.hook = delay
+        result = self.upload_batch()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertGreaterEqual(len(grouped), 2)
+        self.assertLessEqual(len(grouped), 2 + 256 // 32)
+        self.assertLess(self.commands["STAT"] + self.commands["MLST"], 304)
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.check_tree()
+
+    def test_slow_link_batch_rejects_an_unmatched_date_reply(self):
+        def mismatch(handler, cmd, arg):
+            if cmd in ("USER", "TYPE"):
+                time.sleep(.022)
+            if cmd == "MFMT" and self.commands[cmd] == 4:
+                handler.respond("213 Modify=20200101000000; /not-this-file.")
+                return True
+
+        self.hook = mismatch
+        result = self.upload_batch()
+        self.assertEqual(result.returncode, 1, result)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.commands["RNTO"], 0)
+
+    def test_slow_link_batch_retires_a_desynchronized_login(self):
+        invalid = []
+
+        def unexpected(handler, cmd, arg):
+            if cmd in ("USER", "TYPE"):
+                time.sleep(.022)
+            if cmd == "EPSV" and self.commands["MFMT"] >= 4 and not invalid:
+                invalid.append(handler)
+                handler.respond("250 Unrelated success.")
+                return True
+            if cmd == "STOR" and handler in invalid:
+                handler.respond("550 Login must not be reused.")
+                return True
+
+        self.hook = unexpected
+        result = self.upload_batch()
+        self.assertTrue(invalid)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.check_tree()
+
     def make_albums(self):
         # Sibling directories share some basenames. One parent is a
         # container only and a third file stays at the root.

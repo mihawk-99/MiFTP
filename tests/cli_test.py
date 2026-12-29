@@ -71,6 +71,11 @@ class CommandLine(unittest.TestCase):
                 self.check([cmd, "src"], usage)
         self.check(["rm", ""], "Usage: miftp rm")
 
+    def test_batch_folder_option_is_specific_to_uploads(self):
+        self.check(["--help"], "--batch-folders", ok=True)
+        self.check(["--batch-folders", "download", "/files", "."], "applies only to upload")
+        self.check(["--batch-folders", "ls"], "applies only to upload")
+
     def test_options_and_limits(self):
         self.check(["--transfer-type"], "--transfer-type")
         self.check(["--transfer-type", "not-a-mode", "ls"], "binary, ascii or auto")

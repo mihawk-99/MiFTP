@@ -505,7 +505,8 @@ def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
 
 
 @contextmanager
-def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, scaled=False, mode_z=False):
+def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, scaled=False, mode_z=False,
+             anonymous=False):
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import ThrottledDTPHandler
     from pyftpdlib.ioloop import IOLoop
@@ -665,7 +666,9 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, 
 
     if scaled:
         scale_server(FTP)
-    FTP.authorizer.add_user("bench", "temporary", str(remote), perm="elradfmwMT")
+    # RustFXP's quick profile can connect unattended as a guest. Its
+    # private test server has the same root and permissions as the rest.
+    FTP.authorizer.add_user("anonymous" if anonymous else "bench", "temporary", str(remote), perm="elradfmwMT")
     server_type = ThreadedFTPServer if delay else FTPServer
     from smoke_server import serving
     server = server_type(("127.0.0.1", 0), FTP, ioloop=IOLoop())
@@ -723,6 +726,33 @@ def ftpsrv_endpoint(remote, link):
                 server.wait()
     finally:
         os.close(watch)
+
+
+def rustfxp(home, local, port):
+    profile = home / "RustFXP"
+    profile.mkdir()
+    site = dict(host="127.0.0.1", port=port, anonymous=True, user="anonymous",
+                name="local", remote_path="/", preserve_times=True)
+    prefs = dict(preserve_times=True, transfer_mode="Binary")
+    config = dict(version=3, last_local=str(local), history=[site], prefs=prefs)
+    (profile / "config.json").write_text(json.dumps(config))
+    return ["/clients/rustFXP", "--show", "quick"]
+
+
+def start_rustfxp(child, listed, upload):
+    window = wait(child, lambda: run("xdotool", "search", "--onlyvisible", "--name",
+                                      "[Rr]ust[Ff][Xx][Pp]", check=False), 15).splitlines()[-1]
+    run("xdotool", "windowfocus", window)
+    time.sleep(.9)
+    run("xdotool", "key", "Return")
+    wait(child, listed)
+    time.sleep(.85)
+    if not upload:
+        run("xdotool", "key", "Tab")
+        time.sleep(.18)
+    run("xdotool", "key", "ctrl+a")
+    time.sleep(.28)
+    return trigger("ctrl+Return")
 
 
 def filezilla(home, local, port, workers, ftps=False, plain=False, remote=Path("/")):
@@ -965,7 +995,12 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     # over FTP, including uploads before their temporary names are published.
     transfers = 0 if recovered else count * (2 if verify else 1)
     scaled = case == "wide" and transfers + 2 * subfolders > SOCKET_BUDGET
+    rust = client == "rustFXP"
     timeout = max(30, transfers // 200) if scaled else 30
+    if rust:
+        # The Quick profile uses a single data connection per site.
+        timeout = max(timeout, 90)
+        workers = 1
     if link:
         latency, mbps = LINKS[link]
         if downlink:
@@ -1000,20 +1035,25 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             timing["command_delay_ms"] = delay * 1000
         server = process_endpoint(remote, stats, count, nagle, scaled, delay, subfolders)
     else:
-        server = endpoint(remote, stats, delay, rate, case, wait_refresh, nagle, scaled, bool(compression))
+        server = endpoint(remote, stats, delay, rate, case, wait_refresh, nagle, scaled, bool(compression), anonymous=rust)
     with server as (port, collect), latency_probe(probe_rtt) as samples:
-        fz = client == "FileZilla"
-        cmd = (filezilla(home, local, port, workers, case in TLS_CASES, filezilla_plain, remote if ftpsrv else Path("/")) if fz else
-               miftp(client, home, local, port, workers, upload, cli, case in TLS_CASES, verify,
-                     list(zip(names, sizes)) if selection else None, recovered, case in ADMISSION, action))
-        if ftpsrv and not fz:
+        external = client == "FileZilla" or rust
+        if rust:
+            env.update(APPDATA=str(home), GPUI_X11_SCALE_FACTOR="1", LP_NUM_THREADS="4")
+            cmd = rustfxp(home, local, port)
+        elif external:
+            cmd = filezilla(home, local, port, workers, case in TLS_CASES, filezilla_plain, remote if ftpsrv else Path("/"))
+        else:
+            cmd = miftp(client, home, local, port, workers, upload, cli, case in TLS_CASES, verify,
+                        list(zip(names, sizes)) if selection else None, recovered, case in ADMISSION, action)
+        if ftpsrv and not external:
             cmd.remove("--no-turbo")
             if fixed_streams is None:
                 cmd.remove("--fixed-workers")
             else:
                 cmd[1:1] = ["-s", str(fixed_streams)]
             cmd[-1] = str(remote)
-        if action and not fz:
+        if action and not external:
             # The initial local pane follows HOME. Keep XDG state outside it.
             env["HOME"] = str(local)
         if policy != "overwrite":
@@ -1046,9 +1086,11 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     if ftpsrv:
                         return collect()
                     commands = collect()["commands"]
-                    return (commands["MLSD"] or commands["LIST"]) if fz else commands["XQUOTA"]
+                    return (commands["MLSD"] or commands["LIST"]) if external else commands["XQUOTA"]
 
-                if fz:
+                if rust:
+                    pressed = start_rustfxp(child, listed, upload)
+                elif external:
                     pressed = start_folder(child, listed, upload, action)
                 elif action:
                     pressed = start_miftp(child, listed, upload)
@@ -1067,7 +1109,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     wait(child, started_writing, timeout, interval)
                     first_block = time.perf_counter()
                 if sequence > 1:
-                    timing.update(finish_sequence(child, pressed, count, fz, link, complete, timeout, interval))
+                    timing.update(finish_sequence(child, pressed, count, external, link, complete, timeout, interval))
                 # The native server has no callback. Observe both filesystems below.
                 if scaled:
                     while (done := scaled_progress(collect(), subfolders))[0] < transfers:
@@ -1081,7 +1123,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     # final bytes are still in its TCP send buffer.
                     timing["ready_s"] = round(time.perf_counter() - pressed, 6)
                     timing["poll_ms"] = int(interval * 1000)
-            if not cli and not fz:
+            if not cli and not external:
                 def outcome():
                     queue = json.loads((home / ".config/miftp/queue.json").read_bytes())
                     if selection or sequence > 1:
@@ -1122,7 +1164,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     timing["refresh_commands"] = stats["after_publish"]
                     if stats["after_publish"][-5:] != ["EPSV", "MLSD", "EPSV", "LIST", "XQUOTA"]:
                         raise AssertionError(f"Unexpected final refresh commands: {stats}")
-            if not fz and not recovered and not action:
+            if not external and not recovered and not action:
                 timing["before_data_s"] = round(stats["first"] - started, 6)
                 timing["after_data_s"] = round(finished - stats["last"], 6)
             if not cli:
@@ -1149,7 +1191,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     child.wait()
         # A command-driven trial also launches xdotool after startup.
         # Avoid reporting observer CPU and launch delays as transfer costs.
-        if not fz and not action:
+        if not external and not action:
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
             timing["cpu_s"] = round(after.ru_utime - usage.ru_utime + after.ru_stime - usage.ru_stime, 6)
     if ftpsrv:
@@ -1160,7 +1202,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             timing.update(loaded_latency(samples, first_block, pressed + timing["ready_s"]))
         return dict(client=client, case=case, direction="upload" if upload else "download",
                     files=count, bytes=sum(sizes), workers=workers, server="ftpsrv", server_sha256=ftpsrv,
-                    fixed_streams=None if fz else fixed_streams,
+                    fixed_streams=None if external else fixed_streams,
                     first_block_s=round(first_block - pressed, 6), filezilla_plain=filezilla_plain, **timing)
     stores = count if upload and not recovered else 0
     if case in TLS_CASES and not (stats["commands"]["AUTH"] and stats["commands"]["PROT"]):
@@ -1238,7 +1280,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     if upload:
         if process_server or case in ("wide", "replace"):
             completed = Counter(MFMT=count)
-            if not fz:
+            if not external:
                 renames = stats["commands"]["RNTO"]
                 if renames not in (1, count) or stats["commands"]["RNFR"] != renames:
                     raise AssertionError(f"Unexpected publication strategy: {stats}")
@@ -1360,6 +1402,7 @@ def main():
     args.add_argument("--runs", type=int, choices=range(1, 11), default=3)
     args.add_argument("--restart-after", type=int, metavar="FILES",
                       help="Interrupt a staged folder after FILES completed writes and time recovery")
+    args.add_argument("--rustfxp", type=Path, help="Also time RustFXP 0.1.4 Quick transfers using this Linux executable")
     args.add_argument("--workers", type=int, default=2, help="1–128 for MiFTP, up to 10 with FileZilla")
     args.add_argument("--verify", action="store_true",
                       help="Enable MiFTP SHA-256 verification and include readback in transfer times")
@@ -1408,6 +1451,11 @@ def main():
     args.add_argument("--policy", choices=("overwrite", "skip", "resume"), default="overwrite",
                       help="MiFTP conflict policy for CLI trials")
     opts = args.parse_args()
+    if opts.rustfxp and (not opts.action or opts.cli or not opts.case or opts.sequence != 1 or
+                         not set(opts.case) <= {"small", "large", "large-file"} or opts.ftpsrv or
+                         opts.process_server or opts.verify or opts.compress_client or opts.wait_refresh or
+                         not opts.rustfxp.is_file() or not os.access(opts.rustfxp, os.X_OK)):
+        args.error("--rustfxp requires an executable and --action with plain FTP small, large or large-file")
     sftp = "sftp-large-file" in (opts.case or [])
     if sftp and (opts.case != ["sftp-large-file"] or not opts.action or opts.filezilla_plain or
                  opts.process_server or opts.nagle or opts.wait_refresh or opts.workers > 32):
@@ -1525,8 +1573,11 @@ def main():
     binds = []
     if opts.ftpsrv:
         binds += ["--ro-bind", opts.ftpsrv.resolve(), "/ftpsrv"]
+    if opts.rustfxp:
+        clients.append("rustFXP")
+        binds += ["--ro-bind", opts.rustfxp.resolve(), "/clients/rustFXP"]
     for path in opts.binaries:
-        if path.name == "FileZilla" or path.name in clients or not path.is_file() or not os.access(path, os.X_OK):
+        if path.name in {"FileZilla", "rustFXP"} or path.name in clients or not path.is_file() or not os.access(path, os.X_OK):
             args.error("Provide executable paths with unique basenames")
         clients.append(path.name)
         binds += ["--ro-bind", path.resolve(), "/clients/" + path.name]

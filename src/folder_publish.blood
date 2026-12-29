@@ -56,7 +56,10 @@ priv fn upload_folder_views(mut cli: FtpClient, path: str, name: str = "", sibli
 {
     let mode = ""
     let .Some(rows) = move ftp_listing(mut cli, path, true, .Optional, mut mode, true, name, sibling)? else { return .None }
-    let .Some(text) = move listing_text(mut cli, path, false, .Optional)? else { return .None }
+    let timed = rows.is_empty() && !name.is_empty() && !sibling.is_empty() && cli.directory_status.confirmed &&
+                cli.directory_status.transfer && cli.directory_status.sample_path == path && can_use_status(cli, path)
+    let second = if timed { companion_listing(mut cli, path, .Optional)? } else { listing_text(mut cli, path, false, .Optional)? }
+    let .Some(text) = move second else { return .None }
     if machine_listing(text) { return .None }
     if name.is_empty() {
         parse_listing_rows(text, false, mut mode, "", "", mut rows, .Some(path.clone()))?
@@ -79,7 +82,8 @@ priv fn upload_folder_supported(cli: FtpClient, remote: str, stage: str) -> bool
 priv fn upload_folder_parent(mut cli: FtpClient, parent: str) -> Option<UploadDirectoryKey>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    let .Found(row) = move probe_mlst(mut cli, parent)? else { return .None }
+    let (info, _) = folder_probes(mut cli, parent, "", parent == "/")?
+    let .Found(row) = move info else { return .None }
     if row.stamp is .Missing || remote_time_ns(row.modify) is .None { return .None }
     if parent != "/" {
         let above = parent_remote_dir(parent)
@@ -102,13 +106,14 @@ priv fn open_upload_folder(mut cli: FtpClient, local: str, remote: str, stage: s
     let .Some(parent) = move upload_folder_parent(mut cli, path)? else { fail FtpError { msg: error } }
     let name = basename_of(stage)
     let .Some(rows) = move upload_folder_views(mut cli, path, name, basename_of(remote))? else { fail FtpError { msg: error } }
-    let .Found(item) = move probe_mlst(mut cli, stage)? else { fail FtpError { msg: error } }
+    let (draft, target) = folder_probes(mut cli, stage, remote, true)?
+    let .Found(item) = move draft else { fail FtpError { msg: error } }
     if rows.len() != 1 || rows[0].name != name || !merge_entry(mut item, rows[0]) {
         fail FtpError { msg: error }
     }
     let .Some(observed) = remote_time_ns(item.modify) else { fail FtpError { msg: error } }
     let .Some(temporary) = upload_folder_key(item, created) else { fail FtpError { msg: error } }
-    if temporary.identity == parent.identity || !(probe_mlst(mut cli, remote)? is .Missing) {
+    if temporary.identity == parent.identity || !(target is .Missing) {
         fail FtpError { msg: error }
     }
     UploadFolder { local: local.clone(), remote: remote.clone(), stage: stage.clone(), parent, temporary, observed }
@@ -121,7 +126,9 @@ priv fn begin_upload_folder(mut cli: FtpClient, local: str, remote: str, stage: 
     let path = parent_remote_dir(stage)
     let .Some(parent) = move upload_folder_parent(mut cli, path)? else { return .None }
     let .Some(rows) = move upload_folder_views(mut cli, path, basename_of(stage), basename_of(remote))? else { return .None }
-    if !rows.is_empty() || !(probe_mlst(mut cli, remote)? is .Missing) || !(probe_mlst(mut cli, stage)? is .Missing) {
+    if !rows.is_empty() { return .None }
+    let (target, draft) = folder_probes(mut cli, remote, stage)?
+    if !(target is .Missing) || !(draft is .Missing) {
         return .None
     }
     let made = cli.send_command("MKD $stage")?
@@ -158,7 +165,11 @@ priv fn upload_folder_stamp(mut cli: FtpClient, folder: UploadFolder) -> i64
 priv fn directory_stamp(mut cli: FtpClient, path: str, key: UploadDirectoryKey) -> i64
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
-    if move probe_mlst(mut cli, path)? is .Found(item) && item.is_dir && !item.is_symlink &&
+    directory_time(path, key, probe_mlst(mut cli, path)?)?
+}
+
+priv fn directory_time(path: str, key: UploadDirectoryKey, move version: MlstProbe) -> i64 fails { FtpError } {
+    if move version is .Found(item) && item.is_dir && !item.is_symlink &&
        listing_unique(item) == key.identity &&
        (item.mode.is_empty() || access_bits(item.mode) == .Some(key.mode)) &&
        remote_time_ns(item.modify) is .Some(ns) { return ns }
@@ -171,9 +182,11 @@ priv fn check_upload_folder(mut cli: FtpClient, folder: UploadFolder, files: Vec
 {
     let current = open_upload_folder(mut cli, folder.local, folder.remote, folder.stage)?
     if current.parent != folder.parent || current.temporary != folder.temporary ||
-       !upload_folder_matches(files, upload_tree_rows(mut cli, folder, mut branches, slot, pool)?) ||
-       upload_folder_stamp(mut cli, folder)? != current.observed ||
-       !(probe_mlst(mut cli, folder.remote)? is .Missing) {
+       !upload_folder_matches(files, upload_tree_rows(mut cli, folder, mut branches, slot, pool)?) {
+        fail FtpError { msg: "Cannot verify the complete upload folder: ${folder.stage}" }
+    }
+    let (draft, target) = folder_probes(mut cli, folder.stage, folder.remote)?
+    if directory_time(folder.stage, folder.temporary, move draft)? != current.observed || !(target is .Missing) {
         fail FtpError { msg: "Cannot verify the complete upload folder: ${folder.stage}" }
     }
 }
