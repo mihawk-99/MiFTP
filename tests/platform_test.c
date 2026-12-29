@@ -148,11 +148,22 @@ static void check_timeout(void)
     assert(win_upload_target(8 * mib, ULONG_MAX) == 16 * mib);
     assert(!win_upload_target(16 * mib, ULONG_MAX));
     assert(!win_upload_target(32 * mib, 16 * mib));
-    assert(!miftp_win_tune_upload(INVALID_SOCKET));
+    assert(!miftp_win_tune_upload(INVALID_SOCKET, -1));
     const int original = bytes;
-    (void)miftp_win_tune_upload(fd);
+    (void)miftp_win_tune_upload(fd, -1);
     assert(getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&bytes, &length) == 0);
     assert(bytes >= original);
+    // The hint grows a socket without requiring provider advice. A small
+    // subsequent sample must never undo an earlier capacity increase.
+    assert(!miftp_win_tune_upload(INVALID_SOCKET, 4 * mib));
+    const int before = bytes;
+    (void)miftp_win_tune_upload(fd, 4 * mib);
+    assert(getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&bytes, &length) == 0);
+    assert(bytes >= before);  // The OS may clamp SO_SNDBUF below the requested size.
+    const int enlarged = bytes;
+    (void)miftp_win_tune_upload(fd, mib);
+    assert(getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&bytes, &length) == 0);
+    assert(bytes >= enlarged);
     uint8_t byte = 0;
     assert(miftp_win_recv(fd, &byte, 1) == -1);
     assert(miftp_win_wait(fd, 1, 0) == 0);

@@ -85,6 +85,9 @@ def delayed_round_trip(run, profile, drive=str):
         release = threading.Event()
 
         def pre_process_command(self, line, cmd, arg):
+            # Exercise latency-sensitive upload paths on native release runners.
+            if Handler.pause_at == "STOR" and cmd in ("USER", "TYPE"):
+                time.sleep(.04)
             self.operation = cmd
             return super().pre_process_command(line, cmd, arg)
 

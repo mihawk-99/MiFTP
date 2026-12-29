@@ -5,6 +5,7 @@
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 import importlib.util
 import json
 import logging
@@ -18,10 +19,10 @@ import threading
 import time
 
 
-def wine(*args, failure=None):
+def wine(*args, failure=None, timeout=45):
     # Wine background services can inherit a pipe beyond the command's life.
     with tempfile.TemporaryFile() as log:
-        result = subprocess.run(["wine", "/app/miftp.exe", *args], stdout=log, stderr=log, timeout=45)
+        result = subprocess.run(["wine", "/app/miftp.exe", *args], stdout=log, stderr=log, timeout=timeout)
         log.seek(0)
         output = log.read().decode("utf-8", errors="replace")
     if result.returncode != (1 if failure else 0) or (failure and failure not in output):
@@ -214,49 +215,51 @@ async def sftp(local, remote):
     print("PASS Wine SFTP host key rejection, Unicode identities and verified folder replacement")
 
 
-def ftps(local, remote):
+@contextmanager
+def reference_ftp(local, remote, secure):
     from pyftpdlib.authorizers import DummyAuthorizer
-    from pyftpdlib.handlers import TLS_FTPHandler
+    from pyftpdlib.handlers import FTPHandler
+    from pyftpdlib.ioloop import IOLoop
     from pyftpdlib.servers import FTPServer
+    from smoke_server import serving
 
-    cert, key = local / "certificat 水.pem", local / "cert.key"
-    subprocess.run([
-        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", "/dev/null",
-        "-keyout", key, "-out", cert, "-subj", "/CN=loopback",
-        "-days", "1", "-addext", "subjectAltName=IP:127.0.0.1",
-    ], capture_output=True, check=True)
+    if secure:
+        from pyftpdlib.handlers import TLS_FTPHandler
+        cert, key = local / "certificat 水.pem", local / "cert.key"
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", "/dev/null",
+            "-keyout", key, "-out", cert, "-subj", "/CN=loopback",
+            "-days", "1", "-addext", "subjectAltName=IP:127.0.0.1",
+        ], capture_output=True, check=True)
     auth = DummyAuthorizer()
     auth.add_user("fixture", "fixture", str(remote), perm="elradfmwMT")
     attempts = []
 
-    class Handler(TLS_FTPHandler):
-        certfile = str(cert)
-        keyfile = str(key)
+    class Handler(TLS_FTPHandler if secure else FTPHandler):
         authorizer = auth
-        tls_control_required = True
-        tls_data_required = True
+        if secure:
+            certfile = str(cert)
+            keyfile = str(key)
+            tls_control_required = True
+            tls_data_required = True
 
         def ftp_USER(self, line):
             attempts.append(line)
             super().ftp_USER(line)
 
-    server = FTPServer(("127.0.0.1", 0), Handler)
-    port = server.socket.getsockname()[1]
-    thread = threading.Thread(target=server.serve_forever,
-                              kwargs={"timeout": .05, "handle_exit": False}, daemon=True)
-    thread.start()
-    try:
+    with serving(FTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())) as port:
+        yield port, ["--ca-file", drive(cert)] if secure else [], attempts
+
+
+def ftps(local, remote):
+    with reference_ftp(local, remote, True) as (port, trust, attempts):
         args = [*secure_options("--ftps", port), "-p", "fixture"]
-        trust = ["--ca-file", drive(cert)]
         wine(*args, "ls", "/", failure="certificate verification failed")
         wine(*secure_options("--ftps", port, "localhost"), "-p", "fixture",
              *trust, "ls", "/", failure="certificate verification failed")
         if attempts:
             raise RuntimeError("FTPS sent USER before verifying the certificate")
         folder_round_trip(local, remote, [*args, *trust])
-    finally:
-        server.close_all()
-        thread.join(timeout=2)
     print("PASS Wine FTPS unknown certificate and hostname rejection, verified folder replacement")
 
 
@@ -407,10 +410,24 @@ def desktop(profile, remote, port, listed):
                 app.wait()
 
 
-def native_ftp(profile):
-    """Check both directions of a parallel transfer against the private server."""
+@contextmanager
+def upload_endpoint(local, root, link, secure):
+    if Path("/ftpsrv").is_file():
+        from performance_test import ftpsrv_endpoint
+        with ftpsrv_endpoint(root, link) as (port, _):
+            yield "ftpsrv", root, port, ["-u", "anonymous", "-p", "temporary"]
+    else:
+        with reference_ftp(local, root, secure) as (port, trust, _):
+            login = ["-u", "fixture", "-p", "fixture"]
+            if secure:
+                login.extend(["--ftps", *trust])
+            yield "FTPS" if secure else "FTP", Path("/"), port, login
+
+
+def native_ftp(profile, link=None, mib=100, streams=4, upload_only=False, secure=False):
+    """Check the final file on disk, then optionally transfer it back."""
     import hashlib
-    from performance_test import ftpsrv_endpoint
+    from performance_test import latency_probe, loaded_latency
 
     def fingerprint(path):
         with path.open("rb") as stream:
@@ -421,26 +438,49 @@ def native_ftp(profile):
         back = source.parent / "back"
         back.mkdir()
         with source.open("wb") as stream:
-            for i in range(100):
-                stream.write(bytes([i]) * (1024 * 1024))
+            for i in range(mib):
+                stream.write(bytes([i % 256]) * (1024 * 1024))
             stream.write(b"last block!")
         os.utime(source, (1600000000, 1600000000))
         expected = fingerprint(source)
         root = Path(remote)
-        with ftpsrv_endpoint(root, None) as (port, _):
-            opts = ["-H", "127.0.0.1", "-P", str(port), "-u", "anonymous", "-p", "temporary",
-                    "-j", "4", "-s", "4", "--verify", "--timeout", "10", "--retries", "0", "-q"]
+        with upload_endpoint(Path(local), root, link, secure) as (server, folder, port, login):
+            opts = ["-H", "127.0.0.1", "-P", str(port), *login, "-j", str(streams), "-s", str(streams),
+                    "--timeout", "10", "--retries", "0", "-q", "--verbose" if link else "--verify"]
             target = root / source.name
-            wine(*opts, "upload", drive(source), str(root))
+            with latency_probe(bool(link)) as samples:
+                started = time.perf_counter()
+                trace = wine(*opts, "upload", drive(source), str(folder), timeout=240 if link else 45)
+                finished = time.perf_counter()
             if list(root.iterdir()) != [target] or fingerprint(target) != expected:
-                raise RuntimeError("Windows ftpsrv upload mismatch")
-            wine(*opts, "download", str(target), drive(back))
-            if list(back.iterdir()) != [back / source.name] or fingerprint(back / source.name) != expected:
-                raise RuntimeError("Windows ftpsrv download mismatch")
+                raise RuntimeError(f"Windows {server} upload mismatch")
+            if link:
+                # The adaptive planner can choose fewer ranges than requested.
+                # With retries disabled, count actual data commands, not logins.
+                parts = trace.count(">> PSTOR ") + trace.count(">> STOR ")
+                if not 1 <= parts <= streams:
+                    raise RuntimeError(f"Unexpected upload command count {parts} for limit {streams}")
+                result = dict(client="Wine", server=server, link=link, bytes=source.stat().st_size,
+                              stream_limit=streams, upload_parts=parts, upload_s=round(finished - started, 6),
+                              **loaded_latency(samples, started, finished))
+            if not upload_only:
+                started = time.perf_counter()
+                wine(*opts, "download", str(folder / source.name), drive(back), timeout=240 if link else 45)
+                if link:
+                    result["download_s"] = round(time.perf_counter() - started, 6)
+                if list(back.iterdir()) != [back / source.name] or fingerprint(back / source.name) != expected:
+                    raise RuntimeError(f"Windows {server} download mismatch")
+        if link:
+            print(json.dumps(result), flush=True)
+            return
         print("PASS Windows ftpsrv, 100 MiB plus short tail, verified contents and timestamps, no retries")
 
 
-def inside(secure):
+def inside(secure, link=None, mib=100, streams=4, upload_only=False):
+    if link:
+        from performance_test import calibrate_link
+        logging.basicConfig(level=logging.WARNING)
+        print(json.dumps(calibrate_link(link)), flush=True)
     xvfb = subprocess.Popen(["Xvfb", ":89", "-screen", "0", "1440x960x24", "-nolisten", "tcp",
                              "-noreset", "-ac", "-extension", "GLX"])
     try:
@@ -464,6 +504,9 @@ def inside(secure):
                 del os.environ["SDL_VIDEO_DRIVER"]
         from smoke_server import delayed_round_trip
         profile = Path(os.environ["WINEPREFIX"]) / "drive_c/users/fixture"
+        if link:
+            native_ftp(profile, link, mib, streams, upload_only, secure)
+            return
         delayed_round_trip(wine, profile, drive)
         if Path("/ftpsrv").is_file():
             native_ftp(profile)
@@ -482,7 +525,7 @@ def inside(secure):
           "range transfers, local copy/move and browsing past an inconsistent listing")
 
 
-def run(root, app, tools, secure, ftpsrv=None):
+def run(root, app, tools, secure, ftpsrv=None, link=None, mib=100, streams=4, upload_only=False):
     if not (app / "miftp.exe").is_file():
         raise SystemExit("Pass a staged Windows client directory")
     etc, home, runtime = root / "etc", root / "home", root / "runtime"
@@ -515,9 +558,11 @@ def run(root, app, tools, secure, ftpsrv=None):
         server = ftpsrv.resolve()
         if not server.is_file() or not os.access(server, os.X_OK):
             raise SystemExit("--ftpsrv needs the Linux server executable")
+        command.extend(["--ro-bind", server, "/ftpsrv"])
+    if ftpsrv or link:
         marker = root / ".private"
         marker.touch()
-        command.extend(["--ro-bind", marker, "/bench/.private", "--ro-bind", server, "/ftpsrv",
+        command.extend(["--ro-bind", marker, "/bench/.private",
                         "--ro-bind", Path(__file__).with_name("performance_test.py"), "/test/performance_test.py"])
     compiler = shutil.which("x86_64-w64-mingw32-gcc")
     if compiler:
@@ -553,7 +598,15 @@ def run(root, app, tools, secure, ftpsrv=None):
         env.update(PATH="/tools/bin:/usr/bin:/bin", LD_LIBRARY_PATH="/tools/lib")
     for key, value in env.items():
         command.extend(["--setenv", key, value])
-    result = subprocess.run([*command, "python3", "-B", "-c", f"import client; client.inside({secure})"], timeout=180)
+    if link:
+        command.extend(["--setenv", "PYTHONPATH", "/test",
+                        "--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_ADMIN", "--cap-add", "CAP_SETFCAP",
+                        "python3", "-B", "-c",
+                        "import performance_test as p,sys; p.shape_link(sys.argv[1], sys.argv[2], sys.argv[3:])",
+                        link, os.readlink("/proc/self/ns/net")])
+    result = subprocess.run([*command, "python3", "-B", "-c",
+                             f"import client; client.inside({secure}, {link!r}, {mib}, {streams}, {upload_only})"],
+                            timeout=540 if link else 180)
     if result.returncode:
         raise SystemExit(f"Isolated Wine test exited with {result.returncode}")
 
@@ -564,6 +617,18 @@ if __name__ == "__main__":
     parser.add_argument("--tools", type=Path, help="Optional prefix containing Xvfb, xdotool and their libraries")
     parser.add_argument("--secure", action="store_true", help="Also exercise SFTP and explicit FTPS on loopback")
     parser.add_argument("--ftpsrv", type=Path, help="Also verify large transfers against a local ftpsrv Linux build")
+    parser.add_argument("--link", choices=("ethernet", "broadband", "routed", "distant", "distant-100", "variable"),
+                        help="Measure a private FTP route. Add --secure for FTPS or --ftpsrv for parallel FTP")
+    parser.add_argument("--large-mib", type=int, help="Payload MiB before the last 11 bytes (default 100)")
+    parser.add_argument("--streams", type=int, choices=(1, 2, 4), help="Maximum streams on the simulated route (default 4)")
+    parser.add_argument("--upload-only", action="store_true", help="Verify the received file on disk and skip the download")
     args = parser.parse_args()
+    if not args.link and (args.streams or args.upload_only):
+        parser.error("--streams and --upload-only require --link")
+    if args.link and args.secure and args.ftpsrv:
+        parser.error("Use separate --link runs for FTPS and ftpsrv")
+    if args.large_mib is not None and (not args.link or not 1 <= args.large_mib <= 1024):
+        parser.error("--large-mib requires --link and 1 to 1024 MiB")
     with tempfile.TemporaryDirectory(prefix="miftp-wine-") as temporary:
-        run(Path(temporary), args.app.resolve(), args.tools.resolve() if args.tools else None, args.secure, args.ftpsrv)
+        run(Path(temporary), args.app.resolve(), args.tools.resolve() if args.tools else None, args.secure, args.ftpsrv, args.link,
+            args.large_mib or 100, args.streams or 4, args.upload_only)

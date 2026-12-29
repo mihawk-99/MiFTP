@@ -5,6 +5,54 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 29 · Windows uploads over simulated routes
+
+The Windows x64 build finished first in **26 of 30 pairs** against the source of [preview 499](https://github.com/mihawk-99/MiFTP/commit/fa5e515121bbdd17988d3f463d36cbe270f77fa1). In one stream the median time for a 1 GiB upload fell from **69.37 to 21.59 seconds** on a simulated 100 ms, 1 Gbit/s route. Both 100 Mbit/s cases were about a tenth of a second slower. **These are Wine results.** The network stack, storage and link simulation ran on Linux. Native Windows and Wi-Fi performance still need separate checks.
+
+MiFTP now estimates how much data to keep in flight from sustained writes and the shorter of two control round trips. It ignores the initial burst into an empty socket. The estimate applies to uncapped, direct passive FTP and FTPS uploads with at least 16 MiB per stream. It can suggest up to 16 MiB for one stream and 8 MiB each for two to four streams. MiFTP skips the extra requests while more than four streams are busy. It also considers the Windows provider’s own recommendation, up to 16 MiB, and leaves larger existing buffers alone.
+
+Each row gives the median of three pairs, alternating launch order. **Parts / limit** shows the number of STOR or PSTOR commands issued and the requested maximum. **Wins** counts pairs where the updated client finished first. The last column shows the median of each run’s 95th percentile round trip for a separate echo probe during the timed upload. Higher numbers mean other traffic waited longer. For example, on the FTPS route the upload took less than half the time and the probe latency more than doubled.
+
+| Server and route | Upload | Parts / limit | Preview 499 | Updated | Wins | p95 before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ftpsrv · 100 ms · 1 Gbit/s | 256 MiB | 1 / 1 | 19.893 s | **8.025 s** | 3 of 3 | 106 → 105 ms |
+| ftpsrv · 40 ms · 100 Mbit/s | 128 MiB | 1 / 1 | **14.234 s** | 14.335 s | 1 of 3 | 119 → 116 ms |
+| ftpsrv · 200 ms · 1 Gbit/s | 256 MiB | 1 / 1 | 32.461 s | **15.685 s** | 3 of 3 | 204 → 201 ms |
+| ftpsrv · 100 ms · 1 Gbit/s | 1 GiB | 1 / 1 | 69.368 s | **21.592 s** | 3 of 3 | 106 → 101 ms |
+| ftpsrv · 100 ms · 1 Gbit/s | 1 GiB | 2 / 4 | 39.765 s | **16.685 s** | 3 of 3 | 106 → 157 ms |
+| ftpsrv · 200 ms · 100 Mbit/s | 128 MiB | 2 / 4 | **21.546 s** | 21.643 s | 1 of 3 | 438 → 358 ms |
+| ftpsrv · 200 ms · 1 Gbit/s | 256 MiB | 4 / 4 | 13.888 s | **11.029 s** | 3 of 3 | 205 → 309 ms |
+| pyftpdlib FTPS · 100 ms · 1 Gbit/s | 256 MiB | 1 / 1 | 18.202 s | **7.638 s** | 3 of 3 | 101 → 223 ms |
+| pyftpdlib FTP · 100 ms · 1 Gbit/s | 256 MiB | 1 / 1 | 19.930 s | **6.885 s** | 3 of 3 | 106 → 214 ms |
+| pyftpdlib FTP (loss) · 80 ms · 250 Mbit/s | 256 MiB | 1 / 1 | 18.517 s | **12.799 s** | 3 of 3 | 102 → 286 ms |
+
+The timer covers launching the single-file executable, logging in, staging the file, setting its modification time, publishing it and exiting. A new server and Wine profile run in a private network with a 1500-byte MTU for every upload. The binary payload ends with an extra 11 bytes. Retries are disabled. After the timer stops, the fixture compares the SHA-256 and modification time against the original and checks the remote directory for unexpected files.
+
+The 250 Mbit/s route adds 2 ms of jitter and 0.02% random loss. All other routes use fixed delays. Two interrupted test sets were restarted and only complete paired sets are included. The Windows executables’ SHA-256 prefixes were `a75a649e2ed9` and `8438b406ccb5`. See the Linux desktop comparisons with FileZilla below.
+
+### Repeat the Windows upload comparison
+
+Follow the [isolated Wine test setup](packaging.md). Use the same computer and packaged x64 builds for both versions. Alternate their order on each run. `--link` uses a local FTP server by default. Add `--secure` for explicit FTPS or `--ftpsrv` for a Linux ftpsrv build with parallel uploads enabled. Set `FTPSRV_BIN` to its executable path. Omit `--upload-only` to retrieve the finished file and verify the local copy too.
+
+```bash
+measure_windows_upload() {
+    python3 tests/windows_client_test.py "$WINDOWS_BUILD" --upload-only \
+        --link "$1" --large-mib "$2" --streams "$3" "${@:4}"
+}
+
+WINDOWS_BUILD=build/windows-x86_64
+measure_windows_upload routed 256 1
+measure_windows_upload routed 256 1 --secure
+measure_windows_upload variable 256 1
+measure_windows_upload routed 256 1 --ftpsrv "$FTPSRV_BIN"
+measure_windows_upload routed 1024 1 --ftpsrv "$FTPSRV_BIN"
+measure_windows_upload routed 1024 4 --ftpsrv "$FTPSRV_BIN"
+measure_windows_upload distant 256 1 --ftpsrv "$FTPSRV_BIN"
+measure_windows_upload distant 256 4 --ftpsrv "$FTPSRV_BIN"
+measure_windows_upload distant-100 128 4 --ftpsrv "$FTPSRV_BIN"
+measure_windows_upload broadband 128 1 --ftpsrv "$FTPSRV_BIN"
+```
+
 ## December 29 · High latency and changing bandwidth
 
 We timed one file from the desktop transfer command until the file appeared under its final name with its expected size and modification time. Each trial used an isolated Linux network, MTU 1500, generated binary data with 11 extra bytes, a fresh folder, eight available workers and the same ftpsrv build as [the earlier trials](#repeat-the-ftpsrv-comparison). The harness checked every byte afterwards and looked for leftover temporary files. Times are medians. A win means MiFTP finished sooner in the same round, with the client order changing between rounds.

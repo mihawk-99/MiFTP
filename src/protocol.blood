@@ -1447,9 +1447,32 @@ priv fn next_upload_block(data: std.os.Fd, slot: FileMeter, slots: TransferSlots
     want
 }
 
+// Estimate send space from sustained writes and control round trips.
+// Limit growth by bytes sent, bytes left and active streams.
+// A negative hint uses only the provider's estimate.
+priv fn win_backlog_hint(delay: u64, streams: u64, length: u64, done: u64, sample: u64, elapsed: u64) -> i32 {
+    if delay < 15000000 || delay > 1000000000 || streams > 4 || length < 8 * DATA_CHUNK_BYTES { return -1 }
+    if elapsed == 0 || done >= length || sample == 0 { return 0 }
+    let span = std.num.min(sample, 32 * DATA_CHUNK_BYTES)
+    // An empty socket can accept the first write before the remote
+    // end receives anything. Wait for a sustained sample.
+    if done <= DATA_CHUNK_BYTES || elapsed < delay / 2 { return 0 }
+    let flight = span * delay / elapsed
+    // Ask for at least 50% more than the initial window before
+    // doubling it. Competing streams need less headroom each.
+    let floor = 1024u64 * 1024
+    let minimum = if streams > 1 { floor + floor / 8 } else { floor * 3 / 4 }
+    if flight < minimum { return 0 }
+    let demand = if streams > 1 { flight + flight / 2 } else { flight * 2 }
+    let limit = if streams > 1 { 8388608u64 } else { 16777216u64 }
+    let ceiling = std.num.min(limit, std.num.min(done, length - done))
+    std.num.min(ceiling, demand).to_i32()
+}
+
 priv fn pump_payload(
     mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, ssh: u64, h: u64, mut p: Payload,
     slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64, timeout: u64, compressed: bool = false, sender: Sender = .Standard,
+    win_delay: u64 = 0,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
     let codec = open_codec(compressed, p.upload)?
     defer release_codec(codec.stream)
@@ -1470,13 +1493,19 @@ priv fn pump_payload(
         let cap = 0u64
         let next_ns = 0u64
         let next_probe = if pace { 2 * DATA_CHUNK_BYTES } else { DATA_CHUNK_BYTES }
+        let prior = progress
+        let sampled = if std.os.target() is .Windows && win_delay > 0 { std.perf.now_ns() } else { 0u64 }
         while progress < p.length {
-            // Use Winsock's live recommendation only on large, uncapped
-            // FTP(S) uploads. Keep the initial budget for busy queues.
-            if std.os.target() is .Windows && h == 0 && !p.ranged && p.length >= 8 * DATA_CHUNK_BYTES &&
-               progress >= next_probe && p.length - progress >= DATA_CHUNK_BYTES &&
-               slots.send.rate.load(.Acquire) == 0 && slots.outgoing.active.load(.Relaxed) <= 4 {
-                let more = std.os.with_win32_socket(data.borrow()) { fd => SecureIO.win_tune_upload(fd) } ?? 0
+            if std.os.target() is .Windows && h == 0 && (!p.ranged || win_delay > 0) &&
+               p.length >= 8 * DATA_CHUNK_BYTES && progress >= next_probe && p.length - progress >= DATA_CHUNK_BYTES &&
+               slots.send.rate.load(.Acquire) == 0 && slots.outgoing.active.load(.Relaxed) <= 4 &&
+               slots.streams.load(.Acquire) <= 4 {
+                let now = std.perf.now_ns()
+                let hint = win_backlog_hint(win_delay, slots.streams.load(.Acquire), p.length,
+                                            progress, progress - prior, now - sampled)
+                sampled = now
+                prior = progress
+                let more = std.os.with_win32_socket(data.borrow()) { fd => SecureIO.win_tune_upload(fd, hint) } ?? 0
                 next_probe = if more == 0 { p.length } else {
                     progress + std.num.min(std.num.min(progress, 32 * DATA_CHUNK_BYTES), p.length - progress)
                 }
@@ -1633,7 +1662,12 @@ priv fn transfer_payload(
         defer { if boundary { slot.finishing_until.store(0, .Release) } }
         let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)
-        pump_payload(mut cli.io_buf, local, data, tls, 0, 0, mut p, slot, slots, current, mut progress, cli.cfg.timeout, cli.compressed, sender)?
+        let delay = if std.os.target() is .Windows && p.upload && p.length >= 8 * DATA_CHUNK_BYTES &&
+                       cli.long_rtt && !cli.compressed && !cli.cfg.active && cli.cfg.proxy.kind == "direct" {
+            cli.control_delay_ns
+        } else { 0u64 }
+        pump_payload(mut cli.io_buf, local, data, tls, 0, 0, mut p, slot, slots, current, mut progress,
+                     cli.cfg.timeout, cli.compressed, sender, delay)?
     }
     let fin = cli.read_reply()?
     if fin.code != 226 && fin.code != 250 {

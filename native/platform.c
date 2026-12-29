@@ -530,16 +530,20 @@ static int win_upload_target(int current, ULONG ideal)
     return target > current && ideal > (ULONG)current ? target : 0;
 }
 
-// Query only, never subscribe or wait for changes. Zero stops further
-// probes on this data socket, including on unsupported providers.
-int miftp_win_tune_upload(uint64_t handle)
+// Query only, never subscribe or wait for changes. A long upload can
+// supply a bounded estimate if the provider cannot report a backlog.
+int miftp_win_tune_upload(uint64_t handle, int hint)
 {
     SOCKET fd = (SOCKET)handle;
     ULONG ideal = 0;
     DWORD count = 0;
     int current = 0, length = sizeof current;
     if (WSAIoctl(fd, SIO_IDEAL_SEND_BACKLOG_QUERY, NULL, 0, &ideal, sizeof ideal,
-                 &count, NULL, NULL) != 0 || count != sizeof ideal) return 0;
+                 &count, NULL, NULL) != 0 || count != sizeof ideal) {
+        if (hint < 0) return 0;
+        ideal = 0;
+    }
+    if (hint > 0 && (ULONG)hint > ideal) ideal = (ULONG)hint;
     if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&current, &length) != 0 ||
         length != sizeof current || current <= 0 || current >= 16 * 1024 * 1024) return 0;
     const int target = win_upload_target(current, ideal);

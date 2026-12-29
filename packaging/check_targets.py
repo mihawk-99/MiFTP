@@ -115,7 +115,7 @@ def check_imports(sources, target):
         if "clipboard" in ADAPTERS:
             expected["miftp_clipboard_check"] = "i8 ()"
         expected["miftp_win_prepare"] = "i32 (i64)"
-        expected["miftp_win_tune_upload"] = "i32 (i64)"
+        expected["miftp_win_tune_upload"] = "i32 (i64, i32)"
         expected["miftp_win_send"] = "i32 (i64, ptr, i32)"
         expected["miftp_win_recv"] = "i32 (i64, ptr, i32)"
         expected["miftp_win_wait"] = "i32 (i64, i8, i8)"
