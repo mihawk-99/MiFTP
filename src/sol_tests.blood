@@ -69,11 +69,11 @@ priv fn sample_frame(art: SolArt, w: i32, h: i32, state: SolState, name: str) ->
     hits
 }
 
-// Render documentation from the same dashboard and sample files in each
-// language. User paths and server names stay exactly as entered.
-priv fn language_preview(state: SolState, language: Language) -> SolState {
+// Render documentation from the same dashboard and sample files in both
+// languages. User paths and server names stay exactly as entered.
+priv fn french_preview(state: SolState) -> SolState {
     let s = state.clone()
-    s.prefs.language = language
+    s.prefs.french = true
     if s.connected {
         s.log.clear()
         log_line(mut s, false, tr_value(s, "Connecting to %1…", endpoint(s.cfg.host, s.cfg.port)))
@@ -86,7 +86,7 @@ priv fn french_frame(art: SolArt, w: i32, h: i32, state: SolState, name: str)
     needs { Sol, std.sys.Env, std.sys.Fs }
 {
     if std.sys.Env.var("MIFTP_TEST_DIR") is .None { return }
-    let s = language_preview(state, .French)
+    let s = french_preview(state)
     if name == "child-controls" {
         s.status = "Transfert en cours  ·  1/16 actifs  ·  1/3 fichiers  ·  Reste : 227,20 Mio"
     } else if name == "queue-filter" {
@@ -1364,11 +1364,9 @@ test "Sol shows independent file progress when the whole queue reaches 26 percen
         report_batches(mut s, mut live, slots, TransferTotals {}, 0, 5500000000, notices)
         assert s.active_rates.len() == 3 && s.active_rates[0].left == 195*mib
         if std.sys.Env.var("MIFTP_TEST_DIR") is .Some(_) {
-            for (lang, name) in [(Language.French, "progress-fr"), (Language.Spanish, "progress-es")] {
-                let localized = language_preview(s, lang)
-                report_batches(mut localized, mut live, slots, TransferTotals {}, 0, 5500000000, notices)
-                let _ = sample_frame(art, 1620, 1000, localized, name)
-            }
+            let french = french_preview(s)
+            report_batches(mut french, mut live, slots, TransferTotals {}, 0, 5500000000, notices)
+            let _ = sample_frame(art, 1620, 1000, french, "progress-fr")
         }
         for batch in move live { release_monitor(move batch) }
         assert s.status.contains("0.36 files/s") && (s.progress*100.0).to_u64() == 39
@@ -2087,10 +2085,8 @@ test "Server transfer and file rule previews keep the same selection out of the 
         server_action(mut s, .ServerCopies(.Start))
         assert s.copies.queue.is_empty() && !s.copies.message.is_empty()
         server_action(mut s, .ServerCopies(.Route(.Automatic)))
-        assert !s.copies.keep_both
-        server_action(mut s, .ServerCopies(.KeepBoth))
         server_action(mut s, .ServerCopies(.Start))
-        assert s.copies.queue.len() == 1 && s.copies.pending && s.copies.queue[0].plan.keep_both
+        assert s.copies.queue.len() == 1 && s.copies.pending
         server_action(mut s, .ServerCopies(.Start))
         assert s.copies.queue.len() == 1 && !s.copies.message.is_empty()
         s.copies.message = ""
@@ -2101,12 +2097,6 @@ test "Server transfer and file rule previews keep the same selection out of the 
         s.copies.elapsed = 8000000000
         let _ = sample_frame(art, 1160, 740, s, "server-transfers")
         french_frame(art, 1160, 740, s, "server-transfers")
-        if std.sys.Env.var("MIFTP_TEST_DIR") is .Some(_) {
-            let es = language_preview(s, .Spanish)
-            let _ = sample_frame(art, 1160, 740, es, "server-transfers-es")
-        }
-        server_action(mut s, .ServerCopies(.KeepBoth))
-        assert !s.copies.keep_both && s.copies.queue[0].plan.keep_both
         s.copies = ServerCopies {}
         s.dialog_focus = .None
         s.page = .Settings
@@ -2146,7 +2136,7 @@ test "Desktop explorer previews" {
             Difference { path: "projects/data/index.json", reason: "Content differs", local: .Some(d.clone()), remote: .Some(d) },
             Difference { path: "projects/archive/june.bin", reason: "Local newer", local: .Some(a), remote: .Some(b), suggested: .Upload },
         ] }
-        let french = language_preview(s, .French)
+        let french = french_preview(s)
         finish_scan(mut s, SolReply { report: report.clone() })
         finish_scan(mut french, SolReply { report: move report })
         assert s.scan.selected == 2 && s.scan.totals.uploads == 1 && s.scan.totals.downloads == 1

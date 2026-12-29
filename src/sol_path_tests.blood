@@ -107,7 +107,7 @@ test "Failed typed paths stay editable for immediate correction without changing
                 s.connected = true
                 s.active = side
                 s.synced = synced
-                s.prefs.language = if side is .Local { .French } else { .English }
+                s.prefs.french = side is .Local
                 s.remote.path = "/data"
                 handle_key(mut s, 'l', 0x40, false)
                 insert_text(mut s, "étéx")
@@ -120,7 +120,7 @@ test "Failed typed paths stay editable for immediate correction without changing
                 assert wants_text(s) && s.field == path_field(side, true)
                 assert s.input == "étéx" && s.cursor == s.input.len() && !s.all_selected
                 assert s.status.contains("550 Delete %1")
-                if !synced { assert s.status.contains(if (s.prefs.language is .French) { "chemin" } else { "path" }) }
+                if !synced { assert s.status.contains(if s.prefs.french { "chemin" } else { "path" }) }
                 handle_key(mut s, 8, 0, false)
                 assert s.pending is .None && s.input == "été"
                 handle_key(mut s, 13, 0, false)
@@ -144,7 +144,7 @@ test "Path shortcuts can reselect a draft and switch languages without losing it
         handle_key(mut s, 'l', 0x40, false)
         insert_text(mut s, "a partial path")
         handle_key(mut s, 'l', 0x41, false)
-        assert (s.prefs.language is .French) && wants_text(s) && s.input == "a partial path"
+        assert s.prefs.french && wants_text(s) && s.input == "a partial path"
         handle_key(mut s, 'l', 0x40, false)
         assert s.all_selected && s.input == "a partial path"
         insert_text(mut s, "nouveau")
@@ -263,36 +263,6 @@ test "Windows synchronized browsing rejects drive changes and backslash names on
     s.synced = false
     navigate(mut s, .Remote, "one\\two", .Windows)
     assert s.pending is .Some(job) && job.remote == "/files/one\\two"
-}
-
-test "File manager paths preserve Unicode, literal percent signs and Windows volume roots" {
-    assert desktop_file("C:\\Photos\\水 50%.png", .Windows) == .Some("C:/Photos/水 50%.png")
-    assert desktop_file("D:/Données/", .Windows) == .Some("D:/Données")
-    assert desktop_parent("D:/Données", .Windows) == "D:/"
-    assert desktop_parent("D:/Données/水", .Windows) == "D:/Données"
-    assert desktop_parent("/a:", .Linux) == "/"
-    assert desktop_file("/a\\b", .Linux) == .Some("/a\\b")
-    for name in ["C:", "C:/", "C:foo", "\\\\host\\share\\foo", "C:/../a", "C:/a./b",
-                 "C:/bad\npath", "C:/Users/PRN", "C:/Users/a:b", "/a", "\\\\?\\C:\\x"] {
-        assert desktop_file(name, .Windows) is .None
-    }
-    let files = external_clipboard("C:/a%20b\nC:/水", .Windows, true)
-    assert files is .Some(c) && !c.cut && c.source == "C:/" && c.paths.len() == 2 && c.paths[0] == "C:/a%20b"
-    assert external_clipboard("C:/ok\nC:/CON", .Windows, true) is .None
-    assert external_clipboard("C:/ok\nD:/b", .Windows, true) is .None
-}
-
-test "Paste accepts complete local URL lists and never inherits an external cut" {
-    let urls = "# Comment\nfile:///C:/A%20B\nfile:///C:/%E6%B0%B4"
-    assert external_clipboard(urls, .Windows) is .Some(w) &&
-           w.source == "C:/" && w.paths[0] == "C:/A B" && w.paths[1] == "C:/水"
-    let names = "cut\nfile://localhost/Users/Fran%C3%A7ois/%23notes\nfile:///Users/Fran%C3%A7ois/Images/"
-    assert external_clipboard(names, .MacOs) is .Some(m) && !m.cut &&
-           m.source == "/Users/François" && m.paths[0] == "/Users/François/#notes" && m.paths[1].ends_with("/Images")
-    for url in ["file://other/path", "file:///a/..", "file:///a%2Fb", "file:///%00", "file:///a#b",
-                "file:///a?b", "file:///a%FF", "file:///bad%2", "file:///other/path", "https://example.org"] {
-        assert external_clipboard("file:///one\n$url", .Linux) is .None
-    }
 }
 
 test "Windows local moves accept drive roots and reject aliases of the selection" {

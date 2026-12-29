@@ -8,8 +8,6 @@ namespace miftp
 // adopt a pre-existing file merely because its length looks plausible.
 priv struct ServerReceipt {
     attempts: u64 = 0
-    names_ready: bool = false
-    renamed: std.Map<str, str> = std.Map.new<str, str>()
     partial: Option<InterruptedCopy> = .None
     files: std.Set<str> = std.Set.new<str>()
     converted: std.Map<str, ConvertedCopy> = std.Map.new<str, ConvertedCopy>()
@@ -182,13 +180,6 @@ priv fn copy_between_servers(mut from: FtpClient, mut to: FtpClient, plan: Serve
     let space = storage(mut to, plan.target)?
     let log = start_copy_log(plan.log_prefix, mut result.receipt)?
     defer close_copy_log(move log)
-    if plan.keep_both {
-        plan_copy_names(mut to, plan, log, mut result.receipt)?
-        result.totals.renamed = result.receipt.renamed.len()
-        if plan.items.len() == 1 {
-            result.totals.first_name = result.receipt.renamed.get_cloned_str(plan.items[0].name) ?? ""
-        }
-    }
     if !plan.resume && result.receipt.partial is .Some(pending) {
         record_server_copy(log, CopyRecord { path: pending.source.clone(), kind: "discard" })?
         result.receipt.partial = .None
@@ -199,8 +190,7 @@ priv fn copy_between_servers(mut from: FtpClient, mut to: FtpClient, plan: Serve
         check_server_item(entry)?
         if !names.insert(entry.name.clone()) { fail FtpError { msg: "Duplicate selection: ${entry.name}" } }
         let source = join_remote_path(plan.source, entry.name)
-        let dest = if plan.keep_both && result.receipt.renamed.get_cloned_str(entry.name) is .Some(alt) { join_remote_path(plan.target, alt) }
-                   else { join_remote_path(plan.target, entry.name) }
+        let dest = join_remote_path(plan.target, entry.name)
         if !valid_copy_path(source) || !valid_copy_path(dest) {
             fail FtpError { msg: "This selection contains an unsupported path." }
         }

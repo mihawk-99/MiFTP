@@ -250,27 +250,16 @@ priv fn finish_drag(mut s: SolState) {
     }
 }
 
-// Never replace invalid input bytes with a lookalike local filename.
-priv fn dropped_file(ev: SdlEvent) -> Option<str> needs { Sol } {
-    let data = ev.e.to_u64() | (ev.padding[0].to_u64() << 32)
-    if data == 0 { return .None }
-    let buf = std.bytes.Bytes.zeroed(4097)
-    let size = Sol.copy_string(mut buf.slice_mut(0, 4097), data, 4097)
-    if size > 4096 { return .None }
-    buf.truncate(size)
-    let .Ok(path) = move (try std.bytes.Bytes.into_str(move buf)) else { return .None }
-    desktop_file(path)
-}
-
 priv fn file_drop(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sys.Fs } {
     if s.page is .Manager && s.manager.files.mode is .Import && !s.manager.files.waiting {
         if ev.kind == 0x1000 {
-            if dropped_file(ev) is .Some(path) {
+            let path = native_string(ev.e.to_u64() | (ev.padding[0].to_u64() << 32))
+            if path.starts_with("/") {
                 blur(mut s)
                 change_site_value(mut s.manager, .FilePath, path)
                 s.manager.files.work = .Read
                 d.dirty = true
-            } else { problem(mut s, tr(s, "Choose files and folders on a local drive.")) }
+            }
         }
         return
     }
@@ -278,7 +267,6 @@ priv fn file_drop(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, st
     d.dirty = true
     if ev.kind == 0x1002 {
         d.drops.clear()
-        d.invalid_drop = false
         s.drag = .None
         s.menu = .None
         return
@@ -292,16 +280,12 @@ priv fn file_drop(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, st
     let y = std.f32.from_bits(ev.a).to_f64()/d.layout.scale
     if x != 0.0 || y != 0.0 { update_drag(mut s, d.layout, x, y) }
     if ev.kind == 0x1000 {
-        if dropped_file(ev) is .Some(path) { d.drops.push(path.clone()) }
-        else { d.invalid_drop = true }
+        let data = ev.e.to_u64() | (ev.padding[0].to_u64() << 32)
+        let path = native_string(data)
+        if path.starts_with("/") { d.drops.push(std.path.normalize(path)) }
     } else if ev.kind == 0x1003 {
         let paths = std.mem.replace(mut d.drops, [])
-        let invalid = std.mem.replace(mut d.invalid_drop, false)
         let .Some(drag) = std.mem.replace(mut s.drag, .None) else { return }
-        if invalid {
-            problem(mut s, tr(s, "Choose files and folders on a local drive."))
-            return
-        }
         if paths.is_empty() { return }
         blur(mut s)
         if stale_drop(d, s, drag, ev.timestamp) { return }
@@ -313,7 +297,7 @@ priv fn file_drop(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, st
             if paths.len() == 1 && (try std.sys.Fs.stat(paths[0])).ok() is .Some(st) && st.kind is .Dir {
                 navigate(mut s, .Local, paths[0])
             } else {
-                let path = desktop_parent(paths[0])
+                let path = parent_remote_dir(paths[0])
                 navigate(mut s, .Local, path)
                 s.reveal_paths = move paths
             }

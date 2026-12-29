@@ -71,7 +71,7 @@ priv fn head_column(c: Canvas, s: SolState, mut hits: Vec<Target>, pane: Browser
     let width = ui_width(c, caption)
     let name = if width <= room.w { caption } else {
         match col {
-            .Name => tr(s, "Name"), .Size => if s.prefs.language is .Spanish { "Tam." } else { tr(s, "Size") }, .Type => tr(s, "Type"),
+            .Name => tr(s, "Name"), .Size => tr(s, "Size"), .Type => tr(s, "Type"),
             .Modified => tr(s, "Date"), .Mode => tr(s, "Mode"),
         }
     }
@@ -141,12 +141,12 @@ priv fn cell(c: Canvas, r: Rect, text: str, fg: u32, align: Align) needs { Sol }
 
 // File and queue columns must keep the unit visible. Use a larger unit for
 // multi-terabyte files and round the displayed amount only in narrow columns.
-priv fn size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32, lang: Language = .English) needs { Sol } {
+priv fn size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32, french: bool = false) needs { Sol } {
     if bytes < 1024 || (r.w >= 108.0 && bytes < 1099511627776) {
-        cell(c, r, pane_units(fmt_bytes(bytes), lang), fg, .Right)
+        cell(c, r, pane_units(fmt_bytes(bytes), french), fg, .Right)
         return
     }
-    scaled_size_cell(c, r, bytes, fg, "", lang)
+    scaled_size_cell(c, r, bytes, fg, "", french)
 }
 
 priv fn scaled_amount(bytes: u64) -> (u64, u64) {
@@ -160,15 +160,15 @@ priv fn binary_unit(i: u64) -> str {
     match i { 0 => "KiB", 1 => "MiB", 2 => "GiB", 3 => "TiB", 4 => "PiB", _ => "EiB" }
 }
 
-priv fn scaled_label(bytes: u64, lang: Language) -> str {
-    if bytes < 1099511627776 { return pane_units(fmt_bytes(bytes), lang) }
+priv fn scaled_label(bytes: u64, french: bool) -> str {
+    if bytes < 1099511627776 { return pane_units(fmt_bytes(bytes), french) }
     let (n, i) = scaled_amount(bytes)
     let unit = binary_unit(i)
-    pane_units("${fmt_fixed2(n, 1024)} $unit", lang)
+    pane_units("${fmt_fixed2(n, 1024)} $unit", french)
 }
 
-priv fn scaled_size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32, prefix: str, lang: Language) needs { Sol } {
-    let text = scaled_label(bytes, lang)
+priv fn scaled_size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32, prefix: str, french: bool) needs { Sol } {
+    let text = scaled_label(bytes, french)
     if !prefix.is_empty() { text = "$prefix$text" }
     let room = box(r.x + 4.0, r.y, r.w - 9.0, r.h)
     let width = ui_width(c, text)
@@ -176,13 +176,13 @@ priv fn scaled_size_cell(c: Canvas, r: Rect, bytes: u64, fg: u32, prefix: str, l
         let (n, i) = scaled_amount(bytes)
         let unit = binary_unit(i)
         let tenths = (n*10 + 512)/1024
-        text = pane_units("$prefix${tenths/10}.${tenths%10} $unit", lang)
+        text = pane_units("$prefix${tenths/10}.${tenths%10} $unit", french)
         width = ui_width(c, text)
         if width > room.w {
             let rounded = (n+512)/1024
             text = if rounded == 1024 && i < 5 {
-                pane_units("${prefix}1 ${binary_unit(i+1)}", lang)
-            } else { pane_units("$prefix$rounded $unit", lang) }
+                pane_units("${prefix}1 ${binary_unit(i+1)}", french)
+            } else { pane_units("$prefix$rounded $unit", french) }
             width = ui_width(c, text)
         }
     }
@@ -267,15 +267,15 @@ priv fn file_list_row(c: Canvas, s: SolState, side: ActivePane, pane: Browser, i
     if !item.is_dir && !item.is_symlink {
         // Some LIST formats provide only a rounded or block-based estimate.
         let bounds = box(x, y, cols.size, h)
-        let lang = s.prefs.language
-        let bytes = if item.size_known { grouped(item.size, lang) } else if item.size == 0 { "—" } else { "≈${grouped(item.size, lang)}" }
+        let fr = s.prefs.french
+        let bytes = if item.size_known { grouped(item.size, fr) } else if item.size == 0 { "—" } else { "≈${grouped(item.size, fr)}" }
         if ui_width(c, bytes) <= cols.size - 9.0 { cell(c, bounds, bytes, text, .Right) }
-        else if item.size_known && lang is .English { size_cell(c, bounds, item.size, text) }
-        else { scaled_size_cell(c, bounds, item.size, text, if item.size_known { "" } else { "≈" }, lang) }
+        else if item.size_known && !fr { size_cell(c, bounds, item.size, text) }
+        else { scaled_size_cell(c, bounds, item.size, text, if item.size_known { "" } else { "≈" }, fr) }
     }
     x += cols.size
     let kind = if item.is_symlink { tr(s, "Link") } else if item.is_dir { tr(s, "Directory") }
-               else if ext.is_empty() { tr(s, "File") } else { tr_value(s, "%1-file", ext) }
+               else if ext.is_empty() { tr(s, "File") } else { if s.prefs.french { "Fichier $ext" } else { "$ext-file" } }
     if cols.kind > 0.0 {
         // Keep the distinguishing part when a translated type like "Fichier
         // conf" would otherwise show only its generic prefix.
@@ -411,12 +411,12 @@ priv fn has_peer(pane: Browser, item: RemoteEntry) -> bool {
     pane.items[i].size == item.size && (item.is_dir || pane.items[i].size_known)
 }
 
-priv fn pane_bytes(bytes: u64, lang: Language, overflow: bool, compact: bool = false) -> str {
+priv fn pane_bytes(bytes: u64, french: bool, overflow: bool, compact: bool = false) -> str {
     // The first byte count beyond u64.MAX is exactly 16 EiB.
-    if compact && overflow { return pane_units("≥16 EiB", lang) }
-    let amount = if compact { scaled_label(bytes, lang) }
-                 else if lang is .French { "${grouped(bytes, .French)} o" }
-                 else if bytes == 1 { "1 byte" } else { "${grouped(bytes, lang)} bytes" }
+    if compact && overflow { return pane_units("≥16 EiB", french) }
+    let amount = if compact { scaled_label(bytes, french) }
+                 else if french { "${grouped(bytes, true)} o" }
+                 else if bytes == 1 { "1 byte" } else { "${grouped(bytes, false)} bytes" }
     if overflow { ">$amount" } else { amount }
 }
 
@@ -425,20 +425,18 @@ priv fn pane_summary(s: SolState, pane: Browser) -> str {
     if count > 0 {
         let unit = if count == 1 { tr(s, "item") } else { tr(s, "items") }
         if pane.marked_unknown > 0 {
-            let selected = if s.prefs.language is .Spanish { "Selección · ${grouped(count, .Spanish)} $unit" }
-                           else if s.prefs.language is .French { "Sélection : ${grouped(count, .French)} $unit" } else { "$count $unit selected" }
+            let selected = if s.prefs.french { "Sélection : ${grouped(count, true)} $unit" } else { "$count $unit selected" }
             return "$selected · ${tr(s, "Size unknown")}"
         }
-        let size = pane_bytes(pane.bytes, s.prefs.language, pane.marked_carry.high != 0)
-        return if s.prefs.language is .Spanish { "Selección · ${grouped(count, .Spanish)} $unit · $size" }
-               else if s.prefs.language is .French { "Sélection : ${grouped(count, .French)} $unit · $size" } else { "$count $unit selected. Total size: $size" }
+        let size = pane_bytes(pane.bytes, s.prefs.french, pane.marked_carry.high != 0)
+        return if s.prefs.french { "Sélection : ${grouped(count, true)} $unit · $size" } else { "$count $unit selected. Total size: $size" }
     }
-    let files = count_label(pane.file_count, tr(s, "file"), s.prefs.language)
-    let dirs = if !(s.prefs.language is .English) { count_label(pane.dir_count, tr(s, "folder"), s.prefs.language) }
-               else { count_label(pane.dir_count, "directory", .English, "directories") }
+    let files = count_label(pane.file_count, tr(s, "file"), s.prefs.french)
+    let dirs = if s.prefs.french { count_label(pane.dir_count, tr(s, "folder"), true) }
+               else { count_label(pane.dir_count, "directory", false, "directories") }
     if pane.total_unknown { return "$files, $dirs · ${tr(s, "Size unknown")}" }
-    let size = pane_bytes(pane.total_bytes, s.prefs.language, pane.total_overflow)
-    tr_fields(s, "%1 and %2. Total size: %3", [files, dirs, size])
+    let size = pane_bytes(pane.total_bytes, s.prefs.french, pane.total_overflow)
+    if s.prefs.french { "$files et $dirs · $size" } else { "$files and $dirs. Total size: $size" }
 }
 
 priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane: Browser, side: ActivePane) needs { Sol } {
@@ -501,16 +499,15 @@ priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane
     if online && ui_width(c, note) > r.w - 6.0 {
         let n = pane.marked.len()
         if n > 0 {
-            let size = if pane.marked_unknown > 0 { tr(s, "Size unknown") } else { pane_bytes(pane.bytes, s.prefs.language, pane.marked_carry.high != 0, true) }
-            note = if s.prefs.language is .Spanish { "Selección · ${grouped(n, .Spanish)}  ·  $size" }
-                   else if s.prefs.language is .French { "Sélection : ${grouped(n, .French)}  ·  $size" } else { "$n selected  ·  $size" }
+            let size = if pane.marked_unknown > 0 { tr(s, "Size unknown") } else { pane_bytes(pane.bytes, s.prefs.french, pane.marked_carry.high != 0, true) }
+            note = if s.prefs.french { "Sélection : ${grouped(n, true)}  ·  $size" } else { "$n selected  ·  $size" }
         } else {
-            let f = count_label(pane.file_count, tr(s, "file"), s.prefs.language)
-            let d = count_label(pane.dir_count, tr(s, "folder"), s.prefs.language)
-            let size = if pane.total_unknown { tr(s, "Size unknown") } else { pane_bytes(pane.total_bytes, s.prefs.language, pane.total_overflow, true) }
+            let f = count_label(pane.file_count, tr(s, "file"), s.prefs.french)
+            let d = count_label(pane.dir_count, tr(s, "folder"), s.prefs.french)
+            let size = if pane.total_unknown { tr(s, "Size unknown") } else { pane_bytes(pane.total_bytes, s.prefs.french, pane.total_overflow, true) }
             note = "$f, $d  ·  $size"
             if ui_width(c, note) > r.w - 6.0 {
-                let items = count_label(pane.file_count + pane.dir_count, tr(s, "item"), s.prefs.language)
+                let items = count_label(pane.file_count + pane.dir_count, tr(s, "item"), s.prefs.french)
                 note = "$items · $size"
             }
         }
@@ -521,7 +518,7 @@ priv fn site_grid(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>, pane
         note = if ui_width(c, combined) <= r.w - 6.0 { move combined } else { move warning }
     }
     if online && (pane.free > 0 || pane.space_known) {
-        let free = if !(s.prefs.language is .English) { "    ·    ${pane_units(fmt_bytes(pane.free), s.prefs.language)} libres" } else { "    ·    ${fmt_bytes(pane.free)} free" }
+        let free = if s.prefs.french { "    ·    ${pane_units(fmt_bytes(pane.free), true)} libres" } else { "    ·    ${fmt_bytes(pane.free)} free" }
         if ui_width(c, note) + ui_width(c, free) <= r.w - 6.0 { note.push(free) }
     }
     ui_text(c, note, box(footer.x + 3.0, footer.y, r.w - 6.0, 24.0), p.text, .Left)

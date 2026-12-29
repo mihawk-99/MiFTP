@@ -16,9 +16,6 @@ from accessibility_test import DesktopTest
 
 
 class AnnouncementTest(DesktopTest):
-    navigation = {"host", "user", "port", "local_path", "remote_path", "local_files",
-                  "remote_files", "queue_files", "queue_search", "waiting", "failed", "successful"}
-
     def launch(self):
         self.env.update(ATSPI_DBUS_IMPLEMENTATION="dbus-daemon", GSETTINGS_BACKEND="memory")
         # Allow activation of AT-SPI alone. A full session can launch portals
@@ -100,9 +97,8 @@ class AnnouncementTest(DesktopTest):
             self.assertEqual(child.get_parent(), parent)
             self.assertEqual(child.get_index_in_parent(), index)
             self.assertEqual(child.get_application(), parent.get_application())
-            self.assertFalse(child.is_text() or child.is_editable_text())
+            self.assertFalse(child.is_text() or child.is_editable_text() or child.is_action())
             key = child.get_accessible_id()
-            self.assertEqual(child.is_action(), key in self.navigation, key)
             self.assertTrue(key)
             self.assertNotIn(key, nodes)
             nodes[key] = child
@@ -145,7 +141,7 @@ class AnnouncementTest(DesktopTest):
             time.sleep(.02)
         self.fail(f"No AT-SPI announcement for {label!r}: {[e.any_data for e in self.events]}")
 
-    def check_cache(self, *, spanish=False):
+    def check_cache(self):
         # Cross-check libatspi's live cache against GetItems (as a reader
         # attaching now would see it) and GetChildren from the same snapshot.
         from gi.repository import Gio, GLib
@@ -157,20 +153,6 @@ class AnnouncementTest(DesktopTest):
         bus = Gio.DBusConnection.new_for_address_sync(address, flags)
         try:
             app = self.panel.app.bus_name
-            if spanish:
-                # Some libatspi versions translate familiar role names in
-                # the reader's locale. Also check the app's on-wire labels.
-                path = self.nodes["host"].path
-                role, = bus.call_sync(app, path, "org.a11y.atspi.Accessible", "GetLocalizedRoleName",
-                                      None, None, 0, 2000).unpack()
-                self.assertEqual(role, "campo de texto")
-                locale, = bus.call_sync(app, path, "org.freedesktop.DBus.Properties", "Get",
-                                        GLib.Variant("(ss)", ("org.a11y.atspi.Accessible", "Locale")),
-                                        None, 0, 2000).unpack()
-                self.assertEqual(locale, "es")
-                actions, = bus.call_sync(app, path, "org.a11y.atspi.Action", "GetActions",
-                                         None, None, 0, 2000).unpack()
-                self.assertEqual(actions, [("enfocar", "Mover aquí el foco del teclado", "")])
             items, = bus.call_sync(app, "/org/a11y/atspi/cache", "org.a11y.atspi.Cache",
                                    "GetItems", None, None, 0, 2000).unpack()
             self.assertEqual(len(items), len(self.nodes) + 3)
@@ -181,10 +163,7 @@ class AnnouncementTest(DesktopTest):
                 self.assertEqual(parent, (app, child.get_parent().path))
                 self.assertEqual(index, child.get_index_in_parent())
                 self.assertEqual(count, child.get_child_count())
-                expected = ["org.a11y.atspi.Accessible"]
-                if child.get_accessible_id() in self.navigation:
-                    expected.append("org.a11y.atspi.Action")
-                self.assertEqual(interfaces, expected)
+                self.assertEqual(interfaces, ["org.a11y.atspi.Accessible"])
                 self.assertEqual(name, child.get_name())
                 self.assertEqual(role, child.get_role())
                 self.assertEqual(description, child.get_description())
@@ -261,12 +240,11 @@ class AnnouncementTest(DesktopTest):
         self.expect("Local site")
         # Hide Quickconnect via View, then Ctrl+N restores the bar and
         # focuses Host without re-creating any accessible object.
-        self.tool("key", "F10", "Right", "Right", "Home", "Down", "Down", "Down")
+        self.tool("key", "F10", "Right", "Right", "Home", "Down", "Down")
         self.expect("Quickconnect bar")
         self.tool("key", "Return")
         self.expect("Local site")
         self.assertFalse(self.nodes["host"].get_name())
-        self.assertFalse(self.nodes["host"].do_action(0))
         self.assertFalse(self.nodes["quick"].get_state_set().contains(self.spi.StateType.SHOWING))
         self.tool("key", "ctrl+n")
         self.expect("Host")
@@ -282,7 +260,6 @@ class AnnouncementTest(DesktopTest):
         self.assertEqual(self.active("remote_item").get_name(), "résumé.txt")
         state = self.spi.StateType
         self.assertTrue(self.nodes["remote_files"].get_state_set().contains(state.ENABLED))
-        self.assertFalse(self.nodes["host"].do_action(0))
         self.assertEqual(self.nodes["connect"].get_name(), "Disconnect")
         for key in ("host", "user", "password", "port", "protocol"):
             self.assertFalse(self.nodes[key].get_state_set().contains(state.ENABLED))
@@ -296,42 +273,6 @@ class AnnouncementTest(DesktopTest):
         self.expect("Host")
         self.assertTrue(self.nodes["host"].get_state_set().contains(state.ENABLED))
         self.assertFalse(self.nodes["remote_files"].get_state_set().contains(state.ENABLED))
-
-    def check_navigation(self):
-        host, failed = self.nodes["host"], self.nodes["failed"]
-        self.assertEqual(host.get_n_actions(), 1)
-        self.assertEqual(host.get_action_name(0), "focus")
-        self.assertEqual(host.get_action_description(0), "Move keyboard focus here")
-        self.assertEqual(failed.get_action_name(0), "select")
-        self.assertFalse(host.do_action(-1))
-        self.assertFalse(failed.do_action(1))
-        self.assertFalse(self.nodes["remote_files"].do_action(0))
-        for key, label in [("port", "Port"), ("local_path", "Local site:"),
-                           ("failed", "Failed transfers"), ("successful", "Successful transfers"),
-                           ("waiting", "Queued files"), ("queue_search", "Search transfers"),
-                           ("host", "Host")]:
-            self.assertTrue(self.nodes[key].do_action(0), key)
-            self.expect(label)
-            self.active(key)
-        self.tool("key", "F10", "Right", "Right", "Down", "Return")
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline and host.get_localized_name(0) != "enfocar":
-            time.sleep(.02)
-        self.assertTrue(host.do_action(0))
-        self.expect("Servidor")
-        self.check_cache(spanish=True)
-        self.assertEqual(host.get_localized_name(0), "enfocar")
-        self.assertEqual(failed.get_localized_name(0), "seleccionar")
-        self.assertTrue(failed.do_action(0))
-        self.expect("Transferencias fallidas")
-        self.active("failed")
-        self.assertTrue(self.nodes["waiting"].do_action(0))
-        self.expect("Archivos en cola")
-        self.assertTrue(host.do_action(0))
-        self.expect("Servidor")
-        self.tool("key", "ctrl+shift+l")
-        self.expect("Host")
-        self.active("host")
 
     def test_focus(self):
         self.start(1600, 1000, 1)
@@ -368,7 +309,6 @@ class AnnouncementTest(DesktopTest):
         self.assertEqual(self.nodes["queue_search"].get_name(), "Search transfers")
         self.assertFalse(self.nodes["local_item"].get_name())
         self.check_cache()
-        self.check_navigation()
         self.tool("key", "Tab")
         self.expect("Username")
         self.assertEqual(self.active("user").get_name(), "Username")
@@ -377,7 +317,6 @@ class AnnouncementTest(DesktopTest):
         self.tool("key", "Tab")
         self.expect("Password")
         self.active("password")
-        self.assertFalse(host.do_action(0))
         self.tool("type", "NeverReadThis")
         time.sleep(.15)
         while self.context.iteration(False):
@@ -419,7 +358,6 @@ class AnnouncementTest(DesktopTest):
         dialog = self.active("dialog")
         self.assertEqual(dialog.get_role(), roles.DIALOG)
         self.assertTrue(dialog.get_state_set().contains(state.MODAL))
-        self.assertFalse(self.nodes["waiting"].do_action(0))
         self.assertFalse(item.get_name())
         source.clear_cache()
         summary = source.get_name()
@@ -590,42 +528,13 @@ class AnnouncementTest(DesktopTest):
         self.tool("key", "ctrl+q")
         self.assertEqual(self.app.wait(5), 0)
 
-        # The View option works without an environment variable. Relaunch
-        # twice to check that either choice survives a normal exit.
-        del self.env["MIFTP_ATSPI"]
-        settings = self.home / "cfg/miftp/desktop.json"
-        for enabling in (True, False):
-            super().launch()
-            if not enabling:
-                self.expect("Host")
-            self.tool("key", "F10", "Right", "Right", "End", "Up", "Up", "Up")
-            if not enabling:
-                self.expect("Screen reader")
-            self.tool("key", "Return")
-            if enabling:
-                self.expect("Remote site: Disconnected")
-            else:
-                time.sleep(.25)
-                while self.context.iteration(False):
-                    pass
-                self.events.clear()
-                self.tool("key", "Tab", "F6")
-                time.sleep(.2)
-                while self.context.iteration(False):
-                    pass
-                self.assertFalse(self.events)
-            self.tool("key", "ctrl+q")
-            self.assertEqual(self.app.wait(5), 0)
-            self.assertIs(json.loads(settings.read_text())["layout"]["screen_reader"], enabling)
-            while self.context.iteration(False):
-                pass
-            self.events.clear()
-
         # Normal launches stay private. A missing bus must also leave the
         # desktop usable, including graceful shutdown.
         for mode in ("disabled", "unavailable"):
             with self.subTest(mode=mode):
-                if mode == "unavailable":
+                if mode == "disabled":
+                    del self.env["MIFTP_ATSPI"]
+                else:
                     self.env.update(MIFTP_ATSPI="1", AT_SPI_BUS_ADDRESS=f"unix:path={self.home}/missing")
                 super().launch()
                 self.tool("key", "Tab", "F6")

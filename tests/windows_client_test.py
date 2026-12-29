@@ -11,7 +11,6 @@ import logging
 import os
 from pathlib import Path
 import select
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -300,22 +299,6 @@ def desktop_transfers(window, profile, local, remote, port, listed):
     if contents(remote) != server | uploaded or any(local.rglob(".miftp-*")) or any(remote.rglob(".miftp-*")):
         raise RuntimeError("Unexpected remote files or unfinished desktop transfers")
 
-    if Path("/test/files.exe").is_file():
-        incoming = profile / "incoming"
-        incoming.mkdir()
-        copied = {"水 #1.bin": b"clipboard test", "50%.txt": b"second file"}
-        for name, data in copied.items():
-            (incoming / name).write_bytes(data)
-        subprocess.run(["wine", "/test/files.exe"], check=True, timeout=10,
-                       env=dict(os.environ, MIFTP_PRIVATE_CLIPBOARD="1"))
-        subprocess.run(["xdotool", "windowfocus", window], check=True, timeout=5)
-        key("ctrl+v")
-        wait_for(lambda: contents(target) == uploaded | moved | copied, "native Windows clipboard paste")
-        if contents(incoming) != copied:
-            raise RuntimeError("External Paste changed the originals")
-        moved.update(copied)
-        print("PASS Windows Explorer format, multiple Unicode and percent filenames, originals intact")
-
     key("Tab", "Home", "Return")
     wait_for(lambda: "/data" in listed, "open /data with a growing log")
     key("Home", "Return")
@@ -446,14 +429,6 @@ def run(root, app, tools, secure):
         "--dir", "/tmp/.X11-unix", "--dir", "/var/lib/xkb",
         "--bind", home, "/home/fixture", "--bind", runtime, "/run/fixture", "--chdir", "/test",
     ]
-    compiler = shutil.which("x86_64-w64-mingw32-gcc")
-    if compiler:
-        program = root / "files.exe"
-        subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror",
-                        Path(__file__).with_name("windows_clipboard.c"), "-o", program], check=True, timeout=60)
-        command.extend(["--ro-bind", program, "/test/files.exe"])
-    else:
-        print("SKIP Windows Explorer clipboard test, install MinGW-w64 to include it")
     # Python 3.12+ installs the asyncore/asynchat modules separately.
     modules = ["pyftpdlib", "asyncore", "asynchat"]
     if secure:

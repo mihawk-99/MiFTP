@@ -10,7 +10,7 @@ priv enum Field { ScheduleTime, Fingerprint, QueueSearch, ExcludeFiles, ExcludeF
 priv enum Menu { QueueFilter, TransferType, Transport, Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
 
 @derive(Copy, Eq)
-priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, ScreenReader, LiveSpeed, Language, SetLanguage(Language), Balance, Reset }
+priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, LiveSpeed, Language, Balance, Reset }
 
 @derive(Copy, Eq)
 priv enum Page { ServerCopies, Recurring, Schedule, SshHost, Editors, Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
@@ -284,7 +284,6 @@ priv struct SolState {
     local_rows: u64 = 8
     remote_rows: u64 = 8
     still: bool = false
-    accessible: bool = false
 }
 
 priv fn path_field(side: ActivePane, connected: bool) -> Field {
@@ -503,8 +502,8 @@ priv fn begin_job(mut s: SolState, move job: SolJob, from_queue: bool = false) {
         .Rename => tr(s, "Renaming item…"),
         .FindTree => tr(s, "Searching files…"),
         .CompareTree => tr(s, "Comparing folders…"),
-        .CopyItems => tr_fields(s, "Copying %1 to %2…", [batch_label(s, job), job.destination.clone()]),
-        .Move => tr_fields(s, "Moving %1 to %2…", [batch_label(s, job), job.destination.clone()]),
+        .CopyItems => if s.prefs.french { "Copie de ${batch_label(s, job)} vers ${job.destination}…" } else { "Copying ${batch_label(s, job)} to ${job.destination}…" },
+        .Move => if s.prefs.french { "Déplacement de ${batch_label(s, job)} vers ${job.destination}…" } else { "Moving ${batch_label(s, job)} to ${job.destination}…" },
         .Delete => tr_value(s, "Deleting %1…", batch_label(s, job)),
         .Permissions => tr_value(s, "Changing permissions on %1…", batch_label(s, job)),
         _ => tr(s, "Reading folder…"),
@@ -815,23 +814,18 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
         let verb = if op is .Upload { tr(s, "Uploaded") } else { tr(s, "Downloaded") }
         let count = summary.completed_files - summary.skipped_files - summary.restored_files
         let unit = if count == 1 { tr(s, "file") } else { tr(s, "files") }
-        s.status = "$verb $count $unit  ·  ${pane_units(fmt_bytes(summary.transferred_bytes), s.prefs.language)}"
+        s.status = "$verb $count $unit  ·  ${pane_units(fmt_bytes(summary.transferred_bytes), s.prefs.french)}"
         if summary.restored_files > 0 { s.status.push(tr_value(s, "  ·  %1 restored", "${summary.restored_files}")) }
         if summary.skipped_files > 0 { s.status.push(tr_value(s, "  ·  %1 skipped", "${summary.skipped_files}")) }
         if summary.transferred_bytes > 0 { s.speed = short_speed(summary.transferred_bytes, summary.elapsed_ns) }
         if summary.failed_files > 0 {
             let reason = if unavailable { tr(s, FTP_UNAVAILABLE) }
                          else if summary.errors.is_empty() { tr(s, "Transfer failed") } else { summary.errors[0].clone() }
-            problem(mut s, tr_fields(s, "%1 failed  ·  %2", ["${summary.failed_files}", reason]))
+            problem(mut s, if s.prefs.french { "Échecs : ${summary.failed_files}  ·  $reason" } else { "${summary.failed_files} failed  ·  $reason" })
         } else { s.progress = 1.0 }
         s.last_result = s.status.clone()
     } else if op is .Delete | .Permissions {
-        s.status = if reply.trashed { tr_value(s, "Moved %1 items to Trash", "${reply.changed}") } else if s.prefs.language is .Spanish {
-            let amount = count_label(reply.changed, "elemento", .Spanish)
-            let text = if op is .Delete { "Eliminados · $amount" } else { "Permisos cambiados · $amount" }
-            if reply.skipped_links > 0 { text.push("  ·  Enlaces omitidos · ${reply.skipped_links}") }
-            text
-        } else if s.prefs.language is .French {
+        s.status = if reply.trashed { tr_value(s, "Moved %1 items to Trash", "${reply.changed}") } else if s.prefs.french {
             let count = reply.changed
             let unit = if count == 1 { "élément" } else { "éléments" }
             let text = if op is .Delete { "Suppression : $count $unit" } else { "Droits modifiés : $count $unit" }
@@ -842,7 +836,7 @@ priv fn finish_job(mut s: SolState, move reply: SolReply) {
     } else if op is .Move | .CopyItems {
         let verb = if op is .Move { tr(s, "Moved") } else { tr(s, "Copied") }
         let unit = if reply.moved == 1 { tr(s, "item") } else { tr(s, "items") }
-        s.status = tr_fields(s, "%1 %2 %3 to %4", [verb, "${reply.moved}", unit, s.destination.clone()])
+        s.status = if s.prefs.french { "$verb ${reply.moved} $unit vers ${s.destination}" } else { "$verb ${reply.moved} $unit to ${s.destination}" }
         if reply.error.is_empty() { s.last_result = s.status.clone() }
     } else {
         s.status = if op is .Connect { tr_value(s, "Connected to %1", endpoint(s.cfg.host, s.cfg.port)) }

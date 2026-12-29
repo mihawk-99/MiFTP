@@ -66,9 +66,6 @@ priv fn button_label(s: SolState, action: Action, caption: str) -> str {
     if action is .ServerCopies(.Back) { return tr(s, "Previous destination") }
     if action is .ServerCopies(.Next) { return tr(s, "Next destination") }
     if action is .ServerCopies(.Select(i)) { return "${tr(s, "Server transfers")}, ${tr(s, "item")} ${i+1}" }
-    if action is .ServerCopies(.KeepBoth) {
-        return "${tr(s, "Keep both")}, ${tr(s, if s.copies.keep_both { "On" } else { "Off" })}"
-    }
     if action is .ServerCopies(.Route(mode)) {
         return "$caption, ${tr(s, if mode == s.copies.route { "On" } else { "Off" })}"
     }
@@ -121,21 +118,22 @@ priv fn pane_label(s: SolState, pane: Browser, local: bool) -> str {
     if !visible_caret(s, pane, local) { return "$side $n" }
     let item = pane.items[pane.selected]
     let kind = if item.is_symlink { tr(s, "Link or unsupported file") } else if item.is_dir { tr(s, "Folder") }
-               else if !item.size_known { tr(s, "Size unknown") } else { scaled_label(item.size, s.prefs.language) }
+               else if !item.size_known { tr(s, "Size unknown") } else { scaled_label(item.size, s.prefs.french) }
     let name = terminal.sanitize_visible(basename_of(item.name))
     let count = pane.marked.len()
-    let choice = tr_value(s, "%1 selected", "$count")
+    let choice = if s.prefs.french { "Sélection : $count" } else { "$count selected" }
     if count > 0 && !pane.marked.has_row(item.name) {
-        choice = tr_value(s, "Not selected. %1", choice)
+        choice = if s.prefs.french { "Non sélectionné. $choice" } else { "Not selected. $choice" }
     }
-    let position = tr_fields(s, "%1 of %2", ["${pane.selected+1}", "$n"])
+    let position = if s.prefs.french { "${pane.selected+1} sur $n" } else { "${pane.selected+1} of $n" }
     "$side $name, $kind, $position, $choice"
 }
 
 priv fn queue_item_label(s: SolState, row: TransferRow, index: u64) -> str {
     let op = tr(s, if row.op is .Upload { "Upload" } else { "Download" })
     let name = terminal.sanitize_visible(basename_of(if row.op is .Upload { row.local } else { row.remote }))
-    let chosen = tr(s, if row.selected { "Selected" } else { "Not selected" })
+    let chosen = if row.selected { if s.prefs.french { "Sélectionné" } else { "Selected" } }
+                 else if s.prefs.french { "Non sélectionné" } else { "Not selected" }
     let rank = if filtering(s.queue_search) { filtered_position(s.queue_search, index, false) } else { index }
     let label = "${rank+1}. $op, $name, $chosen"
     // Announce only the fixed recovery category. Server text and paths
@@ -313,7 +311,7 @@ priv fn panel_summary(s: SolState) -> str {
     if s.error || (!(s.naming is .Idle) && !s.naming_error.is_empty()) { return "${tr(s, "Error:")} $focus" }
     if s.paused { return "${tr(s, "Queue paused")}. $focus" }
     let state = match s.busy {
-        .Connect => tr(s, "Connecting"),
+        .Connect => if s.prefs.french { "Connexion en cours" } else { "Connecting" },
         .Upload | .UploadEdit => tr(s, "Upload"), .Download => tr(s, "Download"),
         .FindTree => tr(s, "Searching files…"), .CompareTree => tr(s, "Comparing folders…"),
         .Create => tr(s, "Creating folder…"), .Rename => tr(s, "Renaming item…"),
@@ -321,11 +319,6 @@ priv fn panel_summary(s: SolState) -> str {
     }
     if !state.is_empty() { return "$state. $focus" }
     focus
-}
-
-priv fn reader_caption(handle: u64, text: str) needs { Sol } {
-    if std.os.target() is .Linux { Sol.atspi_label(handle, terminated(text)) }
-    else { Sol.screen_caption(handle, terminated(text)) }
 }
 
 // Only public captions cross this boundary. Hidden controls are absent from
@@ -339,7 +332,7 @@ priv fn reader_quick(handle: u64, s: SolState) needs { Sol } {
     let edit = ready && !s.connected
     let password = edit && !s.cfg.agent
     let connect = if s.busy is .Connect { "Cancel" } else if s.connected { "Disconnect" }
-                  else if !(s.prefs.language is .English) { "Connect" } else { "Quickconnect" }
+                  else if s.prefs.french { "Connect" } else { "Quickconnect" }
     reader_control(handle, "quick", tr(s, "Quickconnect bar"), ready || s.busy is .Connect, false, false)
     reader_control(handle, "host", tr(s, "Host"), edit, edit && s.field is .Host, false)
     reader_control(handle, "user", tr(s, "Username"), edit, edit && s.field is .User, false)
@@ -430,44 +423,4 @@ priv fn reader_frame(handle: u64, s: SolState, v: Layout, hits: Vec<Target>) -> 
         if v.queue.h > 0.0 { reader_queue(handle, s, hits) }
     }
     summary
-}
-
-// Never turn a bus request into an arbitrary desktop action. Recheck
-// current state, not just the last frame the reader queried. Moving
-// away from a password field requires the user's own keyboard or mouse.
-priv fn reader_navigate(mut s: SolState, v: Layout, hits: Vec<Target>, key: str) -> bool needs { Sol } {
-    if !interactive(s) || s.measuring || !s.queue_notice.is_empty() || s.menu is .Some(_) ||
-       s.drag is .Some(_) || s.field is .Password || s.quit || s.pending is .Some(_) { return false }
-    let queue = s.prefs.queue && v.queue.h > 0.0
-    let quick = s.prefs.quick && v.quick.h > 0.0 && !s.connected
-    let target: Action = match key {
-        "host" => if quick { .Edit(.Host) } else { return false },
-        "user" => if quick { .Edit(.User) } else { return false },
-        "port" => if quick { .Edit(.Port) } else { return false },
-        "local_path" => .Edit(.LocalPath),
-        "remote_path" => .Edit(path_field(.Remote, s.connected)),
-        "local_files" => { focus_panel(mut s, .Local); return true },
-        "remote_files" => {
-            if !s.connected { return false }
-            focus_panel(mut s, .Remote)
-            return true
-        },
-        "queue_files" => {
-            if !queue { return false }
-            focus_panel(mut s, .Queue)
-            return true
-        },
-        "queue_search" => if queue { .Edit(.QueueSearch) } else { return false },
-        "waiting" => if queue { .QueueTab(.Waiting) } else { return false },
-        "failed" => if queue { .QueueTab(.Failed) } else { return false },
-        "successful" => if queue { .QueueTab(.Successful) } else { return false },
-        _ => return false,
-    }
-    for hit in hits {
-        if hit.action != target { continue }
-        if target is .QueueTab(tab) && s.chosen_tab == tab { focus_panel(mut s, .Queue) }
-        else if !(target is .Edit(field) && s.field == field) { activate(mut s, target, false) }
-        return true
-    }
-    false
 }

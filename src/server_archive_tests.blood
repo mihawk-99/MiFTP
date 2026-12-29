@@ -58,72 +58,16 @@ test "Server journal confines recovery to selected names and the recorded folder
     assert !restore_copy_record(mut receipt, move damaged, order.plan, names)
 }
 
-test "Keep both reserves unchanged source names and fills gaps before the extension" {
-    let chosen: Vec<RemoteEntry> = [RemoteEntry { name: "tree.raw", is_dir: true },
-                  RemoteEntry { name: ".settings" }, RemoteEntry { name: "song.en.flac" },
-                  RemoteEntry { name: "song.en (1).flac" }]
-    let existing: Vec<RemoteEntry> = [RemoteEntry { name: "tree.raw" }, RemoteEntry { name: ".settings", is_dir: true },
-                    RemoteEntry { name: "song.en.flac" }, RemoteEntry { name: "song.en (3).flac" }]
-    let .Ok(choices) = move (try choose_copy_names(chosen, existing, "/")) else { assert false; return }
-    assert choices.len() == 3 && choices[2].name == "song.en.flac" && choices[2].number == 2
-    let names = std.Map.new<str, bool>()
-    for entry in chosen { names.insert(entry.name.clone(), entry.is_dir) }
-    let saved = ServerReceipt {}
-    assert restore_copy_names(mut saved, choices, names, "/")
-    assert saved.renamed.get_cloned_str("tree.raw") == .Some("tree.raw (1)")
-    assert saved.renamed.get_cloned_str(".settings") == .Some(".settings (1)")
-    assert saved.renamed.get_cloned_str("song.en.flac") == .Some("song.en (2).flac")
-    assert !saved.renamed.contains_str("song.en (1).flac")
-    let duplicate: Vec<RemoteEntry> = [RemoteEntry { name: "x" }, RemoteEntry { name: "x" }]
-    assert (try choose_copy_names(duplicate, existing, "/")).is_err()
-}
-
-test "Server journal binds a single set of keep both names before any nested file records" {
-    let names = std.Map.new<str, bool>()
-    names.insert("tree", true)
-    names.insert("other", false)
-    let order = test_server_order()
-    let saved = ServerReceipt {}
-    let folder = CopyRecord { path: "/from/tree", kind: "folder" }
-    let record = CopyRecord { path: "/from", kind: "names", choices: [CopyName { name: "tree", number: 2 }] }
-    assert !restore_copy_record(mut saved, record.clone(), order.plan, names)
-    order.plan.keep_both = true
-    assert !restore_copy_record(mut saved, folder.clone(), order.plan, names)
-    for item in [CopyName { name: "tree", number: 0 }, CopyName { name: "tree", number: MAX_COPY_NUMBER + 1 },
-                 CopyName { name: "missing", number: 2 }, CopyName { name: "tree/name", number: 1 }] {
-        let bad = CopyRecord { path: "/from", kind: "names", choices: [item.clone()] }
-        assert !restore_copy_record(mut saved, move bad, order.plan, names)
-    }
-    let duplicate = record.clone()
-    duplicate.choices.push(CopyName { name: "tree", number: 1 })
-    assert !restore_copy_record(mut saved, move duplicate, order.plan, names)
-    let shadow = names.clone()
-    shadow.insert("tree (2)", true)
-    assert !restore_copy_record(mut saved, record.clone(), order.plan, shadow)
-    assert !saved.names_ready && saved.renamed.is_empty()
-    assert restore_copy_record(mut saved, record.clone(), order.plan, names)
-    assert !restore_copy_record(mut saved, move record, order.plan, names)
-    assert restore_copy_record(mut saved, move folder, order.plan, names)
-    assert restore_copy_record(mut saved, begun_record(), order.plan, names)
-    assert saved.partial is .Some(stage) && stage.target == "/to/tree (2)/item.bin" &&
-           stage.stage == "/to/tree (2)/.miftp-56-78.part"
-}
-
 priv fn copy_roundtrip(root: str) needs { std.sys.Fs } {
     let name = "$root/queue.json.servers"
     let row = test_server_order()
     let manifest = std.json.encode(SavedCopyQueue { version: 1, orders: [saved_copy_order(row)] })
-    manifest = manifest.replace("\"keep_both\":false,", "")
-    assert !manifest.contains("keep_both")
-    row.plan.keep_both = true
-    let old = std.json.encode(SavedCopyQueue { version: 1, orders: [saved_copy_order(row)] })
     let log = "$name.12-34.0.log"
     let folder = std.json.encode(CopyRecord { path: "/from/tree", kind: "folder", unique: "tree" })
     let completed = std.json.encode(CopyRecord { path: "/from/other", kind: "file" })
     let started = std.json.encode(begun_record())
     let records = "$folder\n$completed\n$started\n"
     let s = fixture()
-    assert !restore_copy_queue(mut s, name, old)
     assert (try std.sys.Fs.write_atomic(log, "$records{")).is_ok()
     assert restore_copy_queue(mut s, name, manifest)
     assert s.copies.queue.len() == 1
@@ -153,14 +97,4 @@ test "Server journal accepts a torn tail and refuses corruption without starting
             copy_roundtrip(root)
         }).is_ok()
     }
-}
-
-test "Relay rates count both legs and converted bytes without charging the same interval twice" {
-    let equal = RelayLimits { receive: 1024, send: 1024 }
-    assert relay_delay(equal, 1024, 1024) == 1000000000
-    assert relay_delay(equal, 1000, 2048) == 2000000000
-    assert relay_delay(equal, 2048, 1000) == 2000000000
-    assert relay_delay(RelayLimits { receive: 0, send: 2048 }, 8192, 512) == 250000000
-    assert relay_delay(RelayLimits { receive: 2048, send: 0 }, 512, 8192) == 250000000
-    assert relay_delay(RelayLimits { receive: 0, send: 0 }, 4096, 4096) == 0
 }
