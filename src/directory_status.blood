@@ -125,13 +125,18 @@ priv fn selected_status(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
        !cli.feat.mlst || !cli.feat.mlsd || !literal_status_path(path) { return .None }
     let parent = parent_remote_dir(path)
     if cli.directory_status.sample_path != parent || cli.directory_status.sample.is_empty() { return .None }
-    let .Found(primary) = move probe_mlst(mut cli, path)? else { return .None }
+    let listing: Option<str> = .None
+    let probe = if cli.long_rtt && direct_bulk_session(cli) && can_use_status(cli, parent) && path.len() <= 512 {
+        source_views(mut cli, path, parent, mut listing, true)?
+    } else { probe_mlst(mut cli, path)? }
+    let .Found(primary) = move probe else { return .None }
     if primary.is_symlink { fail FtpError { msg: "Cannot download a symbolic link: $path" } }
     if !(primary.stamp is .Remote(_)) || remote_time_ns(primary.modify) is .None ||
        (!primary.is_dir && !primary.size_known) { return .None }
     let name = basename_of(path)
     let mode = ""
-    let .Some(rows) = move ftp_listing(mut cli, parent, false, .Required, mut mode, true, name, "", .None, true)? else {
+    let .Some(rows) = move ftp_listing(mut cli, parent, false, .Required, mut mode, true, name, "", .None, true,
+                                      move listing)? else {
         fail FtpError { msg: "Cannot verify the selected source: $path" }
     }
     if rows.len() != 1 || rows[0].name != name || !merge_entry(mut primary, rows[0]) || primary.is_symlink {

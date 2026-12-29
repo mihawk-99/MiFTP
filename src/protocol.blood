@@ -44,6 +44,9 @@ pub linear struct FtpClient {
     // gets at most one extra status request per 32 subsequent files.
     priv probe_budget: u64 = 64
     priv dated_stage: bool = false
+    priv cold_scan: FirstScan = .None
+    priv checked_destination: str = ""
+    priv compact_source_parent: bool = false
     priv allo_unsupported: bool = false
     priv compressed: bool = false
     priv compression_refused: bool = false
@@ -142,7 +145,8 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
 // A prompt is an authenticated local result of inspecting the host key,
 // never a message supplied by a remote service or a proxy.
 priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt: Option<SshHostPin>,
-                        download_peer: bool = false, ranges: Option<view RangeOpening> = .None) -> FtpClient
+                        download_peer: bool = false, ranges: Option<view RangeOpening> = .None,
+                        first: FirstScan = .None) -> FtpClient
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
     fails { FtpError }
 {
@@ -232,21 +236,17 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
            banner.text.starts_with("220-Welcome to ftpsrv.elf running on pid ") {
             admit_additional_ranges(group)
         }
-        let type_started = std.perf.now_ns()
-        let tr = cli.send_command("TYPE I")?
-        cli.control_delay_ns = std.num.min(login_delay, std.perf.now_ns() - type_started)
-        cli.long_rtt = cli.control_delay_ns >= 15000000
-        if !tr.ok() {
-            fail FtpError { msg: "TYPE I failed: ${tr.text}" }
-        }
-
-        if !cli.feat.probed {
-            let fr = cli.optional_command("FEAT")?
-            if fr.code == 211 {
-                cli.feat = parse_feat(fr.text)
-            } else {
-                cli.feat.probed = true
+        let grouped = !(first is .None) && !banner.text.starts_with("220-Welcome to ftpsrv.elf running on pid ") &&
+                      grouped_login(mut cli, first, login_delay)?
+        if !grouped {
+            let type_started = std.perf.now_ns()
+            let tr = cli.send_command("TYPE I")?
+            cli.control_delay_ns = std.num.min(login_delay, std.perf.now_ns() - type_started)
+            cli.long_rtt = cli.control_delay_ns >= 15000000
+            if !tr.ok() {
+                fail FtpError { msg: "TYPE I failed: ${tr.text}" }
             }
+            discover_features(mut cli)?
         }
         cli.ftpsrv_turbo = !proxy && cli.feat.turbo && cli.feat.pretr &&
                               banner.text.starts_with("220-Welcome to ftpsrv.elf running on pid ")
@@ -260,14 +260,14 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
             if identified.code == 421 || identified.code == 530 { fail FtpError { msg: "FTP session expired" } }
         }
         // OPTS changes this connection only, even when FEAT was cached.
-        if cli.feat.request_mode {
+        if cli.feat.request_mode && !grouped {
             cli.facts_pending = true
             cli.feat.unix_mode = false
             if !download_peer { request_listing_facts(mut cli)? }
         }
         // Even ASCII requests can receive localized replies. Negotiate
         // the encoding on each connection before starting a transfer.
-        if cli.feat.utf8 {
+        if cli.feat.utf8 && !grouped {
             let utf = cfg.encoding == "UTF-8"
             let reply = cli.optional_command(if utf { "OPTS UTF8 ON" } else { "OPTS UTF8 OFF" })?
             if !utf && !reply.ok() {
@@ -283,6 +283,72 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
     }
     let _ = init_res
     move cli
+}
+
+priv const MLST_OPTIONS: str = "OPTS MLST type;size;modify;perm;unique;unix.mode;"
+
+priv fn discover_features(mut cli: FtpClient)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if cli.feat.probed { return }
+    let reply = cli.optional_command("FEAT")?
+    if !query_complete(reply) { fail FtpError { msg: "Incomplete FTP features" } }
+    if reply.code == 211 { cli.feat = parse_feat(reply.text) }
+    else { cli.feat.probed = true }
+}
+
+// On a distant direct FTP login, measure FEAT before TYPE. This lets us
+// group independent setup commands only after two slow responses and
+// explicit evidence of the required features. USER and PASS never overlap.
+priv fn grouped_login(mut cli: FtpClient, first: FirstScan, login_delay: u64) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if cli.cfg.proxy.kind != "direct" || cli.cfg.protocol != "ftp" ||
+       cli.cfg.active || cli.cfg.compress || cli.cfg.encoding != "UTF-8" || login_delay < 15000000 ||
+       cli.feat.probed || cli.rx_pos != cli.rx_buf.len() { return false }
+    let start = std.perf.now_ns()
+    discover_features(mut cli)?
+    cli.control_delay_ns = std.num.min(login_delay, std.perf.now_ns() - start)
+    cli.long_rtt = cli.control_delay_ns >= 15000000
+    if !cli.long_rtt || cli.feat.clnt || !cli.feat.utf8 || !cli.feat.request_mode ||
+       !cli.feat.epsv || !cli.feat.mlst || !cli.feat.mlsd || !cli.feat.size || !cli.feat.mdtm ||
+       cli.feat.pret || cli.feat.turbo || cli.rx_pos != cli.rx_buf.len() { return false }
+
+    // Only remember a definite unsupported reply, just as
+    // space_reply does. Positive quotas still need a fresh check.
+    let probe_quota = first is .Upload && !cli.feat.avbl && !cli.feat.xquota
+    write_commands(mut cli, "TYPE I", MLST_OPTIONS, "OPTS UTF8 ON",
+                   if probe_quota { "XQUOTA /" } else if first is .Download { "MLST /" } else { "" })?
+    let tr = cli.command_reply("TYPE I", FileMeter {})?
+    let facts = cli.command_reply("OPTS MLST", FileMeter {})?
+    let encoding = cli.command_reply("OPTS UTF8", FileMeter {})?
+    if tr.code != 200 || !query_complete(facts) || !query_complete(encoding) ||
+       (facts.ok() && facts.code != 200) || (encoding.ok() && encoding.code != 200) {
+        fail FtpError { msg: "Incomplete FTP setup" }
+    }
+    if probe_quota {
+        let quota = cli.command_reply("XQUOTA", FileMeter {})?
+        if !query_complete(quota) || (quota.ok() && quota.code != 213) {
+            fail FtpError { msg: "Incomplete FTP storage reply" }
+        }
+        cli.no_quota = quota.code == 500 || quota.code == 502
+    } else if first is .Download {
+        let dir = cli.command_reply("MLST", FileMeter {})?
+        if !query_complete(dir) { fail FtpError { msg: "Incomplete FTP setup" } }
+        // Directory size is only a hint to try a bounded status reply.
+        // Require the complete, independent parent row before a download.
+        if dir.code == 250 && move (try mlst_entry(dir, "/")) is .Ok(entry) &&
+           entry.is_dir && !entry.is_symlink && entry.size_known && entry.size > 0 &&
+           entry.size <= 4096 && !listing_unique(entry).is_empty() && access_bits(entry.mode) is .Some(_) {
+            cli.compact_source_parent = true
+        }
+    }
+    cli.feat.unix_mode = facts.ok()
+    if cli.control_lost || cli.rx_pos != cli.rx_buf.len() { fail FtpError { msg: "Incomplete FTP setup" } }
+    // UTF8 is already advertised. A server with permanent UTF-8 may
+    // decline the optional switch, just as on an ordinary FTP login.
+    if cli.feat.unix_mode { cli.cold_scan = first }
+    true
 }
 
 // Only use command groups on a clean direct login that has accepted
@@ -304,7 +370,7 @@ priv fn request_listing_facts(mut cli: FtpClient)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if !cli.facts_pending { return }
-    let facts = cli.optional_command("OPTS MLST type;size;modify;perm;unique;unix.mode;")?
+    let facts = cli.optional_command(MLST_OPTIONS)?
     cli.feat.unix_mode = facts.ok()
     cli.facts_pending = false
 }
@@ -1113,7 +1179,7 @@ priv fn listing_text(mut cli: FtpClient, path: str, use_mlsd: bool, policy: List
 }
 
 priv fn request_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy, names_only: bool,
-                        paired: bool, mut status: Option<str>)
+                        paired: bool, mut status: Option<str>, try_early: bool = false)
     -> Option<str> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     cli.listing_denied = false
@@ -1135,7 +1201,14 @@ priv fn request_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: L
     // same request and use the ordinary ordering for this login.
     let port = 0u16
     let early: Option<FtpReply> = .None
-    if policy is .MissingCheckpoint(true) && cli.list_backoff > 0 {
+    // Learn whether the server accepts a command during the passive
+    // connection handshake with a read-only operation. Permission to
+    // overlap any payload lasts for this login and selected file only.
+    if try_early {
+        port = passive_port(mut cli)?
+        if port == 0 { fail FtpError { msg: "Invalid passive FTP port" } }
+        cli.write_request(cmd, FileMeter {})?
+    } else if policy is .MissingCheckpoint(true) && cli.list_backoff > 0 {
         cli.list_backoff -= 1
     } else if policy is .MissingCheckpoint(true) && !cli.connect_before_list &&
        !cli.cfg.active && cli.tls_ctx == 0 && cli.cfg.proxy.kind == "direct" && !cli.ftpsrv_turbo &&
@@ -1166,7 +1239,20 @@ priv fn request_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: L
         open_listing_pair(mut cli, path, mut status)?
     } else if port == 0 { cli.open_data_socket()? } else {
         errdefer { cli.control_lost = true }
-        passive_data(cli, port)?
+        try { passive_data(cli, port)? } catch {
+            FtpError { msg } => {
+                // Some servers close the passive listener immediately on
+                // refusal. Only a complete negative LIST can be replayed.
+                if try_early {
+                    let reply = cli.read_reply()?
+                    if (reply.code == 425 || reply.code == 503) && cli.rx_pos == cli.rx_buf.len() {
+                        cli.connect_before_list = true
+                        return move listing_text(mut cli, path, use_mlsd, policy, names_only)?
+                    }
+                }
+                fail FtpError { msg }
+            }
+        }
     }
     if cli.early_receiver { prepare_receiver(cli, pending) }
     let r = try {
@@ -1181,6 +1267,11 @@ priv fn request_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: L
     }
 
     if r.code != 150 && r.code != 125 {
+        if try_early && (r.code == 425 || r.code == 503) && cli.rx_pos == cli.rx_buf.len() {
+            std.sys.Net.close_quiet(move pending)
+            cli.connect_before_list = true
+            return move listing_text(mut cli, path, use_mlsd, policy, names_only)?
+        }
         // A negative LIST reply can arrive before the server retires
         // the passive connection. Starting the next EPSV immediately
         // can strand a concurrent transfer. Only drain this specific
@@ -1683,9 +1774,10 @@ priv fn transfer_payload(
         let bulk = !p.upload && !p.ranged && p.length >= 33554432 && slots.active.load(.Relaxed) <= 2 &&
                    slots.receive.rate.load(.Relaxed) == 0
         let overlap = p.fresh_stage && p.upload && !p.ranged && p.offset == 0 && !p.must_create &&
-                      prefer_control_view(cli) && cli.directory_status.transfer && cli.directory_status.confirmed &&
-                      !cli.directory_status.disabled && !cli.cfg.active && cli.cfg.proxy.kind == "direct" &&
-                      !cli.feat.pret && !cli.feat.turbo && !cli.cfg.compress && !cli.compressed
+                      ((!cli.checked_destination.is_empty() && !cli.connect_before_list && direct_bulk_session(cli)) ||
+                       (prefer_control_view(cli) && cli.directory_status.transfer && cli.directory_status.confirmed &&
+                        !cli.directory_status.disabled && !cli.cfg.active && cli.cfg.proxy.kind == "direct" &&
+                        !cli.feat.pret && !cli.feat.turbo && !cli.cfg.compress && !cli.compressed))
         // Reuse the immediately preceding status only for that exact
         // private child. A delayed claim, retry or other command expires it.
         let child = p.must_create && p.upload && p.offset == 0 && !p.ranged && !path.is_empty() &&
@@ -1980,6 +2072,29 @@ priv fn write_commands(mut cli: FtpClient, first: str, second: str, third: str =
     write_wire(cli.ctrl_fd, cli.control_tls, wire, FileMeter {}, cli.cfg.timeout)?
 }
 
+// Ask for both views before opening a data channel. A port reservation
+// never authorizes a RETR. Only a caller that has reconciled the two
+// replies and checked its local destination can consume it.
+priv fn source_views(mut cli: FtpClient, path: str, parent: str, mut listing: Option<str>, warm: bool) -> MlstProbe
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let status = "STAT $parent"
+    write_commands(mut cli, "MLST $path", status, "EPSV")?
+    errdefer { cli.unfinished_checks = true; cli.control_lost = true }
+    let record = cli.command_reply("MLST", FileMeter {})?
+    let view_reply = cli.command_reply(status, FileMeter {})?
+    if !query_complete(view_reply) { fail FtpError { msg: "Incomplete FTP status" } }
+    ready_for_next(mut cli)
+    if cli.control_lost { fail FtpError { msg: "Incomplete FTP reply for $path" } }
+    if warm {
+        listing = directory_reply(mut cli, parent, view_reply)?
+    } else if view_reply.code == 213 && view_reply.text.starts_with("213-Status of ") {
+        listing = status_body(view_reply, parent)
+        if listing is .None { fail FtpError { msg: "Invalid source folder reply for $path" } }
+    }
+    parse_probe(mut cli, path, move record)?
+}
+
 priv fn folder_probes(mut cli: FtpClient, path: str, other: str, prepare: bool = false) -> (MlstProbe, MlstProbe)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
@@ -2068,9 +2183,7 @@ priv fn check_timed_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, tim
     let watch = FileMeter {}
     errdefer { cli.unfinished_checks = true; cli.control_lost = true }
     let date = epoch_to_mfmt_utc(timestamp)
-    cli.write_request("MFMT $date ${stage.remote_path}", watch)?
-    cli.write_request("SIZE ${stage.remote_path}", watch)?
-    cli.write_request("MLST ${job.remote_path}", watch)?
+    write_commands(mut cli, "MFMT $date ${stage.remote_path}", "SIZE ${stage.remote_path}", "MLST ${job.remote_path}")?
     let set = cli.command_reply("MFMT", watch)?
     // Drain both reads after a complete refusal. Only a synchronized
     // control channel can be used to verify ownership during cleanup.

@@ -532,6 +532,23 @@ priv fn parse_command(args: Vec<str>, os: std.os.Os = std.os.target()) -> Launch
     launch
 }
 
+// Only the first ordinary binary transfer can use the grouped login.
+// Relative paths, resume, content verification and text conversions
+// retain their original sequence of checks.
+priv fn initial_scan(launch: Launch) -> FirstScan {
+    let opts = launch.opts
+    let pos = launch.pos
+    if pos.len() != 3 || opts.transfer_type != .Binary ||
+       opts.verify_sha256 || opts.conflict != .Overwrite { return .None }
+    if pos[0] == "upload" && pos[2].starts_with("/") {
+        return if pos[2] == "/" && !launch.batch_folders { .Upload } else { .Setup }
+    }
+    if pos[0] == "download" && pos[1].starts_with("/") {
+        return if parent_remote_dir(pos[1]) == "/" { .Download } else { .Setup }
+    }
+    .None
+}
+
 priv fn run_cli(launch: Launch) -> u8
     needs { std.sys.Env, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -540,7 +557,7 @@ priv fn run_cli(launch: Launch) -> u8
     let pos = launch.pos
     let cmd = pos[0]
     let res = try {
-        let first = scan_connection(cfg, ServerFeatures {}, opts.max_retries)?
+        let first = scan_connection(cfg, ServerFeatures {}, opts.max_retries, initial_scan(launch))?
         let feat = first.feat
         let mode_lbl = connection_mode(cfg, feat, opts)
         if cfg.verbose && first.control_tls != 0 { println_out("TLS certificate (protocol, cipher, expiry)   ${certificate_summary(first.control_tls)}") }

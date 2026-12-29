@@ -30,7 +30,7 @@ import performance_test as bench
 ADDRESS = "127.0.0.1"
 DOWNLOAD_ONLY = {"aria2c", "axel", "wget", "lftp-pget"}
 SINGLE_ONLY = DOWNLOAD_ONLY | {"ftplib", "kio", "busybox"}
-TOOLS = SINGLE_ONLY | {"curl", "rclone", "lftp", "ncftp", "ftp", "tnftp"}
+TOOLS = SINGLE_ONLY | {"winscp", "curl", "rclone", "lftp", "ncftp", "ftp", "tnftp"}
 FTPLIB = """
 import ftplib
 import sys
@@ -83,6 +83,22 @@ def invocation(o, port, local, env):
     streams = min(16, o.workers)
     put = o.direction == "upload"
     folder = o.files > 1
+    if o.wine:
+        # The trial directory is generated directly inside Wine's C: drive.
+        # Host installation paths never appear in a client script.
+        work = f"C:/{local.parent.name}"
+    if client == "winscp":
+        # /ini=nul disables saved sites, configuration and history. Use
+        # only generated names, outside the tree checked after the transfer.
+        op = "put" if put else "get"
+        script = local.parent / "transfers.txt"
+        script.write_bytes((
+            "option batch abort\r\noption confirm off\r\n"
+            f"open ftp://bench:temporary@{ADDRESS}:{port}/ -passive=on\r\n"
+            f"lcd {work}/local\r\n"
+            f"{op} -transfer=binary -preservetime payload\r\nexit\r\n").encode("ascii"))
+        return ["wine", "/winscp/WinSCP.com", "/ini=nul", "/nointeractiveinput",
+                f"/script={work}/transfers.txt"], b""
     if client == "curl":
         return curl_command(address, o.files, put, o.workers)
     if client == "rclone":
@@ -148,6 +164,9 @@ def invocation(o, port, local, env):
     if o.batch_folders:
         cmd.append("--batch-folders")
     paths = [str(local / "payload"), "/"] if put else ["/payload", str(local)]
+    if o.wine:
+        cmd[:1] = ["wine", "/client/miftp.exe"]
+        paths[0 if put else 1] = f"{work}/local" + ("/payload" if put else "")
     return [*cmd, o.direction, *paths], b""
 
 
@@ -240,11 +259,45 @@ def timings(stats, start, end):
     return info
 
 
+@contextmanager
+def private_wine():
+    """Start the Wine runtime outside the clock. Never import a host prefix or display."""
+    bench.private_loopback()
+    home = Path("/tmp/home")
+    home.mkdir(mode=0o700)
+    prefix = home / "prefix"
+    prefix.mkdir(mode=0o700)
+    os.environ.update(HOME=str(home), WINEPREFIX=str(prefix), DISPLAY=":87", USER="fixture",
+                      WINEDLLOVERRIDES="mscoree,mshtml=", WINEDEBUG="-all", XDG_RUNTIME_DIR=str(home))
+    xvfb = subprocess.Popen(["Xvfb", ":87", "-screen", "0", "1280x960x24", "-nolisten", "tcp",
+                             "-noreset", "-ac", "-extension", "GLX"], stdout=subprocess.DEVNULL)
+    try:
+        bench.wait(xvfb, lambda: subprocess.run(["xdotool", "getdisplaygeometry"],
+                                                capture_output=True).returncode == 0, 8)
+        subprocess.run(["wineserver", "-p90"], check=True, stdout=subprocess.DEVNULL, timeout=10)
+        try:
+            subprocess.run(["wine", "cmd.exe", "/c", "ver"], check=True, stdout=subprocess.DEVNULL, timeout=45)
+            yield prefix / "drive_c"
+        finally:
+            subprocess.run(["wineserver", "-k"], timeout=10, stdout=subprocess.DEVNULL)
+    finally:
+        xvfb.terminate()
+        xvfb.wait(timeout=10)
+
+
 def trial(o):
+    if o.wine:
+        with private_wine() as drive:
+            measure(o, drive)
+    else:
+        measure(o, "/tmp")
+
+
+def measure(o, storage):
     logging.basicConfig(level=logging.ERROR)
     bench.private_loopback()
     info = bench.calibrate_link(o.link, o.cc)
-    root = Path(tempfile.mkdtemp(dir="/tmp"))
+    root = Path(tempfile.mkdtemp(dir=storage))
     home, remote, local = root / "home", root / "server", root / "local"
     for path in (home, remote, local):
         path.mkdir(mode=0o700)
@@ -258,19 +311,22 @@ def trial(o):
         stamp = 1_600_000_000 + i
         os.utime(path, (stamp, stamp))
         originals[name] = (digest(path), stamp)
-    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "cfg"),
+    env = dict(os.environ, HOME=os.environ["HOME"] if o.wine else str(home), XDG_CONFIG_HOME=str(home / "cfg"),
                XDG_CACHE_HOME=str(home / "cache"))
     stats = dict(commands=Counter(), completed=Counter(), finished=0, connections={})
     with server(o, remote, stats) as port:
         cmd, stdin = invocation(o, port, local, env)
-        before = resource.getrusage(resource.RUSAGE_CHILDREN)
-        start = time.perf_counter()
-        child = subprocess.run(cmd, cwd=local, env=env, input=stdin, capture_output=True, timeout=o.timeout)
-        end = time.perf_counter()
-        after = resource.getrusage(resource.RUSAGE_CHILDREN)
-        if o.trace or child.returncode:
-            output = (child.stdout + child.stderr).decode(errors="replace")
-            print(output[-4500:].replace("temporary", "***"), file=sys.stderr)
+        # Wine services can keep a pipe open past the lifetime of the
+        # transfer process. Capture output to a file and time just the client.
+        with tempfile.TemporaryFile() as log:
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            start = time.perf_counter()
+            child = subprocess.run(cmd, cwd=local, env=env, input=stdin, stdout=log, stderr=log, timeout=o.timeout)
+            end = time.perf_counter()
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            if o.trace or child.returncode:
+                log.seek(max(0, log.tell() - 4500))
+                print(log.read().decode(errors="replace").replace("temporary", "***"), file=sys.stderr)
         if child.returncode:
             raise RuntimeError(f"Exit status {child.returncode}, commands {dict(stats['commands'])}")
         if o.server == "pyftpdlib":
@@ -286,7 +342,7 @@ def trial(o):
     print(json.dumps(info), flush=True)
 
 
-def isolated_command(root, spec, client, tools, modules, busybox):
+def isolated_command(root, spec, client, tools, modules, busybox, winscp=None):
     """Only the outside of shape_link may configure the private loopback."""
     (root / ".private").touch()
     binds = [(Path(__file__).resolve(), "/scripts/ftp_clients_test.py"),
@@ -301,10 +357,25 @@ def isolated_command(root, spec, client, tools, modules, busybox):
         binds.append((busybox, "/server-tool"))
     env = {"PYTHONPATH": "/scripts:/deps", "PYTHONDONTWRITEBYTECODE": "1", "PATH": "/tools/bin:/usr/bin",
            "HOME": "/tmp", "LANG": "C.UTF-8", "LD_LIBRARY_PATH": "/tools/lib", "TZ": "UTC"}
+    etc = Path("/etc")
+    if spec.get("wine"):
+        if client == "winscp":
+            binds += [(winscp / f"WinSCP.{ext}", f"/winscp/WinSCP.{ext}") for ext in ("com", "exe")]
+        # Match the private uid and gid assigned by shape_link().
+        etc = root / "etc"
+        etc.mkdir()
+        (etc / "fonts").mkdir()
+        (etc / "passwd").write_text("fixture:x:1000:1000:Test:/tmp/home:/bin/sh\n")
+        (etc / "group").write_text("fixture:x:1000:\n")
+        (etc / "nsswitch.conf").write_text("passwd: files\ngroup: files\nhosts: files\n")
+        (etc / "hosts").write_text("127.0.0.1 localhost\n")
+        binds.append((Path("/etc/fonts"), "/etc/fonts"))
     cmd = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
-           "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev",
+           "--ro-bind", "/usr", "/usr", "--ro-bind", etc, "/etc", "--proc", "/proc", "--dev", "/dev",
            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
            "--tmpfs", "/tmp", "--bind", root, "/bench", "--chdir", "/bench"]
+    if spec.get("wine"):
+        cmd += ["--dir", "/tmp/.X11-unix", "--dir", "/var/lib/xkb", "--tmpfs", "/run"]
     for src, dest in binds:
         cmd += ["--ro-bind", src, dest]
     for key, value in env.items():
@@ -336,6 +407,8 @@ def main():
     parser.add_argument("--tools", type=Path, help="Optional directory containing bin/ and lib/ for local clients")
     parser.add_argument("--server", choices=("pyftpdlib", "busybox"), default="pyftpdlib")
     parser.add_argument("--link", choices=sorted(set(bench.LINKS) - {"shifting"}), default="ethernet")
+    parser.add_argument("--wine", action="store_true", help="Use Windows MiFTP directories with miftp.exe in private Wine")
+    parser.add_argument("--winscp", type=Path, help="Portable WinSCP directory for the winscp client with --wine")
     parser.add_argument("--cc", choices=("bbr", "cubic"))
     parser.add_argument("--direction", choices=("upload", "download"), action="append")
     parser.add_argument("--runs", type=int, default=3)
@@ -353,6 +426,16 @@ def main():
     if not (1 <= o.workers <= 128 and 1 <= o.runs <= 50 and 1 <= o.files <= 100000 and o.size >= 1
             and 1 <= o.timeout <= 7200 and o.files * o.size <= 5 * 1024 ** 3):
         parser.error("Invalid workload")
+    if o.wine:
+        if set(o.clients) & (TOOLS - {"winscp"}):
+            parser.error("Keep native and Wine comparisons separate")
+        if any(not (Path(s) / "miftp.exe").is_file() for s in o.clients if s != "winscp"):
+            parser.error("--wine needs a directory containing miftp.exe for each MiFTP build")
+        if "winscp" in o.clients and (not o.winscp or not all(
+                (o.winscp / f"WinSCP.{ext}").is_file() for ext in ("com", "exe"))):
+            parser.error("Use --winscp with the directory containing WinSCP.com and WinSCP.exe")
+    elif "winscp" in o.clients or o.winscp:
+        parser.error("WinSCP requires --wine")
     names = [Path(s).name for s in o.clients]
     if len(set(names)) != len(names) or any(Path(s).name in TOOLS and s not in TOOLS for s in o.clients):
         parser.error("Choose a distinct name for each executable")
@@ -375,9 +458,10 @@ def main():
             batch = Path(client).name in batch_names and direction == "upload" and o.files > 1
             spec = dict(client=Path(client).name, server=o.server, files=o.files, size=o.size, workers=o.workers,
                         link=o.link, direction=direction, cc=o.cc, batch_folders=batch, trace=o.trace,
-                        timeout=o.timeout, run=run)
+                        timeout=o.timeout, run=run, wine=o.wine)
             with tempfile.TemporaryDirectory(prefix="miftp-compare-") as directory:
-                cmd = isolated_command(Path(directory), spec, client, tools, modules, busybox)
+                cmd = isolated_command(Path(directory), spec, client, tools, modules, busybox,
+                                       o.winscp.resolve() if o.winscp else None)
                 result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
             if result.returncode:
                 spec["failed"] = result.returncode

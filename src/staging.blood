@@ -341,10 +341,12 @@ priv fn can_group_publication_checks(cli: FtpClient, stage: FileJob, job: FileJo
     job.size > 0 && job.must_create && guard.missing && guard.digest.is_empty() &&
     guard.mode is .None && job.comparison.is_empty() && job.previous_hash.is_empty() &&
     job.expected_hash.is_empty() && first.remote_parent.is_empty() && !first.resume_target &&
-    creation_limit(before) == 0o777 && before is .Some(_) && !cli.directory_status.new_path.is_empty() &&
-    job.remote_path == cli.directory_status.new_path && cli.directory_status.confirmed &&
+    creation_limit(before) == 0o777 && before is .Some(_) &&
     cli.feat.size && !cli.size_unsupported && cli.feat.mfmt &&
-    can_probe_empty_folder(cli, job.remote_path) && literal_status_path(stage.remote_path) &&
+    ((cli.checked_destination == job.remote_path && !cli.checked_destination.is_empty() && direct_bulk_session(cli)) ||
+     (!cli.directory_status.new_path.is_empty() && job.remote_path == cli.directory_status.new_path &&
+      cli.directory_status.confirmed && can_probe_empty_folder(cli, job.remote_path))) &&
+    literal_status_path(stage.remote_path) &&
     parent_remote_dir(job.remote_path) == parent_remote_dir(stage.remote_path)
 }
 
@@ -394,6 +396,11 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
     if stamp is .Some(ts) {
         let (set, destination) = try { check_timed_upload(mut cli, stage, job, ts)? }
             catch { FtpError { msg } => {
+                // A cold CLI job owns no reconnectable queue row. Retire
+                // this login and let the sender prove any short prefix
+                // again on a clean connection before considering cleanup.
+                if !cli.checked_destination.is_empty() && cli.checked_destination == job.remote_path &&
+                   cli.unfinished_checks && cli.control_lost { fail FtpError { msg } }
                 owned = false
                 fail FtpError { msg: "$msg Left unchanged: ${stage.remote_path}" }
             } }
@@ -1254,6 +1261,11 @@ priv fn transfer_checked_file(
         stage_job(fresh, upload)
     } else { stage_job(job, upload) }
     let fresh_stage = !stage.reuse_stage && !first.claimed_stage
+    // A read-only LIST proved early data setup on this login for
+    // exactly one fresh destination. Never lend it to a later job.
+    if !upload || !fresh_stage || !job.must_create || job.remote_path != cli.checked_destination {
+        cli.checked_destination = ""
+    }
     let offset = previous_stage(mut cli, stage, upload, mut first, slots, slot, upload)?
     let wrong_prefix = false
     // Keep every completed source hash across retries. A resumed prefix
@@ -1279,7 +1291,8 @@ priv fn transfer_checked_file(
             // A short server copy and a late publication conflict can
             // also leave a different file at the temporary name. Only
             // clean up a prefix proven to belong to this transfer.
-            let uncertain = if sending {
+            let uncertain = if sending || (cli.unfinished_checks && cli.control_lost &&
+                               !cli.checked_destination.is_empty() && cli.checked_destination == job.remote_path) {
                 !discard_interrupted_upload(cli.cfg, cli.feat, stage, before, slots, slot, "")
             } else if cli.listing_denied {
                 let version = denied_stage_version(pending)

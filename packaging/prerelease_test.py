@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -133,6 +134,59 @@ define void @probe() {{
                     prepare(source, self.other)
         finally:
             os.chdir(previous)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "Needs Linux cc and zlib")
+    def test_parallel_launcher_checks_every_chunk_and_cleans_private_files(self):
+        # Exercise the real launcher, including the empty entry, multiple
+        # windows and a short final block. A fake child reports if it ran.
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        child = self.root / "client"
+        child.write_text("#!/bin/sh\nset -eu\n"
+                         'cd "$(dirname "$0")/.."\n'
+                         'test "$(wc -c < lib/empty)" = 0\n'
+                         'cmp lib/a "$1"\ncmp lib/b "$1"\ncmp lib/c "$1"\nprintf launched\n')
+        empty = self.root / "empty"
+        empty.touch()
+        source = self.root / "library"
+        source.write_bytes(bytes(range(251)) * 50001)
+        files = {"bin/miftp": child, "lib/empty": empty, **{f"lib/{c}": source for c in "abc"}}
+        manifest(self.root, files)
+        payload = self.root / "payload.bin"
+        (self.root / "payload.S").write_text('.section .rodata\n.globl miftp_payload\nmiftp_payload:\n'
+                                             '.incbin "payload.bin"\n.section .note.GNU-stack,"",@progbits\n')
+        launcher = Path(__file__).with_name("portable.c").resolve()
+        # Simulate thread creation failure and a memory limit smaller than
+        # a whole group, but sufficient for a single library.
+        (self.root / "limits.c").write_text(
+            "#include <errno.h>\n#include <stdlib.h>\n#include <pthread.h>\n"
+            "int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *v) "
+            "{ (void)t; (void)a; (void)f; (void)v; return EAGAIN; }\n"
+            "void *__real_malloc(size_t);\n"
+            "void *__wrap_malloc(size_t n) { return n > (14u << 20) ? NULL : __real_malloc(n); }\n")
+        binary = self.root / "start"
+
+        def build(*extra):
+            subprocess.run(["cc", "-std=c11", "-Os", "-pthread", "-I.", launcher, "payload.S",
+                            *extra, "-lz", "-o", binary], cwd=self.root, check=True)
+            result = subprocess.run([binary, source], cwd=self.root, capture_output=True, timeout=30,
+                                    env=dict(PATH=os.defpath, TMPDIR=str(tmp)))
+            self.assertEqual(list(tmp.iterdir()), [], result)
+            return result
+
+        for options in ([], ["limits.c", "-Wl,--wrap=pthread_create", "-Wl,--wrap=malloc"]):
+            result = build(*options)
+            self.assertEqual(result.returncode, 0, result)
+            self.assertEqual(result.stdout, b"launched")
+        # Corrupt the final stream after the launcher has unpacked earlier
+        # groups. It must refuse to launch and remove all prior output.
+        data = bytearray(payload.read_bytes())
+        data[-1] ^= 1
+        payload.write_bytes(data)
+        result = build()
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertFalse(result.stdout)
+        self.assertIn(b"Could not unpack", result.stderr)
 
     def test_reject_malformed_input_and_unsafe_bundle_names(self):
         with self.assertRaises(ValueError):

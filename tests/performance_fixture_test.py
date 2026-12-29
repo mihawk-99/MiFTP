@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import ftp_clients_test as compare
@@ -87,6 +88,47 @@ class ClientComparison(unittest.TestCase):
                 bench.main()
             self.assertEqual(error.exception.code, 2)
             popen.assert_not_called()
+
+    def test_windows_transfer_commands_use_only_the_generated_local_tree(self):
+        for direction in ("upload", "download"):
+            with self.subTest(direction=direction), tempfile.TemporaryDirectory() as work:
+                folder = Path(work) / "trial" / "local"
+                folder.mkdir(parents=True)
+                options = SimpleNamespace(client="winscp", direction=direction, wine=True,
+                                          files=7, workers=8, trace=False, batch_folders=False)
+                cmd, stdin = compare.invocation(options, 31000, folder, {})
+                self.assertEqual(cmd[:2], ["wine", "/winscp/WinSCP.com"])
+                self.assertIn("/ini=nul", cmd)
+                self.assertIn("/script=C:/trial/transfers.txt", cmd)
+                self.assertEqual(stdin, b"")
+                lines = (folder.parent / "transfers.txt").read_text().splitlines()
+                self.assertIn("open ftp://bench:temporary@127.0.0.1:31000/ -passive=on", lines)
+                self.assertIn("lcd C:/trial/local", lines)
+                verb = "put" if direction == "upload" else "get"
+                self.assertIn(f"{verb} -transfer=binary -preservetime payload", lines)
+                options.client = "miftp"
+                cmd, _ = compare.invocation(options, 31000, folder, {})
+                self.assertEqual(cmd[:2], ["wine", "/client/miftp.exe"])
+                self.assertEqual(cmd[-2:], ["C:/trial/local/payload", "/"] if direction == "upload"
+                                 else ["/payload", "C:/trial/local"])
+                self.assertNotIn(work, " ".join(cmd))
+
+    def test_wine_uses_private_settings_and_only_the_portable_client(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            client = root / "winscp"
+            spec = dict(link="routed", cc="cubic", wine=True)
+            command = compare.isolated_command(root, spec, "winscp", None, root, None, client)
+            self.assertIn("--unshare-all", command)
+            self.assertIn("--clearenv", command)
+            self.assertIn(root / "etc", command)
+            self.assertEqual(command.count("/etc"), 1)
+            self.assertNotIn(client, command)
+            for ext in ("com", "exe"):
+                index = command.index(client / f"WinSCP.{ext}")
+                self.assertEqual(command[index - 1], "--ro-bind")
+                self.assertEqual(command[index + 1], f"/winscp/WinSCP.{ext}")
+            self.assertNotIn("WINEPREFIX", command)
 
     def test_external_clients_start_only_inside_the_shaped_namespace(self):
         with tempfile.TemporaryDirectory() as work:

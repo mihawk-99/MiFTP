@@ -17,7 +17,10 @@
 
 struct component {
     const char *path;
-    unsigned long offset, compressed, size;
+    unsigned long first, begin, size;
+};
+struct block {
+    unsigned long offset, compressed, begin, size;
 };
 extern const unsigned char miftp_payload[];
 #include "manifest.h"
@@ -28,6 +31,7 @@ extern const unsigned char miftp_payload[];
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <bcrypt.h>
+#include <process.h>
 #include <sddl.h>
 #include <wchar.h>
 
@@ -155,6 +159,7 @@ static int execute(void) {
 }
 #else
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
@@ -232,15 +237,117 @@ static int execute(char **args) {
 }
 #endif
 
-static int unpack(const struct component *part) {
-    unsigned long len = part->size;
-    unsigned char *bytes = malloc(len ? len : 1);
-    if (!bytes) return 0;
-    const letter *file = location(part->path);
-    int ok = file && uncompress(bytes, &len, miftp_payload + part->offset, part->compressed) == Z_OK &&
-             len == part->size && write_file(file, bytes, len, !strcmp(part->path, "bin/miftp"));
-    free(bytes);
-    return ok;
+// Work on one bounded group of complete files at a time. Threads
+// write disjoint spans into memory. Only the main thread creates files,
+// manages paths, starts the child and performs cleanup.
+enum { WORKERS = 6, WINDOW = 32 << 20 };
+
+struct lane {
+    unsigned char *buffer;
+    size_t origin, first, end, step;
+    int ok;
+};
+
+static void inflate_lane(struct lane *lane) {
+    for (size_t i = lane->first; i < lane->end; i += lane->step) {
+        const struct block *b = &blocks[i];
+        // A zero-length component still checks its complete
+        // zlib stream. Do not point it into a neighboring output span.
+        unsigned char empty;
+        unsigned char *dst = b->size ? lane->buffer + (b->begin - lane->origin) : &empty;
+        unsigned long len = b->size ? b->size : 1;
+        if (uncompress(dst, &len,
+                       miftp_payload + b->offset, b->compressed) != Z_OK || len != b->size) return;
+    }
+    lane->ok = 1;
+}
+
+#ifdef _WIN32
+typedef HANDLE worker;
+static unsigned __stdcall run_lane(void *arg) {
+    inflate_lane(arg);
+    return 0;
+}
+static int start_lane(worker *thread, struct lane *lane) {
+    *thread = (HANDLE)_beginthreadex(NULL, 0, run_lane, lane, 0, NULL);
+    return *thread != NULL;
+}
+static void wait_lane(worker thread) {
+    if (WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0) _Exit(EXIT_FAILURE);
+    CloseHandle(thread);
+}
+static size_t processors(void) {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwNumberOfProcessors;
+}
+#else
+typedef pthread_t worker;
+static void *run_lane(void *arg) {
+    inflate_lane(arg);
+    return NULL;
+}
+static int start_lane(worker *thread, struct lane *lane) {
+    return !pthread_create(thread, NULL, run_lane, lane);
+}
+static void wait_lane(worker thread) {
+    if (pthread_join(thread, NULL)) _Exit(EXIT_FAILURE);
+}
+static size_t processors(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (size_t)n : 1;
+}
+#endif
+
+static int unpack_group(size_t *files, size_t end, unsigned char *buffer, size_t cpus) {
+    const struct component *first = &components[*files];
+    size_t stop = end == COUNT(components) ? COUNT(blocks) : components[end].first;
+    size_t count = stop - first->first;
+    if (count > WORKERS) count = WORKERS;
+    if (cpus && count > cpus) count = cpus;
+    struct lane lanes[WORKERS];
+    worker threads[WORKERS];
+    size_t active = 0;
+    for (size_t i = 0; i < count; ++i) {
+        lanes[i] = (struct lane){buffer, first->begin, first->first + i, stop, count, 0};
+        // Run the final lane and any unavailable threads inline.
+        if (i + 1 < count && start_lane(&threads[active], &lanes[i])) ++active;
+        else inflate_lane(&lanes[i]);
+    }
+    while (active) wait_lane(threads[--active]);
+    for (size_t i = 0; i < count; ++i)
+        if (!lanes[i].ok) return 0;
+    while (*files < end) {
+        const struct component *part = &components[(*files)++];
+        const letter *path = location(part->path);
+        if (!path || !write_file(path, buffer + (part->begin - first->begin), part->size,
+                                 !strcmp(part->path, "bin/miftp"))) return 0;
+    }
+    return 1;
+}
+
+static int unpack(size_t *files) {
+    const size_t cpus = processors();
+    while (*files < COUNT(components)) {
+        const size_t first = *files;
+        size_t end = first + 1;
+        while (end < COUNT(components) &&
+               components[end].begin - components[first].begin + components[end].size <= WINDOW) ++end;
+        unsigned char *bytes;
+        for (;;) {
+            size_t size = components[end - 1].begin - components[first].begin + components[end - 1].size;
+            bytes = malloc(size ? size : 1);
+            if (bytes) break;
+            // Low memory must not prevent an archive that fits one
+            // component at a time from starting as it did previously.
+            if (end == first + 1) return 0;
+            end = first + (end - first) / 2;
+        }
+        int ok = unpack_group(files, end, bytes, cpus);
+        free(bytes);
+        if (!ok) return 0;
+    }
+    return 1;
 }
 
 #ifdef _WIN32
@@ -263,9 +370,7 @@ int main(int argc, char **argv) {
         if (!dir || !make_folder(dir)) goto failed;
         ++made;
     }
-    while (files < COUNT(components)) {
-        if (!unpack(&components[files++])) goto failed;
-    }
+    if (!unpack(&files)) goto failed;
 #ifdef _WIN32
     result = execute();
 #else

@@ -61,6 +61,221 @@ class PublicationTest(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
 
+    def distant(self, change=None):
+        """Exercise the first-login path deterministically without a network shaper."""
+        commands = self.commands = []
+
+        class Distant(FTPHandler):
+            def pre_process_command(self, line, cmd, arg):
+                commands.append(cmd)
+                if cmd in ("USER", "FEAT"):
+                    time.sleep(.025)
+                if change and change(self, cmd, arg):
+                    return
+                return super().pre_process_command(line, cmd, arg)
+
+        return server(self.remote, Distant)
+
+    def test_distant_binary_transfer_preserves_bytes_and_time(self):
+        data = bytes(range(256)) * 8193 + b"\r\n\x00"
+        write(self.client, data, MIDDLE)
+
+        def grouped(handler, cmd, arg):
+            # Withhold TYPE's reply until its companion has arrived.
+            if cmd == "TYPE":
+                handler.waiting = arg
+                return True
+            if cmd == "OPTS" and getattr(handler, "waiting", None):
+                handler.ftp_TYPE(handler.waiting)
+                handler.waiting = None
+
+        with self.distant(grouped) as run:
+            result = run("upload", self.client, "/")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(self.commands.count("STOR"), 1)
+        self.assertEqual(self.commands.count("RNTO"), 1)
+        self.assertIn("LIST", self.commands)
+        self.assertNotIn("MLSD", self.commands)
+        self.assertEqual(self.target.read_bytes(), data)
+        self.assertEqual(self.target.stat().st_mtime, MIDDLE)
+        self.client.unlink()
+        with self.distant(grouped) as run:
+            result = run("download", "/report", self.local)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("STAT", self.commands)
+        self.assertNotIn("MLSD", self.commands)
+        self.assertEqual(self.commands.count("RETR"), 1)
+        self.assertEqual(self.client.read_bytes(), data)
+        self.assertEqual(self.client.stat().st_mtime, MIDDLE)
+
+    def test_distant_incomplete_setup_stops_before_writing(self):
+        write(self.client, b"new", MIDDLE)
+        for verb in ("FEAT", "TYPE", "OPTS", "XQUOTA", "MLST", "EPSV"):
+            for code in (150, 350):
+                def incomplete(handler, cmd, arg):
+                    if cmd == verb:
+                        handler.respond(f"{code} Pending.")
+                        return True
+
+                with self.subTest(verb=verb, code=code), self.distant(incomplete) as run:
+                    result = run("upload", self.client, "/")
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertIn(verb, self.commands)
+                    self.assertNotIn("STOR", self.commands)
+                    self.assertFalse(list(self.remote.iterdir()))
+
+    def test_distant_upload_checks_quota_again_after_login(self):
+        def limit(handler, cmd, arg):
+            if cmd == "XQUOTA":
+                total = 999999 if self.commands.count("XQUOTA") == 1 else 2
+                handler.respond(f"213-Quota\r\nDisk usage: 1\r\nDisk limit: {total}\r\n213 End.")
+                return True
+
+        write(self.client, b"new report", MIDDLE)
+        with self.distant(limit) as run:
+            result = run("upload", self.client, "/")
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertGreaterEqual(self.commands.count("XQUOTA"), 2)
+        self.assertNotIn("STOR", self.commands)
+        self.assertFalse(list(self.remote.iterdir()))
+
+    def test_distant_refusal_replays_only_a_listing(self):
+        write(self.client, b"upload", MIDDLE)
+        for verb in ("LIST", "STOR"):
+            for code in (425, 503):
+                def reject(handler, cmd, arg):
+                    if cmd == verb and self.commands.count(cmd) == 1:
+                        handler.respond(f"{code} Connect first.")
+                        return True
+
+                self.target.unlink(missing_ok=True)
+                with self.subTest(verb=verb, code=code), self.distant(reject) as run:
+                    result = run("upload", self.client, "/")
+                    self.assertEqual(self.commands.count("STOR"), 1, result)
+                    if verb == "LIST":
+                        self.assertEqual(self.commands.count("LIST"), 2)
+                        self.assertEqual(result.returncode, 0, result)
+                        self.assertEqual(self.target.read_bytes(), b"upload")
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result)
+                        self.assertNotIn("RNTO", self.commands)
+                        self.assertFalse(self.target.exists())
+
+    def test_distant_upload_requires_two_consistent_views(self):
+        write(self.client, b"new report", MIDDLE)
+        for fault in ("appeared", "link", "name", "changed_mode", "wrong_size"):
+            def inconsistent(handler, cmd, arg):
+                if cmd == "MLST" and arg == "/report" and fault in ("name", "changed_mode", "wrong_size"):
+                    name = "other" if fault == "name" else "report"
+                    mode = "600" if fault == "changed_mode" else "644"
+                    size = 6 if fault == "wrong_size" else 5
+                    handler.respond(f"250-Listing\r\n type=file;size={size};modify=20200101000000;"
+                                    f"unique=123;unix.mode={mode}; /{name}\r\n250 End.")
+                    return True
+                if cmd == "LIST" and fault in ("appeared", "link"):
+                    if fault == "link":
+                        self.target.symlink_to("absent")
+                    else:
+                        write(self.target, b"other", MIDDLE)
+
+            self.target.unlink(missing_ok=True)
+            if fault not in ("appeared", "link"):
+                write(self.target, b"other", MIDDLE)
+                self.target.chmod(0o644)
+            with self.subTest(fault=fault), self.distant(inconsistent) as run:
+                result = run("upload", self.client, "/")
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertNotIn("STOR", self.commands)
+                if fault == "link":
+                    self.assertTrue(self.target.is_symlink())
+                else:
+                    self.assertEqual(self.target.read_bytes(), b"other")
+
+    def test_distant_download_requires_consistent_parent_facts(self):
+        write(self.target, b"server", MIDDLE)
+        self.target.chmod(0o644)
+        for fault in ("link", "duplicate", "size", "mode", "empty", "partial", "directory", "pending", "refused"):
+            def status(handler, cmd, arg):
+                if cmd != "STAT" or arg != "/":
+                    return
+                row = "-rw-r--r-- 1 owner group 6 Jan 01 2020 report\r\n"
+                variants = {
+                    "link": "lrwxrwxrwx 1 owner group 6 Jan 01 2020 report -> other\r\n",
+                    "duplicate": row * 2, "size": row.replace(" 6 ", " 7 "),
+                    "mode": row.replace("rw-r--r--", "rw-------"),
+                    "empty": "", "partial": "-rw-r--r-- incomplete\r\n", "directory": "d" + row[1:],
+                }
+                if fault == "pending":
+                    handler.respond("350 Waiting.")
+                elif fault == "refused":
+                    handler.respond("502 Unsupported.")
+                else:
+                    handler.respond(f'213-Status of "/":\r\n{variants[fault]}213 End of status.')
+                return True
+
+            with self.subTest(fault=fault), self.distant(status) as run:
+                result = run("download", "/report", self.local)
+                self.assertIn("STAT", self.commands)
+                if fault == "refused":
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertIn("LIST", self.commands)
+                    self.assertEqual(self.client.read_bytes(), b"server")
+                else:
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertNotIn("RETR", self.commands)
+                    self.assertFalse(self.client.exists())
+
+    def test_distant_folder_still_checks_the_contents(self):
+        source = self.remote / "folder"
+        source.mkdir()
+        write(source / "report", b"inside", MIDDLE)
+        with self.distant() as run:
+            result = run("download", "/folder", self.local)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("STAT", self.commands)
+        # The compact parent check must not replace either view of the children.
+        self.assertEqual(self.commands.count("MLSD"), 1)
+        self.assertEqual(self.commands.count("LIST"), 1)
+        dest = self.local / "folder" / "report"
+        self.assertEqual(dest.read_bytes(), b"inside")
+        self.assertEqual(dest.stat().st_mtime, MIDDLE)
+
+    def test_distant_unfinished_publication_does_not_rename_or_delete_other_data(self):
+        write(self.client, b"upload", MIDDLE)
+        for verb in ("MFMT", "SIZE", "MLST"):
+            def unfinished(handler, cmd, arg):
+                if cmd == verb and "STOR" in self.commands and "USER" not in self.commands[self.commands.index("STOR"):]:
+                    stage, = self.remote.iterdir()
+                    write(stage, b"edited", MIDDLE)
+                    handler.respond("350 Not finished.")
+                    return True
+
+            with self.subTest(verb=verb), self.distant(unfinished) as run:
+                result = run("upload", self.client, "/")
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertEqual(self.commands.count("STOR"), 1)
+                self.assertNotIn("RNFR", self.commands)
+                self.assertNotIn("RNTO", self.commands)
+                self.assertNotIn("DELE", self.commands)
+                self.assertFalse(self.target.exists())
+                draft, = self.remote.iterdir()
+                self.assertEqual(draft.read_bytes(), b"edited")
+                draft.unlink()
+
+    def test_distant_upload_ambiguous_absence_uses_both_listings(self):
+        def denied(handler, cmd, arg):
+            if cmd == "MLST" and arg == "/report" and "STOR" not in self.commands:
+                handler.respond("550 Permission denied.")
+                return True
+
+        write(self.client, b"upload", MIDDLE)
+        with self.distant(denied) as run:
+            result = run("upload", self.client, "/")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("MLSD", self.commands)
+        self.assertIn("LIST", self.commands)
+        self.assertEqual(self.target.read_bytes(), b"upload")
+
     def test_retry_keeps_first_local_destination(self):
         write(self.target, b"server", MIDDLE)
         client = self.client

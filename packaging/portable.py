@@ -21,7 +21,9 @@ from build_windows import compiler, compile_resources, copy_dependencies
 def manifest(work, files):
     """Generate trusted, bounded paths, never parse paths from an external archive."""
     dirs, names = set(), set()
-    items = []
+    items, spans = [], []
+    cursor = 0
+    chunk = 1 << 20
     with (work / "payload.bin").open("wb") as data:
         for name, source in sorted(files.items()):
             parts = name.split("/")
@@ -32,16 +34,30 @@ def manifest(work, files):
                 raise ValueError(f"Invalid portable component {name!r}")
             names.add(name.lower())
             dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
-            content = source.read_bytes()
-            block = zlib.compress(content, level=9)
-            items.append(f'    {{ "{name}", {data.tell()}, {len(block)}, {len(content)} }},\n')
-            data.write(block)
-            if len(content) > 256 << 20 or data.tell() > 512 << 20:
+            size = source.stat().st_size
+            if size > 256 << 20 or cursor + size > 2 << 30:
+                raise ValueError(f"Oversize portable component {name!r}")
+            # Keep even the largest library parallel. Each independent
+            # stream retains zlib's checksum and an exact output length.
+            items.append(f'    {{ "{name}", {len(spans)}, {cursor}, {size} }},\n')
+            with source.open("rb") as src:
+                for offset in range(0, max(1, size), chunk):
+                    part = src.read(chunk)
+                    if len(part) != min(size - offset, chunk):
+                        raise ValueError(f"Size changed while packaging {name!r}")
+                    block = zlib.compress(part, level=9)
+                    spans.append(f'    {{ {data.tell()}, {len(block)}, {cursor}, {len(part)} }},\n')
+                    data.write(block)
+                    cursor += len(part)
+                if src.read(1):
+                    raise ValueError(f"Size changed while packaging {name!r}")
+            if data.tell() > 512 << 20:
                 raise ValueError(f"Oversize portable component {name!r}")
     text = "static const char *const folders[] = {\n"
     text += "".join(f'    "{folder}",\n' for folder in sorted(dirs))
     text += "};\nstatic const struct component components[] = {\n"
-    (work / "manifest.h").write_text(text + "".join(items) + "};\n", encoding="ascii")
+    text += "".join(items) + "};\nstatic const struct block blocks[] = {\n"
+    (work / "manifest.h").write_text(text + "".join(spans) + "};\n", encoding="ascii")
 
 
 def components(stage, system):
@@ -88,7 +104,7 @@ def package(stage, target, system, prefix=None, *, arch=None, mac_signer=None):
             if arch == "arm64":
                 link.extend(["-fuse-ld=lld", "-rtlib=compiler-rt"])
         elif system == "linux":
-            link = ["-Wl,-Bstatic", "-lz", "-Wl,-Bdynamic", "-Wl,-z,relro,-z,now", "-s"]
+            link = ["-pthread", "-Wl,-Bstatic", "-lz", "-Wl,-Bdynamic", "-Wl,-z,relro,-z,now", "-s"]
         else:
             if arch:
                 flags = ["-arch", arch]

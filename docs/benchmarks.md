@@ -5,6 +5,83 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 29 · Startup and transfers on high-latency connections
+
+On a simulated 100 ms route, grouping independent requests cut about **0.9 seconds off an upload** and **0.8 seconds off a download** of a 256 MiB file. The savings came from fewer waits during login, file inspection and publication. For example, in the BBR upload the data phase took 3.266 s with the change and 3.267 s without it.
+
+### Starting with a disconnected client
+
+The wider comparison used a development build with grouped requests. Each time below is the median of three fresh command-line invocations, in seconds. Timing starts before the process launches and ends after exit. The [comparison driver](../tests/ftp_clients_test.py) alternated launch order, checked both copies against the original SHA-256 digest and counted matching modification times. All 150 transfers passed the content checks. A dash means the test used that client only for downloads.
+
+| Client | BBR upload | BBR download | CUBIC upload | CUBIC download | File time preserved |
+|---|---:|---:|---:|---:|---|
+| MiFTP, grouped requests | 4.698 | 4.107 | 4.774 | **4.623** | Both |
+| MiFTP [31d2b7d](https://github.com/mihawk-99/MiFTP/commit/31d2b7dd360870d3bb7793150b657b7aa2f16969) | 5.602 | 4.892 | 5.671 | 5.422 | Both |
+| lftp | 4.782 | 4.791 | 5.343 | 5.355 | Both |
+| NcFTP | 4.775 | 4.670 | 5.333 | 5.242 | Both |
+| rclone | 5.021 | 5.245 | 5.591 | 11.488 | Both |
+| tnftp | 4.372 | 4.470 | 4.931 | 5.044 | Download |
+| curl | 4.193 | 4.181 | 4.786 | 4.748 | Neither |
+| BusyBox | **4.170** | 4.169 | **4.739** | 4.742 | Neither |
+| GNU ftp | 4.271 | 4.169 | 4.838 | 4.745 | Neither |
+| Python ftplib | 4.195 | **4.095** | 4.767 | 4.642 | Neither |
+| KIO | 6.719 | 6.226 | 7.285 | 6.942 | Neither |
+| Wget | — | 4.281 | — | 4.848 | No |
+| aria2c | — | 5.143 | — | 10.168 | Yes |
+| lftp pget | — | 5.040 | — | 5.456 | Yes |
+
+The comparison used plain FTP, a new name at the server root and 256 MiB plus 11 bytes. Each private loopback network had a 1 Gbit/s limit, 1500-byte MTU and a route locked to one TCP algorithm. The client and pyftpdlib 2.0.1 ran on the same Linux x86-64 machine. The results reflect the options the driver used. Timestamps, temporary names and publication checks vary by client. Small differences can disappear between runs.
+
+After adding the compatibility checks, we paired the final build with 31d2b7d again while other builds and tests shared the machine. The new build finished sooner in **11 of 12 pairs**. All 24 files matched their original bytes and times. One BBR upload took 5.759 s against the earlier build’s 5.723 s.
+
+| Final comparison | 31d2b7d median | Updated median | Less time |
+|---|---:|---:|---:|
+| BBR upload | 5.900 s | 4.815 s | 18.4% |
+| BBR download | 5.030 s | 4.156 s | 17.4% |
+| CUBIC upload | 6.040 s | 4.934 s | 18.3% |
+| CUBIC download | 5.495 s | 4.627 s | 15.8% |
+
+### Folders and connected desktops
+
+- With 256 files of 1 KiB each on a 40 ms, 100 Mbit/s route, the new command-line client downloaded the folder in **4.570 s**. The previous build took **4.922 s** and rclone took **4.821 s**. All three preserved every modification time. MiFTP's grouped upload took **6.375 s**, down from **6.475 s**.
+- With an open desktop connection, a 64 MiB download on the 100 ms BBR route finished in **1.888 s** with grouped requests, **2.090 s** with the previous build and **1.984 s** with RustFXP 0.1.4 Quick. Times run from the keyboard action until the file is ready. MiFTP still checks both the selected entry and its parent listing.
+- As a baseline on a second server, the previous build and FileZilla 3.72.1 transferred a single 256 MiB file to and from ftpsrv on the 100 ms BBR route. MiFTP took **5.029 s up** and **4.464 s down**. FileZilla took **6.202 s up** and **6.487 s down**. This server supports multiple streams per file. The grouped login change leaves its connection sequence unchanged.
+
+These are medians of three trials per cell. The desktop and folder comparisons used development builds with the corresponding changes enabled. They exclude time spent setting up the simulated network. Results on real networks, other servers and other operating systems can differ.
+
+### One-file Linux startup
+
+Using the same application and libraries in both packages, the parallel launcher reduced median time to print the version from **321 ms to 129 ms** over 21 runs per package. The package grew from 34,850,968 to 34,904,216 bytes. The application and test server shared four physical CPU cores and their SMT siblings. The driver rotated the two packages and a raw executable after one warm-up per build.
+
+With the same packages, a 1 MiB file plus 11 bytes on the 1 ms Ethernet profile took **170 ms to upload** and **160 ms to download**, including startup. The earlier launcher took **367 ms** and **355 ms** respectively. Each time is the median of 11 verified runs. These are launch and transfer times together.
+
+### Reproduce the high-latency checks
+
+Use separate basenames for the current and previous binaries. The TCP profiles require the corresponding algorithms to be enabled on the test host.
+
+```sh
+for cc in bbr cubic
+do
+  python3 tests/ftp_clients_test.py ./miftp ./miftp-31d2b7d curl lftp ncftp \
+    ftplib rclone busybox ftp tnftp wget aria2c lftp-pget kio \
+    --cc "$cc" --link routed --size 268435467 --runs 3 --timeout 93
+done
+
+python3 tests/ftp_clients_test.py ./miftp ./miftp-31d2b7d rclone \
+  --files 256 --size 1024 --direction download --link broadband --runs 3
+
+python3 tests/performance_test.py --action --case large-file --large-mib 64 \
+  --link routed --fixed-cc bbr --direction download --runs 3 --no-filezilla \
+  --rustfxp /path/to/rustFXP ./miftp ./miftp-31d2b7d
+```
+
+The comparison driver can also run Windows executables under Wine. Give it a directory containing `miftp.exe` and a portable WinSCP directory with `WinSCP.com` and `WinSCP.exe`. It starts a fresh Wine profile and private display outside each time measurement. Wine results should be reported separately from native Windows results.
+
+```sh
+python3 tests/ftp_clients_test.py ./windows-build winscp --wine --winscp /path/to/WinSCP \
+  --files 16 --size 8177 --link broadband --batch-folders --runs 1
+```
+
 ## December 29 · Publishing a new folder of small files
 
 MiFTP can upload a new folder to a temporary name, check the finished inventory, then publish it with one rename. This is automatic for eligible desktop jobs. For a command-line upload, use [`--batch-folders`](linux.md). The usual command-line mode continues to publish one file at a time.
