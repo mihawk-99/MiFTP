@@ -135,7 +135,13 @@ static void check_timeout(void)
         DWORD value = 0;
         int length = sizeof value;
         assert(getsockopt(fd, SOL_SOCKET, option, (char *)&value, &length) == 0);
-        assert(length == sizeof value && value == 100);
+        assert(length == sizeof value && value == 30000);
+        if (sending) {
+            int bytes = 0;
+            length = sizeof bytes;
+            assert(getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&bytes, &length) == 0);
+            assert(length == sizeof bytes && bytes >= 1024 * 1024);
+        }
 #else
         struct timeval value = {0};
         socklen_t length = sizeof value;
