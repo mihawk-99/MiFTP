@@ -58,10 +58,25 @@ priv fn storage(mut cli: FtpClient, path: str) -> Option<Capacity>
 {
     if cli.sftp != 0 { return sftp_capacity(cli, path) }
     let available: Option<u64> = .None
-    if cli.feat.avbl && space_reply(mut cli, "AVBL $path")? is .Some(r) && r.text.len() > 4 {
-        available = parse_u64_prefix(r.text[4..])
+    let quota: Option<FtpReply> = .None
+    if cli.long_rtt && cli.feat.avbl && cli.feat.xquota && reusable_range_login(cli) {
+        errdefer { cli.incomplete_space = true }
+        let (volume, account) = range_queries(mut cli, "AVBL $path", "XQUOTA $path")?
+        if volume.code == 213 {
+            if !volume.text.starts_with("213 ") { fail FtpError { msg: "Incomplete FTP storage reply" } }
+            available = parse_u64_prefix(volume.text[4..])
+        }
+        if account.code == 213 {
+            if !account.text.starts_with("213-") { fail FtpError { msg: "Incomplete FTP storage reply" } }
+            quota = .Some(move account)
+        }
+    } else {
+        if cli.feat.avbl && space_reply(mut cli, "AVBL $path")? is .Some(r) && r.text.len() > 4 {
+            available = parse_u64_prefix(r.text[4..])
+        }
+        if !cli.no_quota && (cli.feat.xquota || available is .None) { quota = space_reply(mut cli, "XQUOTA $path")? }
     }
-    if !cli.no_quota && (cli.feat.xquota || available is .None) && space_reply(mut cli, "XQUOTA $path")? is .Some(q) {
+    if quota is .Some(q) {
         let usage: Option<u64> = .None
         let limit: Option<u64> = .None
         for line in q.text.lines() {

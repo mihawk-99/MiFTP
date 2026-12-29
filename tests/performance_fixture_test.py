@@ -28,6 +28,20 @@ class IsolatedLink(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.filezilla(home, local, 31000, 8, ftps=True, plain=True)
 
+    def test_native_server_stays_private_and_uses_the_same_remote_path(self):
+        import xml.etree.ElementTree as xml
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            bench.filezilla(home, home / "local", 31000, 8, plain=True, remote=Path("/bench/a & b/ftp"))
+            tree = xml.parse(home / ".config/filezilla/sitemanager.xml")
+            self.assertEqual(tree.findtext(".//RemoteDir"), "1 0 5 bench 5 a & b 3 ftp")
+        with patch.object(bench.socket, "if_nameindex", return_value=[(1, "lo"), (2, "eth0")]), \
+                patch.object(bench.subprocess, "Popen") as start:
+            with self.assertRaises(RuntimeError), bench.ftpsrv_endpoint(Path("/"), "routed"):
+                self.fail("Native server started outside the test namespace")
+            start.assert_not_called()
+
     def test_new_login_can_replace_a_finished_transfer_without_raising_peak(self):
         stats = dict(connections={})
         active = set()

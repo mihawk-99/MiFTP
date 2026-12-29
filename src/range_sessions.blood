@@ -1,0 +1,123 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A bounded snapshot can veto a fast preflight, never authorize a
+// write. Keep it on the exact connection which read the folder.
+priv struct RangeView {
+    path: str = ""
+    names: Vec<str> = []
+}
+
+priv fn remember_range_view(mut cli: FtpClient, folder: str, entries: Vec<RemoteEntry>, limited: bool) {
+    cli.range_view = RangeView {}
+    if limited || !cli.long_rtt || !cli.feat.size || !reusable_range_login(cli) || entries.len() > 1024 { return }
+    let total = 0u64
+    for entry in entries {
+        total += entry.name.len()
+        if total > 65536 { return }
+    }
+    cli.range_view.path = folder.clone()
+    for entry in entries { cli.range_view.names.push(entry.name.clone()) }
+}
+
+// Reserve the scanner and at most one secondary stream while a single
+// fresh binary upload checks the path, disk space and current target.
+// The peer cannot start a transfer before discovery has succeeded.
+priv fn reserve_range_peer(cli: FtpClient, job: SolJob, opts: EngineOptions, slots: TransferSlots, meter: TransferMeter) -> bool {
+    if !cli.long_rtt || !reusable_range_login(cli) || !slots.adaptive.load(.Acquire) || !(job.op is .Upload) ||
+       !reusable_scan(cli, job, meter) || job.sizes.len() != 1 || job.sizes[0] <= MIN_RANGE_BYTES || job.approved ||
+       !(opts.transfer_type is .Binary) || !(selection_origin(job, 0) is .Some(origin) && !origin.dir) ||
+       has_exclusions(job.filters) || file_stopped(row_meter(meter, 0)) { return false }
+    let limit = flow_limit(slots, meter.quota, true)
+    if file_streams(opts, job.feat, true, job.sizes[0], 1, limit) < 2 { return false }
+    prepare_scan(meter, slots, true, 1)
+    meter.preparing.load(.Acquire) == 1 && reserve_streams(slots, 1, limit) == 1
+}
+
+priv fn close_range_peer(move peer: Option<Result<FtpClient, FtpError>>)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks }
+{
+    if move peer is .Some(result) {
+        if move result is .Ok(cli) { FtpClient.close(move cli) }
+    }
+}
+
+// The stream budget was already reserved. Overlap independent logins
+// with the lead connection rechecking the destination. Do not request
+// any data on a peer before the source and allocation checks succeed.
+priv struct RangePeers {
+    ready: std.sync.Mutex<Vec<Result<FtpClient, FtpError>>> = std.sync.Mutex.new<Vec<Result<FtpClient, FtpError>>>(Vec.new_linear())
+}
+
+// No range has started. Repartition across the logins that the
+// server accepted. Preserve any other error for the slice retry policy.
+priv fn accept_range_peer(peers: RangePeers, move login: Result<FtpClient, FtpError>, mut refused: u64) {
+    match move login {
+        .Ok(cli) => peers.ready.with { mut ready => ready.push_linear(.Ok(move cli)) },
+        .Err(err) => {
+            if busy_login(err.msg) { refused += 1 }
+            else { peers.ready.with { mut ready => ready.push_linear(.Err(move err)) } }
+        },
+    }
+}
+
+priv fn end_range_peers(move peers: RangePeers) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
+    let RangePeers { ready } = move peers
+    for result in move std.sync.Mutex.into_inner(move ready) {
+        if move result is .Ok(cli) { FtpClient.close(move cli) }
+    }
+}
+
+priv fn open_range(cfg: ServerConfig, feat: ServerFeatures, peers: RangePeers, carry: BrowserLogin,
+                   index: u64, attempt: u64) -> FtpClient
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    // A retry must start on a clean control connection. Never reuse
+    // the socket that lost a data reply or failed an ownership check.
+    if attempt > 0 { return move FtpClient.connect(cfg, feat)? }
+    if index == 0 { return move range_login(cfg, feat, .Some(carry))? }
+    let result = peers.ready.with { mut pending => try pending.pop_linear() }
+    if move result is .Ok(connection) {
+        match move connection {
+            .Ok(cli) => return move cli,
+            .Err(FtpError { msg }) => fail FtpError { msg },
+        }
+    }
+    move FtpClient.connect(cfg, feat)?
+}
+
+// Only hand off ftpsrv's known, direct binary control session. Other
+// servers may require their original login order or session setup.
+priv fn reusable_range_login(cli: FtpClient) -> bool {
+    cli.ftpsrv_turbo && cli.cfg.protocol == "ftp" && !cli.cfg.compress && !cli.feat.pret &&
+    cli.cfg.encoding == "UTF-8" && reusable_control(cli, true) && !cli.control_lost &&
+    !cli.unfinished_checks && !cli.incomplete_space && cli.rx_pos == cli.rx_buf.len()
+}
+
+// Reserve a single control connection within this file. No data
+// socket or outstanding reply may travel to the next step.
+priv fn save_range_login(carry: BrowserLogin, move cli: FtpClient)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks }
+{
+    if !reusable_range_login(cli) {
+        FtpClient.close(move cli)
+        return
+    }
+    let previous = carry.session.with { mut saved => std.mem.replace(mut saved, .Some(move cli)) }
+    if move previous is .Some(prior) { FtpClient.close(move prior) }
+}
+
+priv fn range_login(cfg: ServerConfig, feat: ServerFeatures, carry: Option<view BrowserLogin>) -> FtpClient
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio } fails { FtpError }
+{
+    if carry is .Some(pool) {
+        let held = pool.session.with { mut saved => std.mem.replace(mut saved, .None) }
+        if move held is .Some(cli) {
+            if cli.cfg == cfg && cli.feat == feat { return move cli }
+            FtpClient.close(move cli)
+        }
+    }
+    move FtpClient.connect(cfg, feat)?
+}

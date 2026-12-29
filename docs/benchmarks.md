@@ -5,6 +5,48 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 29 · Large files on ftpsrv
+
+On a simulated **100 ms, 1 Gbit/s** connection to a server that supports parallel uploads, MiFTP finished a 4 GiB upload in **40.33 seconds**. FileZilla took **71.00 seconds**. Both runs in opposite orders favored MiFTP. This result depends on the server. The standard FTP tests below cover a different server and show much smaller gaps.
+
+MiFTP reused an authenticated connection, started a second login during folder and free space checks, then uploaded two separate parts of one file. It checked the temporary file and the destination again before renaming. Both clients could use up to eight workers. FileZilla used its normal single-file upload. The clock started with the transfer action on an already connected desktop and stopped when the final name, length and modification time were visible. The test also checked every byte and MiFTP’s saved queue outcome.
+
+| Simulated route and transfer | MiFTP | FileZilla 3.72.1 | MiFTP finished first |
+| --- | ---: | ---: | ---: |
+| 100 ms, 1 Gbit/s · 1 GiB upload | **12.018 s** | 19.127 s | 3 of 3 |
+| 100 ms, 1 Gbit/s · 4 GiB upload | **40.329 s** | 70.997 s | 2 of 2 |
+| 100 ms, 1 Gbit/s, both using CUBIC · 1 GiB upload | **13.943 s** | 19.102 s | 3 of 3 |
+| 80 ms, 500 → 80 → 500 Mbit/s · 256 MiB upload | 9.790 s | **8.773 s** | 0 of 3 |
+| 80 ms, 250 Mbit/s, jitter and 0.02% loss · 256 MiB upload | **11.327 s** | 12.115 s | 3 of 4 |
+| 40 ms, 100 Mbit/s · 128 MiB upload | 12.675 s | **12.146 s** | 0 of 3 |
+| 100 ms, 1 Gbit/s · 256 MiB download | **5.528 s** | 6.540 s | 3 of 3 |
+
+FileZilla finished sooner in every run on the 100 Mbit/s route and when the link slowed to 80 Mbit/s for three seconds. In the latter case, the median 95th percentile response time reached 1,313 ms for MiFTP and 657 ms for FileZilla. On the 100 Mbit/s route the first disk allocation on the server took 0.99 seconds in MiFTP and 0.71 in FileZilla. Downloading also exposed a trade-off. On the 1 Gbit/s route MiFTP finished sooner, but the median of the 95th percentile probe times during the download rose to 360 ms against 110 ms for FileZilla.
+
+The previous MiFTP revision took 23.897 seconds for the 1 GiB upload. With the new version, the median loaded round trip was 105 ms and the median of the runs’ 95th percentiles was 109 ms. For the previous revision those figures were 100 and 377 ms. Each probe exchanged one byte on a separate connection while the server was writing. These are Linux desktop medians on a private packet simulator with a 1,500-byte MTU. Each file includes 11 extra bytes for an uneven final block.
+
+The paired tests used Linux binary `81074f22c462` (SHA-256 prefix). After source cleanup, binary `20d5847621fd` repeated the 1 GiB upload in 11.96 seconds (median of two runs) and the 4 GiB upload in 40.30 seconds (one run). Those additional checks are separate from the table.
+
+### Repeat the ftpsrv comparison
+
+Use a Linux build of ftpsrv with the parallel transfer commands enabled. The server here had SHA-256 prefix `d5280ad620dd`. The test runs the server inside its own private network and uses temporary settings and generated files. Both clients use binary transfers over explicitly plain FTP. Supply the server executable as `FTPSRV_BIN`.
+
+```sh
+compare_ftpsrv() {
+    python3 tests/performance_test.py ./miftp --ftpsrv "$FTPSRV_BIN" --filezilla-plain \
+        --case large-file --workers 8 --action --probe-rtt "$@"
+}
+compare_ftpsrv --direction upload --link routed --large-mib 1024 --runs 3
+compare_ftpsrv --direction upload --link routed --large-mib 4096 --runs 2
+compare_ftpsrv --direction upload --link routed --large-mib 1024 --fixed-cc cubic --runs 3
+compare_ftpsrv --direction upload --link shifting --large-mib 256 --runs 3
+compare_ftpsrv --direction upload --link variable --large-mib 256 --runs 4
+compare_ftpsrv --direction upload --link broadband --large-mib 128 --runs 3
+compare_ftpsrv --direction download --link routed --large-mib 256 --runs 3
+```
+
+To set a fixed number of streams for an experiment, add `--fixed-streams N`. The comparisons above kept adaptive concurrency enabled. In an isolated Wine test the Windows x86-64 executable also uploaded and downloaded 100 MiB plus 11 bytes with verification on and retries off. The file digest and modification time matched in both directions.
+
 ## December 29 · Uploads with matching connection settings
 
 With both clients set to plain FTP and the same TCP algorithm, MiFTP finished a **1 GiB upload in 11.32 seconds** on a simulated 100 ms, 1 Gbit/s connection. FileZilla 3.72.1 took **13.08 seconds**. MiFTP finished first in each of six rounds. Its slowest run took 11.41 seconds and FileZilla’s fastest took 12.18.

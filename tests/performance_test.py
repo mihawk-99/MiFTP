@@ -673,7 +673,57 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, 
         stats["compressed_bytes"] = sum(FTP.wire)
 
 
-def filezilla(home, local, port, workers, ftps=False, plain=False):
+@contextmanager
+def ftpsrv_endpoint(remote, link):
+    """Run the native server only on the private benchmark network."""
+    private_loopback()
+    import ctypes
+    import select
+    libc = ctypes.CDLL(None, use_errno=True)
+    # A server outside Python cannot supply command counters. Wait until
+    # the remote directory has actually been read, even on noatime mounts.
+    watch = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    if watch < 0:
+        raise OSError(ctypes.get_errno(), "inotify_init1")
+    try:
+        if libc.inotify_add_watch(watch, os.fsencode(remote), 1) < 0:  # IN_ACCESS
+            raise OSError(ctypes.get_errno(), "inotify_add_watch")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        def opened():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                    return sock.recv(4).startswith(b"220")
+            except OSError:
+                return False
+
+        def listed():
+            if not select.select([watch], [], [], 0)[0]:
+                return False
+            # Both clients finish the listing and quota checks before
+            # selection. This delay is outside the transfer timer.
+            time.sleep(1.5 + .000024 * LINKS.get(link, (0,))[0])
+            return True
+
+        server = subprocess.Popen(["/ftpsrv", "-p", str(port)], cwd=remote.parent,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            wait(server, opened)
+            yield port, listed
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+    finally:
+        os.close(watch)
+
+
+def filezilla(home, local, port, workers, ftps=False, plain=False, remote=Path("/")):
     if ftps and plain:
         raise ValueError("A plain FTP site cannot represent FTPS")
     config = home / ".config/filezilla"
@@ -706,11 +756,12 @@ def filezilla(home, local, port, workers, ftps=False, plain=False):
         # FileZilla's ftp:// URL still attempts AUTH TLS on each login.
         # Protocol 6 selects an explicitly plain site in this private home.
         password = base64.b64encode(b"temporary").decode("ascii")
+        encoded = "1 0" + "".join(f" {len(part)} {part}" for part in remote.parts[1:])
         (config / "sitemanager.xml").write_text(f"""<FileZilla3><Servers><Server>
 <Host>127.0.0.1</Host><Port>{port}</Port><Protocol>6</Protocol><Type>0</Type>
 <User>bench</User><Pass encoding="base64">{password}</Pass><Logontype>1</Logontype>
 <PasvMode>MODE_PASSIVE</PasvMode><EncodingType>Auto</EncodingType><Name>Loopback</Name>
-<LocalDir>{escape(str(local))}</LocalDir><RemoteDir>1 0</RemoteDir></Server></Servers></FileZilla3>""")
+<LocalDir>{escape(str(local))}</LocalDir><RemoteDir>{escape(encoded)}</RemoteDir></Server></Servers></FileZilla3>""")
         return ["filezilla", "-a", str(local), "-c", "0/Loopback"]
     scheme = "ftpes" if ftps else "ftp"
     return ["filezilla", "-a", str(local), f"{scheme}://bench:temporary@127.0.0.1:{port}/"]
@@ -726,22 +777,18 @@ def trigger(key):
     return start
 
 
-def start_miftp(child, collect, upload):
+def start_miftp(child, listed, upload):
     window = wait(child, lambda: run("xdotool", "search", "--onlyvisible", "--name",
                                      "MiFTP$", check=False)).splitlines()[-1]
     run("xdotool", "windowfocus", window)
-    wait(child, lambda: collect()["commands"]["XQUOTA"])
+    wait(child, listed)
     time.sleep(.35)
     source, target = ("Left", "Right") if upload else ("Right", "Left")
     run("xdotool", "key", "--delay", "60", source, "End", "ctrl+c", target)
     return trigger("ctrl+v")
 
 
-def start_folder(child, collect, upload, action):
-    def listed():
-        commands = collect()["commands"]
-        return commands["MLSD"] or commands["LIST"]
-
+def start_folder(child, listed, upload, action):
     window = wait(child, lambda: run("xdotool", "search", "--onlyvisible", "--name",
                                      "FileZilla$", check=False)).splitlines()[-1]
     run("xdotool", "windowmove", window, "0", "0", "windowsize", window, "1250", "900",
@@ -812,7 +859,7 @@ def same_bytes(source, target):
 
 def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False, nagle=False,
           process_server=False, action=False, wide=CASES["wide"], subfolders=0, link=None, compression=(),
-          large_mib=None, probe_rtt=False, downlink=0, filezilla_plain=False):
+          large_mib=None, probe_rtt=False, downlink=0, filezilla_plain=False, ftpsrv=None, fixed_streams=None):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -912,7 +959,9 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         timing["scaled_server"] = True
     if nagle:
         timing["nagle"] = True
-    if process_server:
+    if ftpsrv:
+        server = ftpsrv_endpoint(remote, link)
+    elif process_server:
         timing["process_server"] = True
         if delay:
             timing["command_delay_ms"] = delay * 1000
@@ -921,9 +970,16 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         server = endpoint(remote, stats, delay, rate, case, wait_refresh, nagle, scaled, bool(compression))
     with server as (port, collect), latency_probe(probe_rtt) as samples:
         fz = client == "FileZilla"
-        cmd = (filezilla(home, local, port, workers, case in TLS_CASES, filezilla_plain) if fz else
+        cmd = (filezilla(home, local, port, workers, case in TLS_CASES, filezilla_plain, remote if ftpsrv else Path("/")) if fz else
                miftp(client, home, local, port, workers, upload, cli, case in TLS_CASES, verify,
                      list(zip(names, sizes)) if selection else None, recovered, case in ADMISSION, action))
+        if ftpsrv and not fz:
+            cmd.remove("--no-turbo")
+            if fixed_streams is None:
+                cmd.remove("--fixed-workers")
+            else:
+                cmd[1:1] = ["-s", str(fixed_streams)]
+            cmd[-1] = str(remote)
         if action and not fz:
             # The initial local pane follows HOME. Keep XDG state outside it.
             env["HOME"] = str(local)
@@ -953,19 +1009,36 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     raise AssertionError(f"CLI exit {child.returncode}, incomplete transfer: {output[-1000:]!r}")
                 timing["wall_s"] = round(finished - started, 6)
             else:
+                def listed():
+                    if ftpsrv:
+                        return collect()
+                    commands = collect()["commands"]
+                    return (commands["MLSD"] or commands["LIST"]) if fz else commands["XQUOTA"]
+
                 if fz:
-                    pressed = start_folder(child, collect, upload, action)
+                    pressed = start_folder(child, listed, upload, action)
                 elif action:
-                    pressed = start_miftp(child, collect, upload)
+                    pressed = start_miftp(child, listed, upload)
                 # Resolve short setup differences on the LAN. Checking one
                 # final path is cheap. Preserve the low polling rate on trees.
                 interval = .002 if action and case in LARGE_CASES else .02
-                if scaled:
+                if ftpsrv:
+                    # Record when the first allocated block is visible,
+                    # even if the server initially creates a sparse file.
+                    def started_writing():
+                        try:
+                            return any(path.stat().st_blocks for path in target.iterdir() if path.is_file())
+                        except FileNotFoundError:
+                            return False  # Renamed during iteration
+
+                    wait(child, started_writing, timeout, interval)
+                    first_block = time.perf_counter()
+                elif scaled:
                     while (done := scaled_progress(collect(), subfolders))[0] < transfers:
                         wait(child, lambda: scaled_progress(collect(), subfolders) != done, 60)
                 else:
                     wait(child, lambda: collect()["finished"] >= transfers, timeout, interval)
-                wait(child, complete, timeout // 6, interval)
+                wait(child, complete, timeout if ftpsrv else timeout // 6, interval)
                 if action:
                     # Both desktops must expose every final name, byte count
                     # and timestamp. The server can finish a RETR while the
@@ -1036,6 +1109,15 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         if not fz and not action:
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
             timing["cpu_s"] = round(after.ru_utime - usage.ru_utime + after.ru_stime - usage.ru_stime, 6)
+    if ftpsrv:
+        if list(target.iterdir()) != [target / "payload"] or not complete() or not same_bytes(source / "payload", target / "payload"):
+            raise AssertionError("Native server left a wrong file, timestamp or extra target")
+        if probe_rtt:
+            timing.update(loaded_latency(samples, first_block, pressed + timing["ready_s"]))
+        return dict(client=client, case=case, direction="upload" if upload else "download",
+                    files=count, bytes=size, workers=workers, server="ftpsrv", server_sha256=ftpsrv,
+                    fixed_streams=None if fz else fixed_streams,
+                    first_block_s=round(first_block - pressed, 6), filezilla_plain=filezilla_plain, **timing)
     stores = count if upload and not recovered else 0
     if case in TLS_CASES and not (stats["commands"]["AUTH"] and stats["commands"]["PROT"]):
         raise AssertionError("Missing FTPS control or data negotiation")
@@ -1178,7 +1260,8 @@ def inside(opts):
                                opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"],
                                opts["process_server"], opts["action"], opts["wide"], opts["wide_folders"], link,
                                opts.get("compression", ()), opts.get("large_mib"), opts.get("probe_rtt"),
-                               opts.get("downlink"), opts.get("filezilla_plain", False))
+                               opts.get("downlink"), opts.get("filezilla_plain", False), opts.get("ftpsrv"),
+                               opts.get("fixed_streams"))
             record.update(profile)
             print(json.dumps(record), flush=True)
 
@@ -1237,6 +1320,10 @@ def main():
                       help="Give each plain FTP session its own server process in smoke, small or wide")
     args.add_argument("--fixed-cc", choices=("cubic", "bbr"),
                       help="Lock all clients to the specified TCP algorithm on the isolated --link route")
+    args.add_argument("--fixed-streams", type=int, metavar="N",
+                      help="Disable automatic concurrency for a native server comparison and request 1–32 streams")
+    args.add_argument("--ftpsrv", type=Path, metavar="EXECUTABLE",
+                      help="Measure --case large-file --action with a native ftpsrv-posix server and Turbo enabled")
     args.add_argument("--filezilla-plain", action="store_true",
                       help="Use a plain FTP Site Manager profile and check that neither client sends AUTH")
     args.add_argument("--downlink-mbps", type=int, metavar="RATE",
@@ -1270,6 +1357,15 @@ def main():
     args.add_argument("--policy", choices=("overwrite", "skip", "resume"), default="overwrite",
                       help="MiFTP conflict policy for CLI trials")
     opts = args.parse_args()
+    if opts.fixed_streams is not None and (not opts.ftpsrv or not 1 <= opts.fixed_streams <= 32):
+        args.error("--fixed-streams requires --ftpsrv and a value between 1 and 32")
+    if opts.ftpsrv:
+        if (opts.case != ["large-file"] or not opts.action or opts.cli or opts.verify or opts.nagle or
+                opts.process_server or opts.wait_refresh or opts.compress_client or
+                not (opts.filezilla_plain or opts.no_filezilla)):
+            args.error("--ftpsrv needs --case large-file --action with --filezilla-plain or --no-filezilla")
+        if not opts.ftpsrv.is_file() or not os.access(opts.ftpsrv, os.X_OK):
+            args.error("--ftpsrv needs an executable file")
     if opts.filezilla_plain and (opts.cli or opts.no_filezilla or set(opts.case or []) & TLS_CASES):
         args.error("--filezilla-plain requires FileZilla and plain FTP cases only")
     if opts.fixed_cc and not opts.link:
@@ -1364,6 +1460,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     clients = [] if opts.no_filezilla or opts.cli else ["FileZilla"]
     binds = []
+    if opts.ftpsrv:
+        binds += ["--ro-bind", opts.ftpsrv.resolve(), "/ftpsrv"]
     for path in opts.binaries:
         if path.name == "FileZilla" or path.name in clients or not path.is_file() or not os.access(path, os.X_OK):
             args.error("Provide executable paths with unique basenames")
@@ -1376,6 +1474,8 @@ def main():
     data = dict(clients=clients, action=opts.action, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
                 compression=opts.compress_client, fixed_cc=opts.fixed_cc, downlink=opts.downlink_mbps or 0,
                 filezilla_plain=opts.filezilla_plain,
+                ftpsrv=hashlib.sha256(opts.ftpsrv.read_bytes()).hexdigest() if opts.ftpsrv else None,
+                fixed_streams=opts.fixed_streams,
                 process_server=opts.process_server, link=opts.link, wide=(count, size, delay, rate), wide_folders=opts.wide_folders,
                 restart_after=opts.restart_after, large_mib=opts.large_mib, probe_rtt=opts.probe_rtt,
                 wait_refresh=opts.wait_refresh, verify=opts.verify, nagle=opts.nagle,

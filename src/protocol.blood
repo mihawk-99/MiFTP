@@ -23,6 +23,7 @@ pub linear struct FtpClient {
     // Metadata helpers wrap errors with the affected path. Preserve
     // session loss independently of how they describe a failed command.
     priv control_lost: bool = false
+    priv unfinished_checks: bool = false
     priv idle_browser: bool = false
     priv incomplete_space: bool = false
     priv timed_control: bool = false
@@ -30,6 +31,7 @@ pub linear struct FtpClient {
     // Specific server dialect. A TURBO advertisement alone does not
     // imply ftpsrv's MLST link handling or early data-channel shutdown.
     priv ftpsrv_turbo: bool = false
+    priv range_view: RangeView = RangeView {}
     priv listing_denied: bool = false
     priv close_probes: u8 = 4
     priv epsv_unsupported: bool = false
@@ -404,6 +406,7 @@ priv fn FtpClient.write_request(mut cli: FtpClient, cmd: str, slot: FileMeter)
     fails { FtpError }
 {
     if cli.sftp != 0 { fail FtpError { msg: "FTP command unavailable over SFTP" } }
+    if cli.unfinished_checks { fail FtpError { msg: "FTP session expired" } }
     if cli.incomplete_space { fail FtpError { msg: "Incomplete FTP storage reply" } }
     if cmd.contains("\r") || cmd.contains("\n") || cmd.contains("\0") {
         fail FtpError { msg: "Unsupported control character in FTP command" }
@@ -550,7 +553,9 @@ priv fn open_listing_pair(mut cli: FtpClient, path: str, mut status: Option<str>
 // preliminary reply before sending any bytes or negotiating data TLS.
 // Never replay a STOR here. A lost reply or failed connect retires the
 // login and any retry still has to prove the private stage is absent.
-priv fn open_fresh_stage(mut cli: FtpClient, command: str) -> std.os.Fd
+// Recognized ftpsrv range commands use the same ordering, with early
+// half-close on PRETR and a fresh ownership check on a PSTOR retry.
+priv fn open_parallel_data(mut cli: FtpClient, command: str, label: str = "STOR") -> std.os.Fd
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let port = passive_port(mut cli)?
@@ -560,9 +565,10 @@ priv fn open_fresh_stage(mut cli: FtpClient, command: str) -> std.os.Fd
     let data = passive_data(cli, port)?
     {
         errdefer std.sys.Net.close_quiet(move data)
+        if label == "RETR" { prepare_receiver(cli, data) }
         let reply = cli.command_reply(command, FileMeter {})?
         if reply.code != 150 && reply.code != 125 {
-            fail FtpError { msg: "STOR rejected: ${reply.text}" }
+            fail FtpError { msg: "$label rejected: ${reply.text}" }
         }
     }
     move data
@@ -628,6 +634,11 @@ priv fn start_data(mut cli: FtpClient, command: str, label: str, upload: bool, o
     if cli.feat.pret {
         if !absent.is_empty() { request_listing_facts(mut cli)? }
         prepare_transfer(mut cli, command)?
+    }
+    if !whole && cli.long_rtt && cli.cfg.protocol == "ftp" && cli.ftpsrv_turbo && !cli.cfg.active && !cli.feat.pret &&
+       !cli.cfg.compress && offset == 0 && absent.is_empty() && (command.starts_with("PSTOR ") || command.starts_with("PRETR ")) {
+        let pending = open_parallel_data(mut cli, command, label)?
+        return connected_data(cli, move pending)?
     }
     let pending = cli.open_data_socket(absent)?
     {
@@ -1549,13 +1560,14 @@ priv fn transfer_payload(
                       prefer_control_view(cli) && cli.directory_status.transfer && cli.directory_status.confirmed &&
                       !cli.directory_status.disabled && !cli.cfg.active && cli.cfg.proxy.kind == "direct" &&
                       !cli.feat.pret && !cli.feat.turbo && !cli.cfg.compress && !cli.compressed
-        let data = if overlap { open_fresh_stage(mut cli, request)? } else {
+        let data = if overlap { open_parallel_data(mut cli, request)? } else {
             start_data(mut cli, request, cmd, p.upload, if p.ranged { 0 } else { p.offset },
                        if p.must_create { path } else { "" }, !p.ranged, bulk)?
         }
         defer std.sys.Net.close_quiet(move data)
         if p.upload { created = true }
-        let pace = if std.os.target() is .Linux && cli.long_rtt && p.upload && p.length >= 33554432 && !p.ranged &&
+        let large = if p.ranged { cli.ftpsrv_turbo && p.length >= 4194304 } else { p.length >= 33554432 }
+        let pace = if std.os.target() is .Linux && cli.long_rtt && p.upload && large &&
            !cli.cfg.active && cli.cfg.proxy.kind == "direct" && slots.send.rate.load(.Acquire) == 0 {
             SecureIO.bulk_sender(data.borrow().raw_fd()) != 0 && !cli.compressed && slots.outgoing.active.load(.Relaxed) <= 4
         } else { false }
@@ -1720,4 +1732,90 @@ priv fn hash_buffered_file(fd: std.os.Fd, slot: FileMeter, mut buf: std.bytes.By
     }
     let digest = hasher.finish()
     hex_of_digest(digest)
+}
+
+// Only on a recognized direct ftpsrv connection. These independent
+// read-only commands share a round trip. A preliminary or intermediate
+// response, hangup or extra reply invalidates the pair and the login.
+priv fn range_queries(mut cli: FtpClient, a: str, b: str) -> (FtpReply, FtpReply)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    errdefer { cli.unfinished_checks = true; cli.control_lost = true }
+    if !reusable_range_login(cli) { fail FtpError { msg: "FTP session expired" } }
+    let watch = FileMeter {}
+    cli.write_request(a, watch)?
+    cli.write_request(b, watch)?
+    let first = cli.command_reply(a, watch)?
+    if !query_complete(first) { fail FtpError { msg: "Incomplete FTP reply (${first.code}) for $a" } }
+    let last = cli.command_reply(b, watch)?
+    if !query_complete(last) || cli.rx_pos != cli.rx_buf.len() {
+        fail FtpError { msg: "Incomplete FTP reply (${last.code}) for $b" }
+    }
+    (move first, move last)
+}
+
+priv fn query_complete(reply: FtpReply) -> bool {
+    reply.ok() || (reply.code >= 400 && reply.code < 600 && reply.code != 421 && reply.code != 530)
+}
+
+priv fn recheck_remote_folder(mut cli: FtpClient, path: str)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if cli.long_rtt && cli.ftpsrv_turbo && (cli.rx_pos != cli.rx_buf.len() || cli.awaiting_completion ||
+       cli.control_lost || cli.unfinished_checks || cli.incomplete_space) {
+        fail FtpError { msg: "Cannot verify directory listing: $path" }
+    }
+    if !cli.long_rtt || !reusable_range_login(cli) {
+        require_remote_folder(mut cli, path)?
+        return
+    }
+    let _ = recheck_range_path(mut cli, path, "")?
+}
+
+// Only repeat a completed path walk on this ftpsrv dialect. Every
+// command is read-only. A path is never accepted from a missing,
+// reordered or unrelated reply. The first traversal still checks
+// each parent before asking about the next component.
+priv fn recheck_range_path(mut cli: FtpClient, folder: str, child: str) -> Option<FtpReply>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if !reusable_range_login(cli) || (!child.is_empty() && parent_remote_dir(child) != folder) {
+        fail FtpError { msg: "Cannot verify directory listing: $folder" }
+    }
+    let parents: Vec<str> = []
+    if folder != "/" && folder.len() <= 512 && literal_status_path(folder) &&
+       (try absolute_directory(folder)).ok() == .Some(folder.clone()) {
+        let step = "/"
+        for name in folder.split("/") {
+            if name.is_empty() { continue }
+            step = join_remote_path(step, name)
+            parents.push(step.clone())
+        }
+    }
+    // Preserve the normal path walk for unusual or deeply nested paths.
+    if folder != "/" && (parents.is_empty() || parents.len() > 6) {
+        require_remote_folder(mut cli, folder)?
+        parents.clear()
+    }
+    if parents.is_empty() && child.is_empty() { return .None }
+    request_listing_facts(mut cli)?
+    let watch = FileMeter {}
+    errdefer { cli.control_lost = true; cli.unfinished_checks = true }
+    if !reusable_range_login(cli) { fail FtpError { msg: "Cannot verify directory listing: $folder" } }
+    for parent in parents { cli.write_request("MLST $parent", watch)? }
+    if !child.is_empty() { cli.write_request("MLST $child", watch)? }
+    for parent in parents {
+        let reply = cli.command_reply("MLST", watch)?
+        if reply.code != 250 { fail FtpError { msg: "Missing remote folder: $parent" } }
+        let entry = mlst_entry(reply, parent)?
+        if !entry.is_dir || entry.is_symlink { fail FtpError { msg: "Unsafe remote folder: $parent" } }
+    }
+    let result: Option<FtpReply> = .None
+    if !child.is_empty() {
+        let reply = cli.command_reply("MLST", watch)?
+        if !query_complete(reply) { fail FtpError { msg: "Cannot verify file details for $child" } }
+        result = .Some(move reply)
+    }
+    if cli.rx_pos != cli.rx_buf.len() { fail FtpError { msg: "Cannot verify directory listing: $folder" } }
+    move result
 }

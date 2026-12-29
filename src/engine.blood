@@ -502,30 +502,13 @@ priv fn upload_single_turbo(
     feat: ServerFeatures,
     opts: EngineOptions,
     job: FileJob, before: Option<std.sys.Stat>,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool, mut allocation: str,
-    mut first: AttemptGuard,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut created: bool, allocation: str,
+    carry: BrowserLogin, peers: RangePeers,
 ) needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
     let streams: u64 = std.num.min(opts.streams_per_file, opts.max_workers)
     let slices = plan_slices(job.size, streams, opts.chunk_threshold)
-
-    // Preallocate exact remote size once before parallel PSTOR opens
-    {
-        let prep = FtpClient.connect(cfg, feat)?
-        defer FtpClient.close(move prep)
-        // ALLOC may truncate a previous checkpoint. A parallel upload
-        // restarts from zero, but must first confirm the same name.
-        if job.reuse_stage {
-            let size = previous_stage(mut prep, job, true, mut first, slots, slot)?
-            if size > 0 { claim_prefix(mut prep, job, true, size, mut first, slots, slot)? }
-        }
-        prep.preallocate(job.remote_path, job.size)?
-        created = true
-        if prep.feat.mlst && (try upload_snapshot(mut prep, job.remote_path)) is .Ok(.Some(saved)) {
-            allocation = saved.unique.clone()
-        }
-    }
 
     // Open local file ONCE and borrow immutably across all parallel Blood `fork` tasks!
     let local_fd = try {
@@ -558,12 +541,13 @@ priv fn upload_single_turbo(
                 while attempt <= max_retries {
                     if failed.load(std.sync.Ordering.Relaxed) || file_stopped(slot) { break }
                     let step = try {
-                        let wcli = FtpClient.connect(cfg_ref, feat)?
-                        defer FtpClient.close(move wcli)
+                        let wcli = open_range(cfg_ref, feat, peers, carry, idx, attempt)?
+                        errdefer FtpClient.close(move wcli)
                         if attempt > 0 && !owns_unpublished(mut wcli, job, before, slots, slot, .Allocation(anchor.clone()))? {
                             fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: $remote_ref" }
                         }
                         wcli.upload_slice_pstor(local_fd, remote_ref, sl.offset, sl.length, slot, slots, current)?
+                        save_range_login(carry, move wcli)
                         true
                     } catch {
                         FtpError { msg } => {
@@ -636,7 +620,7 @@ priv fn download_single_turbo(
     feat: ServerFeatures,
     opts: EngineOptions,
     job: FileJob,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, carry: BrowserLogin, peers: RangePeers,
 ) -> Vec<ReceivedRange> needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
   fails { FtpError }
 {
@@ -677,10 +661,11 @@ priv fn download_single_turbo(
                         if !intact { break }
                     }
                     let step = try {
-                        let wcli = FtpClient.connect(cfg_ref, feat)?
-                        defer FtpClient.close(move wcli)
+                        let wcli = open_range(cfg_ref, feat, peers, carry, idx, attempt)?
+                        errdefer FtpClient.close(move wcli)
                         let hash = wcli.download_slice_pretr(remote_ref, local_fd, sl.offset, sl.length, slot, slots, current, ranges, record)?
                         if record { receipts.with { mut parts => parts[idx].digest = hash.clone() } }
+                        save_range_login(carry, move wcli)
                         true
                     } catch {
                         FtpError { msg } => {

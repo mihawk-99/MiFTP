@@ -526,13 +526,13 @@ class RunnerRecovery(unittest.TestCase):
         second = dict(self.run, run_attempt=2)
         self.exercise([self.missed], event=second, current=second).assert_called_once()
 
-    def test_first_new_builder_can_restore_only_a_verified_capacity_failure(self):
+    def test_first_push_can_restore_only_a_verified_capacity_failure(self):
         old = dict(self.run, head_branch="main", run_attempt=3, created_at="2026-12-28T14:00:00Z",
                    updated_at="2026-12-28T14:47:00Z")
         previous = dict(old, id=24, head_sha="b" * 40, conclusion="success", created_at="2026-12-28T14:30:00Z")
         current = dict(previous, id=25, head_sha="c" * 40, created_at="2026-12-28T15:00:00Z")
 
-        def choose(failed=old, prev=previous, tagged=False, ancestor=True, changed=True, jobs=None):
+        def choose(failed=old, prev=previous, tagged=False, ancestor=True, jobs=None):
             history = {"workflow_runs": [current, prev, failed]}
 
             def read(args, **kwargs):
@@ -542,9 +542,8 @@ class RunnerRecovery(unittest.TestCase):
                 return b"preview" if tagged else b""
 
             def git(args):
-                self.assertIn(args[1], ("merge-base", "diff"))
-                code = int(not ancestor if args[1] == "merge-base" else changed)
-                return subprocess.CompletedProcess(args, code)
+                self.assertEqual(args[1:3], ["merge-base", "--is-ancestor"])
+                return subprocess.CompletedProcess(args, int(not ancestor))
 
             with patch.object(subprocess, "check_output", side_effect=read), \
                     patch.object(subprocess, "run", side_effect=git), \
@@ -557,7 +556,10 @@ class RunnerRecovery(unittest.TestCase):
 
         self.assertEqual(choose(), old["head_sha"])
         self.assertEqual(choose(prev=old), old["head_sha"])
-        for options in (dict(tagged=True), dict(ancestor=False), dict(changed=False), dict(jobs=[[88], None]),
+        # Two revisions missed their Mac runners. One got a machine on
+        # attempt three. The unpublished head can retry with the same tools.
+        self.assertEqual(choose(jobs=[[11, 12], [21, 22], [31]]), old["head_sha"])
+        for options in (dict(tagged=True), dict(ancestor=False), dict(jobs=[[88], None]),
                         dict(prev=dict(previous, created_at="2026-12-28T14:49:00Z")),
                         dict(failed=dict(old, conclusion="cancelled")), dict(failed=dict(old, run_attempt=2)),
                         dict(failed=dict(old, head_branch="topic")), dict(failed=dict(old, event="workflow_dispatch"))):

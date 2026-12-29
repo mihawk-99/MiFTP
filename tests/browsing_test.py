@@ -29,8 +29,11 @@ class BrowseTest(DesktopTest):
         self.local = self.home / "work"
         self.local.mkdir()
         self.wan_upload = self._testMethodName.startswith("test_wan_upload")
+        self.ranges = self._testMethodName.startswith("test_wan_upload_ftpsrv_range")
         if self.wan_upload:
-            (self.local / "sample.bin").write_bytes(b"original")
+            block = 1024 * 1024
+            self.payload = b"A" * (5 * block) + b"B" * (5 * block + 11) if self.ranges else b"original"
+            (self.local / "sample.bin").write_bytes(self.payload)
         self.env["HOME"] = str(self.local)
         if self._testMethodName in ("test_idle_530_reconnects_once", "test_idle_timeout_reconnects_once"):
             config = self.home / "cfg/miftp/desktop.json"
@@ -55,6 +58,10 @@ class BrowseTest(DesktopTest):
                 (self.folder / "sample.bin").write_bytes(b"original")
             elif self._testMethodName.endswith("_empty"):
                 (self.folder / "photos").rmdir()
+        self.ftpsrv = self._testMethodName.startswith("test_wan_upload_ftpsrv")
+        if self.ftpsrv and self._testMethodName.endswith("_known"):
+            (self.folder / "sample.bin").write_bytes(b"existing")
+        self.parts = []
         self.commands = []
         self.sessions = []
         self.requests = []
@@ -74,6 +81,12 @@ class BrowseTest(DesktopTest):
 
         class Handler(FTPHandler):
             authorizer = DummyAuthorizer()
+
+            def handle(self):
+                if not case.ftpsrv:
+                    return super().handle()
+                self.on_connect()
+                self.respond("220-Welcome to ftpsrv.elf running on pid 42\r\n220 Ready.")
 
             def on_connect(self):
                 self.active_test = True
@@ -115,6 +128,54 @@ class BrowseTest(DesktopTest):
                         b"-rw-r--r-- 1 0 0 7 Dec 28 20:19 vanished\r\n", cmd=cmd)
                 if case.delay:
                     time.sleep(case.delay)
+                if case.ftpsrv:
+                    if cmd == "FEAT":
+                        return self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n EPSV\r\n"
+                                            " AVBL\r\n XQUOTA\r\n SIZE\r\n MFMT\r\n TURBO\r\n ALLOC\r\n PSTOR\r\n PRETR\r\n211 End")
+                    if cmd == "MLST" and arg and arg.endswith(".part"):
+                        occupant = Path(self.fs.ftp2fs(arg))
+                        if case.invalid == "stage_taken" and not occupant.exists():
+                            occupant.write_bytes(b"unrelated file")
+                        elif case.invalid == "stage_replaced" and case.parts and not hasattr(case, "swapped"):
+                            case.swapped = occupant
+                            replacement = case.folder / "unrelated"
+                            replacement.write_bytes(b"unrelated file")
+                            replacement.replace(occupant)
+                    if cmd == "ALLOC":
+                        size, name = arg.split(" ", 1)
+                        with Path(self.fs.ftp2fs(name)).open("xb") as out:
+                            out.truncate(int(size))
+                        return self.respond("200 Allocated.")
+                    if cmd == "PSTOR":
+                        start, length, name = arg.split(" ", 2)
+                        self._restart_position = int(start)
+                        case.parts.append((int(start), int(length), self.remote_port))
+                        return self.ftp_STOR(self.fs.ftp2fs(name), mode="r+")
+                    if cmd == "AVBL":
+                        if case.invalid == "partial_space":
+                            return self.respond("350 Waiting for more information.")
+                        if case.invalid == "swapped_space":
+                            return self.respond("213-Quota\r\nDisk usage: 90\r\nDisk limit: 92\r\n213 End.")
+                        return self.respond("213 1" if case.invalid == "volume_full" else "213 90000000")
+                    if cmd == "XQUOTA":
+                        if case.invalid == "hold_space":
+                            return
+                        case.listed.append(time.monotonic())
+                        if case.invalid == "swapped_space":
+                            return self.respond("213 9000")
+                        total = 92 if case.invalid == "account_full" else 20000000
+                        return self.respond(f"213-Quota\r\nDisk usage: 90\r\nDisk limit: {total}\r\n213 End.")
+                    if arg == "/sample.bin" and cmd == "MLST" and case.invalid == "after_mlst":
+                        (case.folder / "sample.bin").write_bytes(b"another writer")
+                        case.invalid = None
+                        return self.respond("550 No such file or directory")
+                    if arg == "/sample.bin" and cmd == "SIZE":
+                        if case.invalid == "partial_size":
+                            return self.respond("150 Still pending.")
+                        if case.invalid == "unclear_size":
+                            return self.respond("550 Cannot tell.")
+                        if not (case.folder / "sample.bin").exists():
+                            return self.respond("550 No such file or directory")
                 if cmd == "MLST" and arg == "/sample.bin" and case.invalid == "unknown_missing":
                     case.invalid = None
                     self.respond("550 Cannot tell.")
@@ -401,6 +462,137 @@ class BrowseTest(DesktopTest):
         self.assertNotIn("RNFR", self.commands)
         self.assertFalse((self.folder / "sample.bin").exists())
         self.assertEqual([p.read_bytes() for p in self.folder.glob(".miftp-*.part")], [b"keep this"])
+
+    def check_range_upload(self, count):
+        self.server.max_cons_per_ip = count
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: (self.folder / "sample.bin").is_file())
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), self.payload)
+        self.assertEqual(self.commands.count("ALLOC"), 1, self.commands)
+        self.assertEqual(self.commands.count("PSTOR"), count, self.commands)
+        self.assertEqual(len(set(port for _, _, port in self.parts)), count)
+        end = 0
+        for start, size, _ in sorted(self.parts):
+            self.assertEqual(start, end)
+            self.assertGreater(size, 0)
+            end += size
+        self.assertEqual(end, len(self.payload))
+
+    def test_wan_upload_ftpsrv_range_pair(self):
+        self.check_range_upload(2)
+        before = self.commands[:self.commands.index("ALLOC")]
+        self.assertEqual(before.count("USER"), 2, before)
+        self.assertNotIn("STOR", self.commands)
+
+    def test_wan_upload_ftpsrv_range_one_login(self):
+        self.check_range_upload(1)
+        self.assertEqual(self.rejected, 1)
+
+    def test_wan_upload_ftpsrv_range_taken(self):
+        self.server.max_cons_per_ip = 2
+        self.invalid = "stage_taken"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.closed >= 2)
+        self.assertNotIn("ALLOC", self.commands)
+        self.assertNotIn("PSTOR", self.commands)
+        occupant, = self.folder.glob("*.part")
+        self.assertEqual(occupant.read_bytes(), b"unrelated file")
+
+    def test_wan_upload_ftpsrv_range_replaced(self):
+        self.server.max_cons_per_ip = 2
+        self.invalid = "stage_replaced"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.closed >= 2)
+        self.assertIn("PSTOR", self.commands)
+        self.assertNotIn("RNFR", self.commands)
+        self.assertNotIn("DELE", self.commands)
+        self.assertFalse((self.folder / "sample.bin").exists())
+        self.assertEqual(self.swapped.read_bytes(), b"unrelated file")
+
+    def test_wan_upload_ftpsrv_range_cancel(self):
+        self.server.max_cons_per_ip = 2
+        self.invalid = "hold_space"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.commands.count("XQUOTA") == 2 and len(self.sessions) == 2)
+        self.tool("key", "Escape")
+        self.wait_for(lambda: self.closed >= 2)
+        self.assertNotIn("ALLOC", self.commands)
+        self.assertNotIn("PSTOR", self.commands)
+        self.assertFalse((self.folder / "sample.bin").exists())
+
+    def test_wan_upload_ftpsrv_range_no_space(self):
+        self.server.max_cons_per_ip = 2
+        self.invalid = "account_full"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.closed >= 2)
+        self.assertNotIn("ALLOC", self.commands)
+        self.assertNotIn("PSTOR", self.commands)
+        self.assertFalse((self.folder / "sample.bin").exists())
+
+    def test_wan_upload_ftpsrv_new(self):
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: (self.folder / "sample.bin").is_file())
+        before = self.commands[:self.commands.index("STOR")]
+        self.assertEqual(before.count("USER"), 1, before)
+        self.assertEqual(before.count("MLSD"), 1, before)
+        self.assertEqual(before.count("LIST"), 1, before)
+        self.assertIn(["MLST", "SIZE"], [before[i:i + 2] for i in range(len(before))], before)
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"original")
+
+    def test_wan_upload_ftpsrv_known(self):
+        start = len(self.commands)
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.commands.count("LIST") >= 2)
+        self.assertNotIn("MLST", self.commands[start:self.commands.index("LIST", start)])
+        self.assertNotIn("STOR", self.commands)
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"existing")
+
+    def test_wan_upload_ftpsrv_changed(self):
+        self.invalid = "after_mlst"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.commands.count("LIST") >= 2)
+        self.assertIn("SIZE", self.commands)
+        self.assertNotIn("STOR", self.commands)
+        self.assertNotIn("RNTO", self.commands)
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"another writer")
+
+    def test_wan_upload_ftpsrv_ambiguous(self):
+        self.invalid = "unclear_size"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: (self.folder / "sample.bin").is_file())
+        before = self.commands[:self.commands.index("STOR")]
+        self.assertGreaterEqual(before.count("LIST"), 2, before)
+        self.assertGreaterEqual(before.count("MLSD"), 2, before)
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"original")
+
+    def check_ftpsrv_space(self, fault):
+        self.invalid = fault
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.closed > 0)
+        self.assertEqual(self.commands.count("AVBL"), 2, self.commands)
+        self.assertNotIn("STOR", self.commands)
+        self.assertNotIn("RNTO", self.commands)
+        self.assertFalse((self.folder / "sample.bin").exists())
+
+    def test_wan_upload_ftpsrv_volume_full(self):
+        self.check_ftpsrv_space("volume_full")
+
+    def test_wan_upload_ftpsrv_account_full(self):
+        self.check_ftpsrv_space("account_full")
+
+    def test_wan_upload_ftpsrv_incomplete_space(self):
+        self.check_ftpsrv_space("partial_space")
+
+    def test_wan_upload_ftpsrv_swapped_space(self):
+        self.check_ftpsrv_space("swapped_space")
+
+    def test_wan_upload_ftpsrv_incomplete(self):
+        self.invalid = "partial_size"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.closed > 0)
+        self.assertIn("SIZE", self.commands)
+        self.assertNotIn("STOR", self.commands)
+        self.assertFalse((self.folder / "sample.bin").exists())
 
     def test_wan_upload_ambiguous_reply_rechecks_directory(self):
         self.invalid = "unknown_missing"

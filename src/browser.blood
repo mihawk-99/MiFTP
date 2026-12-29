@@ -896,7 +896,8 @@ priv fn fetch_listing(move cli: FtpClient, job: SolJob, mut reply: SolReply, log
             fail FtpError { msg }
         }
     }
-    if complete && login is .Some(target) && reusable_control(cli) && cli.rx_pos == cli.rx_buf.len() {
+    if complete && login is .Some(target) && cli.rx_pos == cli.rx_buf.len() &&
+       (reusable_control(cli) || reusable_range_login(cli)) {
         let old = target.session.with { mut saved => std.mem.replace(mut saved, .Some(move cli)) }
         if move old is .Some(previous) { FtpClient.close(move previous) }
     } else { FtpClient.close(move cli) }
@@ -927,6 +928,7 @@ priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply) -> boo
         }
     }
     sort_items(mut items)
+    if cli.ftpsrv_turbo { remember_range_view(mut cli, folder, items, limited) }
     // A pane can show a listing without space information.
     let disk = (try storage(mut cli, folder)).ok() ?? .None
     let space = disk ?? Capacity { available: 0 }
@@ -936,6 +938,38 @@ priv fn read_remote(mut cli: FtpClient, job: SolJob, mut reply: SolReply) -> boo
     reply.feat = cli.feat
     reply.remote = .Some(Browser { path: folder, items, free: space.available, total: space.total, space_known: disk is .Some(_), folder_mode, limited })
     !cli.incomplete_space
+}
+
+// Require an unambiguous absence from both MLST and SIZE on ftpsrv.
+// The producer still checks the name after walking the parents and
+// before staging any bytes. A new file always uses a private stage.
+priv fn range_target_missing(mut cli: FtpClient, job: SolJob, mut used: u64) -> bool
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns } fails { FtpError }
+{
+    if !cli.directory_status.transfer || cli.range_view.path.is_empty() || cli.range_view.path != job.destination ||
+       !reusable_range_login(cli) || !cli.long_rtt || !cli.feat.size || cli.size_unsupported ||
+       job.paths.len() != 1 || job.approved || !job.replacements.is_empty() || !job.target_name.is_empty() ||
+       !job.aliases.is_empty() || job.resume_tree is .Some(_) || !job.folder_token.is_empty() ||
+       job.folders_only || has_exclusions(job.filters) || !(selection_origin(job, 0) is .Some(origin) && !origin.dir) {
+        return false
+    }
+    let name = basename_of(job.paths[0])
+    let path = join_remote_path(job.destination, name)
+    if !listing_name(name) || !literal_status_path(path) || !valid_queue_path(path) { return false }
+    for prior in cli.range_view.names { if prior == name { return false } }
+    try {
+        request_listing_facts(mut cli)?
+        let (info, size) = range_queries(mut cli, "MLST $path", "SIZE $path")?
+        if info.code == 250 { let _ = mlst_entry(info, path)? }
+        if info.code == 500 || info.code == 502 || info.code == 504 { cli.feat.mlst = false }
+        mlst_absent(cli.feat, info) && ftp_reports_missing(cli.feat, size)
+    } catch {
+        FtpError { msg } => {
+            if used >= job.opts.max_retries || !transient_connection(msg) { fail FtpError { msg } }
+            retry_scanner(mut cli, job.opts.max_retries, mut used)?
+            false
+        }
+    }
 }
 
 // Use a fresh listing at execution time. A queued batch or an upload into
@@ -954,7 +988,8 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply, reuse_
         let check = ListingCheck { by_name: named_destinations(job, reuse_stage) || restored }
         let used = 0u64
         reply.needs_inventory = !restored && check.by_name && probe_selected_upload(mut cli, job, mut used)?
-        let listing: Vec<RemoteEntry> = if reply.needs_inventory { [] } else {
+        let absent = !restored && !reply.needs_inventory && check.by_name && range_target_missing(mut cli, job, mut used)?
+        let listing: Vec<RemoteEntry> = if reply.needs_inventory || absent { [] } else {
             scan_with_check(mut cli, .List, job.destination, job.opts.max_retries - used, slots, mut check,
                             if restored { .Some(job) } else { .None })?
         }

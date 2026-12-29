@@ -128,7 +128,7 @@ def missed_package(run, repo, head):
 
 
 def missed_push(repo, current_id, head):
-    """Give one missed main preview a single chance on a newer build recipe."""
+    """Retry one missed main preview once on the first push after an outage."""
     path = f"repos/{repo}/actions/workflows/prerelease.yml/runs?branch=main&event=push&per_page=10"
     recent = json.loads(subprocess.check_output(["gh", "api", path], timeout=20))["workflow_runs"]
     pushes = sorted((run for run in recent if run["id"] <= current_id and run["head_branch"] == "main"),
@@ -142,10 +142,10 @@ def missed_push(repo, current_id, head):
                 pushes[1]["created_at"] < run["updated_at"] <= pushes[0]["created_at"]):
             continue
         sha = run["head_sha"]
+        # A runner shortage can clear without any change in the build
+        # recipe. The time window above prevents endless recovery attempts.
         if (sha == head or subprocess.run(["git", "merge-base", "--is-ancestor", sha, head]).returncode or
-                subprocess.check_output(["git", "tag", "--list", "preview-" + sha, "v*-preview.*.g" + sha]) or
-                subprocess.run(["git", "diff", "--quiet", sha, head, "--",
-                                ".github/workflows/build-preview.yml", "packaging"]).returncode != 1):
+                subprocess.check_output(["git", "tag", "--list", "preview-" + sha, "v*-preview.*.g" + sha])):
             continue
         if all(unassigned_jobs(dict(run, run_attempt=n), repo) for n in range(1, MAX_ATTEMPTS + 1)):
             return sha
