@@ -176,9 +176,13 @@ async def trial(opts, root, binary, direction):
     ) as server, delayed_port(server.get_port(), opts.rtt) as port:
         hosts = root / "known_hosts"
         hosts.write_bytes(f"[{HOST}]:{port} ".encode() + host_key.export_public_key())
-        paths = ["/data", target] if direction == "download" else [folder, "/"]
+        if opts.streams:
+            paths = [folder / "file-0", "/"]
+        else:
+            paths = ["/data", target] if direction == "download" else [folder, "/"]
+        settings = ["-s", str(opts.streams)] if opts.streams else ["--no-turbo"]
         args = [binary.resolve(), "--sftp", "--known-hosts", hosts, "-H", HOST, "-P", str(port), "-u", USER,
-                "-p", PASSWORD, "-j", str(opts.workers), "-q", "--fixed-workers", "--no-turbo", "--retries", "0",
+                "-p", PASSWORD, "-j", str(opts.workers), "-q", "--fixed-workers", *settings, "--retries", "0",
                 *(["--verify"] if opts.verify else []),
                 *(["--download-limit", str(opts.download_limit)] if opts.download_limit else []), direction, *paths]
         start_cpu = time.process_time()
@@ -193,8 +197,8 @@ async def trial(opts, root, binary, direction):
         wall = time.monotonic() - start
         server_cpu = time.process_time() - start_cpu
         assert not p.returncode, (p.returncode, out[-1000:], err[-1000:])
-    dest = target / "data"
-    assert list(target.iterdir()) == [dest]
+    dest = target if opts.streams else target / "data"
+    assert list(target.iterdir()) == [dest / "file-0" if opts.streams else dest]
     assert {str(x.relative_to(dest)) for x in dest.rglob("*") if x.is_file()} == set(files)
     for name, index in files.items():
         path = dest / name
@@ -203,10 +207,14 @@ async def trial(opts, root, binary, direction):
         if opts.private:
             assert path.stat().st_mode & 0o777 == 0o600, path
     streams = opts.files * (2 if opts.verify else 1)
-    assert stats["opens"] == stats["closes"] == streams, stats
-    assert 1 <= stats["sessions"] <= opts.workers + 1, stats
+    if opts.streams:
+        assert streams <= stats["opens"] == stats["closes"] <= streams + opts.streams - 1, stats
+        assert 1 <= stats["sessions"] <= min(opts.workers, opts.streams), stats
+    else:
+        assert stats["opens"] == stats["closes"] == streams, stats
+        assert 1 <= stats["sessions"] <= opts.workers + 1, stats
     return dict(binary=str(binary), direction=direction, files=opts.files, size=opts.size, workers=opts.workers,
-                folders=opts.folders, delay=opts.delay, rtt=opts.rtt, verify=opts.verify, private=opts.private,
+                folders=opts.folders, streams=opts.streams, delay=opts.delay, rtt=opts.rtt, verify=opts.verify, private=opts.private,
                 download_limit=opts.download_limit,
                 wall=round(wall, 6), server_cpu=round(server_cpu, 6), **stats)
 
@@ -218,6 +226,8 @@ async def main():
     ap.add_argument("--files", type=int, default=100)
     ap.add_argument("--size", type=int, default=8192)
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--streams", type=int, choices=range(1, 33), metavar="N",
+                    help="Upload one file directly with up to N streams (1–32). The default tests folders.")
     ap.add_argument("--folders", type=int, default=0)
     ap.add_argument("--delay", type=float, default=0, help="Milliseconds added to each LSTAT and OPEN")
     ap.add_argument("--rtt", type=float, default=0, help="Round-trip milliseconds added to the SSH stream")
@@ -228,6 +238,8 @@ async def main():
     opts = ap.parse_args()
     if opts.download_limit < 0:
         ap.error("--download-limit cannot be negative")
+    if opts.streams and (opts.direction != "upload" or opts.files != 1 or opts.folders):
+        ap.error("--streams requires --direction upload --files 1 without subfolders")
     if opts.private and opts.direction != "upload":
         ap.error("--private requires --direction upload")
     if opts.files < 1 or min(opts.size, opts.folders, opts.delay, opts.rtt) < 0 or opts.runs < 1 or not 1 <= opts.workers <= 128:

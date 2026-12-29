@@ -835,6 +835,7 @@ priv fn listed_prefix(queue: std.sync.Mutex<ReadyFiles>, job: FileJob) -> Listed
 }
 
 priv struct AttemptGuard {
+    sftp_budget: u64 = 0
     // On a retry the data command may already have run on the server.
     folder_attempted: bool = false
     cancelled_identity: str = ""
@@ -1410,9 +1411,14 @@ priv fn transfer_checked_file(
         check_missing_stage(mut cli, stage, mut first)?
         sending = true
         let limit = guard.mode ?? creation_limit(before)
-        cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size,
-                                 slot, slots, current, mut writing, limit,
-                                 if fresh_stage { .FreshStage } else { .FileStage })?
+        let group = cli.sftp != 0 && first.sftp_budget > 1 && fresh_stage && offset == 0 &&
+                    try_sftp_group(mut cli, stage, first.sftp_budget, opts.streams_per_file, limit, verify,
+                                   slot, slots, current, mut writing)?
+        if !group {
+            cli.upload_file_standard(stage.local_path, stage.remote_path, offset, job.size,
+                                     slot, slots, current, mut writing, limit,
+                                     if fresh_stage { .FreshStage } else { .FileStage })?
+        }
         sending = false
         // Only a plain full send reaches publication without a stage
         // or destination readback. Other reads share the data buffer.

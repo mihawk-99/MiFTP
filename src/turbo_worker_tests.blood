@@ -185,3 +185,69 @@ test "Turbo streams return to the queue before verification and cleanup" {
         }
     }
 }
+
+// This uses the real worker pool. The loopback fixture waits for data
+// well beyond the first range and inspects the remote checkpoint before
+// allowing a resume, an edit or a cancellation.
+priv fn interrupt_sftp_writers(root: str, port: u16, mode: str)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let job = new_job(fixture(), .Upload)
+    job.paths = ["$root/report"]
+    let meter = TransferMeter { stage_id: "11-55" }
+    watch_rows(mut meter, transfer_rows(job), 0)
+    let slots = transfer_slots(4)
+    assert SecureIO.ssh_init(0) == 0
+    defer { SecureIO.ssh_exit() }
+    let cfg = ServerConfig { host: "127.0.0.1", port, user: "test", pass: "loopback-only", protocol: "sftp",
+                             known_hosts: "$root/known_hosts", timeout: 5 }
+    let feat = ServerFeatures { probed: true, size: true, mdtm: true, mfmt: true, rest_stream: true }
+    let .Ok(st) = try std.sys.Fs.lstat("$root/report") else { assert false; return }
+    let files: Vec<FileJob> = [FileJob { local_path: "$root/report", remote_path: "/report", size: st.len,
+                                        target_size: .Some(8), source_ns: .Some(1577836800000000000) }]
+    let opts = EngineOptions { max_workers: 4, streams_per_file: 4, max_retries: 0, verify_sha256: mode != "plain-pause",
+                               show_progress: false, adaptive: false, conflict: .Overwrite }
+    scope {
+        let control = fork {
+            let start = std.perf.now_ns()
+            while (try std.sys.Fs.lstat("$root/writing")).is_err() && std.perf.now_ns() - start < 10000000000 {
+                let _ = try std.tasks.sleep(std.time.millis(3))
+            }
+            let held = slots.streams.load(.Acquire)
+            control_turbo_test(row_meter(meter, 0), "pause")
+            while slots.active.load(.Acquire) != 0 && std.perf.now_ns() - start < 15000000000 {
+                let _ = try std.tasks.sleep(std.time.millis(4))
+            }
+            let free = slots.active.load(.Acquire) == 0 && slots.streams.load(.Acquire) == 0
+            let _ = try std.sys.Fs.write_atomic("$root/paused", "true")
+            while (try std.sys.Fs.lstat("$root/continue")).is_err() && std.perf.now_ns() - start < 18000000000 {
+                let _ = try std.tasks.sleep(std.time.millis(4))
+            }
+            if mode == "cancel" { control_turbo_test(row_meter(meter, 0), "cancel") }
+            control_turbo_test(row_meter(meter, 0), "resume")
+            let _ = meter.reorder.fetch_add(1, .Release)
+            held == 4 && free && (try std.sys.Fs.lstat("$root/continue")).is_ok()
+        }
+        let sum = run_file_pool(slots, meter, cfg, feat, opts, move files, true, std.perf.now_ns())
+        let released = std.tasks.Task.join_ok(move control)
+        if !sum.errors.is_empty() { std.sys.Stdio.eprintln(sum.errors[0]) }
+        assert released && slots.streams.load(.Acquire) == 0 && slots.active.load(.Acquire) == 0
+        if mode == "pause" || mode == "plain-pause" { assert sum.failed_files == 0 && sum.completed_files == 1 }
+        else { assert sum.completed_files == 0 }
+    }
+}
+
+test "SFTP writer interruption releases streams and preserves a checked prefix" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_WRITER_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_WRITER_PORT") ?? "")).ok() ?? 0).to_u16()
+            let mode = std.sys.Env.var("MIFTP_WRITER_ACTION") ?? ""
+            assert port > 0 && root.starts_with("/tmp/miftp-writers-")
+            assert mode == "pause" || mode == "cancel" || mode == "pause-edit" || mode == "plain-pause"
+            interrupt_sftp_writers(root, port, mode)
+        } else {
+            assert std.sys.Env.var("MIFTP_WRITER_PORT") is .None
+            std.test.skip("Requires tests/sftp_writers_test.py")
+        }
+    }
+}

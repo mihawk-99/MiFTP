@@ -57,6 +57,8 @@ En la imagen, dos archivos ya están en **Transferencias correctas**. Los otros 
 
 MiFTP empieza con un máximo de **16 transferencias simultáneas**. En **Transferencia → Ajustes de transferencia** puedes elegir entre 1 y 128. Con el servidor conectado, pulsa **Buscar ajustes óptimos** para probar la conexión y ajustar los límites.
 
+¿Envías un archivo grande a un servidor SFTP lejano? Con **Transferencias Turbo**, MiFTP puede enviar varias partes del archivo a la vez. En una prueba que simulaba una conexión de 1 Gbit/s con 100 ms de ida y vuelta, enviar 1 GiB llevó **25 segundos**. [Consulta las condiciones y los resultados](docs/sftp-benchmarks.md)
+
 ## Copiar entre servidores
 
 Abre cada servidor en su propia pestaña. En el primero, selecciona los archivos remotos y arrástralos a la pestaña de destino. Comprueba la carpeta y pulsa **Copiar**. MiFTP puede transferir los archivos directamente entre servidores FTP compatibles o pasarlos por la memoria de tu equipo. Si el nombre ya existe, selecciona [**Conservar ambos**](docs/server-transfers-es.png) para añadir un número al nombre del archivo o de la carpeta que copias.

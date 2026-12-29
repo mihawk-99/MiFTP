@@ -75,6 +75,8 @@ Suivez la progression, la vitesse et le temps restant pour chaque fichier. Les c
 
 Par défaut, MiFTP autorise **16 transferts simultanés**. Dans **Transfert → [Paramètres de transfert](docs/settings-fr.png)**, choisissez une limite de 1 à 128. Une fois la connexion établie, [Optimiser les réglages](docs/desktop.md#find-optimized-settings) teste votre connexion et enregistre des réglages distincts pour les envois et les téléchargements.
 
+Vous envoyez un gros fichier vers un serveur SFTP distant ? Avec **Transferts Turbo**, MiFTP peut envoyer plusieurs parties du fichier en parallèle. Lors d’un essai simulant une connexion à 1 Gbit/s avec un aller-retour de 100 ms, l’envoi de 1 Gio a pris **25 secondes**. [Voir les conditions du test et les résultats](docs/sftp-benchmarks.md)
+
 > **Un million de fichiers en moins de dix minutes.** Lors de deux essais sur un serveur FTP local, MiFTP a envoyé un dossier d’un million de petits fichiers en **9 min 37 s** et en **9 min 30 s**. Chaque essai utilisait huit transferts simultanés et des fichiers de 1 Kio. Le test a ensuite vérifié chaque nom, chaque octet et chaque date de modification. [Méthode et résultats détaillés](docs/benchmarks.md#sustained-speed)
 
 ## Synchroniser des dossiers

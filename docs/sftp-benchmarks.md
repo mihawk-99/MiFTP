@@ -3,6 +3,79 @@
 
 # SFTP transfer measurements
 
+## December 29 · Desktop transfers with FileZilla
+
+On a simulated 1 Gbit/s connection with a 100 ms round trip, MiFTP uploaded a **1 GiB file in 25.15 seconds**. FileZilla 3.72.1 took **103.02 seconds**. MiFTP finished first in **21 of the 22 paired transfers** below. Each app started in a connected window with space for up to eight transfers. MiFTP held the temporary file open on the first connection and let six other connections pick up blocks as they became free. FileZilla used one writer for this file.
+
+| Simulated connection | SFTP transfer | MiFTP | FileZilla | MiFTP finished first | Loaded p95 in ms, MiFTP / FileZilla |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Uncapped, 100 ms | 128 MiB upload | 6.428 s | 13.876 s | 3/3 | — |
+| Uncapped, 100 ms | 128 MiB download | 3.325 s | 10.335 s | 3/3 | — |
+| 1 Gbit/s, 100 ms | 1 GiB upload | 25.150 s | 103.019 s | 3/3 | 154 / 101 |
+| 500 → 80 → 500 Mbit/s, 80 ms | 256 MiB upload | 12.641 s | 23.033 s | 3/3 | 564 / 163 |
+| 1 Gbit/s, 100 ms | 256 MiB download | 5.812 s | 13.806 s | 3/3 | 108 / 102 |
+| 250 Mbit/s, 80 ms, 0.02% loss | 128 MiB upload | 9.362 s | 11.790 s | 2/2 | 220 / 111 |
+| 100 Mbit/s, 40 ms | 128 MiB upload | 13.601 s | 14.405 s | 3/3 | 155 / 122 |
+| 80 Mbit/s, 30 ms, 0.1% loss | 128 MiB upload | 16.516 s | 25.766 s | 1/2 | 201 / 81 |
+
+Times are medians. The final column shows the median of each run’s 95th percentile round trip on a separate connection during file data transfer. Smaller numbers mean less delay for someone sharing the network. MiFTP left less room for other traffic on several routes. In the two runs with 0.1% loss, FileZilla finished in 15.07 and 36.46 seconds. MiFTP took 16.28 and 16.76 seconds. Each client won once.
+
+All tests ran on Linux in private loopback networks with disposable homes, fresh trusted test keys and AsyncSSH. The capped tests use a 1,500-byte MTU. On the changing link, capacity fell for three seconds after the first 32 MiB. The uncapped tests delayed the SSH stream directly. These controlled measurements cannot predict a particular Wi-Fi network or public server.
+
+The comparisons used the same optimized build for all eight scenarios. A later change added a check after a failed upload to make sure the server actually shortened the partial file.
+
+The clients alternated order. Timing started with the keyboard command and ended when the destination had the final name, size and modification date. Each file had 11 extra bytes. We compared every byte after timing, checked the server's byte counts and confirmed MiFTP's saved queue outcome. Neither client requested a second copy of the file for verification. MiFTP's tested executable had SHA-256 prefix `34ce9166b638`.
+
+### Repeating the desktop tests
+
+Use the [Linux benchmark setup](benchmarks.md) with AsyncSSH installed. The first command tests both directions. The remaining commands select a direction on a shaped link.
+
+```sh
+desktop_sftp() {
+    python3 tests/performance_test.py ./miftp --case sftp-large-file \
+        --action --workers 8 "$@"
+}
+desktop_sftp --sftp-rtt 100 --large-mib 128 --runs 3
+shaped_sftp() {
+    desktop_sftp --probe-rtt --link "$1" --direction "$2" --large-mib "$3" --runs "$4"
+}
+shaped_sftp routed upload 1024 3
+shaped_sftp shifting upload 256 3
+shaped_sftp routed download 256 3
+shaped_sftp variable upload 128 2
+shaped_sftp broadband upload 128 3
+shaped_sftp lossy upload 128 2
+```
+
+## December 29 · Verified SFTP uploads
+
+Uploading and checking a **256 MiB file took 13.87 seconds** on a simulated 100 ms connection, down from 34.52 seconds in [preview 497](https://github.com/mihawk-99/MiFTP/commit/31e01d29f42dae62167b1827764fa0bd4300c284). Every delayed trial finished sooner. With no added delay the two versions finished within 7 ms of each other at the median.
+
+| Server and round trip | File size | Preview 497 | Updated MiFTP | Trials per version |
+| --- | ---: | ---: | ---: | ---: |
+| AsyncSSH, 100 ms | 256 MiB | 34.521 s | **13.870 s** | 3 |
+| OpenSSH subsystem, 100 ms | 128 MiB | 18.923 s | **9.675 s** | 3 |
+| AsyncSSH, 150 ms | 128 MiB | 26.968 s | **12.949 s** | 3 |
+| AsyncSSH, 40 ms | 32 MiB | 2.881 s | **2.547 s** | 3 |
+| AsyncSSH, no added delay | 64 MiB | 0.944 s | **0.937 s** | 4 |
+
+These are medians for full Linux command-line runs, including login, the upload, an independent SHA-256 readback and exit. Each file had 11 extra bytes beyond the stated size. Both builds had a limit of eight connections and used the same disposable server setup. The order alternated. Tests checked every byte, modification time, owner-only permissions and the destination contents. The executable SHA-256 prefixes were `20d5847621fd` and `34ce9166b638`. All links ran on private loopback with added delay and no imposed bandwidth limit. The OpenSSH check replaced the file handler with a separate local `sftp-server` process while keeping the AsyncSSH transport.
+
+To repeat the AsyncSSH tests, supply the before and after executables on Linux.
+
+```sh
+compare_verified_uploads() {
+    python3 tests/sftp_performance_test.py ./before ./after --direction upload \
+        --files 1 --workers 8 --streams 8 --private --verify "$@"
+}
+compare_verified_uploads --size 268435467 --rtt 100 --runs 3
+compare_verified_uploads --size 134217739 --rtt 150 --runs 3
+compare_verified_uploads --size 33554443 --rtt 40 --runs 3
+compare_verified_uploads --size 67108875 --rtt 0 --runs 4
+```
+
+For eligible direct uploads, MiFTP keeps the original file handle and shares distinct ranges between additional authenticated connections. After all writers close, the lead connection sends the last bytes. The usual full readback and publication checks still apply. See [Transfer settings](desktop.md#faster-verified-uploads-over-sftp) for the requirements and fallback behavior.
+
 ## December 29 · Copying between two servers
 
 A 64 MiB file crossed from FTP to SFTP in **8.77 seconds** and went the other way in **2.52 seconds**. MiFTP groups small reads before it waits for SFTP write acknowledgments. On the return trip it requests more data in advance. Time spent waiting for a server also counts toward the user's speed limit.

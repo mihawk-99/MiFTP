@@ -131,6 +131,7 @@ def folder_round_trip(local, remote, options):
 
 async def sftp(local, remote):
     import asyncssh
+    from sftp_performance_test import delayed_port
 
     host = asyncssh.generate_private_key("ssh-ed25519")
     plain = asyncssh.generate_private_key("ssh-ed25519")
@@ -177,11 +178,39 @@ async def sftp(local, remote):
         wine(*args, "--identity", drive(encrypted), "ls", "/", failure="passphrase")
         folder_round_trip(local, remote, [*args, "--identity", drive(identity)])
 
+    writers = set()
+
+    class Files(asyncssh.SFTPServer):
+        def write(self, handle, offset, data):
+            writers.add(self)
+            return super().write(handle, offset, data)
+
+    def check_upload(port, verify):
+        hosts = local / "upload hosts"
+        hosts.write_bytes(f"[127.0.0.1]:{port} ".encode() + host.export_public_key())
+        source = local / "distante β.bin"
+        payload = os.urandom((32 if verify else 64) * 1024 * 1024 + 11)
+        source.write_bytes(payload)
+        os.utime(source, (1577836800,) * 2)
+        wine("--sftp", "-H", "127.0.0.1", "-P", str(port), "--known-hosts", drive(hosts),
+             "-u", "fixture", "-p", "fixture", "-j", "4", "-s", "4", *(["--verify"] if verify else []),
+             "--timeout", "10", "--retries", "0", "-q", "upload", drive(source), "/")
+        target = remote / source.name
+        if target.read_bytes() != payload or int(target.stat().st_mtime) != 1577836800:
+            raise RuntimeError("Windows SFTP range upload mismatch")
+
     async with await asyncssh.create_server(
         Server, "127.0.0.1", 0, server_host_keys=[host],
-        sftp_factory=lambda ch: asyncssh.SFTPServer(ch, chroot=os.fsencode(remote)),
+        sftp_factory=lambda ch: Files(ch, chroot=os.fsencode(remote)),
     ) as server:
         await asyncio.to_thread(check, server.get_port())
+        for verify in (True, False):
+            writers.clear()
+            async with delayed_port(server.get_port(), 40) as port:
+                await asyncio.to_thread(check_upload, port, verify)
+            if len(writers) != 4:
+                raise RuntimeError(f"Expected four SFTP writers, observed {len(writers)}")
+    print("PASS Wine parallel SFTP uploads with and without verification, four sessions")
     print("PASS Wine SFTP host key rejection, Unicode identities and verified folder replacement")
 
 
@@ -475,6 +504,7 @@ def run(root, app, tools, secure, ftpsrv=None):
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
         "--ro-bind", etc, "/etc", "--ro-bind", "/etc/fonts", "/etc/fonts",
+        "--ro-bind", Path(__file__).with_name("sftp_performance_test.py"), "/test/sftp_performance_test.py",
         "--ro-bind", app, "/app", "--ro-bind", Path(__file__).resolve(), "/test/client.py",
         "--ro-bind", Path(__file__).resolve().parents[1] / "packaging/smoke_server.py", "/test/smoke_server.py",
         "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",

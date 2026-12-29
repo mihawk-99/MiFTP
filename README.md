@@ -75,6 +75,8 @@ Track each file’s progress, speed and time remaining. Finished copies appear u
 
 MiFTP starts with a limit of **16 simultaneous transfers**. Open **Transfer → [Transfer settings](docs/settings.png)** to choose a limit from 1 to 128. With a server connected, [Find optimized settings](docs/desktop.md#find-optimized-settings) tests your connection and saves separate recommendations for uploads and downloads.
 
+With **Turbo transfers**, MiFTP can send several parts of one large file to a distant SFTP server at once. In a test simulating a 1 Gbit/s connection with a 100 ms round trip, a 1 GiB upload took **25 seconds**. [See how it works](docs/desktop.md#faster-sftp-uploads) · [Compare transfer times](docs/sftp-benchmarks.md)
+
 > **One million files in under ten minutes.** In two local FTP tests, MiFTP uploaded a folder of one million small files in **9 min 37 s** and **9 min 30 s**. Each test used eight simultaneous transfers with 1 KiB files, then checked every name, byte and modification date. [See the test setup and full results](docs/benchmarks.md#sustained-speed).
 
 ## Keep folders in sync

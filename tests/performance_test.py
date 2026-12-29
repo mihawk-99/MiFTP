@@ -43,7 +43,7 @@ LINKS = {"lan": (500, 1000), "wan": (20000, 100), "longhaul": (50000, 1000), "ro
 LOSS_PERCENT = {"variable": .02, "lossy": .1}
 ISOLATED_TRIAL = {"shifting", *LOSS_PERCENT}
 ETHERNET = {"ethernet", "routed", "broadband", *ISOLATED_TRIAL}
-LARGE_CASES = {"large", "large-file", "ftps-large", "ftps-large-file"}
+LARGE_CASES = {"large", "large-file", "ftps-large", "ftps-large-file", "sftp-large-file"}
 TLS_CASES = {"ftps", "ftps-large", "ftps-large-file", "ftpsdelay", "ftpssingle"}
 RECOVERED = {"recovered", "recovered-delay"}
 SELECTED_DATES = {"selection-dates", "selection-dates-medium", "selection-dates-wide"}
@@ -68,6 +68,7 @@ CASES = {"wide": (4200, 8192, 0, 0), "small": (300, 8192, 0, 0), "delay": (16, 8
          "mixed": (12, 0, .04, 0),  # Sizes vary by file in trial().
          "ftps": (300, 8192, 0, 0), "ftps-large": (1, 128 * MIB + 11, 0, 0),
          "ftps-large-file": (1, 128 * MIB + 11, 0, 0),
+         "sftp-large-file": (1, 128 * MIB + 11, 0, 0),
          "ftpsdelay": (16, 8192, .04, 0), "ftpssingle": (1, 8192, .04, 0),
          "listonly": (16, 8192, .04, 0),
          "partial": (16, 8192, .04, 0), "replace": (512, 8192, 0, 0),
@@ -1253,7 +1254,10 @@ def inside(opts):
     config_logging(level=logging.ERROR)
     for case, direction, client in opts["jobs"]:
         with tempfile.TemporaryDirectory(dir="/bench") as tmp:
-            if opts.get("restart_after"):
+            if case == "sftp-large-file":
+                from sftp_desktop_bench import measure
+                record = measure(Path(tmp), opts, client, direction)
+            elif opts.get("restart_after"):
                 record = restart_trial(opts, client)
             else:
                 record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
@@ -1349,6 +1353,8 @@ def main():
     args.add_argument("--no-filezilla", action="store_true")
     args.add_argument("--action", action="store_true",
                       help="Measure a connected desktop's transfer command through final data or publication")
+    args.add_argument("--sftp-rtt", type=int, default=0, metavar="MS",
+                      help="Add an uncapped relay delay to --action --case sftp-large-file instead of --link")
     args.add_argument("--probe-rtt", action="store_true",
                       help="Measure round-trip delay under load on a separate loopback socket")
     args.add_argument("--wait-refresh", action="store_true",
@@ -1357,6 +1363,12 @@ def main():
     args.add_argument("--policy", choices=("overwrite", "skip", "resume"), default="overwrite",
                       help="MiFTP conflict policy for CLI trials")
     opts = args.parse_args()
+    sftp = "sftp-large-file" in (opts.case or [])
+    if sftp and (opts.case != ["sftp-large-file"] or not opts.action or opts.filezilla_plain or
+                 opts.process_server or opts.nagle or opts.wait_refresh or opts.workers > 32):
+        args.error("Use --case sftp-large-file --action with up to 32 workers and no FTP-specific options")
+    if opts.sftp_rtt and (not sftp or opts.link or not 1 <= opts.sftp_rtt <= 500):
+        args.error("--sftp-rtt needs --case sftp-large-file without --link and 1–500 ms")
     if opts.fixed_streams is not None and (not opts.ftpsrv or not 1 <= opts.fixed_streams <= 32):
         args.error("--fixed-streams requires --ftpsrv and a value between 1 and 32")
     if opts.ftpsrv:
@@ -1380,7 +1392,7 @@ def main():
         args.error("--link shifting requires --action and --large-mib of at least 128")
     if opts.large_mib is not None and (not opts.case or not set(opts.case) <= LARGE_CASES | {"parallel", "burst"} or
                                        any(not 1 <= opts.large_mib * CASES[c][0] <= 4096 for c in opts.case)):
-        args.error("--large-mib requires 1–4096 MiB in total per large, large-file, ftps-large, ftps-large-file, "
+        args.error("--large-mib requires 1–4096 MiB in total per large, large-file, ftps-large, ftps-large-file, sftp-large-file, "
                    "parallel or burst trial")
     count, size, delay, rate = CASES["wide"]
     if opts.wide_command_ms:
@@ -1403,8 +1415,8 @@ def main():
         args.error("--process-server requires --case smoke, small or wide without --verify or --wait-refresh")
     folders = {"smoke", "delay", "small", "wide", "parallel", "burst", "limited", "nested", "mixed",
                "onefolder", "structured", *LARGE_CASES, *LEAF_WIDTH}
-    if opts.action and (opts.cli or opts.verify or not set(opts.case or []) <= folders):
-        args.error("--action requires a supported desktop file or folder trial without --verify")
+    if opts.action and (opts.cli or (opts.verify and not sftp) or not set(opts.case or []) <= folders):
+        args.error("--action requires a supported desktop trial. Only sftp-large-file accepts --verify")
     if opts.restart_after is not None:
         if (opts.case != ["wide"] or opts.direction != ["upload"] or not opts.no_filezilla or opts.cli or
                 opts.action or opts.verify or opts.process_server or opts.nagle or opts.wide_bytes is not None):
@@ -1473,7 +1485,7 @@ def main():
         args.error("--compress-client needs a named MiFTP binary, --no-filezilla, --action or --cli, and a large-file case")
     data = dict(clients=clients, action=opts.action, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
                 compression=opts.compress_client, fixed_cc=opts.fixed_cc, downlink=opts.downlink_mbps or 0,
-                filezilla_plain=opts.filezilla_plain,
+                filezilla_plain=opts.filezilla_plain, sftp_rtt=opts.sftp_rtt,
                 ftpsrv=hashlib.sha256(opts.ftpsrv.read_bytes()).hexdigest() if opts.ftpsrv else None,
                 fixed_streams=opts.fixed_streams,
                 process_server=opts.process_server, link=opts.link, wide=(count, size, delay, rate), wide_folders=opts.wide_folders,
@@ -1500,6 +1512,14 @@ def main():
                    "--ro-bind", ROOT / "packaging/smoke_server.py", "/scripts/smoke_server.py",
                    "--ro-bind", ROOT / "assets", "/clients/assets",
                    "--ro-bind", modules, "/deps", "--bind", output, "/out", *binds]
+        if sftp:
+            import asyncssh
+            for module in ("sftp_desktop_bench.py", "sftp_performance_test.py"):
+                command += ["--ro-bind", Path(__file__).with_name(module).resolve(), "/scripts/" + module]
+            ssh_modules = Path(asyncssh.__file__).resolve().parents[1]
+            if ssh_modules != modules:
+                command += ["--ro-bind", ssh_modules, "/sshdeps"]
+                env["PYTHONPATH"] += ":/sshdeps"
         if opts.process_server:
             command += ["--tmpfs", "/dev/shm"]
         if opts.compress_client:

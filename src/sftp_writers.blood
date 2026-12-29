@@ -1,0 +1,352 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Extra sessions use only the primary's fresh temporary file, never
+// the final name. Opening an existing handle must not create or truncate.
+priv linear struct SftpWriter {
+    client: FtpClient
+    handle: u64
+}
+
+priv fn end_writer(move writer: SftpWriter, slot: FileMeter)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks }
+{
+    let SftpWriter { client, handle } = move writer
+    if (try close_sftp_handle(client, handle, slot)).is_err() { stop_transport_socket(client.ctrl_fd) }
+    FtpClient.close(move client)
+}
+
+priv fn writer_size(attrs: SftpAttrs) -> u64 fails { FtpError } {
+    if (attrs.flags & 5) != 5 || (attrs.permissions & 0o170000) != 0o100000 {
+        fail FtpError { msg: "Cannot confirm SFTP staging file" }
+    }
+    attrs.filesize
+}
+
+// Inspect the open handle on both LP64 and Windows LLP64. A server
+// which refuses the harmless same-length FSETSTAT probe stays on a
+// single writer. Never reopen a path to shorten an interrupted upload.
+priv fn sftp_handle_attrs(cli: FtpClient, h: u64, slot: FileMeter, resize: Option<u64> = .None) -> Option<u64>
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let start = std.perf.now_ns()
+    let attrs = if resize is .Some(size) { SftpAttrs { flags: 1, filesize: size } } else { SftpAttrs {} }
+    let update: i32 = if resize is .Some(_) { 1 } else { 0 }
+    loop {
+        let rc = if std.os.target() is .Windows {
+            let native = sftp_to_windows(attrs)
+            let status = SecureIO.win_fstat(h, mut native, update)
+            if status == 0 { attrs = sftp_from_windows(native) }
+            status
+        } else { SecureIO.fstat(h, mut attrs, update) }
+        if rc == 0 {
+            if resize is .Some(size) { return .Some(size) }
+            return .Some(writer_size(attrs)?)
+        }
+        if rc == -31 { return .None }
+        if rc != SSH_AGAIN { fail FtpError { msg: "Cannot confirm SFTP file handle" } }
+        errdefer stop_transport_socket(cli.ctrl_fd)
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+        await_ssh(cli.ctrl_fd, cli.ssh, start, 2)?
+    }
+}
+
+priv fn writer_fstat(cli: FtpClient, h: u64, slot: FileMeter) -> u64
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let .Some(length) = sftp_handle_attrs(cli, h, slot)? else {
+        fail FtpError { msg: "Cannot confirm SFTP file handle" }
+    }
+    length
+}
+
+priv fn sftp_writers_active(cli: FtpClient, h: u64, start: u64, end: u64, busy: std.sync.Atomic<u64>,
+                            failed: std.sync.Atomic<bool>, slot: FileMeter)
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let last = std.perf.now_ns()
+    while busy.load(.Acquire) != 0 && !failed.load(.Acquire) {
+        if file_stopped(slot) || (try std.tasks.sleep(std.time.millis(12))).is_err() {
+            fail FtpError { msg: "Cancelled" }
+        }
+        let now = std.perf.now_ns()
+        if now - last < 5000000000 { continue }
+        let length = writer_fstat(cli, h, slot)?
+        if length < start || length > end { fail FtpError { msg: "SFTP staging file changed" } }
+        last = now
+    }
+}
+
+priv fn open_writer(cfg: ServerConfig, feat: ServerFeatures, key: str, path: str, limit: u64, slot: FileMeter) -> SftpWriter
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let client = FtpClient.connect(cfg, feat)?
+    errdefer { FtpClient.close(move client) }
+    if client.sftp == 0 || ssh_fingerprint(client.ssh)? != key || file_stopped(slot) ||
+       writer_size(sftp_info(client, path)?)? > limit {
+        fail FtpError { msg: "Cannot confirm SFTP staging file" }
+    }
+    let handle = sftp_open(client, path, false, true, true)?
+    errdefer { let _ = try close_sftp_handle(client, handle, slot) }
+    if writer_fstat(client, handle, slot)? > limit { fail FtpError { msg: "SFTP staging file changed" } }
+    SftpWriter { client: move client, handle }
+}
+
+// All accepted handles must observe the same change in size before
+// writes can start. Check them together, with the lead handle idle.
+priv struct WriterCheck {
+    opened: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    arrived: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    grown: std.sync.WaitFlag = std.sync.WaitFlag.new()
+}
+
+priv fn confirm_writer(cfg: ServerConfig, feat: ServerFeatures, key: str, path: str, lead: u64, prefix: u64,
+                       slot: FileMeter, phase: WriterCheck) -> SftpWriter
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let result = try open_writer(cfg, feat, key, path, lead, slot)
+    if result.is_ok() { let _ = phase.opened.fetch_add(1, .Release) }
+    let _ = phase.arrived.fetch_add(1, .AcqRel)
+    let writer = (move result)?
+    errdefer { end_writer(move writer, slot) }
+    let _ = phase.grown.wait_cancel(.None)
+    if file_stopped(slot) || std.tasks.scope_cancelled() || phase.opened.load(.Acquire) < 2 ||
+       writer_fstat(writer.client, writer.handle, slot)? != prefix {
+        fail FtpError { msg: "Cannot confirm SFTP staging file" }
+    }
+    move writer
+}
+
+priv fn writer_prefix(mut cli: FtpClient, h: u64, local: std.os.Fd, lead: u64, prefix: u64, extra: u64,
+                      slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, phase: WriterCheck) -> u64
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    write_piece(mut cli, h, local, 0, lead, slot, slots, current)?
+    while phase.arrived.load(.Acquire) < extra {
+        if file_stopped(slot) || (try std.tasks.sleep(std.time.millis(8))).is_err() {
+            fail FtpError { msg: "Cancelled" }
+        }
+    }
+    if phase.opened.load(.Acquire) < 2 { return lead }
+    write_piece(mut cli, h, local, lead, prefix - lead, slot, slots, current)?
+    prefix
+}
+
+priv fn write_piece(mut cli: FtpClient, h: u64, local: std.os.Fd, offset: u64, length: u64,
+                    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>)
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    let p = Payload { offset, length, upload: true }
+    let progress = 0u64
+    pump_payload(mut cli.io_buf, local, cli.ctrl_fd, 0, cli.ssh, h, mut p,
+                 slot, slots, current, mut progress, cli.cfg.timeout)?
+}
+
+// Without a full readback, prove visibility in both directions.
+// Another writer must see the length set by the last. It adds one
+// more block, then every other writer must see the new length. Keep
+// every handle open for both checks. The lead checks again on join.
+priv struct WriterOrder {
+    start: u64
+    count: u64
+    span: u64
+    next: std.sync.Atomic<u64>
+    eligible: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    arrived: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    extended: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+}
+
+priv fn finish_writer(mut cli: FtpClient, h: u64, local: std.os.Fd, right: u64,
+                      order: WriterOrder, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>)
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    if order.span == 0 { return }
+    let seen = writer_fstat(cli, h, slot)?
+    if seen < right || seen > order.start { fail FtpError { msg: "Incomplete SFTP upload" } }
+    let confirm = right < order.start && order.eligible.fetch_add(1, .AcqRel) == 0
+    let _ = order.arrived.fetch_add(1, .AcqRel)
+    while !order.extended.load(.Acquire) {
+        if confirm && order.arrived.load(.Acquire) == order.count {
+            if writer_fstat(cli, h, slot)? != order.start { fail FtpError { msg: "Incomplete SFTP upload" } }
+            SecureIO.seek(h, order.start)
+            write_piece(mut cli, h, local, order.start, order.span, slot, slots, current)?
+            // Some servers flush the last buffered write at FSTAT.
+            if writer_fstat(cli, h, slot)? != order.start + order.span { fail FtpError { msg: "Incomplete SFTP upload" } }
+            order.extended.store(true, .Release)
+            return
+        }
+        if file_stopped(slot) || (try std.tasks.sleep(std.time.millis(4))).is_err() {
+            fail FtpError { msg: "Cancelled" }
+        }
+    }
+    if writer_fstat(cli, h, slot)? != order.start + order.span {
+        fail FtpError { msg: "The SFTP writers could not confirm the same file" }
+    }
+}
+
+priv fn send_sftp_piece(writers: std.sync.Mutex<Vec<SftpWriter>>, local: std.os.Fd, offset: u64,
+                        order: WriterOrder,
+                        slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>)
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError }
+{
+    let result = writers.with { mut ready => try ready.pop_linear() }
+    let .Ok(writer) = move result else { fail FtpError { msg: "No SFTP session" } }
+    let SftpWriter { client, handle } = move writer
+    defer { FtpClient.close(move client) }
+    {
+        errdefer {
+            // Failed pipelined writes can leave replies pending. This
+            // session cannot be reused. Stop it before releasing the
+            // handle so CLOSE cannot consume the full socket timeout.
+            stop_transport_socket(client.ctrl_fd)
+            let _ = try close_sftp_handle(client, handle, slot)
+        }
+        // The first block is assigned in advance so every admitted
+        // session contributes. Claim the rest as each writer finishes.
+        // Never seek before all writes in the current block return.
+        let at = offset
+        let right = at
+        while at < order.start {
+            let length = std.num.min(order.start - at, DATA_CHUNK_BYTES)
+            SecureIO.seek(handle, at)
+            write_piece(mut client, handle, local, at, length, slot, slots, current)?
+            right = at + length
+            at = order.next.fetch_add(DATA_CHUNK_BYTES, .Relaxed)
+        }
+        finish_writer(mut client, handle, local, right, order, slot, slots, current)?
+    }
+    close_sftp_handle(client, handle, slot)?
+}
+
+// Authenticate other sessions while writing the beginning. Before any
+// peer writes, observe a further change in size through its held handle.
+// A server that refuses extra logins, file sharing or FSTAT keeps the
+// lead writer. After data has been assigned, any error aborts the group.
+priv fn spread_sftp(mut cli: FtpClient, h: u64, local: std.os.Fd, path: str, size: u64, key: str, extra: u64, verify: bool,
+                    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let lead = DATA_CHUNK_BYTES / 2
+    // Use a variable checkpoint below the normal cleanup
+    // limit. A concurrent upload on another backend can grow in the
+    // same fixed-size blocks as ours. Never accept that as a match.
+    let prefix = DATA_CHUNK_BYTES - 1 - std.perf.now_ns() % (DATA_CHUNK_BYTES / 4)
+    let ready = std.sync.Mutex.new<Vec<SftpWriter>>(Vec.new_linear())
+    defer {
+        for writer in move std.sync.Mutex.into_inner(move ready) { end_writer(move writer, slot) }
+    }
+    let cfg = cli.cfg.clone()
+    let feat = cli.feat
+    let phase = WriterCheck {}
+    defer {
+        let WriterCheck { grown, .. } = move phase
+        std.sync.WaitFlag.close(move grown)
+    }
+    let result = scope {
+        let tasks: Vec<std.tasks.Task<Result<SftpWriter, FtpError>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..extra {
+            let task = fork { try confirm_writer(cfg, feat, key, path, lead, prefix, slot, phase) }
+            tasks.push_linear(move task)
+        }
+        let check = try writer_prefix(mut cli, h, local, lead, prefix, extra, slot, slots, current, phase)
+        if check.is_err() || file_stopped(slot) { std.tasks.scope_token().cancel() }
+        phase.grown.notify_all()
+        for task in move tasks {
+            if move std.tasks.Task.join_ok(move task) is .Ok(writer) {
+                ready.with { mut peers => peers.push_linear(move writer) }
+            }
+        }
+        check
+    }
+    let start = result?
+    let count = ready.with { mut peers => peers.len() }
+    if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+    let ranged = false
+    if count >= 2 {
+        let length = writer_fstat(cli, h, slot)?
+        if length != start { fail FtpError { msg: "SFTP staging file changed" } }
+        ranged = sftp_handle_attrs(cli, h, slot, .Some(start))? is .Some(_)
+    }
+    if !ranged {
+        for _ in 0..count {
+            let peer = ready.with { mut peers => try peers.pop_linear() }
+            if move peer is .Ok(writer) { end_writer(move writer, slot) }
+        }
+        write_piece(mut cli, h, local, start, size - start, slot, slots, current)?
+        return
+    }
+    // Hold back the end. A failed group must never leave a full-size
+    // stage before all peer writes and closes have succeeded.
+    let end = size - 65536
+    let span = if verify { 0u64 } else { 4096u64 }
+    let body = end - span
+    let order = WriterOrder { start: body, count, span, next: std.sync.Atomic.new<u64>(start + count * DATA_CHUNK_BYTES) }
+    let busy = std.sync.Atomic.new<u64>(count)
+    let failed = std.sync.Atomic.new<bool>(false)
+    let sent = scope {
+        let tasks: Vec<std.tasks.Task<Result<(), FtpError>, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..count {
+            let offset = start + i * DATA_CHUNK_BYTES
+            let task = fork {
+                defer { let _ = busy.fetch_sub(1, .Release) }
+                let result = try send_sftp_piece(ready, local, offset, order, slot, slots, current)
+                if result.is_err() { failed.store(true, .Release) }
+                result
+            }
+            tasks.push_linear(move task)
+        }
+        let check = try sftp_writers_active(cli, h, start, end, busy, failed, slot)
+        for task in move tasks {
+            if check.is_err() || failed.load(.Acquire) || file_stopped(slot) { std.tasks.scope_token().cancel() }
+            let result = std.tasks.Task.join_ok(move task)
+            // Keep the server error even if an earlier sibling in the
+            // join order received cancellation first.
+            if result.is_err() && (check.is_ok() || (check is .Err(err) && err.msg == "Cancelled")) { check = result }
+        }
+        check
+    }
+    let restoring = FileMeter {}
+    let length = writer_fstat(cli, h, restoring)?
+    if sent.is_err() || length != end || file_stopped(slot) {
+        // The lead retained its exclusive, idle handle. Restore only
+        // after joining all writers, never after an unexpected growth
+        // or an uncertain length. Normal resume still checks every byte.
+        if length > start && length <= end &&
+           ((try sftp_handle_attrs(cli, h, restoring, .Some(start))).ok() != .Some(.Some(start)) ||
+            (try writer_fstat(cli, h, restoring)).ok() != .Some(start)) {
+            fail FtpError { msg: "Cannot restore the SFTP checkpoint. Check the partial file before retrying: $path" }
+        }
+        if sent is .Err(FtpError { msg }) { fail FtpError { msg } }
+        if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+        fail FtpError { msg: "Incomplete SFTP upload" }
+    }
+    SecureIO.seek(h, end)
+    write_piece(mut cli, h, local, end, size - end, slot, slots, current)?
+}
+
+priv fn try_sftp_group(mut cli: FtpClient, stage: FileJob, cap: u64, wanted: u64, limit: u32, verify: bool,
+                       slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut writing: bool) -> bool
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if !cli.wide_sftp_reads || cli.cfg.agent || cli.cfg.proxy.kind != "direct" ||
+       slots.send.rate.load(.Acquire) != 0 || cap < 3 || wanted < 3 { return false }
+    let .Ok(key) = try ssh_fingerprint(cli.ssh) else { return false }
+    let writers = if stage.size >= 134217728 { 6u64 } else { 4u64 }
+    let extra = reserve_streams(slots, std.num.min(writers, wanted - 1), cap)
+    defer { let _ = slots.streams.fetch_sub(extra, .Release) }
+    if extra < 2 { return false }
+    let fd = try { std.sys.Fs.open(stage.local_path, .ReadNonBlockNoFollow)? }
+             catch { e => fail FtpError { msg: "Open local ${stage.local_path} failed: $e" } }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let h = sftp_open(cli, stage.remote_path, false, true, false, limit)?
+    writing = true
+    errdefer { undo_bytes(slot, current, current.load(.Acquire)) }
+    {
+        errdefer { let _ = try close_sftp_handle(cli, h, slot) }
+        spread_sftp(mut cli, h, fd, stage.remote_path, stage.size, key, extra, verify, slot, slots, current)?
+    }
+    close_sftp_handle(cli, h, slot)?
+    true
+}

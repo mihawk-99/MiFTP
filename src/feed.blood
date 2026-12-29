@@ -668,11 +668,16 @@ priv fn reuse_sftp_scan(cli: FtpClient, job: SolJob, meter: TransferMeter) -> bo
     cli.sftp != 0 && cli.ssh != 0 && fresh_sftp_job(job, meter) && cli.cfg == job.cfg && cli.feat == job.feat
 }
 
+// Direct password sessions can recheck the trust file at handoff.
+// Other login methods may require fresh interaction with a key or agent.
+priv fn reusable_sftp_site(cfg: ServerConfig) -> bool {
+    if cfg.protocol != "sftp" { return false }
+    if cfg.ssh_trust is .Some(trust) && (trust.missing || trust.pin is .Some(_)) { return false }
+    cfg.proxy.kind == "direct" && !cfg.active && !cfg.agent && cfg.identity.is_empty() && !cfg.known_hosts.is_empty()
+}
+
 priv fn fresh_sftp_job(job: SolJob, meter: TransferMeter) -> bool {
-    if job.cfg.protocol != "sftp" { return false }
-    if job.cfg.ssh_trust is .Some(trust) && (trust.missing || trust.pin is .Some(_)) { return false }
-    job.cfg.proxy.kind == "direct" && !job.cfg.active && !job.cfg.agent && job.cfg.identity.is_empty() &&
-    job.paths.len() == 1 && job.opts.conflict is .Overwrite &&
+    reusable_sftp_site(job.cfg) && job.paths.len() == 1 && job.opts.conflict is .Overwrite &&
     !job.recovering && job.resume_tree is .None && !meter.reuse_stage && !job.cut && job.guards.is_empty()
 }
 

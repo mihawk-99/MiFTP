@@ -15,7 +15,7 @@ The [desktop guide](desktop.md) covers the controls and recovery choices. Each b
 - [x] **Desktop controls** — Add range selection by dragging in the details columns, help for clipped names and toolbar buttons, and equal pane widths. Exercise double-click and persistence on a virtual display.
 - [x] **Download speed** — Overlap hashing and writes on eligible verified downloads. Reuse the listing connection during FTP discovery.
 - [x] **Upload speed** — Measure CPU cost with larger write buffers and avoid a duplicate directory listing on servers with incomplete file information.
-- [x] **Long-distance transfers** — Compare [plain FTP uploads](benchmarks.md) with identical connection settings, including responsiveness during a transfer. Check [SFTP downloads](sftp-benchmarks.md) at several delays and with a speed limit.
+- [x] **Long-distance transfers** — Compare [plain FTP uploads](benchmarks.md) with identical connection settings, including responsiveness during a transfer. Compare [SFTP uploads and downloads](sftp-benchmarks.md) with FileZilla under delay, bandwidth changes and packet loss.
 - [x] **Simultaneous transfers** — Test connection limits during recursive discovery, including stalled greetings and refused logins.
 - [x] **Massive transfers** — Load saved history two validated pages at a time and test a million-file interrupted folder in both directions.
 - [x] **Final folder checks** — [Recover from a second interruption](scale.md#losing-a-connection-after-the-last-of-a-million-files) during the final directory listing without repeating an upload or rename.

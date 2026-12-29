@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
-"""Exercise a single, long-lived MiFTP desktop with disposable files and loopback FTP or FTPS."""
+"""Exercise a single, long-lived MiFTP desktop with disposable files and loopback FTP, FTPS or SFTP."""
 
 import argparse
+import asyncio
 from collections import Counter
+from contextlib import AsyncExitStack
 import json
 import logging
 import os
@@ -65,6 +67,11 @@ class Endurance(DesktopTest):
         self.queue = self.home / "cfg/miftp/queue.json"
         self.env["HOME"] = str(self.local)
         counts = self.counts = Counter()
+        if self.args.sftp:
+            result = asyncio.run_coroutine_threadsafe(self.sftp_server(), self.loop)
+            port, hosts = result.result(timeout=10)
+            self.open_client(port, ["--sftp", "--known-hosts", str(hosts)])
+            return
         delay = self.args.control_ms / 1000
         interrupt = self.args.interrupt_every
 
@@ -120,20 +127,72 @@ class Endurance(DesktopTest):
         srv = FTPServer(("127.0.0.1", 0), Server, ioloop=IOLoop())
         srv.max_cons_per_ip = 4
         port = self.enterContext(serving(srv))
+        self.open_client(port, [*options, "--no-turbo"])
+
+    def open_client(self, port, options):
         self.app = subprocess.Popen([BINARY, *options, "-H", "127.0.0.1", "-P", str(port),
                                      "-u", "fixture", "-p", "temporary", "-j", "4", "--timeout", "5",
-                                     "--verify", "--retries", "2", "--no-turbo", "gui", "/"], env=self.env, cwd=self.local)
+                                     "--verify", "--retries", "2", "gui", "/"], env=self.env, cwd=self.local)
         self.addCleanup(self.stop, self.app)
-        wait_for(self.app, lambda: counts["views"], "initial server listing")
+        wait_for(self.app, lambda: self.counts["views"], "initial server listing")
         windows = self.tool("search", "--onlyvisible", "--pid", str(self.app.pid), "--name", "^MiFTP$").splitlines()
         self.tool("windowfocus", "--sync", windows[-1])
         time.sleep(.2)
+
+    async def sftp_server(self):
+        import asyncssh
+        from sftp_performance_test import delayed_port
+
+        counts = self.counts
+        interrupt = self.args.interrupt_every
+        last = 0
+
+        class Server(asyncssh.SSHServer):
+            def password_auth_supported(self):
+                return True
+
+            def validate_password(self, user, password):
+                counts["logins"] += 1
+                return user == "fixture" and password == "temporary"
+
+        class Files(asyncssh.SFTPServer):
+            async def scandir(self, path):
+                async for entry in super().scandir(path):
+                    yield entry
+                counts["views"] += 1
+
+            def open(self, path, flags, attrs):
+                nonlocal last
+                if flags & asyncssh.FXF_WRITE:
+                    counts["writers"] += 1
+                    if flags & asyncssh.FXF_EXCL:
+                        counts["uploads"] += 1
+                elif flags & asyncssh.FXF_READ:
+                    counts["reads"] += 1
+                    # Drop a download once, leaving verification reads intact.
+                    if interrupt and path.startswith(b"/sample-"):
+                        cycle = int(path.split(b"-")[1])
+                        if cycle != last and cycle % interrupt == 0:
+                            last = cycle
+                            counts["interruptions"] += 1
+                            self.channel.abort()
+                            raise asyncssh.SFTPFailure("fixture disconnected")
+                return super().open(path, flags, attrs)
+
+        key = asyncssh.generate_private_key("ssh-ed25519")
+        server = await self.stack.enter_async_context(await asyncssh.create_server(
+            Server, "127.0.0.1", 0, server_host_keys=[key],
+            sftp_factory=lambda ch: Files(ch, chroot=os.fsencode(self.remote))))
+        port = await self.stack.enter_async_context(delayed_port(server.get_port(), self.args.control_ms))
+        hosts = self.home / "known_hosts"
+        hosts.write_bytes(f"[127.0.0.1]:{port} ".encode() + key.export_public_key())
+        return port, hosts
 
     def refresh(self):
         old = self.counts["views"]
         self.tool("key", "F5")
         wait_for(self.app, lambda: self.counts["views"] > old, "remote refresh")
-        time.sleep(.1)
+        time.sleep(.1 + (self.args.control_ms / 250 if self.args.sftp else 0))
 
     def round_trip(self, cycle, content):
         name = f"sample-{cycle:08d}-é.bin"
@@ -190,13 +249,22 @@ class Endurance(DesktopTest):
                               saved=len(rows), **self.counts)), flush=True)
 
 
+async def sftp_exercise(desktop, args):
+    async with AsyncExitStack() as stack:
+        desktop.loop = asyncio.get_running_loop()
+        desktop.stack = stack
+        await asyncio.to_thread(desktop.exercise, args)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     budget = parser.add_mutually_exclusive_group(required=True)
     budget.add_argument("--seconds", type=int)
     budget.add_argument("--cycles", type=int)
-    parser.add_argument("--ftps", action="store_true", help="Require explicit TLS on both FTP channels")
-    parser.add_argument("--control-ms", type=int, default=0, help="Delay each FTP command by 0–50 ms")
+    protocol = parser.add_mutually_exclusive_group()
+    protocol.add_argument("--ftps", action="store_true", help="Require explicit TLS on both FTP channels")
+    protocol.add_argument("--sftp", action="store_true", help="Exercise SFTP with Turbo and a disposable host key")
+    parser.add_argument("--control-ms", type=int, default=0, help="FTP command delay or SFTP round trip in ms")
     parser.add_argument("--interrupt-every", type=int, default=0, help="Drop the first download on every Nth round trip")
     limits = parser.parse_args()
     if (limits.seconds or limits.cycles or 0) <= 0:
@@ -206,6 +274,9 @@ if __name__ == "__main__":
     config_logging(level=logging.ERROR)
     desktop = Endurance()
     try:
-        desktop.exercise(limits)
+        if limits.sftp:
+            asyncio.run(sftp_exercise(desktop, limits))
+        else:
+            desktop.exercise(limits)
     finally:
         desktop.doCleanups()

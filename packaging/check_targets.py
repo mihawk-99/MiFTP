@@ -46,9 +46,9 @@ def compile_object(source, target):
 
 
 def sftp_layouts(ir):
-    # LLVM uses opaque pointers. Follow the last argument to its local
+    # LLVM uses opaque pointers. Follow the attributes pointer to its local
     # allocation so an unrelated struct cannot satisfy a layout check.
-    for call in re.finditer(rb"@libssh2_sftp_(readdir_ex|stat_ex|statvfs)\(.*ptr noalias (%\w+)\)", ir):
+    for call in re.finditer(rb"@libssh2_sftp_(readdir_ex|stat_ex|fstat_ex|statvfs)\(.*ptr noalias (%\w+)(?:, i32 [^)]*)?\)", ir):
         function = ir[ir.rfind(b"\ndefine ", 0, call.start()):call.start()]
         slot = re.search(rb" " + call[2] + rb" = alloca (%\w+), align 8", function)
         if slot:
@@ -108,6 +108,9 @@ def check_imports(sources, target):
     attrs = ", ".join([c_long, "i64"] + [c_long] * 5)
     layouts = {"readdir_ex": attrs, "statvfs": ", ".join(["i64"] * 11)}
     # On LP64 stat_ex forwards the same SftpAttrs as readdir_ex by reference.
+    has_fstat = '"libssh2_sftp_fstat_ex"' in (ROOT / "src/secure.blood").read_text(encoding="utf-8")
+    if has_fstat:
+        expected["libssh2_sftp_fstat_ex"] = "i32 (i64, ptr, i32)"
     if windows:
         if "clipboard" in ADAPTERS:
             expected["miftp_clipboard_check"] = "i8 ()"
@@ -121,6 +124,9 @@ def check_imports(sources, target):
         expected["miftp_free_windows_key"] = "void (i64, i64)"
         expected["libssh2_userauth_publickey_frommemory"] = "i32 (i64, ptr, i64, i64, i64, i64, i64, ptr)"
         layouts["stat_ex"] = attrs
+        # Historical previews can use this recipe without the newer binding.
+        if has_fstat:
+            layouts["fstat_ex"] = attrs
     else:
         expected["miftp_data_timeout"] = "i32 (i64, i8)"
         expected["libssh2_userauth_publickey_fromfile_ex"] = "i32 (i64, ptr, i32, i64, ptr, ptr)"

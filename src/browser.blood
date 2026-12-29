@@ -849,6 +849,17 @@ priv fn transfer_login(job: SolJob, login: Option<view BrowserLogin>, browsing: 
     let held = source.session.with { mut saved => std.mem.replace(mut saved, .None) }
     let .Some(cli) = move held else { return .None }
     if cli.cfg == job.cfg && cli.feat == job.feat && current_trust(cli) && !std.tasks.scope_cancelled() {
+        if cli.sftp != 0 {
+            // A live SSH session cannot be tested with an FTP TYPE
+            // command. Repeat host verification around a read-only
+            // request before using this tab's idle connection.
+            if reusable_sftp_site(cli.cfg) && cli.ssh != 0 && sftp_scan_ready(cli, FileMeter {}) &&
+               !std.tasks.scope_cancelled() {
+                return .Some(move cli)
+            }
+            FtpClient.close(move cli)
+            return .None
+        }
         // Navigation can check the idle connection with its first actual
         // command. File transfers must still reassert binary mode first.
         if browsing && cli.cfg.protocol == "ftp" {
@@ -897,7 +908,8 @@ priv fn fetch_listing(move cli: FtpClient, job: SolJob, mut reply: SolReply, log
         }
     }
     if complete && login is .Some(target) && cli.rx_pos == cli.rx_buf.len() &&
-       (reusable_control(cli) || reusable_range_login(cli)) {
+       (reusable_control(cli) || reusable_range_login(cli) ||
+        (cli.sftp != 0 && cli.ssh != 0 && reusable_sftp_site(cli.cfg))) {
         let old = target.session.with { mut saved => std.mem.replace(mut saved, .Some(move cli)) }
         if move old is .Some(previous) { FtpClient.close(move previous) }
     } else { FtpClient.close(move cli) }

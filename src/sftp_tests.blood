@@ -80,3 +80,73 @@ test "Verified queued SFTP uploads retry refused renames and refresh the visible
         }
     }
 }
+
+test "An SFTP tab only lends direct password logins with a known host" {
+    let cfg = ServerConfig { protocol: "sftp", known_hosts: "/fixture" }
+    assert reusable_sftp_site(cfg)
+    cfg.agent = true
+    assert !reusable_sftp_site(cfg)
+    cfg.agent = false
+    cfg.identity = "/fixture-key"
+    assert !reusable_sftp_site(cfg)
+    cfg.identity = ""
+    cfg.known_hosts = ""
+    assert !reusable_sftp_site(cfg)
+    cfg.known_hosts = "/fixture"
+    cfg.proxy.kind = "socks5"
+    assert !reusable_sftp_site(cfg)
+    cfg.proxy.kind = "direct"
+    cfg.protocol = "ftp"
+    assert !reusable_sftp_site(cfg)
+}
+
+priv fn check_sftp_tab(root: str, port: u16, mode: str)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    assert SecureIO.ssh_init(0) == 0
+    defer { SecureIO.ssh_exit() }
+    let login = BrowserLogin {}
+    defer close_login(move login)
+    let cfg = ServerConfig { host: "127.0.0.1", port, user: "test", pass: "loopback-only", protocol: "sftp",
+                             known_hosts: "$root/known_hosts", timeout: 5 }
+    let job = SolJob { cfg, opts: EngineOptions { max_retries: 0 }, feat: ServerFeatures {},
+                       op: .Connect, local: root.clone(), remote: "/" }
+    let reply = SolReply {}
+    let initial = try fetch_remote(job, mut reply, .Some(login))
+    if initial is .Err(err) { std.sys.Stdio.eprintln(err.msg) }
+    assert initial.is_ok() && reply.remote is .Some(_)
+    assert login.session.with { mut held => held is .Some(cli) && cli.sftp != 0 }
+    job.op = .Refresh
+    job.feat = reply.feat
+    job.remote = "/next"
+    reply = SolReply {}
+    if mode == "changed" { job.cfg.user = "different" }
+    let result = try fetch_remote(job, mut reply, .Some(login))
+    if mode == "changed" || mode == "revoked" {
+        assert result.is_err() && reply.remote is .None
+        assert login.session.with { mut held => held is .None }
+        return
+    }
+    assert result.is_ok() && reply.remote is .Some(dir) && dir.path == "/next"
+    job.op = .Upload
+    let held = transfer_login(job, .Some(login))
+    if move held is .Some(cli) {
+        assert cli.sftp != 0
+        FtpClient.close(move cli)
+    } else { assert false }
+}
+
+test "SFTP tab rechecks a live connection before navigation and transfer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
+        if std.sys.Env.var("MIFTP_SFTP_TAB_ROOT") is .Some(root) {
+            let port = ((try std.num.parse_u64(std.sys.Env.var("MIFTP_SFTP_TAB_PORT") ?? "")).ok() ?? 0).to_u16()
+            let mode = std.sys.Env.var("MIFTP_SFTP_TAB_MODE") ?? ""
+            assert root.starts_with("/tmp/miftp-tab-") && port > 0
+            assert mode == "fresh" || mode == "idle" || mode == "changed" || mode == "revoked"
+            check_sftp_tab(root, port, mode)
+        } else {
+            assert std.sys.Env.var("MIFTP_SFTP_TAB_PORT") is .None && std.sys.Env.var("MIFTP_SFTP_TAB_MODE") is .None
+            std.test.skip("Requires tests/sftp_writers_test.py")
+        }
+    }
+}

@@ -44,6 +44,20 @@ class Prerelease(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_targets.native_adapters(bad)
 
+    def test_sftp_attribute_layout_follows_the_handle_binding(self):
+        fields = "i32, i64, i32, i32, i32, i32, i32"
+        ir = f"""
+%WindowsAttrs = type {{ {fields} }}
+%Other = type {{ i64 }}
+define void @probe() {{
+  %out = alloca %WindowsAttrs, align 8
+  %wrong = alloca %Other, align 8
+  %status = call i32 @libssh2_sftp_fstat_ex(i64 %h, ptr noalias %out, i32 %op)
+  %status2 = call i32 @libssh2_sftp_stat_ex(i64 %s, ptr %p, i32 4, i32 1, ptr noalias %wrong)
+}}
+"""
+        self.assertEqual(dict(check_targets.sftp_layouts(ir.encode())), {"fstat_ex": fields, "stat_ex": "i64"})
+
     def packages(self):
         # Synthetic headers exercise the format checks only. No program is
         # executed and the publish tests replace all gh subprocesses.

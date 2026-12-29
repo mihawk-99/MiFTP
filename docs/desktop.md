@@ -186,12 +186,31 @@ Open **Transfer → [Transfer settings](settings.png)** or use the sliders on th
 | [Connection](connection.png) | Set the connection and inactivity timeout (1–600 seconds), retries after the first attempt (0–20) and a separate wait when passive FTP ports are busy (0–600 seconds). Defaults are 30, 2 and 135. The CLI options are `--timeout`, `--retries` and `--port-wait`. |
 | Adaptive concurrency | Enabled by default. Temporarily reduces starts for the affected server and direction after connection failures. Successful transfers gradually restore capacity. |
 | Upload and download workers | The [Concurrency tab](concurrency.png) sets separate caps across all sites and for the connected account. Zero inherits the overall limit. The lowest applicable limit wins. |
-| Turbo FTP | Set a maximum of 1–32 streams per file. The default threshold is 8 MiB. On a slow-to-respond ftpsrv connection, adaptive mode can use two upload streams to keep the link responsive. If the server limits logins, MiFTP can divide the file among the accepted connections. |
+| Turbo transfers | Set a maximum of 1–32 streams per file. The default threshold is 8 MiB. On a slow-to-respond ftpsrv connection, adaptive mode can use two upload streams to keep the link responsive. If the server limits logins, MiFTP can divide the file among the accepted connections. |
 | Verify SHA-256 | Check file contents before publishing. Uses `XSHA256` when supported. Otherwise MiFTP reads the remote file back, which adds download traffic. |
 | Check originals | Turn this on before a regular upload or download if someone else might edit the file. For synchronization, use [Compare SHA-256](sync.md) when creating the preview. This setting enables **Verify SHA-256** too. On servers without a checksum command, a replacement can read the old file three times and the new file twice. Downloading can require an extra read of the source. This option starts off. |
 | Preserve file modification times | Keep the source date when the server reports it or lets MiFTP set it. This is on by default and helps **Overwrite if newer** skip unchanged files. |
 | Upload and Download | Shared rate limits in KiB/s. Set either to `0` for unlimited throughput in that direction. |
 | Desktop notifications | Opt in to notifications when the queue finishes. Requires `notify-send`. |
+
+### Faster SFTP uploads
+
+When a distant server takes time to respond, MiFTP can send different parts of a large file at the same time. In **Transfer settings**, turn on **Turbo transfers**. Set both **Maximum simultaneous transfers** and **Maximum streams per Turbo file** to at least three. One connection keeps the temporary file open while the others send separate parts. As each finishes a block, it takes the next one. Faster connections can do more of the work.
+
+| File size | When MiFTP can split one upload |
+| --- | --- |
+| Below 32 MiB | Uses one connection. |
+| 32 to under 64 MiB | With **Verify SHA-256** on, up to four extra connections. |
+| 64 to under 128 MiB | Up to four extra connections. |
+| 128 MiB or larger | Up to six extra connections. |
+
+For important files, turn on **Verify SHA-256**. MiFTP downloads the temporary file to check it against your original before replacing anything. This adds download traffic. With verification off, MiFTP checks write acknowledgements and file sizes across connections without reading back the file contents.
+
+This applies to a new transfer of one file using **Replace**. Your Turbo size threshold still applies. MiFTP uses a single writer for resumes, nearby servers, upload speed limits, proxies and SSH agent logins. Servers that refuse extra connections or shared access can still accept the file over one connection.
+
+If a connection drops, MiFTP tries to save the first part of the file without any gaps. It checks those saved bytes before resuming. If it cannot confirm the partial file, MiFTP leaves it for inspection.
+
+[See SFTP transfer times and test conditions](sftp-benchmarks.md).
 
 ### Disk space
 
