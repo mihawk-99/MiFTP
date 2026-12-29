@@ -14,15 +14,25 @@ priv fn draw_profiles(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) 
     let caption = if loading { tr(s, "JSON, XML, INI or Sites.dat   ·   You can also drop a file here") } else { tr(s, "Save to a new file") }
     manager_field(c, s, mut hits, x, y, w - 103.0, .FilePath, caption)
     button(c, s, mut hits, box(x + w - 96.0, y + 22.0, 96.0, 31.0), tr(s, "Browse…"), .Manage(.Browse), false)
+    let choosing = false
+    let empty = false
     let action = if loading { tr(s, "Preview") } else { tr(s, "Export") }
     y += 72.0
     if loading {
         if files.review is .Some(review) {
             let n = review.sites.len()
-            if n > 0 { action = tr_value(s, "Import %1", "$n") }
-            let totals = tr_fields(s, "%1 new    ·    %2 duplicates    ·    %3 renamed    ·    %4 skipped", ["$n", "${review.duplicates}", "${review.renamed}", "${review.skipped}"])
-            label(c, totals, box(x, y, w - 90.0, 26.0), 14.1, true, p.accent, .Left)
-            if n > PREVIEW_ROWS {
+            let count = import_count(files.choice, n)
+            if n > 0 {
+                choosing = true
+                empty = count == 0
+                action = tr_value(s, "Import %1", "$count")
+            }
+            let totals = tr_fields(s, "%1 selected    ·    %2 duplicates    ·    %3 renamed    ·    %4 skipped", ["$count/$n", "${review.duplicates}", "${review.renamed}", "${review.skipped}"])
+            let pages = n > PREVIEW_ROWS
+            label(c, totals, box(x, y, if pages { w - 195.0 } else { w }, 26.0), 14.1, true, p.accent, .Left)
+            if pages {
+                let end = std.num.min(n, files.top + PREVIEW_ROWS)
+                ui_text(c, "${files.top+1}–$end", box(x+w-190.0, y, 103.0, 26.0), p.muted, .Right)
                 button(c, s, mut hits, box(x + w - 75.0, y, 34.0, 26.0), "↑", .Manage(.Previous), false)
                 button(c, s, mut hits, box(x + w - 36.0, y, 34.0, 26.0), "↓", .Manage(.Next), false)
             }
@@ -31,10 +41,17 @@ priv fn draw_profiles(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) 
             for i in files.top..std.num.min(n, files.top + PREVIEW_ROWS) {
                 let site = review.sites[i]
                 let ry = y + 1.0 + (i - files.top).to_f64()*29.0
-                if i%2 == 1 { fill(c.cr, box(x, ry, w, 29.0), 0.0, p.header, 0.36) }
-                ui_text(c, library_title(site), box(x + 8.0, ry, 258.0, 29.0), p.text, .Left)
+                let row = box(x, ry, w, 29.0)
+                let toggle = Action.Manage(.Include(i))
+                let selected = importing(files.choice, i)
+                if s.hover == toggle { fill(c.cr, row, 2.0, p.hovered, 1.0) }
+                else if i%2 == 1 { fill(c.cr, row, 0.0, p.header, 0.36) }
+                checkbox_mark(c, s, box(x + 3.0, ry, 28.0, 29.0), selected, false)
+                let ink = if selected { p.text } else { p.muted }
+                ui_text(c, library_title(site), box(x + 36.0, ry, 230.0, 29.0), ink, .Left)
                 ui_text(c, if site.protocol == "ftps-implicit" { "FTPS·I" } else { to_upper_ascii(site.protocol) }, box(x + 274.0, ry, 56.0, 29.0), p.accent, .Left)
-                ui_text(c, "${site.user}@${host_label(site.host)}:${site.port}", box(x + 342.0, ry, w - 354.0, 29.0), p.text, .Left)
+                ui_text(c, "${site.user}@${host_label(site.host)}:${site.port}", box(x + 342.0, ry, w - 354.0, 29.0), ink, .Left)
+                target(mut hits, row, toggle)
             }
             if n == 0 { ui_text(c, tr(s, "No new supported sites found"), box(x, y, w, 176.0), p.muted, .Center) }
             if review.tls_preferred > 0 {
@@ -73,5 +90,14 @@ priv fn draw_profiles(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) 
     label(c, note, box(x, footer - 35.0, w, 24.0), 13.7, false, if files.note.is_empty() { p.muted } else { p.accent }, .Left)
     segment(c.cr, x, footer - 7.0, x + w, footer - 7.0, p.border, 1.0)
     button(c, s, mut hits, box(x, footer + 4.0, 135.0, 32.0), tr(s, "‹   Site Manager"), .Cancel, false)
-    button(c, s, mut hits, box(x + w - 145.0, footer + 4.0, 145.0, 32.0), action, .Manage(.Apply), true)
+    if choosing {
+        let half = (w - 322.0)*0.5
+        button(c, s, mut hits, box(x + 151.0, footer + 4.0, half, 32.0), tr(s, "Select all"), .Manage(.IncludeAll(true)), false)
+        button(c, s, mut hits, box(x + 159.0 + half, footer + 4.0, half, 32.0), tr(s, "Clear selection"), .Manage(.IncludeAll(false)), false)
+    }
+    let apply = box(x + w - 145.0, footer + 4.0, 145.0, 32.0)
+    if empty {
+        fill(c.cr, apply, 4.0, p.header, 1.0)
+        ui_text(c, action, apply, p.muted, .Center)
+    } else { button(c, s, mut hits, apply, action, .Manage(.Apply), true) }
 }

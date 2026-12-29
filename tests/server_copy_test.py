@@ -95,9 +95,11 @@ class ServerCopies(DesktopTest):
         self.key("Right", "ctrl+a")
         if drag:
             self.capture("server-drag-before")
-            self.tool("mousemove", "--window", self.window, "535", "430", "mousedown", "1",
+            # Drag the first file below ".." to the second server tab
+            # in the default compact 1136 x 720 window.
+            self.tool("mousemove", "--window", self.window, "535", "406", "mousedown", "1",
                       "mousemove", "--window", self.window, "540", "330", "sleep", ".12",
-                      "mousemove", "--window", self.window, "370", "243", "sleep", ".12", "mouseup", "1")
+                      "mousemove", "--window", self.window, "370", "218", "sleep", ".12", "mouseup", "1")
             time.sleep(.2)
             self.capture("server-drag")
         else:

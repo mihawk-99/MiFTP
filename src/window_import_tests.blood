@@ -64,3 +64,55 @@ test "A repeated import only reports new sites and keeps the previous baseline o
         assert t.sites[0].host == "shared.example" && t.sites[1].remote == "/updates"
     }
 }
+
+test "Import changes only checked sites, keeps choices on errors and rechecks a concurrent save" {
+    provide { Sol, std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "miftp-import-choice-${std.perf.now_ns()}")
+        assert (try std.sys.Fs.create_dir(dir)).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/desktop.json"
+        let s = SolState {}
+        let d = settings_window(mut s, path)
+        s.manager.files = SiteFiles { mode: .Import, path: "$dir/export.xml" }
+        let incoming = SitePreview {}
+        for i in 0..13 {
+            incoming.sites.push(Site { name: "Site $i", host: "server$i.example" })
+        }
+        s.manager.files.review = .Some(move incoming)
+        assert import_count(s.manager.files.choice, 13) == 13
+        exchange_action(mut s, .Manage(.IncludeAll(false)))
+        exchange_action(mut s, .Manage(.Apply))
+        assert s.manager.files.work is .Idle
+        assert !s.manager.files.note.is_empty()
+        exchange_action(mut s, .Manage(.Include(1)))
+        exchange_action(mut s, .Manage(.Include(12)))
+        assert import_count(s.manager.files.choice, 13) == 1
+        move_import_focus(mut s, 1, KEY_END)
+        assert s.manager.files.top == 7 && s.dialog_focus is .Manage(.Include(12))
+        exchange_action(mut s, .Manage(.Include(12)))
+        assert import_count(s.manager.files.choice, 13) == 2
+        assert (try std.sys.Fs.write_atomic(path, "unchanged")).is_ok()
+        apply_profiles(mut d, mut s, path)
+        assert !s.manager.files.note.is_empty() && s.sites.is_empty()
+        assert s.manager.files.review is .Some(r) && r.sites.len() == 13
+        assert importing(s.manager.files.choice, 1) && importing(s.manager.files.choice, 12)
+        assert !importing(s.manager.files.choice, 3)
+        let another = SolState { sites: [Site { name: "Site 1", host: "server1.example" }] }
+        assert store_settings(another, path)
+        apply_profiles(mut d, mut s, path)
+        assert s.sites.len() == 1 && s.sites[0].name == "Site 12"
+        let saved = SolState {}
+        assert load_settings(mut saved, path) == path
+        assert saved.sites.len() == 2 && saved.sites[0].name == "Site 1" && saved.sites[1].name == "Site 12"
+    }
+}
+
+test "Changing the preview file discards all row choices" {
+    let s = SolState {}
+    s.manager.files.mode = .Import
+    s.manager.files.review = .Some(SitePreview { sites: [Site { host: "first.example" }] })
+    exchange_action(mut s, .Manage(.Include(0)))
+    assert !importing(s.manager.files.choice, 0)
+    change_site_value(mut s.manager, .FilePath, "/new.xml")
+    assert s.manager.files.review is .None && importing(s.manager.files.choice, 0)
+}

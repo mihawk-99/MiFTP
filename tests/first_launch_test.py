@@ -60,15 +60,33 @@ class FirstLaunchTest(DesktopTest):
         self.start(1024, 640, 1)
         self.key("Escape", "ctrl+shift+l")
         home = self.capture("welcome-compact")
-        self.tool("mousemove", "--window", self.window, "720", "398", "click", "1")
+        w, h = home.size
+
+        def split_at(image):
+            bars = [x for x in range(w // 3, 4 * w // 5)
+                    if sum(image.getpixel((x, y)) == (18, 47, 98)
+                           for y in range(h // 3, 2 * h // 3)) >= h // 5]
+            self.assertTrue(bars, "Missing pane divider")
+            return bars[len(bars) // 2]
+
+        split = split_at(home)
+        x = (w + split) // 2
+        # The two ends of the button have a solid fill in every language.
+        button = [y for y in range(h // 2, 3 * h // 4)
+                  if all(home.getpixel((edge, y)) == (16, 46, 104) for edge in (x - 105, x + 105))]
+        self.assertGreater(len(button), 18, "Missing Site Manager welcome button")
+        self.tool("mousemove", "--window", self.window, str(x), str(button[len(button) // 2]), "click", "1")
         opened = self.capture("welcome-manager")
         self.assertIsNotNone(ImageChops.difference(home, opened).crop((160, 80, 315, 180)).getbbox(),
                              "The welcome button did not open Site Manager")
         self.key("Escape")
-        self.tool("mousemove", "--window", self.window, "431", "338", "mousedown", "1",
-                  "mousemove", "--window", self.window, "735", "338", "mouseup", "1")
+        self.tool("mousemove", "--window", self.window, str(split), str(h // 2),
+                  "mousedown", "1", "sleep", ".08",
+                  "mousemove", "--window", self.window, str(3 * w // 4), str(h // 2),
+                  "sleep", ".08", "mouseup", "1")
+        self.tool("mousemove", "--window", self.window, "8", str(h - 8))
         narrow = self.capture("welcome-narrow")
-        self.assertIsNotNone(ImageChops.difference(home, narrow).crop((510, 250, 650, 315)).getbbox())
+        self.assertGreater(split_at(narrow), split + 100)
 
     def test_keyboard_queue(self):
         w, h = self.start(1024, 640, 1)

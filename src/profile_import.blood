@@ -123,27 +123,79 @@ priv fn json_profiles(text: str, local: str) -> SitePreview fails { FtpError } {
     fail FtpError { msg: "Unsupported profile format." }
 }
 
-// Preserve the existing UTF-8 requirement for XML and JSON. Old INI
-// exports use either a UTF-16 byte order mark or the Windows Western
-// code page. Never pass a binary container to a character decoder.
+// XML may name an ASCII-compatible code page even when the body is
+// also valid UTF-8. Read only the leading declaration, never a comment,
+// a server name or a filename encoding inside the document.
+priv fn profile_xml_encoding(bytes: [u8]) -> str fails { FtpError } {
+    if bytes.len() < 6 || bytes[0] != '<' || bytes[1] != '?' || bytes[2] != 'x' ||
+       bytes[3] != 'm' || bytes[4] != 'l' ||
+       (bytes[5] != ' ' && bytes[5] != '\t' && bytes[5] != '\n' && bytes[5] != '\r') { return "" }
+    let invalid = FtpError { msg: "Unsupported or inconsistent XML encoding." }
+    let end = 6u64
+    while end < bytes.len() && bytes[end] != '>' {
+        if end >= 1024 || bytes[end] >= 128 { fail invalid }
+        end += 1
+    }
+    if end == bytes.len() || bytes[end-1] != '?' { fail invalid }
+    let .Ok(header) = try std.text.from_utf8_slice(bytes[5..end-1]) else { fail invalid }
+    let .Ok(at) = try header.find("encoding") else { return "" }
+    let tail = header[(at+8)..].trim()
+    if !tail.starts_with("=") { fail invalid }
+    let value = tail[1..].trim()
+    let quote = if value.starts_with("\"") { "\"" } else if value.starts_with("'") { "'" } else { fail invalid }
+    let .Ok(stop) = try value[1..].find(quote) else { fail invalid }
+    let name = value[1..(stop+1)].clone()
+    if name.is_empty() || name.trim() != name { fail invalid }
+    let upper = to_upper_ascii(name)
+    if upper == "US-ASCII" || upper == "ASCII" {
+        for byte in bytes { if byte >= 128 { fail invalid } }
+        return "UTF-8"
+    }
+    if upper == "UTF-16" || upper == "UTF-16LE" || upper == "UTF-16BE" { return upper }
+    let .Some(encoding) = ftp_encoding(name) else { fail invalid }
+    encoding
+}
+
+// The XML reader only sees validated UTF-8, including for its DTD and
+// size checks. Never use a server's CustomEncoding for this conversion.
+// Undeclared legacy bytes are accepted only in plain INI files.
 priv fn profile_text(raw: std.bytes.Bytes) -> str needs { SecureIO } fails { FtpError } {
     let invalid = FtpError { msg: "Choose UTF-8, UTF-16 or Windows-1252 site profiles." }
+    let conflict = FtpError { msg: "Unsupported or inconsistent XML encoding." }
     let bytes = raw.view_of()
     if bytes.len() >= 7 && ((try std.text.from_utf8_slice(bytes[0..7])).ok() ?? "") == "ESTREAM" {
         fail FtpError { msg: "Protected or packed site file. Export plain site profiles first." }
     }
     let le = bytes.len() >= 2 && bytes[0] == 255 && bytes[1] == 254
     let be = bytes.len() >= 2 && bytes[0] == 254 && bytes[1] == 255
-    if !le && !be {
-        let skip = if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { 3u64 } else { 0u64 }
-        if (try std.text.from_utf8_slice(bytes[skip..])) is .Ok(text) { return text }
-        if skip != 0 { fail invalid }
+    let bom = bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191
+    // UTF-16LE/BE with explicit byte order can omit the BOM. Only use
+    // this signature for XML and require the declaration to match.
+    let le_xml = bytes.len() >= 4 && bytes[0] == '<' && bytes[1] == 0 && bytes[2] == '?' && bytes[3] == 0
+    let be_xml = bytes.len() >= 4 && bytes[0] == 0 && bytes[1] == '<' && bytes[2] == 0 && bytes[3] == '?'
+    let skip = if le || be { 2u64 } else if bom { 3u64 } else { 0u64 }
+    let source = if le || le_xml { "UTF-16LE" } else if be || be_xml { "UTF-16BE" } else { "" }
+    if source.is_empty() {
+        source = profile_xml_encoding(bytes[skip..])?
+        if source.starts_with("UTF-16") || (bom && !source.is_empty() && source != "UTF-8") { fail conflict }
+        if source.is_empty() || source == "UTF-8" {
+            if (try std.text.from_utf8_slice(bytes[skip..])) is .Ok(text) { return text }
+            if bom || !source.is_empty() { fail invalid }
+        }
     }
-    let source = if le { "UTF-16LE" } else if be { "UTF-16BE" } else { "WINDOWS-1252" }
     let input = std.bytes.Bytes.with_capacity(bytes.len())
-    if le || be { input.push_bytes(bytes[2..]) } else { input.push_bytes(bytes) }
-    let .Ok(decoded) = try convert_ftp(input, source, "UTF-8") else { fail invalid }
+    input.push_bytes(bytes[skip..])
+    let codec = if source.is_empty() { "WINDOWS-1252" } else { source.clone() }
+    let .Ok(decoded) = try convert_ftp(input, codec, "UTF-8") else { fail invalid }
     let .Ok(text) = try decoded.to_str() else { fail invalid }
+    if !source.is_empty() && text.trim().starts_with("<") {
+        if le || be || le_xml || be_xml {
+            let declared = profile_xml_encoding(decoded.view_of())?
+            if (le_xml || be_xml) && declared != source { fail conflict }
+            if !declared.is_empty() && declared != "UTF-16" && declared != source { fail conflict }
+        }
+        return text
+    }
     if !looks_like_ini(text) { fail invalid }
     text
 }

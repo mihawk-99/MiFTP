@@ -55,6 +55,10 @@ Leave **Encoding** on **UTF-8** for modern servers. If an older FTP or FTPS serv
 
 In Site Manager, [Import](import-sites.png) reads MiFTP JSON, FileZilla’s `sitemanager.xml`, or an exported FileZilla XML file. Browse, paste a path or drop the file in the dialog. Review the preview before importing. MiFTP keeps your profiles, skips exact duplicates and numbers name conflicts. It preserves [nested site folders](site-manager.md). If a FileZilla group name contains a slash or cannot form a valid folder path, MiFTP includes the group in the site name instead. Plain FTP, explicit or implicit FTPS and SFTP sites with Unix remote paths are supported. Optional TLS becomes required FTPS. Unsupported entries are counted as skipped. Check key paths, proxy and trust settings before connecting.
 
+The preview starts with every new site checked. Click a row to toggle it or choose **Clear selection** to pick just a few. The Import button shows how many sites will be added. With a row focused, use the arrow keys, Page Up, Page Down, Home or End to move. Press Space to toggle that row, Ctrl+A to select all or Ctrl+Shift+A to clear the selection. Choices stay checked across pages. Selecting a different import file starts a fresh preview.
+
+FileZilla XML can be UTF-8, UTF-16 with a byte order mark, or a supported encoding named in its XML declaration. For UTF-16 without a byte order mark, specify UTF-16LE or UTF-16BE. The file’s text encoding is independent of the encoding used for names on a server. MiFTP rejects conflicting declarations.
+
 You can also open a RustFXP version 1 site backup, a Total Commander `wcx_ftp.ini` file or a plain-text FlashFXP `Sites.dat` file. Encrypted FlashFXP files are unsupported. MiFTP ignores stored passwords and startup commands. Review the protocol, server address and folders before connecting.
 
 [Export](export-sites.png) writes one selected saved site or all saved sites to a new file. Choose **MiFTP JSON** for the fullest backup, **FileZilla XML** for common connection fields or **RustFXP JSON** for paths, data mode, compression and proxy settings. Select the intended JSON format in the dialog. All formats leave out passwords and keyring access. Existing files are never replaced.
@@ -101,6 +105,8 @@ The message log sits above the two file lists. The transfer queue runs along the
 With a file list focused, pressing **D** selects the first name starting with D in the current sort order. Press D again for the next match. The selection wraps around. Typing alone never starts a transfer. Include leading punctuation such as `_` in `_meta` or a full stop in `.env`. To find hidden names, first turn on hidden files with **Ctrl+H**.
 
 Use **Ctrl+L** to select the current path. Drag across the text or Shift-click to adjust the selection. If a folder can’t open, correct the text and press **Enter** again. **Esc** returns to the current folder.
+
+On short windows, MiFTP makes the log and queue shorter to give the file lists more room. Drag the separators to adjust them. Your saved left and right pane split still takes precedence.
 
 ### Language and accessibility
 

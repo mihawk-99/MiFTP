@@ -72,7 +72,7 @@ Abre cada servidor en su propia pestaña. En el primero, selecciona los archivos
 <details>
 <summary><strong>¿Puedo importar mis sitios guardados?</strong></summary>
 
-Sí. El Gestor de sitios admite perfiles de MiFTP, FileZilla, RustFXP, Total Commander y archivos de FlashFXP en texto plano. Revisa la lista antes de guardarla. Las contraseñas quedan fuera de la importación.
+Sí. El Gestor de sitios admite perfiles de MiFTP, FileZilla, RustFXP, Total Commander y archivos de FlashFXP en texto plano. [Marca los sitios que quieras](docs/import-sites-es.png) y elige **Importar**. Las contraseñas quedan fuera de la importación.
 
 </details>
 

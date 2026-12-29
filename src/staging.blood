@@ -333,9 +333,24 @@ priv fn resume_stamp_matches(mut cli: FtpClient, path: str, saved: Option<i64>) 
     saved is .None || (try download_stamp(mut cli, path, .Some(""))).ok() == .Some(saved)
 }
 
+// A new file with normal creation permissions needs just a final
+// length and name check. Keep verification, replacement, resume,
+// restricted modes and deliberate parent rechecks on the full path.
+priv fn can_group_publication_checks(cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
+                                      guard: RemoteGuard, first: AttemptGuard) -> bool {
+    job.size > 0 && job.must_create && guard.missing && guard.digest.is_empty() &&
+    guard.mode is .None && job.comparison.is_empty() && job.previous_hash.is_empty() &&
+    job.expected_hash.is_empty() && first.remote_parent.is_empty() && !first.resume_target &&
+    creation_limit(before) == 0o777 && before is .Some(_) && !cli.directory_status.new_path.is_empty() &&
+    job.remote_path == cli.directory_status.new_path && cli.directory_status.confirmed &&
+    cli.feat.size && !cli.size_unsupported && cli.feat.mfmt &&
+    can_probe_empty_folder(cli, job.remote_path) && literal_status_path(stage.remote_path) &&
+    parent_remote_dir(job.remote_path) == parent_remote_dir(stage.remote_path)
+}
+
 priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before: Option<std.sys.Stat>,
                        guard: RemoteGuard, mut proof: UploadCheck, slots: TransferSlots, slot: FileMeter,
-                       mut first: AttemptGuard, strict_source: str, mut owned: bool)
+                       mut first: AttemptGuard, strict_source: str, mut owned: bool, stamp: Option<i64> = .None)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio, std.sys.Fs } fails { FtpError }
 {
     cli.listing_denied = false
@@ -376,8 +391,21 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
         fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
     }
     let observed: Option<FtpReply> = .None
-    // Only independent reads may overlap. A listing, a replacement
-    // or a stage requiring more than SIZE keeps its original checks.
+    if stamp is .Some(ts) {
+        let (set, destination) = try { check_timed_upload(mut cli, stage, job, ts)? }
+            catch { FtpError { msg } => {
+                owned = false
+                fail FtpError { msg: "$msg Left unchanged: ${stage.remote_path}" }
+            } }
+        if !set.ok() {
+            let msg = "Cannot preserve modification time (${set.code}). Check permissions or disable timestamp preservation."
+            fail upload_finish_error(mut cli, stage, before, slots, slot, mut owned, msg)
+        }
+        observed = .Some(move destination)
+        proof = .Ready
+    }
+    // Only independent reads may overlap on a range login. A listing,
+    // replacement or stage needing more than SIZE keeps its full checks.
     if cli.long_rtt && guard.missing && job.comparison.is_empty() && reusable_range_login(cli) &&
        (proof is .Ready | .Observed(_) | .Length) && job.remote_path.starts_with("/") &&
        literal_status_path(job.remote_path) {
@@ -1233,6 +1261,7 @@ priv fn transfer_checked_file(
     let writing = false
     let downloaded: Option<std.sys.Stat> = .None
     let pending = UploadCheck.Ready
+    let deferred_time: Option<i64> = .None
     let checked_upload = false
     let sending = false
     let sent = false
@@ -1453,6 +1482,9 @@ priv fn transfer_checked_file(
                 writing = false
                 fail FtpError { msg: "Partial upload changed while paused. Left unchanged: ${stage.remote_path}" }
             }
+        } else if !verify && opts.preserve_mtime && before is .Some(st) && can_group_publication_checks(cli, stage, job, before, guard, first) {
+            pending = .Length
+            deferred_time = .Some(whole_seconds(st.modified.ns))
         } else {
             pending = finish_upload_metadata(mut cli, stage, job, before, guard, opts.preserve_mtime, verify, slots, slot, mut writing)?
         }
@@ -1508,7 +1540,7 @@ priv fn transfer_checked_file(
     if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
     if upload {
         let strict: view str = if opts.verify_existing { source_sha } else { "" }
-        publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, mut first, strict, mut writing)?
+        publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, mut first, strict, mut writing, deferred_time)?
         if first.resume_target {
             // The original prefix can take a long time to recheck after
             // verifying the stage. Confirm the published bytes without

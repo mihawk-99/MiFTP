@@ -11,7 +11,7 @@ Open **File → Site Manager** with **Ctrl+S**. To change the desktop language, 
 - Select **☆ Favorite** on a profile and save. **★ Favorites** narrows the list across folders and can be combined with search. Favorites appear first among the ten shortcuts in **File** and in the Quickconnect dropdown.
 - In the profile editor, **Ctrl+S** saves and **Enter** saves and connects. **Duplicate** starts a separate profile without copying passwords, keyring access or the favorite flag. **Remove** asks for a second click. Removing a saved profile leaves local and remote files alone.
 
-**Import…** lets you review sites from MiFTP, FileZilla, RustFXP, Total Commander and plain-text FlashFXP files. Check the hosts, protocols and key paths before connecting.
+**Import…** lets you review sites from MiFTP, FileZilla, RustFXP, Total Commander and plain-text FlashFXP files. [Check the sites you want to keep](import-sites.png). The Import button shows the total across all pages. Check the hosts, protocols and key paths before connecting.
 
 **Export…** writes the selected site or all profiles to a new file. Use **MiFTP JSON** to keep favorites, proxy settings, compression, SSH agent preferences, trust settings and per-site limits. Select **RustFXP JSON** or **FileZilla XML** to share profiles with those apps. Choose the JSON format explicitly. Exports exclude passwords and keyring access. [Format details](desktop.md#import-and-export-sites)
 

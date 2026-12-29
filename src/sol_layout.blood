@@ -118,6 +118,18 @@ priv fn layout_tabs(width: i32, height: i32, p: Preferences, multiple: bool) -> 
     scaled_layout(width, height, p, multiple, 1.0)
 }
 
+// Keep both file lists usable on short windows. Reclaim up to two
+// lines of the log and half a row of the queue when all bars are
+// visible. Hidden controls already give their space back to the lists.
+priv fn compact_height(h: f64, p: Preferences) -> f64 {
+    if !p.log || !p.queue { return 0.0 }
+    let free = h
+    if !p.toolbar { free += 42.0 }
+    if !p.quick { free += 45.0 }
+    if !p.local_tree && !p.remote_tree { free += TREE_LINE*2.0 + GUTTER }
+    std.f64.clamp((800.0 - free)/164.0, 0.0, 1.0)
+}
+
 priv fn scaled_layout(width: i32, height: i32, p: Preferences, multiple: bool, display: f64) -> Layout {
     let scale = std.f64.clamp(std.f64.min(width.to_f64()/1682.0, height.to_f64()/1023.0), 1.0, 1.25)
     // Leave enough logical space for the largest modal and all its controls.
@@ -126,7 +138,10 @@ priv fn scaled_layout(width: i32, height: i32, p: Preferences, multiple: bool, d
     scale = std.f64.min(fit, std.f64.max(display, scale))
     let w = width.to_f64()/scale
     let h = height.to_f64()/scale
-    let preferred = if p.left == 0 { std.f64.max(464.0, w*0.285) } else { w*p.left.to_f64()/1000.0 }
+    // At the minimum height, balance both lists to fit longer filenames.
+    // Keep the normal desktop proportions and any saved split unchanged.
+    let compact_split = std.f64.min(w*0.5, 464.0 + 56.0*std.f64.clamp((800.0 - h)/164.0, 0.0, 1.0))
+    let preferred = if p.left == 0 { std.f64.max(compact_split, w*0.285) } else { w*p.left.to_f64()/1000.0 }
     let split = std.f64.clamp(std.f64.round(preferred), 313.0, w - 336.0)
     let left = split - GUTTER*0.5
     let right = split + GUTTER*0.5
@@ -136,10 +151,11 @@ priv fn scaled_layout(width: i32, height: i32, p: Preferences, multiple: bool, d
     let trees = p.local_tree || p.remote_tree
     let tab_h = if multiple { 29.0 } else { 0.0 }
     let available = h - tab_h - start - STATUS_H - 43.0 - 182.0
-    let queue_h = if p.queue { std.f64.clamp(h*p.queue_height.to_f64()/1000.0, 90.0, available - 106.0) } else { 0.0 }
+    let compact = compact_height(h, p)
+    let queue_h = if p.queue { std.f64.clamp(h*p.queue_height.to_f64()/1000.0 - compact*13.0, 90.0, available - 106.0) } else { 0.0 }
     let qy = h - STATUS_H - queue_h
     let bottom = if p.queue { qy - GUTTER } else { qy }
-    let lh = if p.log { std.f64.clamp(h*p.log_height.to_f64()/1000.0, 40.0, available - queue_h - 53.0) } else { 0.0 }
+    let lh = if p.log { std.f64.clamp(h*p.log_height.to_f64()/1000.0 - compact*52.0, 40.0, available - queue_h - 53.0) } else { 0.0 }
     let log = box(0.0, start, w, lh)
     let tabs = box(0.0, start + lh + if p.log { GUTTER } else { 0.0 }, w, tab_h)
     let y = tabs.y + tab_h
@@ -196,11 +212,13 @@ priv fn divider_bar(v: Layout, divider: Divider) -> Rect {
 }
 
 priv fn move_divider(mut p: Preferences, v: Layout, divider: Divider, x: f64, y: f64) {
+    // Invert the height adjustment so the bar follows the pointer.
+    let compact = compact_height(v.h, p)
     let ratio = match divider {
         .Sites => x/v.w,
-        .Log => (y - v.log.y)/v.h,
+        .Log => (y - v.log.y + compact*52.0)/v.h,
         .Trees => (y - v.local_tree.y)/v.h,
-        .Queue => (v.h - STATUS_H - y)/v.h,
+        .Queue => (v.h - STATUS_H - y + compact*13.0)/v.h,
     }
     let n = std.f64.clamp(ratio*1000.0, 0.0, 1000.0).to_u64()
     match divider {

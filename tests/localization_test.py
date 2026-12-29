@@ -50,6 +50,22 @@ class LocalizationTest(DesktopTest):
         settings = json.loads((self.home / "cfg/miftp/desktop.json").read_text())
         self.assertIs(settings["layout"]["french"], french)
 
+    def check_literal_folder(self, english, difference):
+        # Locate the first real folder below ".." using its cyan icon. Check
+        # that we actually sampled a name before comparing the two languages.
+        icons = []
+        for y in range(english.height // 3, 3 * english.height // 4):
+            if english.getpixel((9, y)) == (72, 219, 255):
+                if not icons or y - icons[-1][-1] > 5:
+                    icons.append([])
+                icons[-1].append(y)
+        self.assertGreaterEqual(len(icons), 2)
+        y = (icons[1][0] + icons[1][-1]) // 2
+        name = (22, y - 10, 121, y + 10)
+        self.assertTrue(any(min(pixel) > 150 for _, pixel in english.crop(name).getcolors(2048)))
+        self.assertIsNone(difference.crop(name).getbbox())
+        self.assertIsNotNone(difference.crop((216, y - 10, 354, y + 10)).getbbox())
+
     def test_language(self):
         self.start(1024, 640, 1)
         self.tool("key", "Escape")
@@ -61,8 +77,7 @@ class LocalizationTest(DesktopTest):
         # The name column contains the literal folder "Delete". The adjacent
         # type column changes from Directory to Dossier on this compact display.
         difference = ImageChops.difference(english, french)
-        self.assertIsNone(difference.crop((14, 342, 120, 413)).getbbox())
-        self.assertIsNotNone(difference.crop((220, 342, 285, 413)).getbbox())
+        self.check_literal_folder(english, difference)
         self.tool("key", "F1")
         self.capture("fr-shortcuts")
         self.tool("key", "Escape", "Left", "ctrl+shift+n")
@@ -98,8 +113,7 @@ class LocalizationTest(DesktopTest):
         menu = (0, 0, 500, 25)
         difference = ImageChops.difference(english, spanish)
         self.assertIsNotNone(difference.crop(menu).getbbox())
-        self.assertIsNone(difference.crop((14, 342, 120, 413)).getbbox())
-        self.assertIsNotNone(difference.crop((220, 342, 285, 413)).getbbox())
+        self.check_literal_folder(english, difference)
         self.tool("key", "F1")
         self.capture("es-shortcuts")
         self.tool("key", "Escape", "Left", "ctrl+shift+n")

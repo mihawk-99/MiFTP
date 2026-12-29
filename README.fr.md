@@ -90,7 +90,7 @@ Vous envoyez un gros fichier vers un serveur SFTP distant ? Avec **Transferts Tu
 <details>
 <summary><strong>Puis-je importer mes sites enregistrés ?</strong></summary>
 
-Oui. Dans le **Gestionnaire de sites**, choisissez **Importer…** pour lire les profils de MiFTP, FileZilla, RustFXP et Total Commander ainsi que les fichiers FlashFXP en texte clair. [Vérifiez la liste](docs/import-sites-fr.png) avant de l’enregistrer. MiFTP n’importe pas les mots de passe. [Guide d’importation et d’exportation](docs/desktop.md#import-and-export-sites)
+Oui. Dans le **Gestionnaire de sites**, choisissez **Importer…** pour lire les profils de MiFTP, FileZilla, RustFXP et Total Commander ainsi que les fichiers FlashFXP en texte clair. [Cochez les sites à conserver](docs/import-sites-fr.png), puis choisissez **Importer**. MiFTP n’importe pas les mots de passe. [Guide d’importation et d’exportation](docs/desktop.md#import-and-export-sites)
 
 </details>
 

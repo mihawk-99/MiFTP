@@ -227,7 +227,8 @@ static void check_timeout(void)
     assert(!bulk_route(1000, "bbr"));
     assert(!bulk_route(125000, "dctcp"));
     assert(!bulk_route(125000, "other"));
-    assert(miftp_bulk_sender(fd) == 0);
+    assert(miftp_bulk_sender(fd, 0) == 0);
+    assert(miftp_bulk_sender(fd, 1) == 0);
     uint64_t cap = 0;
     assert(miftp_pace_upload(-1, &cap, mb) == 0 && cap == 0);
     struct miftp_upload_window window = {0};
@@ -241,6 +242,29 @@ static void check_timeout(void)
         .tcpi_bytes_acked = 2 * mb,
         .tcpi_snd_mss = 1448,
     };
+    // The H-TCP path leaves startup and early loss alone, then bounds
+    // all outstanding bytes, including those still waiting to be sent.
+    struct miftp_upload_window fast = {.htcp = 1};
+    struct tcp_info medium = sample;
+    medium.tcpi_min_rtt = medium.tcpi_rtt = 40000;
+    medium.tcpi_delivery_rate = 12500000;
+    assert(window_allowance(&fast, &medium, mb) == mb && !fast.limit);
+    medium.tcpi_rtt = 88000;
+    medium.tcpi_total_retrans = 1;
+    assert(window_allowance(&fast, &medium, mb) == mb && !fast.limit);
+    medium.tcpi_total_retrans = 0;
+    assert(window_allowance(&fast, &medium, mb) == mb && fast.limit == 4 * mb + 2000000);
+    medium.tcpi_notsent_bytes = fast.limit;
+    assert(!window_allowance(&fast, &medium, mb));
+    medium.tcpi_notsent_bytes = 0;
+    medium.tcpi_unacked = 5000;
+    assert(!window_allowance(&fast, &medium, mb));
+    medium.tcpi_unacked = 0;
+    medium.tcpi_delivery_rate = 125000000;
+    assert(window_allowance(&fast, &medium, mb) == mb && fast.limit == 16 * mb);
+    medium.tcpi_delivery_rate = 12500000;
+    assert(window_allowance(&fast, &medium, mb) == mb && fast.limit < 16 * mb && fast.limit > 15 * mb);
+
     // No override on an ordinary path, a small pipe or early losses.
     assert(window_allowance(&window, &sample, mb) == mb && !window.limit);
     sample.tcpi_rtt = 140000;

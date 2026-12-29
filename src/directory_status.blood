@@ -11,6 +11,8 @@ priv struct DirectoryStatus {
     sample_path: str = ""
     sample: str = ""
     created: str = ""
+    new_path: str = ""
+    created_exact: bool = false
     transfer: bool = false
     small: bool = false
     confirmed: bool = false
@@ -26,6 +28,29 @@ priv fn prefer_control_view(cli: FtpClient) -> bool {
 
 priv fn status_directory(path: str) -> bool {
     path == "/" || (literal_status_path(path) && valid_queue_path(path))
+}
+
+// Only a direct, already listed control connection is eligible. Never
+// borrow this shortcut for resume, replacement, cut, sync or a proxy.
+priv fn can_probe_empty_folder(cli: FtpClient, path: str) -> bool {
+    cli.long_rtt && cli.directory_status.transfer && cli.cfg.protocol == "ftp" &&
+    cli.tls_ctx == 0 && !cli.feat.pret && reusable_control(cli) && !cli.incomplete_space &&
+    !cli.unfinished_checks && !cli.control_lost && cli.rx_pos == cli.rx_buf.len() &&
+    cli.feat.epsv && !cli.epsv_unsupported && cli.feat.size && cli.feat.mfmt &&
+    path.len() <= 512 && literal_status_path(path) && can_use_status(cli, parent_remote_dir(path))
+}
+
+priv fn empty_folder_candidate(cli: FtpClient, job: SolJob) -> Option<str> {
+    if job.paths.len() != 1 || job.approved || !job.replacements.is_empty() || !job.target_name.is_empty() ||
+       !job.aliases.is_empty() || job.resume_tree is .Some(_) || !job.folder_token.is_empty() ||
+       job.folders_only || has_exclusions(job.filters) || cli.directory_status.sample_path != job.destination ||
+       !cli.directory_status.sample.is_empty() { return .None }
+    let .Some(origin) = selection_origin(job, 0) else { return .None }
+    if !origin.dir && (job.sizes.len() != 1 || job.sizes[0] < 4194304) { return .None }
+    let name = basename_of(job.paths[0])
+    if !listing_name(name) { return .None }
+    let path = join_remote_path(job.destination, name)
+    if can_probe_empty_folder(cli, path) { .Some(move path) } else { .None }
 }
 
 // Use an explicit negative MLST only to avoid a needless conflict prompt.

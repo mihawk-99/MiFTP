@@ -31,11 +31,20 @@ class BrowseTest(DesktopTest):
         self.wan_upload = self._testMethodName.startswith("test_wan_upload")
         self.ranges = self._testMethodName.startswith("test_wan_upload_ftpsrv_range")
         self.distant = self.ranges and "_distant" in self._testMethodName
+        self.fresh = self._testMethodName.startswith("test_wan_upload_fresh_")
         if self.wan_upload:
             block = 1024 * 1024
             self.payload = b"A" * (5 * block) + b"B" * (5 * block + 11) if self.ranges else b"original"
             source = self.local / "sample.bin"
-            if self.distant:
+            if self.fresh:
+                blocks = 4096 if "_small_" in self._testMethodName else 16384
+                self.payload = bytes(range(256)) * blocks + b"tested tail"
+                if "_single_" not in self._testMethodName:
+                    (self.local / "archive").mkdir()
+                    source = self.local / "archive/sample.bin"
+                source.write_bytes(self.payload)
+                os.utime(source, (1_700_000_001, 1_700_000_001))
+            elif self.distant:
                 with source.open("wb") as stream:
                     for i in range(256):
                         stream.write(bytes([i]) * block)
@@ -111,6 +120,30 @@ class BrowseTest(DesktopTest):
             def pre_process_command(self, line, cmd, arg):
                 case.commands.append(cmd)
                 self.history.append(cmd)
+                if case.fresh and case.invalid:
+                    target = case.folder / "archive/sample.bin"
+                    if case.invalid == "folder_taken" and cmd == "MKD":
+                        target.parent.mkdir()
+                        target.write_bytes(b"another writer")
+                    if case.invalid == "changed_parent" and cmd == "MLST" and arg == "/archive" and "MKD" in case.commands:
+                        return self.respond("250-Listing follows\r\n type=file;size=12; /archive\r\n250 End.")
+                    if case.invalid == "refuse_status" and cmd == "STAT":
+                        return self.respond("502 No status")
+                    if "STOR" in case.commands:
+                        if case.invalid == "late_file" and cmd == "MLST" and arg == "/archive/sample.bin":
+                            target.write_bytes(b"another writer")
+                        if case.invalid == "wrong_length" and cmd == "SIZE":
+                            return self.respond("213 1")
+                        if case.invalid in ("deny_time", "changed_stage") and cmd == "MFMT":
+                            if case.invalid == "changed_stage":
+                                # The uploader must prove the bytes before removing a stage.
+                                stage, = target.parent.iterdir()
+                                stage.write_bytes(b"X" * len(case.payload))
+                            return self.respond("550 Permission denied")
+                        if case.invalid == "wrong_time" and cmd == "MFMT":
+                            return self.respond("213 Modify=19800101000000; /some-other-file.")
+                        if case.invalid == "incomplete" and cmd == "MLST":
+                            return self.respond("350 File command pending")
                 if cmd == "TYPE" and case.invalid == "expired_after_upload":
                     case.invalid = None
                     self.respond("530 Session expired.")
@@ -441,6 +474,86 @@ class BrowseTest(DesktopTest):
         self.assertIn(("STAT", "/"), self.requests)
         self.assertNotIn("RETR", self.commands)
         self.assertFalse((self.local / "sample.bin").exists())
+
+    def send_fresh(self, fault=None):
+        self.invalid = fault
+        self.tool("key", "Left", "End", "ctrl+c", "Right", "ctrl+v")
+        single = "_single_" in self._testMethodName
+        target = self.folder / ("sample.bin" if single else "archive/sample.bin")
+        if not fault or fault == "refuse_status":
+            self.wait_for(target.is_file)
+            self.assertEqual(target.read_bytes(), self.payload)
+            self.assertEqual(target.stat().st_mtime, 1_700_000_001)
+            self.assertEqual(self.commands.count("STOR"), 1)
+            self.assertEqual(self.commands.count("RNTO"), 1)
+            self.assertEqual(list(target.parent.iterdir()), [target])
+        else:
+            self.wait_for(lambda: self.closed or "RNTO" in self.commands)
+            self.assertNotIn("RNFR", self.commands)
+            self.assertNotIn("RNTO", self.commands)
+            if fault in ("changed_parent", "folder_taken"):
+                self.assertNotIn("STOR", self.commands)
+            else:
+                self.assertIn("STOR", self.commands)
+            if fault in ("folder_taken", "late_file"):
+                self.assertEqual(target.read_bytes(), b"another writer")
+            else:
+                self.assertFalse(target.exists())
+
+    def test_wan_upload_fresh_folder_empty(self):
+        self.send_fresh()
+        start = self.commands.index("MKD")
+        self.assertEqual(self.commands[start - 3:start + 6],
+                         ["TYPE", "MLST", "STAT", "MKD", "MLST", "MLST", "STAT", "EPSV", "STOR"])
+        self.assertEqual(self.commands[start + 6:start + 11], ["MFMT", "SIZE", "MLST", "RNFR", "RNTO"])
+
+    def test_wan_upload_fresh_single_empty(self):
+        self.send_fresh()
+        self.assertEqual(self.commands[:self.commands.index("STOR")].count("MLSD"), 2)
+
+    def test_wan_upload_fresh_fallback_empty(self):
+        self.send_fresh("refuse_status")
+        self.assertGreaterEqual(self.commands[:self.commands.index("STOR")].count("LIST"), 3)
+
+    def test_wan_upload_fresh_folder_taken_empty(self):
+        self.send_fresh("folder_taken")
+
+    def test_wan_upload_fresh_changed_parent_empty(self):
+        self.send_fresh("changed_parent")
+
+    def test_wan_upload_fresh_late_empty(self):
+        self.send_fresh("late_file")
+
+    def test_wan_upload_fresh_length_empty(self):
+        self.send_fresh("wrong_length")
+
+    def test_wan_upload_fresh_time_empty(self):
+        self.send_fresh("wrong_time")
+
+    def test_wan_upload_fresh_denied_time_empty(self):
+        # Unrequested readback is bounded. The server refused MFMT on
+        # a file larger than that budget, so keep the unverified stage.
+        self.send_fresh("deny_time")
+        self.assertNotIn("RETR", self.commands)
+        self.assertNotIn("DELE", self.commands)
+        stage, = (self.folder / "archive").iterdir()
+        self.assertEqual(stage.read_bytes(), self.payload)
+
+    def test_wan_upload_fresh_small_denied_time_empty(self):
+        self.send_fresh("deny_time")
+        self.assertIn("RETR", self.commands)
+        self.assertIn("DELE", self.commands)
+        self.assertFalse(any(path.is_file() for path in self.folder.rglob("*")))
+
+    def test_wan_upload_fresh_small_changed_stage_empty(self):
+        self.send_fresh("changed_stage")
+        self.assertIn("RETR", self.commands)
+        self.assertNotIn("DELE", self.commands)
+        stage, = (self.folder / "archive").iterdir()
+        self.assertEqual(stage.read_bytes(), b"X" * len(self.payload))
+
+    def test_wan_upload_fresh_incomplete_empty(self):
+        self.send_fresh("incomplete")
 
     def wan_upload_to_new_name(self):
         self.tool("key", "Left", "End", "Return")

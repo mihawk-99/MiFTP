@@ -5,6 +5,29 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 29 · Uploading to an empty folder
+
+From an already connected Linux desktop, MiFTP finished before RustFXP in **11 of 12** uploads and before FileZilla in **12 of 12**. Each row shows median time from the transfer shortcut until the final file had the expected name, length and modification time. Lower is faster.
+
+| Upload and simulated route | MiFTP | RustFXP 0.1.4 | FileZilla 3.72.1 | MiFTP ahead of RustFXP | MiFTP ahead of FileZilla |
+|---|---:|---:|---:|---:|---:|
+| 128 MiB in a folder · 40 ms · 100 Mbit/s · loopback MTU | **11.351 s** | 11.487 s | 11.745 s | 3 of 3 | 3 of 3 |
+| 128 MiB in a folder · 40 ms · 100 Mbit/s · MTU 1500 | **11.729 s** | 11.912 s | 12.474 s | 3 of 3 | 3 of 3 |
+| 1 GiB file · 100 ms · 1 Gbit/s · MTU 1500 | **10.767 s** | 10.970 s | 11.208 s | 2 of 3 | 3 of 3 |
+| 256 MiB file · 200 ms · 1 Gbit/s · MTU 1500 | **6.246 s** | 6.827 s | 7.429 s | 3 of 3 | 3 of 3 |
+
+MiFTP can now check an empty destination and prepare the data connection together. It still waits for a confirmed folder creation and rechecks the temporary file and final name before renaming. A separate four-round comparison with a local build of [preview 500](https://github.com/mihawk-99/MiFTP/commit/0d04336f0947a7566da6fefcd9c749296c7ce0c6) showed setup time on the first route falling from **388 to 148 ms**. That comparison used the upload changes before the final cleanup and filename checks were tightened. The table above uses the finished build.
+
+**Other traffic can see higher delays.** On the 40 ms Ethernet simulation, the earlier four-round comparison reduced upload time from 12.36 to 11.80 seconds. During the upload, the median of the four 95th-percentile delays on a separate TCP echo connection rose from 116 to 478 ms. This Linux host allowed H-TCP. MiFTP can use it on eligible large single-stream uploads with moderate latency. Results depend on the congestion controls available to the socket.
+
+We rotated the three clients through every starting position. Each trial used plain FTP, a fresh profile, an isolated pyftpdlib 2.0.1 server, binary mode and one data stream. MiFTP and FileZilla allowed eight simultaneous files. RustFXP used one slot. Every file had 11 extra bytes. We checked the destination every 2 ms and compared all bytes after timing. These tests cover simulated routes. Physical networks, other operating systems and encrypted protocols can behave differently.
+
+Two earlier folder trials on the 200 ms route stopped after RustFXP requested the folder. The server saw no file data before the first 10-second timeout or the second 45-second timeout. We excluded both incomplete trials, then tested all three clients with the file selected directly. The test did not establish the cause. We also restarted one interrupted 40 ms series and counted only complete rounds.
+
+The [desktop benchmark](../tests/performance_test.py) covers MiFTP and FileZilla with `--action --workers 8 --runs 3 --direction upload --filezilla-plain --probe-rtt`. The folder rows use `--case large` with `--link wan` or `--link broadband`. The individual files use `--case large-file` with `--link routed --large-mib 1024` or `--link distant --large-mib 256`. A local test driver also launched [RustFXP 0.1.4](https://gitlab.com/bobdenard/rustfxp/-/tree/v0.1.4) and used the same anonymous account for all three clients.
+
+In a separate [local recovery test](../tests/folder_upload_test.py), MiFTP resumed a 100,000-file upload after stopping halfway. It read back the first 50,000 files to verify them. The server received exactly 100,000 uploads in total. The test confirmed every file’s contents, timestamp and queue result.
+
 ## December 29 · Windows uploads over simulated routes
 
 The Windows x64 build finished first in **26 of 30 pairs** against the source of [preview 499](https://github.com/mihawk-99/MiFTP/commit/fa5e515121bbdd17988d3f463d36cbe270f77fa1). In one stream the median time for a 1 GiB upload fell from **69.37 to 21.59 seconds** on a simulated 100 ms, 1 Gbit/s route. Both 100 Mbit/s cases were about a tenth of a second slower. **These are Wine results.** The network stack, storage and link simulation ran on Linux. Native Windows and Wi-Fi performance still need separate checks.

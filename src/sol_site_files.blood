@@ -39,6 +39,20 @@ priv fn scroll_profiles(mut files: SiteFiles, amount: f64) {
     }
 }
 
+priv fn move_import_focus(mut s: SolState, i: u64, key: u32) {
+    let .Some(review) = s.manager.files.review else { return }
+    let n = review.sites.len()
+    if i >= n { s.dialog_focus = .None; return }
+    let step = if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN { PREVIEW_ROWS } else { 1u64 }
+    let next = if key == KEY_HOME { 0u64 } else if key == KEY_END { n-1 }
+               else if key == KEY_UP || key == KEY_PAGE_UP { i - std.num.min(i, step) }
+               else { std.num.min(n-1, i + step) }
+    let top = s.manager.files.top
+    if next < top { s.manager.files.top = next }
+    else if next >= top + PREVIEW_ROWS { s.manager.files.top = next + 1 - PREVIEW_ROWS }
+    s.dialog_focus = .Manage(.Include(next))
+}
+
 priv fn exchange_action(mut s: SolState, action: Action) {
     if s.manager.files.waiting { return }
     blur(mut s)
@@ -47,6 +61,18 @@ priv fn exchange_action(mut s: SolState, action: Action) {
     let .Manage(command) = action else { return }
     s.manager.files.note = ""
     match command {
+        .Include(i) => {
+            let .Some(review) = s.manager.files.review else { return }
+            let top = s.manager.files.top
+            if i >= review.sites.len() || i < top || i >= top + PREVIEW_ROWS { return }
+            if !s.manager.files.choice.changed.remove(i) {
+                let _ = s.manager.files.choice.changed.insert(i)
+            }
+            s.dialog_focus = action
+        },
+        .IncludeAll(all) => {
+            if s.manager.files.review is .Some(_) { s.manager.files.choice = ImportChoice { all } }
+        },
         .Browse => s.manager.files.work = .Browse,
         .MiFTP | .FileZilla | .RustFXP => {
             let format: SiteExport = if command is .FileZilla { .FileZilla }
@@ -72,7 +98,10 @@ priv fn exchange_action(mut s: SolState, action: Action) {
                 return
             }
             if s.manager.files.mode is .Export { s.manager.files.work = .Write }
-            else if s.manager.files.review is .Some(preview) && !preview.sites.is_empty() { s.manager.files.work = .Merge }
+            else if s.manager.files.review is .Some(preview) && !preview.sites.is_empty() {
+                if import_count(s.manager.files.choice, preview.sites.len()) > 0 { s.manager.files.work = .Merge }
+                else { s.manager.files.note = tr(s, "Select at least one site.") }
+            }
             else { s.manager.files.work = .Read }
         },
         _ => {},
@@ -122,14 +151,25 @@ priv fn poll_profile_picker(mut s: SolState) -> bool needs { Sol } {
 }
 
 priv fn apply_profiles(mut d: Desktop, mut s: SolState, config: str) needs { std.sys.Fs } {
-    let .Some(review) = std.mem.replace(mut s.manager.files.review, .None) else { return }
+    let .Some(preview) = s.manager.files.review else { return }
+    let review = chosen_profiles(preview, s.manager.files.choice)
     if review.sites.is_empty() { return }
     if commit_window_settings(mut d, s, config, true, mut review) != .Some(true) {
         s.manager.files.note = tr(s, "Cannot save these settings. No profiles were imported.")
         return
     }
     let count = review.sites.len()
-    if count == 0 { s.manager.files.review = .Some(move review); return }
+    if count == 0 {
+        if import_count(s.manager.files.choice, preview.sites.len()) == preview.sites.len() {
+            s.manager.files.review = .Some(move review)
+            s.manager.files.choice = ImportChoice {}
+            s.manager.files.top = 0
+        }
+        s.manager.files.note = tr(s, "The selected sites already exist.")
+        return
+    }
+    s.manager.files.review = .None
+    s.manager.files.choice = ImportChoice {}
     let first = s.sites.len()
     for site in move review.sites { s.sites.push(move site) }
     s.sites_changed = false
@@ -148,6 +188,8 @@ priv fn site_files_work(mut d: Desktop, mut s: SolState, config: str)
         .Browse => browse_profiles(d, mut s),
         .Read => {
             s.manager.files.top = 0
+            s.manager.files.choice = ImportChoice {}
+            s.manager.files.review = .None
             match (try profiles_at(path, s.local.path, s.sites)) {
                 .Ok(result) => s.manager.files.review = .Some(move result),
                 .Err(FtpError { msg }) => s.manager.files.note = tr(s, msg),

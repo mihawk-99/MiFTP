@@ -90,7 +90,7 @@ With **Turbo transfers**, MiFTP can send several parts of one large file to a di
 <details>
 <summary><strong>Can I bring over my saved sites?</strong></summary>
 
-Yes. **Site Manager → Import** accepts profiles from MiFTP, FileZilla, RustFXP, Total Commander and plain-text FlashFXP files. [Review the sites](docs/import-sites.png) before saving them. MiFTP leaves passwords out of the import. [Import and export guide](docs/desktop.md#import-and-export-sites)
+Yes. **Site Manager → Import** accepts profiles from MiFTP, FileZilla, RustFXP, Total Commander and plain-text FlashFXP files. [Check the sites you want](docs/import-sites.png), then choose **Import**. MiFTP leaves passwords out of the import. [Import and export guide](docs/desktop.md#import-and-export-sites)
 
 </details>
 

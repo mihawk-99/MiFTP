@@ -251,15 +251,15 @@ static int bulk_route(unsigned int rtt_us, const char *current)
 }
 
 #ifdef TCP_CONGESTION
-static int try_bbr(int fd)
+static int try_congestion(int fd, const char *requested)
 {
     char name[32] = {0};
     FILE *input = fopen("/proc/sys/net/ipv4/tcp_allowed_congestion_control", "re");
     if (!input) return 0;
     int ok = 0;
     while (fscanf(input, "%31s", name) == 1) {
-        if (strcmp(name, "bbr")) continue;
-        ok = !setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", sizeof "bbr");
+        if (strcmp(name, requested)) continue;
+        ok = !setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, name, (socklen_t)strlen(name) + 1);
         break;
     }
     fclose(input);
@@ -289,9 +289,9 @@ static void limit_unsent(int fd)
 #endif
 }
 
-// Return 1 to sample CUBIC pacing or 2 for a BBR upload window.
+// Return 1 for CUBIC pacing, 2 for BBR or 3 for a bounded H-TCP upload.
 // A route can lock the algorithm even when BBR is available system-wide.
-int miftp_bulk_sender(int fd)
+int miftp_bulk_sender(int fd, int single)
 {
 #ifdef TCP_CONGESTION
     struct tcp_info info = {0};
@@ -300,7 +300,16 @@ int miftp_bulk_sender(int fd)
     char name[32] = {0};
     len = sizeof name - 1;
     if (getsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, name, &len) || !bulk_route(info.tcpi_rtt, name)) return 0;
-    if (!strcmp(name, "bbr") || try_bbr(fd)) {
+#ifdef TCP_INQ
+    // A single stream on a medium-delay route can spend several RTTs
+    // ramping up. Use H-TCP only where explicitly enabled by the OS.
+    // Ranges and longer paths keep the existing congestion policy.
+    if (single && info.tcpi_rtt < 75000 &&
+        (!strcmp(name, "htcp") || try_congestion(fd, "htcp"))) return 3;
+#else
+    (void)single;
+#endif
+    if (!strcmp(name, "bbr") || try_congestion(fd, "bbr")) {
         limit_unsent(fd);
         return 2;
     }
@@ -310,6 +319,7 @@ int miftp_bulk_sender(int fd)
     }
 #else
     (void)fd;
+    (void)single;
 #endif
     return 0;
 }
@@ -386,6 +396,7 @@ struct miftp_upload_window {
     uint64_t limit;
     uint64_t busy_us;
     uint64_t acked;
+    uint64_t htcp;
 };
 
 #ifdef TCP_INQ
@@ -395,6 +406,22 @@ static uint64_t window_allowance(struct miftp_upload_window *state, const struct
     const uint64_t rate = tcp->tcpi_delivery_rate;
     if (base < 10000 || base > 1000000 || !rtt || rate < 500000 || rate > 1000000000 ||
         tcp->tcpi_bytes_acked < 512 * 1024 || !tcp->tcpi_busy_time) return want;
+
+    if (state->htcp) {
+        // Leave slow start alone. On sustained delay, budget four trips
+        // of delivered bytes plus 4 MiB of write headroom. Ease into
+        // lower estimates and let the kernel handle congestion and loss.
+        if (!state->limit && (rtt * 10 < base * 17 || tcp->tcpi_total_retrans)) return want;
+        const uint64_t bdp = rate * base / 1000000;
+        uint64_t desired = 4 * bdp + 4096 * 1024;
+        if (desired > 16 * 1024 * 1024) desired = 16 * 1024 * 1024;
+        if (state->limit && desired < state->limit)
+            desired = state->limit - (state->limit - desired) / 32;
+        state->limit = desired;
+        const uint64_t flight = (uint64_t)tcp->tcpi_unacked * tcp->tcpi_snd_mss + tcp->tcpi_notsent_bytes;
+        if (flight >= desired - 65536) return 0;
+        return want;
+    }
 
     uint64_t limit = state->limit;
     const uint64_t bdp = rate * base / 1000000;

@@ -168,6 +168,56 @@ class AccessibilityTest(DesktopTest):
         self.tool("key", "Escape")
         self.capture("dismissed-hint", until=lambda image: not visible(image))
 
+    def check_compact_dividers(self, width, height, scale):
+        w, h = self.start(width, height, scale)
+        self.tool("key", "Escape")
+
+        def bars(image):
+            # The log, trees and queue each have a full-width grab bar.
+            runs = []
+            for y in range(h):
+                if sum(image.getpixel((w * i // 12, y)) == (18, 47, 98) for i in range(1, 12)) < 9:
+                    continue
+                if not runs or runs[-1][-1] != y - 1:
+                    runs.append([])
+                runs[-1].append(y)
+            return [r[len(r) // 2] for r in runs if len(r) >= 3]
+
+        def drag(y, distance):
+            x = str(w // 3)
+            self.tool("mousemove", "--window", self.window, x, str(y),
+                      "mousedown", "1", "sleep", ".08",
+                      "mousemove", "--window", self.window, x, str(y + distance),
+                      "sleep", ".08", "mouseup", "1")
+            self.tool("mousemove", "--window", self.window, "8", str(h-8))
+
+        def within(actual, expected):
+            return len(actual) == len(expected) and all(abs(a-b) <= 3 for a, b in zip(actual, expected))
+
+        initial = bars(self.capture(None))
+        self.assertEqual(len(initial), 3)
+        unit = h / 636
+        self.assertLess(initial[0], 175 * unit)
+        self.assertGreater(initial[2], 478 * unit)
+        drag(initial[0], round(22 * unit))
+        after = bars(self.capture(None))
+        self.assertEqual(len(after), 3)
+        self.assertAlmostEqual(after[0] - initial[0], 22 * unit, delta=6 * unit)
+        drag(after[2], -round(13 * unit))
+        final = bars(self.capture(f"compact-dividers-{width}"))
+        self.assertEqual(len(final), 3)
+        self.assertAlmostEqual(final[2] - after[2], -13 * unit, delta=6 * unit)
+        self.tool("key", "ctrl+q")
+        self.app.wait(timeout=10)
+        self.assertEqual(self.launch(), (w, h))
+        self.capture(None, until=lambda image: within(bars(image), final))
+
+    def test_short_display_drag_and_restore(self):
+        self.check_compact_dividers(1024, 640, 1)
+
+    def test_scaled_display_drag_and_restore(self):
+        self.check_compact_dividers(1536, 960, 1.5)
+
     def test_equal_pane_widths(self):
         w, h = self.start(1440, 900, 1)
 

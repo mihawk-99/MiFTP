@@ -17,6 +17,33 @@ priv enum SiteExport { MiFTP, FileZilla, RustFXP }
 @derive(Copy, Eq)
 priv enum SiteFileWork { Idle, Browse, Read, Merge, Write }
 
+// Accept the entire preview by default. Store exceptions so choosing one
+// entry in a large export never needs a copy of the profile library.
+priv struct ImportChoice {
+    all: bool = true
+    changed: std.Set<u64> = std.Set.new<u64>()
+}
+
+priv fn importing(choice: ImportChoice, index: u64) -> bool {
+    choice.all != choice.changed.contains(index)
+}
+
+priv fn import_count(choice: ImportChoice, n: u64) -> u64 {
+    let changed = std.num.min(n, choice.changed.len())
+    if choice.all { n - changed } else { changed }
+}
+
+// The locked save rechecks duplicates and can rename entries. Pass it
+// the chosen rows and keep the original preview intact for a retry.
+priv fn chosen_profiles(preview: SitePreview, choice: ImportChoice) -> SitePreview {
+    let out = SitePreview { duplicates: preview.duplicates, skipped: preview.skipped,
+                            renamed: preview.renamed, tls_preferred: preview.tls_preferred }
+    for i in 0..preview.sites.len() {
+        if importing(choice, i) { out.sites.push(preview.sites[i].clone()) }
+    }
+    out
+}
+
 priv struct SiteFiles {
     mode: SiteFileMode = .Closed
     work: SiteFileWork = .Idle
@@ -25,6 +52,7 @@ priv struct SiteFiles {
     single: bool = false
     waiting: bool = false
     review: Option<SitePreview> = .None
+    choice: ImportChoice = ImportChoice {}
     top: u64 = 0
     note: str = ""
 }

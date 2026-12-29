@@ -135,3 +135,79 @@ test "Site imports handle UTF-16 and legacy INI encodings with no binary fallbac
         assert (try profile_text(raw)).is_err()
     }
 }
+
+priv fn encoded_site_document(value: str, codec: str, bom: bool = true) -> std.bytes.Bytes needs { SecureIO } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(value)
+    let data = std.bytes.Bytes.new()
+    if bom && codec == "UTF-16LE" { data.push_byte(255); data.push_byte(254) }
+    if bom && codec == "UTF-16BE" { data.push_byte(254); data.push_byte(255) }
+    if bom && codec == "UTF-8" { data.push_byte(239); data.push_byte(187); data.push_byte(191) }
+    let .Ok(body) = try convert_ftp(raw, "UTF-8", codec) else { assert false; return data }
+    data.push_bytes(body.view_of())
+    data
+}
+
+test "Declared XML and UTF-16 site files retain names, paths and separate filename encodings" {
+    provide { SecureIO, Sol } {
+        for codec in ["UTF-16LE", "UTF-16BE", "UTF-8", "WINDOWS-1252", "ISO-8859-1", "WINDOWS-1251"] {
+            let label = if codec == "WINDOWS-1251" { "Привет" }
+                        else if codec == "WINDOWS-1252" { "Café €" }
+                        else if codec == "ISO-8859-1" { "Niñez" } else { "Café 🦋" }
+            let name = if codec == "UTF-16LE" { "UTF-16" } else { codec.clone() }
+            let xml = "<?xml version=\"1.0\" encoding = '$name'?>\n<FileZilla3><Servers><Folder>$label<Server><Host>files.invalid</Host><Port>21</Port><Protocol>0</Protocol><Name>$label</Name><LocalDir>/$label</LocalDir><EncodingType>Custom</EncodingType><CustomEncoding>CP850</CustomEncoding><Pass>discard</Pass></Server></Folder></Servers></FileZilla3>"
+            let .Ok(text) = try profile_text(encoded_site_document(xml, codec)) else { assert false; return }
+            assert text == xml
+            let .Ok(profiles) = try prepare_profiles(text, "/", []) else { assert false; return }
+            assert profiles.sites.len() == 1 && profiles.tls_preferred == 1
+            let site = profiles.sites[0]
+            assert site.name == label && site.folder == label && site.encoding == "CP850"
+            if !(std.os.target() is .Windows) { assert site.local == "/$label" }
+            assert !std.json.encode(site).contains("discard")
+        }
+        let xml = "<FileZilla3><!-- encoding='UTF-8' --><Servers/></FileZilla3>"
+        assert (try profile_text(encoded_site_document(xml, "UTF-16BE"))).ok() == .Some(xml.clone())
+        let body = "<?xml version='1.0' encoding=\"cp1252\"?><FileZilla3><Servers/><!-- Ã© --></FileZilla3>"
+        assert (try profile_text(encoded_site_document(body, "WINDOWS-1252"))).ok() == .Some(body.clone())
+    }
+}
+
+test "Site imports reject ambiguous XML and validate the decoded document" {
+    provide { SecureIO, Sol } {
+        let text = "<FileZilla3><Servers/></FileZilla3>"
+        for codec in ["UTF-16LE", "UTF-16BE", "UTF-8"] {
+            let doc = "<?xml version='1.0' encoding='WINDOWS-1252'?>$text"
+            assert (try profile_text(encoded_site_document(doc, codec))).is_err()
+        }
+        for name in ["utf-16", "utf-16le", "UTF-7", "windows-1252//IGNORE", ""] {
+            let doc = "<?xml version='1.0' encoding='$name'?>$text"
+            assert (try profile_text(encoded_site_document(doc, "UTF-8", false))).is_err()
+        }
+        let .Ok(blocked) = try profile_text(encoded_site_document("<!DOCTYPE doc>$text", "UTF-16LE")) else { assert false; return }
+        assert (try prepare_profiles(blocked, "/", [])).is_err()
+        assert (try profile_text(encoded_site_document("{\"sites\":[]}", "UTF-16LE"))).is_err()
+        assert (try profile_text(encoded_site_document("<FileZilla3>Café</FileZilla3>", "WINDOWS-1252"))).is_err()
+    }
+}
+
+test "Only an explicit byte order permits a UTF-16 XML declaration without a mark" {
+    provide { SecureIO } {
+        let body = "<FileZilla3><Servers/></FileZilla3>"
+        for encoding in ["UTF-16LE", "UTF-16BE"] {
+            for label in ["UTF-16BE", "UTF-16LE", "UTF-16", "WINDOWS-1252"] {
+                let xml = "<?xml version=\"1.0\" encoding='$label'?>$body"
+                let actual = try profile_text(encoded_site_document(xml, encoding, false))
+                if label == encoding { assert actual.ok() == .Some(xml.clone()) }
+                else { assert actual.is_err() }
+            }
+        }
+        let valid = "<?xml version='1.0' encoding='us-ascii'?>$body"
+        assert (try profile_text(encoded_site_document(valid, "UTF-8", false))).ok() == .Some(valid.clone())
+        for xml in ["$valid<!-- é -->", "<?xml version='1.0' encoding=' UTF-8'?>$body", "<?xml version='1.0' encoding='UTF-8'"] {
+            assert (try profile_text(encoded_site_document(xml, "UTF-8", false))).is_err()
+        }
+        let long = "<?xml version='1.0'"
+        for _ in 0..1025 { long = "$long " }
+        assert (try profile_text(encoded_site_document("$long?>$body", "UTF-8", false))).is_err()
+    }
+}

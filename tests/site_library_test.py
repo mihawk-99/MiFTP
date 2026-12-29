@@ -74,6 +74,65 @@ class SiteLibraryTest(DesktopTest):
         self.key("Escape")
         self.assertEqual(len(self.quit_and_read_sites()), 13)
 
+    def test_import_unicode_filezilla_after_preview(self):
+        width, height = self.start(1600, 1000, 1)
+        self.x, self.y = (width - 876) / 2, (height - 565) / 2
+        # The XML encoding and the site's own filename encoding are independent.
+        path = self.home / "sites.xml"
+        path.write_text(
+            '<?xml version="1.0" encoding="UTF-16"?>'
+            '<FileZilla3><Servers><Folder>Équipe<Server><Host>files.invalid</Host>'
+            '<Port>21</Port><Protocol>0</Protocol><Name>東京 🦋</Name>'
+            '<EncodingType>Custom</EncodingType><CustomEncoding>CP850</CustomEncoding>'
+            '<Pass>discarded-field</Pass></Server></Folder></Servers></FileZilla3>',
+            encoding="utf-16")
+        self.key("Escape", "ctrl+s")
+        self.click(79, 527)
+        self.key("ctrl+a")
+        self.tool("type", str(path))
+        self.key("Return")
+        self.assertEqual(len(json.loads(self.config.read_text())["sites"]), 13)
+        self.key("Return")
+        for _ in range(100):
+            sites = json.loads(self.config.read_text())["sites"]
+            if len(sites) == 14:
+                break
+            time.sleep(.05)
+        self.assertEqual(len(sites), 14)
+        self.assertNotIn("discarded-field", self.config.read_text())
+        [site] = [item for item in sites if item["host"] == "files.invalid"]
+        self.assertEqual(site["name"], "東京 🦋")
+        self.assertEqual(site["folder"], "Équipe")
+        self.assertEqual(site["protocol"], "ftps")
+        self.assertEqual(site["encoding"], "CP850")
+
+    def test_choose_individual_sites_in_a_multi_page_preview(self):
+        width, height = self.start(1040, 690, 1)
+        self.x, self.y = (width - 876) / 2, (height - 565) / 2
+        path = self.home / "choose.xml"
+        servers = "".join(
+            f"<Server><Host>test{i}.invalid</Host><Port>21</Port><Protocol>0</Protocol>"
+            f"<Name>Site {i:02}</Name></Server>" for i in range(13))
+        path.write_text(f"<FileZilla3><Servers><Folder>Équipe{servers}</Folder></Servers></FileZilla3>")
+        self.key("Escape", "ctrl+shift+l", "ctrl+s")
+        self.click(79, 527)
+        self.key("ctrl+a")
+        self.tool("type", str(path))
+        self.key("Return")
+        self.x, self.y = (width - 751) / 2, (height - 482) / 2
+        self.capture("choose-preview")
+        self.click(475, 451)  # Clear selection
+        self.click(673, 451)  # Disabled until a site is checked
+        self.assertEqual(len(json.loads(self.config.read_text())["sites"]), 13)
+        self.click(210, 208)  # Toggle by clicking the site name
+        self.key("End", "space", "Page_Up", "space")
+        self.capture("choose-reduced")
+        self.click(673, 451)
+        sites = self.quit_and_read_sites()
+        self.assertEqual(len(sites), 16)
+        self.assertEqual([site["host"] for site in sites if site.get("folder") == "Équipe"],
+                         ["test1.invalid", "test6.invalid", "test12.invalid"])
+
     def test_export_selected_xml_by_name(self):
         width, height = self.start(1600, 1000, 1)
         self.x, self.y = (width - 876) / 2, (height - 565) / 2
