@@ -46,7 +46,7 @@ MiFTP affiche **votre ordinateur à gauche** et **le serveur à droite**. Vous p
 
 1. **Connectez-vous au serveur.** Choisissez FTP, FTPS ou SFTP à côté de **Connexion**. Saisissez l’adresse, le port et les identifiants fournis par votre hébergeur, puis cliquez sur **Connexion**.
 2. **Ouvrez vos dossiers.** Choisissez un dossier sous **Site local** et un autre sous **Site distant**. Maintenez <kbd>Ctrl</kbd> pour sélectionner plusieurs fichiers ou <kbd>Maj</kbd> pour en sélectionner toute une série.
-3. **Faites glisser votre sélection.** Vers la droite, vous envoyez les fichiers au serveur. Vers la gauche, vous les téléchargez. Vous pouvez aussi [faire glisser des fichiers depuis votre gestionnaire de fichiers](docs/desktop.md#move-copy-and-delete) vers **Site distant**. Les originaux restent en place.
+3. **Faites glisser votre sélection.** Vers la droite, vous envoyez les fichiers au serveur. Vers la gauche, vous les téléchargez. Vous pouvez aussi [faire glisser des fichiers depuis votre gestionnaire de fichiers](docs/desktop.md#move-copy-and-delete) vers **Site distant**. Les originaux restent en place. Si le nom existe déjà, choisissez [**Les deux**](docs/server-transfers-fr.png) pour ajouter un numéro au nom du fichier ou du dossier copié.
 
 MiFTP mémorise votre dernière connexion réussie. Dans le [Gestionnaire de sites](docs/desktop.md#site-manager), enregistrez plusieurs serveurs, choisissez leurs dossiers de départ et ouvrez-les dans des [onglets distincts](docs/tabs.png).
 

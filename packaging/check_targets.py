@@ -10,7 +10,23 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-ADAPTERS = ("announce", "certificate", "clipboard", "compression", "dialog", "encoding", "platform", "trust")
+
+# A historical application's native adapter set travels with its
+# package.blood. Never infer optional features from missing source files.
+BASE_ADAPTERS = ("certificate", "compression", "dialog", "encoding", "platform", "trust")
+
+
+def native_adapters(manifest):
+    desktop = ("announce", "clipboard")
+    declared = {name for name in desktop if f'"native/{name}.c"' in manifest}
+    if not declared and "miftp_screen_" not in manifest and "miftp_clipboard_" not in manifest:
+        return BASE_ADAPTERS
+    if declared != set(desktop):
+        raise ValueError("Missing desktop adapter declaration")
+    return tuple(sorted((*BASE_ADAPTERS, *desktop)))
+
+
+ADAPTERS = native_adapters((ROOT / "package.blood").read_text(encoding="utf-8"))
 TARGETS = {
     "x86_64-pc-windows-msvc": bytes.fromhex("64 86"),  # COFF AMD64
     "aarch64-apple-darwin": bytes.fromhex("cf fa ed fe 0c 00 00 01"),  # Mach-O arm64
@@ -79,18 +95,22 @@ def check_imports(sources, target):
         "miftp_dialog_start": "void (i64, ptr, i8)",
         "miftp_dialog_key": "void (i64, ptr, i8)",
         "miftp_dialog_result": "i32 (ptr, i64)",
-        "miftp_screen_open": "i64 (i64)",
-        "miftp_screen_close": "void (i64)",
-        "miftp_screen_caption": "void (i64, ptr)",
-        "miftp_screen_set": "void (i64, ptr)",
-        "miftp_screen_check": "i8 (i64)",
-        "miftp_clipboard_files": "i64 (ptr)",
     }
+    if "announce" in ADAPTERS:
+        expected.update({
+            "miftp_screen_open": "i64 (i64)",
+            "miftp_screen_close": "void (i64)",
+            "miftp_screen_caption": "void (i64, ptr)",
+            "miftp_screen_set": "void (i64, ptr)",
+            "miftp_screen_check": "i8 (i64)",
+            "miftp_clipboard_files": "i64 (ptr)",
+        })
     attrs = ", ".join([c_long, "i64"] + [c_long] * 5)
     layouts = {"readdir_ex": attrs, "statvfs": ", ".join(["i64"] * 11)}
     # On LP64 stat_ex forwards the same SftpAttrs as readdir_ex by reference.
     if windows:
-        expected["miftp_clipboard_check"] = "i8 ()"
+        if "clipboard" in ADAPTERS:
+            expected["miftp_clipboard_check"] = "i8 ()"
         expected["miftp_win_prepare"] = "i32 (i64)"
         expected["miftp_win_tune_upload"] = "i32 (i64)"
         expected["miftp_win_send"] = "i32 (i64, ptr, i32)"

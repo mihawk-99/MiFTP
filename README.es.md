@@ -59,7 +59,7 @@ MiFTP empieza con un máximo de **16 transferencias simultáneas**. En **Transfe
 
 ## Copiar entre servidores
 
-Abre cada servidor en su propia pestaña. En el primero, selecciona los archivos remotos y arrástralos a la pestaña de destino. Comprueba la carpeta y pulsa **Copiar**. MiFTP puede transferir los archivos directamente entre servidores FTP compatibles o pasarlos por la memoria de tu equipo.
+Abre cada servidor en su propia pestaña. En el primero, selecciona los archivos remotos y arrástralos a la pestaña de destino. Comprueba la carpeta y pulsa **Copiar**. MiFTP puede transferir los archivos directamente entre servidores FTP compatibles o pasarlos por la memoria de tu equipo. Si el nombre ya existe, selecciona [**Conservar ambos**](docs/server-transfers-es.png) para añadir un número al nombre del archivo o de la carpeta que copias.
 
 ## Mantener dos carpetas al día
 

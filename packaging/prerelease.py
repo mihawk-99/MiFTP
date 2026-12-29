@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 
-from preview_source import APPLICATION, builds, checked_sources, release_target, revision
+from preview_source import APPLICATION, builds, checked_sources, current_default, release_target, revision
 from retry_preview import missed_push
 
 ASSETS = {
@@ -275,14 +275,26 @@ def publish(sha, folder, builder=None, default=None):
 def publish_build(first, folder):
     builder = revision(os.environ["GITHUB_SHA"])
     branch = os.environ["MIFTP_DEFAULT_BRANCH"]
-    default = revision(command(*git("rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}")))
     if command(*git("rev-parse", "HEAD")) != builder:
         raise ValueError("Unexpected publishing checkout")
     additional = json.loads(os.environ.get("MIFTP_ADDITIONAL", "[]"))
     errors = []
     for sha in checked_sources(first, additional, builder):
         try:
-            publish(sha, folder, builder, default)
+            repo = os.environ["GITHUB_REPOSITORY"]
+            default = current_default(repo, branch)
+            try:
+                publish(sha, folder, builder, default)
+            except RuntimeError as error:
+                # Re-evaluate once if a push changed the default branch
+                # during publication. Never repeat a permission failure
+                # against the same target.
+                if "HTTP 403:" not in str(error):
+                    raise
+                new = current_default(repo, branch)
+                if new == default:
+                    raise
+                publish(sha, folder, builder, new)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
             # A missed preview must never prevent publication of the new one.
             print(f"::error::Could not publish {sha}: {error}")

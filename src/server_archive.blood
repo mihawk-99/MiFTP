@@ -26,6 +26,7 @@ priv struct SavedSelection {
 
 @derive(std.Json)
 priv struct SavedCopyOrder {
+    keep_both: bool = false
     key: str
     from: SavedPeer
     to: SavedPeer
@@ -80,6 +81,7 @@ priv fn saved_copy_order(row: ServerOrder) -> SavedCopyOrder {
     let items: Vec<SavedSelection> = []
     for item in plan.items { items.push(save_selection(item)) }
     SavedCopyOrder {
+        keep_both: plan.keep_both,
         key: row.key.clone(), from: save_peer(row.source), to: save_peer(row.target),
         source: plan.source.clone(), target: plan.target.clone(), items: move items, route: plan.route,
         filters: plan.filters.clone(), transfer_type: plan.opts.transfer_type, preserve_mtime: plan.opts.preserve_mtime,
@@ -108,7 +110,7 @@ priv fn restore_copy_order(move row: SavedCopyOrder, path: str) -> Option<Server
     let name = items[0].name.clone()
     let opts = EngineOptions { transfer_type: row.transfer_type, preserve_mtime: row.preserve_mtime,
                                verify_sha256: row.verify_sha256, upload_kib: row.upload_kib, download_kib: row.download_kib }
-    let plan = ServerPlan { opts, route: row.route, filters: move row.filters, source: move row.source,
+    let plan = ServerPlan { opts, keep_both: row.keep_both, route: row.route, filters: move row.filters, source: move row.source,
                             target: move row.target, items: move items }
     let .Some(receipt) = move restore_copy_log("$path.${row.key}", plan, names) else { return .None }
     .Some(ServerOrder { key: move row.key, source: move source, target: move target, plan: move plan, count, name,
@@ -117,10 +119,11 @@ priv fn restore_copy_order(move row: SavedCopyOrder, path: str) -> Option<Server
 
 priv fn restore_copy_queue(mut s: SolState, path: str, text: str) -> bool needs { std.sys.Fs } {
     let .Ok(data) = move (try std.json.decode<SavedCopyQueue>(text)) else { return false }
-    if data.version != 1 { return false }
+    if data.version != 1 && data.version != 2 { return false }
     let orders: Vec<ServerOrder> = []
     let keys = std.Set.new<str>()
     for item in move data.orders {
+        if item.keep_both && data.version < 2 { return false }
         if !keys.insert_str_view(item.key) { return false }
         let .Some(row) = move restore_copy_order(move item, path) else { return false }
         orders.push(move row)
@@ -143,6 +146,7 @@ priv fn save_copy_queue(mut s: SolState) needs { std.sys.Fs } {
             let (pid, nonce) = std.sys.Fs.temp_seed(path)
             s.copies.queue[i].key = "$pid-$nonce"
         }
+        if s.copies.queue[i].plan.keep_both { data.version = 2 }
         data.orders.push(saved_copy_order(s.copies.queue[i]))
     }
     let text = std.json.encode(data)

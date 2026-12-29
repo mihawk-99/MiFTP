@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import build_macos
+import check_targets
 import preview_source
 import retry_preview
 import sign_macos
@@ -32,6 +33,16 @@ class Prerelease(unittest.TestCase):
         self.root = Path(work.name)
         self.head = "a" * 40
         self.other = "b" * 40
+
+    def test_historical_build_uses_only_its_declared_desktop_adapters(self):
+        old = 'common: Link { c_sources: ["native/platform.c"] }'
+        self.assertEqual(check_targets.native_adapters(old), check_targets.BASE_ADAPTERS)
+        new = old + ' ["native/clipboard.c", "native/announce.c"]'
+        self.assertEqual(set(check_targets.native_adapters(new)),
+                         {*check_targets.BASE_ADAPTERS, "clipboard", "announce"})
+        for bad in [old + ' "miftp_screen_*"', old + ' "native/announce.c"', old + ' "native/clipboard.c"']:
+            with self.assertRaises(ValueError):
+                check_targets.native_adapters(bad)
 
     def packages(self):
         # Synthetic headers exercise the format checks only. No program is
@@ -377,12 +388,53 @@ class BuildIdentity(unittest.TestCase):
 
     def test_publish_current_even_when_the_historical_release_fails(self):
         self.git("update-ref", "refs/remotes/origin/main", self.builder)
-        with patch.dict(os.environ, GITHUB_SHA=self.builder, MIFTP_DEFAULT_BRANCH="main",
+        with patch.dict(os.environ, GITHUB_SHA=self.builder, MIFTP_DEFAULT_BRANCH="main", GITHUB_REPOSITORY=self.repo,
                         MIFTP_ADDITIONAL=json.dumps([self.source])), patch("builtins.print"), \
+                patch("prerelease.current_default", return_value=self.builder), \
                 patch("prerelease.publish", side_effect=[ValueError("bad draft"), None]) as submit:
             with self.assertRaisesRegex(ValueError, "bad draft"):
                 publish_build(self.builder, Path("downloads"))
             self.assertEqual([c.args[0] for c in submit.call_args_list], [self.source, self.builder])
+
+    def test_checkout_reset_and_moving_default_do_not_retarget_a_branch(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.source)
+        latest = self.commit("src/file")
+        self.git("checkout", "-q", "--detach", self.source)
+        for changes, count in (([self.builder, latest], 2), ([latest, latest], 1)):
+            def reference(repo, path):
+                self.assertEqual((repo, path), (self.repo, "ref/heads/main"))
+                return {"ref": "refs/heads/main", "object": dict(type="commit", sha=next(live))}
+
+            live = iter(changes)
+            with self.subTest(count=count), patch.dict(os.environ, GITHUB_SHA=self.source, MIFTP_DEFAULT_BRANCH="main",
+                    GITHUB_REPOSITORY=self.repo, MIFTP_ADDITIONAL="[]"), patch("preview_source.api", reference), \
+                    patch("prerelease.publish", side_effect=[RuntimeError("HTTP 403: denied"), None]) as send, \
+                    patch("builtins.print"):
+                if count == 1:
+                    with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+                        publish_build(self.source, Path("downloads"))
+                else:
+                    publish_build(self.source, Path("downloads"))
+                self.assertEqual([c.args[3] for c in send.call_args_list], changes[:count])
+                self.assertEqual(self.git("rev-parse", "HEAD"), self.source)
+                self.assertEqual(self.git("rev-parse", "origin/main"), self.source)
+
+    def test_default_advanced_after_checkout_uses_only_tree_metadata(self):
+        current = self.commit("assets/file")
+        live = "d" * 40
+        base = self.tree(preview_source.entries(current))
+        wanted = preview_source.entries(current)
+        wanted.update(preview_source.entries(self.source, *preview_source.APPLICATION))
+        target = self.tree(wanted)
+        commit = {"sha": "e" * 40, "tree": {"sha": target["sha"]}}
+        with patch("preview_source.api", side_effect=[{"tree": {"sha": base["sha"]}}, base, target, commit]) as api:
+            self.assertEqual(preview_source.release_target(self.repo, self.source, current, live), commit["sha"])
+            self.assertEqual([c.args[1] for c in api.call_args_list],
+                             ["commits/" + live, "trees/" + base["sha"], "trees", "commits"])
+            self.assertEqual(api.call_args_list[-1].kwargs["parents"], [live])
+        with patch("preview_source.api", return_value={"ref": "refs/heads/other"}):
+            with self.assertRaises(ValueError):
+                preview_source.current_default(self.repo, "main")
 
     def test_original_and_identical_rebuild_both_use_existing_commits(self):
         later = self.commit("src/file")
@@ -496,6 +548,7 @@ class RunnerRecovery(unittest.TestCase):
 
             with patch.object(subprocess, "check_output", side_effect=read), \
                     patch.object(subprocess, "run", side_effect=git), \
+                    patch.object(retry_preview, "missed_publication", return_value=None), \
                     patch.object(retry_preview, "unassigned_jobs", side_effect=jobs or [[88]] * 3) as check:
                 result = retry_preview.missed_push(self.repo, current["id"], current["head_sha"])
                 if result:
@@ -531,6 +584,44 @@ class RunnerRecovery(unittest.TestCase):
                     self.assertEqual(revisions(event, head), [head])
             self.assertEqual(revisions({"deleted": True}, head), [])
             check.assert_not_called()
+
+    def test_late_publisher_is_considered_once_while_the_next_push_is_already_building(self):
+        old = dict(self.run, head_branch="main", run_attempt=2, created_at="2026-12-29T06:01:00Z",
+                   updated_at="2026-12-29T06:35:00Z")
+        previous = dict(old, id=24, head_sha="b" * 40, created_at="2026-12-29T06:25:00Z",
+                        status="queued", conclusion=None)
+        current = dict(previous, id=25, head_sha="c" * 40, created_at="2026-12-29T07:00:00Z")
+        prefix = "preview (" + old["head_sha"] + ") / "
+        jobs = [dict(name=prefix + name, conclusion="success", run_id=23)
+                for name in ("windows (x64)", "windows (arm64)", "linux (x64)", "linux (arm64)", "macos")]
+        step = dict(name="Validate all eight files and publish this revision", conclusion="failure")
+        failed = dict(name=prefix + "publish", conclusion="failure", run_id=23, steps=[step])
+
+        def select(updated=old["updated_at"], changed=True, failed_job=failed):
+            def git(args, **kwargs):
+                if args[0] == "gh":
+                    return json.dumps({"workflow_runs": [current, previous, dict(old, updated_at=updated)]})
+                self.assertEqual(args[:3], ["git", "tag", "--list"])
+                return b""
+
+            def compare(args):
+                if args[1] == "merge-base":
+                    return subprocess.CompletedProcess(args, 0)
+                if args[-1] == ".github/workflows":
+                    self.assertEqual(args[3:5], [old["head_sha"], previous["head_sha"]])
+                    return subprocess.CompletedProcess(args, int(changed))
+                return subprocess.CompletedProcess(args, int(args[-1] == "packaging/preview_source.py"))
+
+            with patch("retry_preview.pages", return_value=[dict(jobs=[*jobs, failed_job])]), \
+                    patch.object(subprocess, "run", side_effect=compare), \
+                    patch.object(subprocess, "check_output", side_effect=git):
+                return retry_preview.missed_push(self.repo, 25, current["head_sha"])
+
+        self.assertEqual(select(), old["head_sha"])
+        self.assertIsNone(select(changed=False))
+        self.assertIsNone(select(updated="2026-12-29T06:24:00Z"))
+        self.assertIsNone(select(updated="2026-12-29T07:01:00Z"))
+        self.assertIsNone(select(failed_job=dict(failed, steps=[])))
 
     def test_repair_a_historical_publication_only_after_platform_success_and_a_packaging_fix(self):
         source = "b" * 40

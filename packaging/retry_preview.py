@@ -57,7 +57,7 @@ def unassigned_jobs(event, repo):
     return failed
 
 
-def missed_publication(run, repo, head):
+def missed_publication(run, repo, head, *, concurrent=None):
     """Rebuild a historical source once after its publisher was corrected."""
     if not (eligible(run, repo) or eligible(run, repo, exhausted=True)):
         return None
@@ -78,13 +78,19 @@ def missed_publication(run, repo, head):
                     s["conclusion"] == "failure" for s in job.get("steps", []))):
         return None
     source = match[1]
+    # A second main push can update workflows while a slow native job
+    # is queued. In that case the failed build was for its own tip.
+    other = previous
+    if source == previous:
+        if not concurrent or concurrent == previous:
+            return None
+        other = concurrent
     prefix = f"preview ({source}) / "
     passed = [j["name"][len(prefix):].split(" ")[0] for j in jobs if j["name"].startswith(prefix)
               and j["run_id"] == run["id"] and j["conclusion"] == "success"]
     if (passed.count("linux") != 2 or passed.count("windows") != 2 or passed.count("macos") != 1 or
-            source == previous or
-            subprocess.run(["git", "merge-base", "--is-ancestor", source, previous]).returncode or
-            subprocess.run(["git", "diff", "--quiet", source, previous, "--", ".github/workflows"]).returncode != 1 or
+            subprocess.run(["git", "merge-base", "--is-ancestor", source, other]).returncode or
+            subprocess.run(["git", "diff", "--quiet", source, other, "--", ".github/workflows"]).returncode != 1 or
             subprocess.check_output(["git", "tag", "--list", "preview-" + source, "v*-preview.*.g" + source])):
         return None
     return source
@@ -143,8 +149,15 @@ def missed_push(repo, current_id, head):
             continue
         if all(unassigned_jobs(dict(run, run_attempt=n), repo) for n in range(1, MAX_ATTEMPTS + 1)):
             return sha
-    # Only the immediately preceding main push can qualify. Use its job
-    # metadata for selection only. No artifacts from the failed run are read.
+    # The first main push after a failed publication may repair one
+    # overlapped build. Limit this to runs that ended after the newer
+    # workflow landed. Never consume artifacts from the failed run.
+    for run in pushes[2:]:
+        if pushes[1]["created_at"] < run["updated_at"] <= pushes[0]["created_at"]:
+            missing = missed_publication(run, repo, head, concurrent=pushes[1]["head_sha"])
+            if missing:
+                return missing
+    # Only the immediately preceding push qualifies for other repairs.
     return missed_package(pushes[1], repo, head) or missed_publication(pushes[1], repo, head)
 
 

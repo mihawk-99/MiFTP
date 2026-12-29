@@ -152,7 +152,9 @@ MiFTP checks the selection and finishes reading the requested folders before sta
 | **Direct FXP** | Require the two servers to transfer data directly. Both servers must allow this. The status shows the current step because MiFTP cannot see the intervening bytes. |
 | **Through this computer** | Stream data through memory. Use this for SFTP, FTPS, proxies, active mode, compression, line ending conversion or a speed limit. Each connection keeps its own protocol. |
 
-Copies keep the originals and require new destination names. MiFTP checks for symbolic links in each selected tree before copying it. Existing targets stop the copy. For two folders on one server, use **Copy** and **Paste** instead.
+By default, MiFTP stops when a name is already taken. Select **Keep both** before clicking **Copy** to give the incoming file or folder a number, like `Photo (1).jpg`. MiFTP reserves names for the whole selection and remembers them for **Retry** and **Resume**. If another file appears with a reserved name before the final check, the copy stops. Your originals stay on the source server.
+
+MiFTP checks for symbolic links in each selected tree before copying it. For two folders on one server, use **Copy** and **Paste** instead.
 
 Open **Server transfers** to stop or retry a job. **Retry** checks previously completed files before reusing them. **Resume** is available for an interrupted binary transfer with a recorded temporary file. It compares the saved prefix with the source and verifies the completed file before renaming it. That extra reading can take time. If either server cannot resume, use **Retry** to start the unfinished file again.
 

@@ -48,7 +48,7 @@ Choose **View** to switch between English, French and Spanish. You can also enab
 
 1. **Connect to a server.** Choose FTP, FTPS or SFTP beside **Quickconnect**. Enter the address, port and sign-in details from your provider, then click **Quickconnect**.
 2. **Open your folders.** Choose a folder under **Local site** and another under **Remote site**. Hold <kbd>Ctrl</kbd> to select individual files or <kbd>Shift</kbd> to select a range.
-3. **Drag to copy.** Drag right to upload or left to download. You can also [drag files from your file manager](docs/desktop.md#move-copy-and-delete) into **Remote site**. The originals stay in place.
+3. **Drag to copy.** Drag right to upload or left to download. You can also [drag files from your file manager](docs/desktop.md#move-copy-and-delete) into **Remote site**. The originals stay in place. Choose [**Keep both**](docs/server-transfers.png) to give incoming files and folders a number when the name is taken.
 
 MiFTP remembers your last successful connection. Use [Site Manager](docs/desktop.md#site-manager) to save more servers, choose a starting folder for each one and open them in [separate tabs](docs/tabs.png).
 

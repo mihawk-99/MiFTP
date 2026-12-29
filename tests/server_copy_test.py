@@ -84,6 +84,10 @@ class ServerCopies(DesktopTest):
 
     def select(self, reverse=False, drag=False):
         self.connect(self.a, self.reads)
+        # SFTP closes the directory and reads free space before the tab
+        # is available. A delayed server may have only sent the first page.
+        if getattr(self, "sftp_rtt", 0):
+            time.sleep(self.sftp_rtt * .005)
         self.key("ctrl+t")
         self.connect(self.b, self.writes)
         if not reverse:
@@ -99,15 +103,18 @@ class ServerCopies(DesktopTest):
         else:
             self.key("ctrl+shift+b")
 
-    def preset(self, transfer_type=None, **options):
+    def preset(self, transfer_type=None, layout=None, **options):
         self.key("ctrl+q")
         self.assertEqual(self.app.wait(5), 0)
         config = self.home / "cfg/miftp/quickconnect.json"
         config.parent.mkdir(parents=True, exist_ok=True)
-        if transfer_type:
+        if transfer_type or layout:
             settings = config.with_name("desktop.json")
             saved = json.loads(settings.read_text()) if settings.exists() else {"layout": {}, "sites": [], "bookmarks": []}
-            saved["layout"]["transfer_type"] = transfer_type
+            if transfer_type:
+                saved["layout"]["transfer_type"] = transfer_type
+            if layout:
+                saved["layout"].update(layout)
             settings.write_text(json.dumps(saved))
         profile = dict(host="127.0.0.1", port=self.a, user="tester", remote="/", remember=False,
                        keyring=False, **options)
@@ -142,6 +149,52 @@ class ServerCopies(DesktopTest):
         self.assertEqual(sum(cmd == "STOR" for cmd, _ in self.writes), 2)
         self.assertFalse(any(self.dst.rglob("*.part")))
         self.finish()
+
+    def keep_both(self):
+        self.click(69, 199)
+
+    def test_keep_both_reserves_selection_and_reads_live_destination(self):
+        (self.src / "Photos.2026").mkdir()
+        (self.src / "Photos.2026/été.jpg").write_bytes(b"new photo")
+        (self.src / "a.bin").write_bytes(b"new")
+        (self.src / "a (1).bin").write_bytes(b"also selected")
+        (self.dst / "Photos.2026").mkdir()
+        (self.dst / "Photos.2026/old").write_bytes(b"old photo")
+        (self.dst / "a.bin").write_bytes(b"old")
+        self.select()
+        # The destination tab is stale. Choose names on the worker.
+        (self.dst / "a (2).bin").write_bytes(b"late arrival")
+        self.keep_both()
+        self.capture("server-keep-both")
+        self.click(664, 140)
+        self.wait(lambda: (self.dst / "Photos.2026 (1)/été.jpg").exists() and (self.dst / "a (3).bin").exists())
+        self.assertEqual((self.dst / "Photos.2026/old").read_bytes(), b"old photo")
+        self.assertEqual((self.dst / "Photos.2026 (1)/été.jpg").read_bytes(), b"new photo")
+        for item, data in (("a.bin", b"old"), ("a (1).bin", b"also selected"),
+                           ("a (2).bin", b"late arrival"), ("a (3).bin", b"new")):
+            self.assertEqual((self.dst / item).read_bytes(), data)
+        self.assertEqual(sum(cmd == "STOR" for cmd, _ in self.writes), 3)
+        self.finish()
+
+    def test_keep_both_refuses_a_new_arrival_before_rename(self):
+        arrived = threading.Event()
+
+        def compete(handler, root, cmd, arg):
+            if root == self.dst and cmd == "MFMT":
+                (self.dst / "work (1).bin").write_bytes(b"late")
+                arrived.set()
+        self.on_command = compete
+        (self.src / "work.bin").write_bytes(b"upload")
+        (self.dst / "work.bin").write_bytes(b"original")
+        self.select()
+        self.keep_both()
+        self.click(664, 140)
+        self.wait(arrived.is_set)
+        self.finish()
+        self.assertEqual((self.dst / "work.bin").read_bytes(), b"original")
+        self.assertEqual((self.dst / "work (1).bin").read_bytes(), b"late")
+        self.assertNotIn("RNTO", [cmd for cmd, _ in self.writes])
+        self.assertFalse(list(self.dst.glob("*.part")))
 
     def test_refusal_falls_back_once(self):
         def refuse(handler, root, cmd, arg):
@@ -182,12 +235,24 @@ class ServerCopies(DesktopTest):
         self.assertEqual((self.dst / "drag.bin").read_bytes(), b"drag me")
         self.finish()
 
-    def first_tab_sftp(self):
+    def first_tab_sftp(self, rtt=0, layout=None):
         import asyncssh
+        from sftp_performance_test import delayed_port
 
         root, events = self.src, self.reads
 
+        self.packets = packets = []
+
         class Files(asyncssh.SFTPServer):
+            def write(self, file_obj, offset, data):
+                packets.append(("write", time.monotonic(), offset, len(data)))
+                return super().write(file_obj, offset, data)
+
+            def read(self, file_obj, offset, size):
+                result = super().read(file_obj, offset, size)
+                packets.append(("read", time.monotonic(), offset, len(result)))
+                return result
+
             async def scandir(self, path):
                 async for name in super().scandir(path):
                     yield name
@@ -205,10 +270,14 @@ class ServerCopies(DesktopTest):
         server = loop.run_until_complete(asyncssh.create_server(
             Login, "127.0.0.1", 0, server_host_keys=[key],
             sftp_factory=lambda channel: Files(channel, chroot=os.fsencode(root))))
+        self.sftp_rtt = rtt
+        relay = delayed_port(server.get_port(), rtt)
+        self.a = loop.run_until_complete(relay.__aenter__())
         thread = threading.Thread(target=loop.run_forever, daemon=True)
         thread.start()
 
         async def close():
+            await relay.__aexit__(None, None, None)
             server.close()
             await server.wait_closed()
 
@@ -219,10 +288,9 @@ class ServerCopies(DesktopTest):
             loop.close()
 
         self.addCleanup(stop)
-        self.a = server.get_port()
         hosts = self.home / "known_hosts"
         hosts.write_bytes(f"[127.0.0.1]:{self.a} ".encode() + key.export_public_key())
-        self.preset(protocol="sftp", known_hosts=str(hosts))
+        self.preset(layout=layout, protocol="sftp", known_hosts=str(hosts))
 
     def sftp_relay(self, reverse):
         self.first_tab_sftp()
@@ -243,6 +311,55 @@ class ServerCopies(DesktopTest):
 
     def test_sftp_destination(self):
         self.sftp_relay(True)
+
+    def test_short_source_flushes_numbered_sftp_stage_and_resumes(self):
+        self.first_tab_sftp()
+        data = os.urandom(3 * 1024 * 1024 + 31)
+        offset = 257 * 1024 + 3
+        (self.dst / "large.bin").write_bytes(data)
+        original = self.src / "large.bin"
+        original.write_bytes(b"unchanged")
+        incoming = self.src / "large (1).bin"
+
+        def truncate(handler, root, cmd, arg):
+            if root == self.dst and cmd == "RETR":
+                self.on_command = None
+                handler.push_dtp_data(data[:offset], cmd="RETR")
+                return True
+        self.on_command = truncate
+        self.select(reverse=True)
+        self.keep_both()
+        self.click(664, 140)
+        self.wait(lambda: any(p.stat().st_size == offset for p in self.src.glob("*.part")))
+        partial, = self.src.glob("*.part")
+        self.assertEqual(partial.read_bytes(), data[:offset])
+        self.assertFalse(incoming.exists())
+        self.click(280, 518)
+        self.wait(incoming.is_file)
+        self.assertEqual(original.read_bytes(), b"unchanged")
+        self.assertEqual(incoming.read_bytes(), data)
+        self.assertFalse(partial.exists())
+        self.assertIn(("REST", str(offset)), self.writes)
+        self.assertEqual(sum(n for cmd, _, _, n in self.packets if cmd == "write"), len(data))
+        self.finish()
+
+    def test_relay_rejects_extra_source_data_before_publishing(self):
+        self.first_tab_sftp()
+        source = self.dst / "short.bin"
+        source.write_bytes(b"small")
+
+        def oversized(handler, root, cmd, arg):
+            if root == self.dst and cmd == "RETR":
+                handler.push_dtp_data(b"larger than the listing", cmd="RETR")
+                return True
+        self.on_command = oversized
+        self.select(reverse=True)
+        self.key("Return")
+        self.wait(lambda: any(cmd == "RETR" for cmd, _ in self.writes))
+        self.wait(lambda: any(self.src.glob("*.part")))
+        self.assertFalse((self.src / source.name).exists())
+        self.assertFalse([p for p in self.packets if p[0] == "write"])
+        self.finish()
 
     def test_protected_source_compressed_relay(self):
         from compression_test import compressed_handler
@@ -366,7 +483,7 @@ class ServerCopies(DesktopTest):
         self.assertFalse(list(self.dst.iterdir()))
         self.assertNotIn("RETR", [cmd for cmd, _ in self.reads])
 
-    def interrupt_copy(self, relay=False, folder=False):
+    def interrupt_copy(self, relay=False, folder=False, keep=False):
         payload = os.urandom(384 * 1024 + 39)
         split = 131087
         sent = threading.Event()
@@ -396,10 +513,18 @@ class ServerCopies(DesktopTest):
             parent.mkdir()
             (parent / "other.bin").write_bytes(b"another file")
         (parent / "asset.bin").write_bytes(payload)
+        if keep:
+            (self.dst / "photos").mkdir()
+            (self.dst / "photos/prior").write_bytes(b"previous")
+            target = self.dst / "photos (1)"
         self.select()
         if relay:
             self.click(365, 140)
-        self.key("Return")
+        if keep:
+            self.keep_both()
+            self.click(664, 140)
+        else:
+            self.key("Return")
         self.wait(lambda: sent.is_set() and any(p.stat().st_size == split for p in target.glob("*.part")))
         stage, = target.glob("*.part")
         self.assertFalse((target / "asset.bin").exists())
@@ -446,6 +571,23 @@ class ServerCopies(DesktopTest):
         self.capture("server-restored")
         self.assertFalse(any(cmd in ("STOR", "PORT") for cmd, _ in self.writes))
         return journal
+
+    def test_resume_numbered_folder_after_restart(self):
+        data, split, stage = self.interrupt_copy(relay=True, folder=True, keep=True)
+        journal = self.relaunch_after_interruption()
+        saved = json.loads(journal.read_bytes())
+        self.assertTrue(saved["orders"][0]["keep_both"])
+        self.assertEqual(saved["version"], 2)
+        target = self.dst / "photos (1)"
+        self.click(280, 518)
+        self.wait(lambda: (target / "asset.bin").is_file() and (target / "other.bin").is_file())
+        self.assertEqual((target / "asset.bin").read_bytes(), data)
+        self.assertEqual((self.dst / "photos/prior").read_bytes(), b"previous")
+        self.assertFalse((self.dst / "photos (2)").exists())
+        self.assertFalse(stage.exists())
+        self.assertIn(("REST", str(split)), self.writes)
+        self.wait(lambda: not json.loads(journal.read_bytes())["orders"])
+        self.finish()
 
     def test_resume_partial_survives_restart(self):
         data, split, stage = self.interrupt_copy()

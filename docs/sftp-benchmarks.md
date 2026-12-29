@@ -3,6 +3,32 @@
 
 # SFTP transfer measurements
 
+## December 29 · Copying between two servers
+
+A 64 MiB file crossed from FTP to SFTP in **8.77 seconds** and went the other way in **2.52 seconds**. MiFTP groups small reads before it waits for SFTP write acknowledgments. On the return trip it requests more data in advance. Time spent waiting for a server also counts toward the user's speed limit.
+
+| Direction | Workload | [Preview 495](https://github.com/mihawk-99/MiFTP/commit/f9f3e4a12172ae139cbbf2331f78d874a2cd18a8) | Updated MiFTP | Pairs |
+| --- | --- | ---: | ---: | ---: |
+| FTP → SFTP | 64 MiB, 100 ms | 28.744 s | **8.769 s** | 3 |
+| SFTP → FTP | 64 MiB, 100 ms | 8.168 s | **2.524 s** | 3 |
+| FTP → SFTP | 16 MiB, 80 ms, verify | 7.568 s | 3.511 s | 3 |
+| SFTP → FTP | 16 MiB, 80 ms, verify | 2.360 s | 1.357 s | 3 |
+| FTP → SFTP | 2 MiB, 80 ms, 512 KiB/s | 15.986 s | 5.598 s | 2 |
+| SFTP → FTP | 2 MiB, 80 ms, 512 KiB/s | 9.017 s | 4.950 s | 2 |
+| FTP → SFTP | 16 MiB, no delay | 0.205 s | 0.173 s | 3 |
+| SFTP → FTP | 16 MiB, no delay | 0.189 s | 0.182 s | 3 |
+
+These are median times for a **desktop relay** between two connected tabs in MiFTP on Linux. Both servers ran on isolated loopback. Only the AsyncSSH side had added round-trip delay. The pyftpdlib side stayed local. The timer started with the confirmation key and stopped when the final name appeared, sampled every 5 ms. Each run added 11 random bytes beyond the stated size to exercise the last block. Client order rotated. Every run checked the bytes at both ends, modification time, file mode and absence of extra target files. The two capped rows set the same limit in both directions. All other rows had no line speed limit. These results measure a different workload from a PC uploading directly to a single server.
+
+The measured Linux executable SHA-256 prefixes were `90e2af4fbd62` and `c6ffb3d0ca14`. To repeat the comparison on an isolated test display with the desktop test dependencies installed, run the following commands.
+
+```sh
+python3 tests/server_copy_bench.py ./before ./after --rtt 100 --size 67108875
+python3 tests/server_copy_bench.py ./before ./after --rtt 80 --size 16777227 --verify
+python3 tests/server_copy_bench.py ./before ./after --rtt 80 --size 2097163 --limit 512 --runs 2
+python3 tests/server_copy_bench.py ./before ./after --rtt 0 --size 16777227
+```
+
 ## December 29 · Large downloads on delayed connections
 
 A 128 MiB file took **4.64 seconds instead of 10.05** on a simulated 100 ms connection. MiFTP kept more reads in flight over the same SSH session. With an OpenSSH SFTP subsystem in place of AsyncSSH's file handler, the same test took **4.54 seconds instead of 10.07**. Both comparisons rotated the clients for five rounds.

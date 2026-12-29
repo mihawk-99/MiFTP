@@ -6,6 +6,7 @@
 import json
 import re
 import subprocess
+from urllib.parse import quote
 
 
 # Keep the grouping key, old-source checkout and archive in lockstep.
@@ -71,6 +72,16 @@ def remote_entries(tree):
     return {e["path"]: (e["mode"], e["type"], e["sha"]) for e in tree["tree"]}
 
 
+def current_default(repo, branch):
+    # A push checkout can force origin/main back to the triggering SHA.
+    # Read the current branch ref without changing the tested checkout.
+    name = "heads/" + branch
+    ref = api(repo, "ref/" + quote(name))
+    if ref["ref"] != "refs/" + name or ref["object"]["type"] != "commit":
+        raise ValueError("Unexpected default branch reference")
+    return revision(ref["object"]["sha"])
+
+
 def release_target(repo, source, builder, default, existing=None):
     """Keep the original target whenever its workflow files match the default branch.
 
@@ -80,15 +91,25 @@ def release_target(repo, source, builder, default, existing=None):
     """
     if existing == source:
         return source
-    if existing is None:
-        same = subprocess.run(["git", "diff", "--quiet", revision(source), revision(default),
-                               "--", ".github/workflows"])
-        if not same.returncode:
+    # A newer push can even arrive after checkout. Only read tree
+    # metadata in this case. Never run code from the new branch tip.
+    local = subprocess.run(["git", "cat-file", "-e", revision(default) + "^{commit}"],
+                           stderr=subprocess.DEVNULL).returncode == 0
+    if local:
+        if existing is None:
+            same = subprocess.run(["git", "diff", "--quiet", revision(source), default,
+                                   "--", ".github/workflows"])
+            if not same.returncode:
+                return source
+            if same.returncode != 1:
+                same.check_returncode()
+        base = entries(default)
+    else:
+        base_tree = revision(api(repo, "commits/" + default)["tree"]["sha"])
+        base = remote_entries(api(repo, "trees/" + base_tree))
+        if existing is None and base.get(".github") == entries(source).get(".github"):
             return source
-        if same.returncode != 1:
-            same.check_returncode()
 
-    base = entries(default)
     wanted = {**base, **entries(source, *APPLICATION), **entries(builder, "packaging")}
     if existing:
         # A retry can see a draft whose tag has not been created yet.
@@ -105,7 +126,8 @@ def release_target(repo, source, builder, default, existing=None):
     # own source. Only the release tag will ever point at this snapshot.
     changes = [dict(path=p, mode=m, type=t, sha=s) for p, (m, t, s) in wanted.items()
                if base.get(p) != (m, t, s)]
-    base_tree = subprocess.check_output(["git", "rev-parse", default + "^{tree}"], text=True).strip()
+    if local:
+        base_tree = subprocess.check_output(["git", "rev-parse", default + "^{tree}"], text=True).strip()
     tree = api(repo, "trees", base_tree=base_tree, tree=changes)
     if remote_entries(tree) != wanted:
         raise ValueError("GitHub archive differs from the tested build inputs")

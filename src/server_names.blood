@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Store only the collisions. A number can designate a sibling of the
+// selected name, never a different directory or an arbitrary target.
+@derive(std.Json)
+priv struct CopyName {
+    name: str
+    number: u64
+}
+
+priv const MAX_COPY_NUMBER: u64 = 1000000
+
+priv fn alternate_copy_root(name: str, number: u64, folder: bool) -> str {
+    if folder { "$name ($number)" } else { numbered_copy(name, number) }
+}
+
+priv fn restore_copy_names(mut saved: ServerReceipt, choices: Vec<CopyName>, selected: std.Map<str, bool>,
+                          target: str) -> bool {
+    let taken = std.Set.new<str>()
+    let renamed = std.Map.new<str, str>()
+    for choice in choices {
+        if choice.number == 0 || choice.number > MAX_COPY_NUMBER || renamed.contains_str(choice.name) { return false }
+        let .Some(folder) = selected.get_view_str(choice.name) else { return false }
+        let alt = alternate_copy_root(choice.name, choice.number, folder)
+        if selected.contains_str(alt) || !taken.insert(alt.clone()) ||
+           !valid_copy_path(join_remote_path(target, alt)) { return false }
+        renamed.insert(choice.name.clone(), move alt)
+    }
+    saved.renamed = move renamed
+    saved.names_ready = true
+    true
+}
+
+// Reserve every selected name before numbering the first collision.
+// This also preserves "photo (1).jpg" if both it and "photo.jpg" are
+// selected. The original server names still drive filtering and recovery.
+priv fn choose_copy_names(items: Vec<RemoteEntry>, existing: Vec<RemoteEntry>, target: str) -> Vec<CopyName>
+    fails { FtpError }
+{
+    let occupied = std.Set.new<str>()
+    for entry in existing { let _ = occupied.insert_str_view(entry.name) }
+    let reserved = std.Set.new<str>()
+    for item in items {
+        check_server_item(item)?
+        if !reserved.insert_str_view(item.name) { fail FtpError { msg: "Duplicate selection: ${item.name}" } }
+    }
+    let choices: Vec<CopyName> = []
+    for item in items {
+        if !occupied.contains_str(item.name) { continue }
+        let number = 1u64
+        loop {
+            if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+            if number > MAX_COPY_NUMBER { fail FtpError { msg: "No free name for ${item.name}" } }
+            let alt = alternate_copy_root(item.name, number, item.is_dir)
+            if !valid_copy_path(join_remote_path(target, alt)) {
+                fail FtpError { msg: "This selection contains an unsupported path." }
+            }
+            if !occupied.contains_str(alt) && reserved.insert(move alt) { break }
+            number += 1
+        }
+        choices.push(CopyName { name: item.name.clone(), number })
+    }
+    move choices
+}
+
+// Bind all destinations before creating any files. On a retry the
+// previous name, including an unchanged name, is the only permissible
+// target. Normal live checks still reject a file that appears later.
+priv fn plan_copy_names(mut to: FtpClient, plan: ServerPlan, log: CopyLog, mut receipt: ServerReceipt)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if receipt.names_ready { return }
+    let existing = to.list_dir(plan.target)?
+    let choices = choose_copy_names(plan.items, existing, plan.target)?
+    let selected = std.Map.new<str, bool>()
+    for item in plan.items { selected.insert(item.name.clone(), item.is_dir) }
+    let entry = CopyRecord { kind: "names", path: plan.source.clone(), choices: move choices }
+    let bound = ServerReceipt {}
+    if !restore_copy_names(mut bound, entry.choices, selected, plan.target) {
+        fail FtpError { msg: "This selection contains an unsupported path." }
+    }
+    record_server_copy(log, entry)?
+    receipt.renamed = move bound.renamed
+    receipt.names_ready = true
+}
