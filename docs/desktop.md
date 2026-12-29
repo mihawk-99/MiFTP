@@ -90,7 +90,7 @@ The message log sits above the two file lists. The transfer queue runs along the
 | Find files or toggle hidden files | Ctrl+F, Ctrl+H |
 | Open Site Manager or synchronize folders | Ctrl+S, Ctrl+Shift+S |
 | [Schedule the selection](scheduling.md) | Ctrl+J |
-| Switch between English and French | Ctrl+Shift+L |
+| Switch English to French, or return to English from French or Spanish | Ctrl+Shift+L |
 | New connection or disconnect | Ctrl+N, Ctrl+D |
 | Open or close a connection tab | Ctrl+T, Ctrl+W |
 | Switch connection tabs | Ctrl+Tab, Ctrl+Shift+Tab |
@@ -102,13 +102,18 @@ Use **Ctrl+L** to select the current path. Drag across the text or Shift-click t
 
 ### Language and accessibility
 
-Choose **View → Français** or **Affichage → English**. MiFTP remembers the language. **Ctrl+Shift+L** changes the language while preserving the field you’re editing. Server messages, file names and saved site names keep their original text.
+Open **View**, **Affichage** or **Ver**. The first two entries offer the other languages. Pick **English**, **Français** or **Español**. MiFTP remembers your choice. **Ctrl+Shift+L** switches from English to French and from French or Spanish back to English. Changing language keeps file names, saved site names, server replies and the text you’re editing intact.
 
-To work without a mouse, use **F6** to change panels, **Tab** to move between controls, **Space** to toggle a checkbox and **Enter** to activate a button. **Esc** dismisses a menu or dialog. With the queue focused, the arrow keys follow the visible results even when you expand a folder or filter the list.
+To work without a mouse, use **F6** to change panels, **Tab** to move between controls, **Space** to toggle a checkbox and **Enter** to activate a button. **Esc** dismisses a menu or dialog. The arrow keys follow visible results even when you expand a folder or filter the queue. Press **F1** for the list of shortcuts.
 
-On Linux, run `MIFTP_ATSPI=1 ./miftp` to try the read-only AT-SPI interface. The focused panel announces keyboard focus, selection and status changes. Assistive tools can inspect Quickconnect, file panes, queue tabs, the current item and focused menu or dialog controls. A warning about an unsaved queue leaves the current control in the announcement.
+#### Screen readers
 
-Other clients on the accessibility bus can read the selected file names. MiFTP omits credentials, typed field contents and raw server replies. Only the current row is exposed in a file or transfer list. Use the keyboard to move between rows. Direct control through AT-SPI and testing with a speech engine remain open work.
+Choose **View → Screen reader** to turn on support for your assistive tools. The setting is saved. To reach it from a file pane with the keyboard, press **F10**, **Right** twice, **End**, **Up** three times, then **Enter**. You can also launch MiFTP with the environment variable `MIFTP_ACCESSIBILITY=1`. On Linux the earlier `MIFTP_ATSPI=1` option still works.
+
+- **Linux** exposes the focused panel, current row, queue tabs, menu and dialog controls through AT-SPI. A reader can move focus between available controls or select a queue tab while MiFTP is in front. Use the keyboard to move between rows or start a transfer.
+- **Windows** sends focus and selection updates through UI Automation. **macOS** sends announcements through the system accessibility service. These adapters provide spoken updates for compatible tools. Full navigation through a native accessibility tree is still under development on these platforms.
+
+When enabled, assistive tools may read the selected file name. MiFTP leaves credentials, typed field contents and raw server replies out of announcements. The adapters have automated checks. Speech and interaction with individual reader versions still need hands-on testing.
 
 ### Move, copy and delete
 
@@ -117,6 +122,7 @@ Other clients on the accessibility bus can read the selected file names. MiFTP o
 - On KDE, drag a remote selection into a local Dolphin folder on Wayland or X11. KDE sends the destination back to MiFTP, which downloads directly into that folder. The normal queue, conflict prompts, filters, verification and disk-space checks apply. Remote originals stay in place.
 - For other applications or a desktop that accepts local file drops, right-click the selection and choose **Prepare desktop copy**. Wait for **Desktop copy ready**, then drag the same selection within ten minutes. Choose **Copy Here** if asked. Outside KDE, MiFTP uses this approach automatically. If the receiver times out, drag again once the download finishes. Only the completed local paths are shared. Allow space for the temporary copy plus the final copy. MiFTP removes finished batches in `$XDG_CACHE_HOME/miftp/drops` or `~/.cache/miftp/drops` on launch after 24 hours.
 - **Ctrl+C** copies and **Ctrl+X** cuts the selected files. Go to the destination folder and press **Ctrl+V**. Large selections keep their full list of names. For lists of file links copied from another application, paste in batches of up to 64 MiB of text. This limit applies to the list of paths, regardless of how large the files are.
+- **Paste from your file manager**. Copy files or folders from one local folder in Windows File Explorer, Finder or a Linux file manager. Click the destination pane in MiFTP and press **Ctrl+V**. MiFTP copies the files even if you chose Cut in the other application. To move the originals, start the cut in MiFTP. On Windows, select files on a local drive. A list containing a network share or an unsupported path is rejected as a whole.
 - A local paste checks the complete copy in a temporary location before showing it under the final name. Pasting a copy in the same folder gives it a numbered name. Cutting across panes first transfers and verifies the files. MiFTP requests separate confirmation before removing the originals. Failed, skipped, interrupted or split selections keep the originals. Skipped links count as skips.
 - When both folders are on the same server, MiFTP can ask the server to copy the selection. It checks the resulting file sizes and folder contents, including empty folders. With SHA-256 enabled, it also compares the contents of every copied file. A server without a checksum command may send both copies to MiFTP. If a check fails, inspect the partial destination before you retry.
 - MiFTP waits for you to finish any open dialog. It returns to the tab where you started the cut and asks whether to remove the originals. **Cancel** is selected by default. After confirmation MiFTP checks the entire selection, then compares contents again before each remote deletion or local move to Trash. A change stops removal. Items already removed stay removed. Before sending a whole local folder to Trash, MiFTP checks the destination listings and local file identities once more. It uses the server’s unique identifiers where available to detect replacements with the same size and date. Checking and deleting are separate operations, so avoid editing either copy until the cut finishes. A server without a checksum command may need to send each file again during verification.

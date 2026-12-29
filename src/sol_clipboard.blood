@@ -53,35 +53,54 @@ priv fn clipboard_hex(n: u8) -> Option<u8> {
     .None
 }
 
-priv fn uri_path(text: str) -> Option<str> {
-    if !text.starts_with("file:///") { return .None }
+// SDL and native file managers may use either slash form on Windows.
+// Reject relative names, device paths and remote shares before any I/O.
+priv fn desktop_file(path: str, os: std.os.Os = std.os.target()) -> Option<str> {
+    let local = if os is .Windows { path.replace("\\", "/") } else { path.clone() }
+    if local.len() > 1 && local.ends_with("/") { local = local[0..local.len()-1].clone() }
+    if !valid_local_queue_path(os, local) { return .None }
+    .Some(move local)
+}
+
+priv fn desktop_parent(path: str, os: std.os.Os = std.os.target()) -> str {
+    let parent = parent_remote_dir(path)
+    if os is .Windows && parent.len() == 2 && parent.ends_with(":") { return "$parent/" }
+    move parent
+}
+
+priv fn uri_path(text: str, os: std.os.Os = std.os.target()) -> Option<str> {
+    let i = if text.starts_with("file:///") { 7u64 }
+            else if text.starts_with("file://localhost/") { 16u64 } else { return .None }
+    if text.contains("?") || text.contains("#") { return .None }
+    if os is .Windows { i += 1 }
     let bytes = std.bytes.Bytes.with_capacity(text.len())
-    let i = 7u64
     while i < text.len() {
         if text.byte(i) == '%' {
             if i + 2 >= text.len() { return .None }
             let .Some(high) = clipboard_hex(text.byte(i+1)) else { return .None }
             let .Some(low) = clipboard_hex(text.byte(i+2)) else { return .None }
-            bytes.push_byte(high*16 + low)
+            let decoded = high*16 + low
+            if decoded == '/' || (os is .Windows && decoded == '\\') { return .None }
+            bytes.push_byte(decoded)
             i += 3
         } else {
             bytes.push_byte(text.byte(i))
             i += 1
         }
     }
-    let path = bytes.to_str() ?? ""
-    if !valid_queue_path(path) { return .None }
-    .Some(path)
+    desktop_file(bytes.to_str() ?? "", os)
 }
 
-priv fn external_clipboard(text: str) -> Option<FileClipboard> {
+priv fn external_clipboard(text: str, os: std.os.Os = std.os.target(), native_paths: bool = false) -> Option<FileClipboard> {
     let paths: Vec<str> = []
     let folder = ""
     for line in text.lines() {
-        if line.is_empty() || line == "copy" || line == "cut" { continue }
-        let .Some(path) = uri_path(line.trim()) else { return .None }
-        if paths.is_empty() { folder = parent_remote_dir(path) }
-        if parent_remote_dir(path) != folder { return .None }
+        if !native_paths && (line.is_empty() || line.starts_with("#") || line == "copy" || line == "cut") { continue }
+        let found = if native_paths { desktop_file(line, os) } else { uri_path(line, os) }
+        let .Some(path) = move found else { return .None }
+        let parent = desktop_parent(path, os)
+        if paths.is_empty() { folder = move parent }
+        else if parent != folder { return .None }
         paths.push(move path)
     }
     if paths.is_empty() { return .None }
@@ -93,8 +112,11 @@ priv fn external_clipboard(text: str) -> Option<FileClipboard> {
 // not fit. Resize only for file paste and never accept a partial list.
 priv const EXTERNAL_CLIPBOARD_LIMIT: u64 = 67108864
 
-priv fn path_clipboard_text(saved: Option<FileClipboard>) -> str needs { Sol } fails { FtpError } {
-    let p = Sol.clipboard()
+priv fn path_clipboard_text(saved: Option<FileClipboard>, mut kind: i32) -> str needs { Sol } fails { FtpError } {
+    let p = Sol.clipboard_files(mut kind)
+    if kind == -2 { fail FtpError { msg: "The clipboard file list is too large. Paste a smaller selection." } }
+    if kind < 0 { fail FtpError { msg: "Cannot access the clipboard." } }
+    if kind == 0 { p = Sol.clipboard() }
     if p == 0 { return "" }
     defer Sol.free(p)
     let bytes = std.bytes.Bytes.zeroed(8192)
@@ -114,7 +136,7 @@ priv fn path_clipboard_text(saved: Option<FileClipboard>) -> str needs { Sol } f
     }
     bytes.truncate(n)
     let .Ok(text) = move (try std.bytes.Bytes.into_str(move bytes)) else { return "" }
-    if std.os.target() is .Windows { text = text.replace("\r\n", "\n") }
+    if std.os.target() is .Windows || kind == 1 { text = text.replace("\r\n", "\n") }
     if n > EXTERNAL_CLIPBOARD_LIMIT && !(saved is .Some(clip) && clip.text == text) {
         fail FtpError { msg: "The clipboard file list is too large. Paste a smaller selection." }
     }
@@ -122,13 +144,16 @@ priv fn path_clipboard_text(saved: Option<FileClipboard>) -> str needs { Sol } f
 }
 
 priv fn paste_items(mut s: SolState) needs { Sol } {
-    let text = try { path_clipboard_text(s.clipboard)? } catch {
+    let kind = 0i32
+    let text = try { path_clipboard_text(s.clipboard, mut kind)? } catch {
         FtpError { msg } => { s.clipboard = .None; problem(mut s, tr(s, msg)); return }
     }
-    let own = s.clipboard is .Some(clip) && !text.is_empty() && clip.text == text
+    // A file manager can copy the same names after an internal Cut.
+    // Only our own text format may carry the original move intent.
+    let own = kind == 0 && s.clipboard is .Some(clip) && !text.is_empty() && clip.text == text
     // Forget a Cut as soon as we observe different clipboard contents.
     let data = if own { std.mem.replace(mut s.clipboard, .None) }
-               else { s.clipboard = .None; external_clipboard(text) }
+               else { s.clipboard = .None; external_clipboard(text, std.os.target(), kind == 2) }
     let .Some(clip) = move data else { problem(mut s, tr(s, "Copy or cut files before pasting.")); return }
     let .Some(job) = move paste_destination(mut s, clip) else {
         if own { s.clipboard = .Some(move clip) }

@@ -34,7 +34,7 @@ If the Windows packaging step fails, a launcher fix on the next main push can re
 
 The publisher can also recover an older revision when every platform passed but GitHub refused to publish it after the workflows changed. Only the next main push can select that revision, and only when the publishing code changed. It uses the previous job results to choose the source. Every download must pass the new run’s checks. A failed publication leaves the other releases free to publish.
 
-Each runner moves a copy of its finished download into an empty folder, loads the artwork and replays desktop gestures through SDL. After the headless rendering test it opens a platform window using X11 under Xvfb, Windows or Cocoa. The checks cover file selection by letter, Shift, Unicode, dragging and cancelling, settings and queue tabs. Each download must preserve bytes and dates in FTP, handle native line endings in Auto and ASCII, reject untrusted FTPS and SFTP servers before login and complete verified uploads and downloads on loopback. Linux also exercises the menus on a virtual display.
+Each runner moves a copy of its finished download into an empty folder, loads the artwork and replays desktop gestures through SDL. After the headless rendering test it opens a platform window using X11 under Xvfb, Windows or Cocoa. The checks cover both file panes, selection by letter, Shift, Unicode, dragging and cancelling, language switching, transfer limits, queue search, range selection and tab navigation. Windows and Mac builds exercise their announcement adapters without sending speech. Each download must preserve bytes and dates in FTP, handle native line endings in Auto and ASCII, reject untrusted FTPS and SFTP servers before login and complete verified uploads and downloads on loopback. Linux also exercises the menus on a virtual display.
 
 Only the publishing job can write releases. It checks the eight filenames, executable formats and architectures, then uploads a draft. It downloads all eight files and `SHA256SUMS` from GitHub and compares the bytes with the tested files before publishing. A mismatch leaves the draft unpublished. A temporary network error allows two further attempts. Each one checks the release state first to avoid publishing twice.
 
@@ -50,7 +50,9 @@ On Windows, the launcher allows up to two seconds in total for temporary file lo
 
 ### Publisher signing
 
-Ordinary pushes never load publisher credentials. Windows runners sign a temporary copy with a short-lived test certificate and verify its embedded signature. Mac runners sign separate copies of the libraries, application and launcher with hardened runtime options and an ad hoc identity. They verify each signature and prepare a ZIP containing all the signed images. The rehearsal discards these copies without a timestamp request or an Apple submission. The preview downloads remain unsigned on Windows and ad hoc signed on macOS.
+Ordinary pushes never load publisher credentials. Windows runners sign a temporary copy with a short-lived test certificate, verify its embedded signature and remove the certificate. Mac runners sign separate copies of the libraries, application and launcher with hardened runtime options and an ad hoc identity. They verify each signature and prepare a ZIP containing all the signed images.
+
+Both platforms launch the signed copy, exercise the native desktop and run the local FTP, FTPS and SFTP checks again. The rehearsal discards these copies without a timestamp request or an Apple submission. The preview downloads remain unsigned on Windows and ad hoc signed on macOS.
 
 For a future publisher build, configure a protected [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) named `miftp-publisher`. Restrict deployments to `main`, review changes to the workflow and signing code, and require reviewer approval where the repository supports it. Keep secrets in that environment only. Never commit certificates, passwords or keys.
 
@@ -252,8 +254,8 @@ For a separate Windows Blood runtime check, run `python3 tests/platform_test.py 
 
 | Target | Release checks | Remaining work |
 |---|---|---|
-| Windows x86_64 and ARM64 | Native builds, PE architecture, SDL input, three transfer modes, FTP, FTPS, SFTP and Authenticode rehearsal | Physical desktop and assistive technology checks, ACLs, shell integration and trusted publisher signing |
-| macOS Apple silicon and Intel | Mach-O architecture, SDL input, three transfer modes, FTP, FTPS, SFTP and offline signing rehearsal | Dedicated Intel hardware, Finder integration, Developer ID signing and Apple notarization |
+| Windows x86_64 and ARM64 | Native builds, PE architecture, SDL input, UI Automation adapter, file list decoding, three transfer modes, FTP, FTPS, SFTP and Authenticode rehearsal | Physical desktop and assistive technology checks, ACLs, shell integration and trusted publisher signing |
+| macOS Apple silicon and Intel | Mach-O architecture, SDL input, accessibility announcement adapter, three transfer modes, FTP, FTPS, SFTP and offline signing rehearsal | Dedicated Intel hardware, Finder integration, Developer ID signing and Apple notarization |
 
 The Windows adapter reports unsupported POSIX permission changes. Both ports still need native validation of the desktop libraries and file dialogs, plus secure storage, notifications and drag integration. Check replacement safety, file permissions, case sensitivity, Unicode filenames, symlinks and interrupted queues on each system. Run the secure transfer suite against loopback servers and check certificate and host key rejection before distributing a port.
 
@@ -266,6 +268,8 @@ blood check
 python3 packaging/build_windows.py --prefix /path/to/ucrt64 --output build/windows-x86_64
 python3 tests/windows_client_test.py build/windows-x86_64
 ```
+
+With MinGW-w64 available, the Wine test also offers a real Windows file list on a private virtual display. It checks that Paste copies both files, keeps Unicode characters and percent signs, and leaves the originals intact. The packaged application's own `check-desktop` uses memory only for this check and leaves the system clipboard alone.
 
 Choose a new output directory. The builder checks the Blood ABI, compiles its Windows LLVM modules and C adapters, then links with LLD. A wide-character entry point converts command-line arguments to UTF-8 before handing them to Blood. The executable embeds the original 256px `assets/sol/miftp.png` as the Windows shell icon and reads its file and product versions from `package.blood`. The Windows desktop requests that icon for the taskbar and keeps the small SDL butterfly for the title bar. The directory includes `miftp.exe`, the Sol assets and the DLLs found by following import tables. A missing import fails the build. Dynamically loaded plugins, CA bundles and optional system services need separate testing.
 

@@ -137,6 +137,10 @@ def sign_package(stage, target, arch, work, identity, team=None, credentials=Non
     else:
         # Check the installed toolchain without submitting any code.
         subprocess.run(["xcrun", "notarytool", "--version"], check=True)
+        # Exercise the signed launcher, embedded executable and libraries
+        # together. Publisher builds run this after the signing job exits.
+        subprocess.run([sys.executable, Path(__file__).with_name("portable_test.py"),
+                        "--native", "--secure", target], check=True)
         print(f"PASS macOS {arch} hardened ad-hoc signatures and offline notary ZIP ({len(payload)+1} images)")
 
 

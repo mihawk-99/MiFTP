@@ -98,18 +98,18 @@ priv fn progress_track(c: Canvas, s: SolState, r: Rect, row: TransferRow, thickn
 }
 
 // Only generated quantities pass here. Leave status messages and paths intact.
-priv fn progress_amount(text: str, french: bool) -> str {
-    if !french { return text.clone() }
+priv fn progress_amount(text: str, lang: Language) -> str {
+    if lang is .English { return text.clone() }
     if text.ends_with("%") { return text.replace(".", ",").replace("%", " %") }
-    pane_units(text.clone(), true)
+    pane_units(text.clone(), lang)
 }
 
 // A clock marks short estimates. Use minutes:seconds below an hour and
 // keep an explicit h for longer durations to avoid confusing the units.
-priv fn compact_duration(seconds: u64, french: bool) -> str {
+priv fn compact_duration(seconds: u64, lang: Language) -> str {
     if seconds >= 3600 { return "${seconds/3600}h${two_digits((seconds/60%60).to_i32())}" }
     if seconds >= 60 { return "${seconds/60}:${two_digits((seconds%60).to_i32())}" }
-    if french { "${seconds} s" } else { "${seconds}s" }
+    if lang is .English { "${seconds}s" } else { "${seconds} s" }
 }
 
 priv fn countdown(c: Canvas, s: SolState, r: Rect, indent: f64, info: StatusDetail, size: f64) needs { Sol } {
@@ -118,7 +118,7 @@ priv fn countdown(c: Canvas, s: SolState, r: Rect, indent: f64, info: StatusDeta
         type_line(c, info.eta, box(r.x + indent, r.y, r.w - indent, r.h), size, c.art.regular, fg, .Left)
         return
     }
-    let time = compact_duration(info.seconds, s.prefs.french)
+    let time = compact_duration(info.seconds, s.prefs.language)
     let width = font_width(c, time, c.art.regular, size) + 16.0
     if width > r.w { return }
     let left = r.x + std.f64.min(indent, r.w - width)
@@ -137,23 +137,23 @@ priv fn rate_cells(c: Canvas, s: SolState, r: Rect, info: StatusDetail, fg: u32)
         cell(c, r, info.text, fg, .Left)
         return
     }
-    let fr = s.prefs.french
-    let amount = progress_amount(info.text, fr)
+    let lang = s.prefs.language
+    let amount = progress_amount(info.text, lang)
     let room = r.w - 9.0
     // Use the file date size for all three values at the narrowest width.
     let size = if room < 210.0 { 13.0 } else { 14.3 }
     let measured = font_width(c, amount, c.art.regular, size)
     if measured > room && info.text.ends_with("%") && info.text.contains(".") {
-        amount = progress_amount("${info.text.split(".")[0]}%", fr)
+        amount = progress_amount("${info.text.split(".")[0]}%", lang)
         measured = font_width(c, amount, c.art.regular, size)
     }
     let full = box(r.x + 4.0, r.y, room, r.h)
     if info.speed.is_empty() { type_line(c, amount, full, size, c.art.regular, fg, .Left); return }
     let gap = if room < 235.0 { 7.0 } else { 11.0 }
-    let percent = if fr { "99,9 %" } else { "99.9%" }
-    let rate = if fr { "999,99 Mio/s" } else { "999.99 MiB/s" }
+    let percent = progress_amount("99.9%", lang)
+    let rate = pane_units("999.99 MiB/s", lang)
     let amount_width = std.f64.max(measured, font_width(c, percent, c.art.regular, size))
-    let speed = pane_units(info.speed.clone(), fr)
+    let speed = pane_units(info.speed.clone(), lang)
     let actual_speed = font_width(c, speed, c.art.regular, size)
     let speed_width = std.f64.max(actual_speed, font_width(c, rate, c.art.regular, size))
     let line = box(r.x + 4.0, r.y - 1.0, room, r.h)
@@ -191,8 +191,10 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     // Reuse the rendered row instead of looking it up in a large queue.
     if s.queue_focus && s.queue_caret == .Some(index) && lists_have_keyboard_focus(s) {
         if !row.selected { outline(c.cr, inset(bounds, 0.75), 0.0, p.focus, 1.5) }
-        if std.os.target() is .Linux && c.reader != 0 {
-            Sol.atspi_queue(c.reader, terminated(queue_item_label(s, row, index)), row.selected)
+        if c.reader != 0 {
+            let name = terminated(queue_item_label(s, row, index))
+            if std.os.target() is .Linux { Sol.atspi_queue(c.reader, name, row.selected) }
+            else { Sol.screen_caption(c.reader, name) }
         }
     }
     let fg = if s.chosen_tab is .Failed || row.outcome == FILE_FAILED { p.error } else { p.text }
@@ -211,7 +213,7 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
     x += cols.arrow
     cell(c, box(x, y, cols.remote, h), row.remote, p.text, .Path)
     x += cols.remote
-    if row.size > 0 { size_cell(c, box(x, y, cols.size, h), row.size, p.text, s.prefs.french) }
+    if row.size > 0 { size_cell(c, box(x, y, cols.size, h), row.size, p.text, s.prefs.language) }
     x += cols.size
     cell(c, box(x, y, cols.priority, h), tr(s, priority_name(row.priority)), if row.priority == 3 { p.accent } else { p.text }, .Left)
     x += cols.priority
@@ -232,8 +234,7 @@ priv fn queue_row(c: Canvas, s: SolState, mut hits: Vec<Target>, row: TransferRo
         } else if active { tr(s, "Waiting for confirmation") }
           else if offline && row.paused { tr(s, "Paused") }
           else if offline {
-              if s.prefs.french { "En attente de ${endpoint(row.host, row.port)}" }
-              else { "Waiting for ${endpoint(row.host, row.port)}" }
+              tr_value(s, "Waiting for %1", endpoint(row.host, row.port))
           } else if waiting {
               if !row.status.is_empty() { row.status.clone() }
               else if s.paused || row.paused { tr(s, "Paused") } else { tr(s, "Queued") }
@@ -340,14 +341,14 @@ priv fn status_bar(c: Canvas, v: Layout, s: SolState) needs { Sol } {
     let p = palette(s)
     let y = v.h - STATUS_H
     let count = waiting_count(s)
-    let queue = if s.queue_number == 1 { tr(s, "Queue") } else { if s.prefs.french { "File ${s.queue_number}" } else { "Queue ${s.queue_number}" } }
+    let queue = if s.queue_number == 1 { tr(s, "Queue") } else { tr_value(s, "Queue %1", "${s.queue_number}") }
     let transferring = !s.pending_rows.is_empty() && copying(s.busy)
     let text = if count == 0 && s.copies.pending { tr(s, "Server transfers") }
-               else if count == 0 { if s.prefs.french { "$queue : vide" } else { "$queue: empty" } }
-               else if !transferring && s.paused { if s.prefs.french { "$queue : $count en pause" } else { "$queue: $count paused" } }
-               else if s.prefs.french { "$queue : $count" } else { "$queue: $count" }
+               else if count == 0 { tr_value(s, "%1: empty", queue) }
+               else if !transferring && s.paused { tr_fields(s, "%1: %2 paused", [queue, "$count"]) }
+               else { tr_fields(s, "%1: %2", [queue, "$count"]) }
     if transferring {
-        let percent = progress_amount("${(s.progress*100.0).to_u64()}%", s.prefs.french)
+        let percent = progress_amount("${(s.progress*100.0).to_u64()}%", s.prefs.language)
         text.push("  ·  $percent")
     }
     let note = action_hint(s, s.hover)
@@ -355,17 +356,19 @@ priv fn status_bar(c: Canvas, v: Layout, s: SolState) needs { Sol } {
     let status = if s.queue_save_error { tr(s, "Queue not saved. Check free space and permissions.") }
                  else if !note.is_empty() { note }
                  else if s.copies.ticket != 0 && !s.error && s.busy is .Idle { "${tr(s, "Server transfers")} · ${server_activity(s)}    Ctrl+Shift+B" }
-                 else if selected > 0 { if s.prefs.french { "Sélection : $selected  ·  Clic droit pour les actions" } else { "$selected selected  ·  Right-click for transfer actions" } }
+                 else if selected > 0 { tr_value(s, "%1 selected  ·  Right-click for transfer actions", "$selected") }
                  else if s.error || !(s.busy is .Idle) || s.connected || s.status == s.last_result { s.status.clone() } else { "" }
     let summary = if s.prefs.live_speed && copying(s.busy) {
         if s.paused { tr(s, "Paused") }
         else if s.recent_rate.duration == 0 { tr(s, "Live …") }
         else {
             let rate = rate_text(s.recent_rate.bytes, s.recent_rate.duration)
-            if s.prefs.french { "Débit : ${pane_units(move rate, true)}" } else { "Live $rate" }
+            if s.prefs.language is .Spanish { "Actual · ${pane_units(move rate, .Spanish)}" }
+            else if s.prefs.language is .French { "Débit : ${pane_units(move rate, .French)}" } else { "Live $rate" }
         }
     } else if s.speed.is_empty() { "" }
-      else if s.prefs.french { "Moy. : ${pane_units(s.speed.clone(), true)}" }
+      else if s.prefs.language is .Spanish { "Media · ${pane_units(s.speed.clone(), .Spanish)}" }
+      else if s.prefs.language is .French { "Moy. : ${pane_units(s.speed.clone(), .French)}" }
       else { "Avg ${s.speed}" }
     // Size the counters from the right. The transfer summary can use the
     // space that fixed-width counters used to reserve on small displays.
@@ -444,7 +447,7 @@ priv fn child_line(c: Canvas, s: SolState, mut hits: Vec<Target>, parent: Transf
     let x = cols.local + cols.arrow
     cell(c, box(x, y, cols.remote, LINE_H), row.remote, fg, .Path)
     x += cols.remote
-    size_cell(c, box(x, y, cols.size, LINE_H), file.size, fg, s.prefs.french)
+    size_cell(c, box(x, y, cols.size, LINE_H), file.size, fg, s.prefs.language)
     x += cols.size + cols.priority
     // Preserve the inert area beneath the pause/cancel buttons. Only the
     // hint needs the child indices, and the controls are painted on top.

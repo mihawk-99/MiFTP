@@ -119,14 +119,17 @@ The Linux executable with SHA-256 prefix `92484f0ea069` was built at `--opt 3` w
 - [x] Review editing, two-way X11 Dolphin drags, keyboard navigation, accessibility, scaling and English and French UI.
 - [x] Exercise the application in isolated desktop sessions and review rendered screens.
 - [x] Verify type-to-select, menu handling and file transfers by dragging in both directions on KDE X11 and Wayland.
-- [x] Test the read-only AT-SPI hierarchy and focused controls with a live accessibility client in English and French.
+- [x] Test [screen reader navigation](desktop.md#screen-readers) with a live AT-SPI client, including focus changes, queue tabs and hiding private fields.
+- [x] Check the Spanish and French labels and substitutions, switch languages by keyboard and reopen the desktop with the saved choice.
+- [x] Paste file manager selections on a private X display and Windows Explorer file lists under Wine. Preserve originals even after an external cut.
+- [ ] Check spoken feedback with readers on physical Windows and Mac desktops and exercise Finder paste and Explorer drag-and-drop.
 - [x] Announce the selected deletion target and put keyboard focus on Cancel before asking to remove originals.
 
 ## 5. Distribution
 
 - [x] Add CI, build instructions, Linux packages, verified updates and platform checks.
 - [x] Exercise the optimized CLI and terminal, large-queue startup and desktop services in the Linux workflow.
-- [x] Review the English and French introductions and desktop documentation.
+- [x] Provide English, French and Spanish introductions with screenshots.
 - [x] Check Win64 SSH and socket layouts, exclude Linux-only imports from other builds and exercise a Windows Blood settings program under Wine.
 - [x] Record [release and reproduction steps](packaging.md#repeat-a-build), including platform limits.
 

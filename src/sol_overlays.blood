@@ -24,7 +24,7 @@ priv fn draw_drag(c: Canvas, v: Layout, s: SolState, drag: Drag) needs { Sol } {
         return
     }
     let n = selected_count(s, drag.source)
-    let what = if drag.external { tr(s, "files") } else if n == 1 { tr(s, "1 item") } else { if s.prefs.french { "$n éléments" } else { "$n items" } }
+    let what = if drag.external { tr(s, "files") } else if n == 1 { tr(s, "1 item") } else { tr_value(s, "%1 items", "$n") }
     let text = if s.connected { tr(s, "Drop on a folder or the other pane") } else { tr(s, "Drop on a folder or .. to move") }
     let valid = drag.target is .Some(_)
     if drag.target is .Some(side) {
@@ -81,6 +81,41 @@ priv fn dialog_title(s: SolState) -> str {
     }
 }
 
+priv const SHORTCUT_WIDTH: f64 = 644.0
+
+priv fn shortcut_labels(s: SolState) -> Vec<(str, str)> {
+    [
+        (tr(s, "Type a name"), tr(s, "Select by prefix. Repeat a letter to cycle.")),
+        (tr(s, "Ctrl+click / Shift+click"), tr(s, "Toggle one item or select a range")),
+        (tr(s, "Enter / Backspace"), tr(s, "Open or transfer an item, or go up a folder")),
+        ("Ctrl+L / Ctrl+H", tr(s, "Edit the path or toggle hidden files")),
+        (tr(s, "Ctrl+A / Ctrl+Shift+C"), tr(s, "Select all or copy selected paths")),
+        ("Ctrl+X / Ctrl+C / Ctrl+V", tr(s, "Cut, copy or paste files")),
+        (tr(s, "Ctrl+Shift+N / F2"), tr(s, "Create a folder or rename a selection")),
+        (tr(s, "Delete / Shift+Delete"), tr(s, "Trash locally or delete permanently")),
+        ("Ctrl+E / Ctrl+F", tr(s, "View or edit a file, or search folders")),
+        (tr(s, "Ctrl+S / Ctrl+Shift+S"), tr(s, "Open Site Manager or synchronize folders")),
+        ("Ctrl+N / Ctrl+D", tr(s, "Start a connection or disconnect")),
+        ("Ctrl+T / Ctrl+W", tr(s, "Open or close a connection tab")),
+        (tr(s, "Ctrl+Tab / Ctrl+Shift+Tab"), tr(s, "Switch to the next or previous tab")),
+        (tr(s, "F6 / Shift+F6"), tr(s, "Move between panels and the queue")),
+        (tr(s, "F10 / Shift+F10"), tr(s, "Open the menu bar or context menu")),
+        (tr(s, "Alt+Down"), tr(s, "Folder history, protocol or queue filter")),
+        (tr(s, "Ctrl+Shift+L"), tr(s, "Switch language")),
+        (tr(s, "F5 / Esc / Ctrl+Q"), tr(s, "Refresh, cancel or quit")),
+    ]
+}
+
+// Use one measured column edge so long chords don't shift individual
+// descriptions. Account for the display's fallback font and text scale.
+priv fn shortcut_offset(c: Canvas, rows: Vec<(str, str)>) -> f64 needs { Sol } {
+    let offset = 205.0f64
+    for (keys, _) in rows {
+        offset = std.f64.max(offset, font_width(c, keys, c.art.bold, 14.0) + 10.0)
+    }
+    std.f64.min(offset, 250.0)
+}
+
 priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
     fill(c.cr, box(0.0, 0.0, v.w, v.h), 0.0, INK, 0.54)
     let p = palette(s)
@@ -94,7 +129,8 @@ priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs {
             else if s.page is .Settings { SETTINGS_HEIGHT } else if s.page is .Shortcuts { 596.0 }
             else if s.page is .Permissions && s.held is .Some(job) && !job.change.folders.is_empty() { 438.0 }
             else if s.page is .Permissions { 338.0 } else if !(s.confirm is .Idle) { 324.0 } else { 260.0 }
-    let r = box(v.w*0.5 - 285.0, (v.h - h)*0.5, 570.0, h)
+    let width = if s.page is .Shortcuts { SHORTCUT_WIDTH } else { 570.0 }
+    let r = box((v.w - width)*0.5, (v.h - h)*0.5, width, h)
     fill(c.cr, box(r.x + 4.0, r.y + 6.0, r.w, r.h), 6.0, INK, 0.4)
     fill(c.cr, r, 5.0, p.window, 1.0)
     outline(c.cr, r, 5.0, p.border, 1.0)
@@ -102,7 +138,7 @@ priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs {
     let y = r.y + r.h - 56.0
     let name = dialog_title(s)
     label(c, name, box(x, r.y + 10.0, 460.0, 34.0), 21.0, true, p.text, .Left)
-    segment(c.cr, x, r.y + 49.0, x + 526.0, r.y + 49.0, p.border, 1.0)
+    segment(c.cr, x, r.y + 49.0, r.x + r.w - 22.0, r.y + 49.0, p.border, 1.0)
     monarch(c, r.x + r.w - 40.0, r.y + 24.0, 39.0, true, -1.0)
     if s.page is .Schedule { draw_schedule(c, s, mut hits, r) }
     else if s.page is .Delete | .Permissions && s.held is .Some(job) {
@@ -116,13 +152,13 @@ priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs {
     } else if !(s.confirm is .Idle) {
         let count = s.conflicts.len()
         let file = if count > 0 { s.conflicts[0].clone() } else { "" }
-        let summary = if count > 1 { if s.prefs.french { "$file et ${count - 1} de plus" } else { "$file and ${count - 1} more" } } else { file }
+        let summary = if count > 1 { tr_fields(s, "%1 and %2 more", [file.clone(), "${count - 1}"]) } else { file }
         label(c, summary, box(x, r.y + 62.0, 526.0, 30.0), 18.0, true, p.text, .Left)
         ui_text(c, s.destination, box(x, r.y + 99.0, 526.0, 26.0), p.accent, .Path)
         let alternative = s.alternatives.get_cloned_str(file) ?? numbered_copy(file, 1)
-        ui_text(c, if s.prefs.french { "En gardant les deux : $alternative" } else { "Keep both saves as $alternative" }, box(x, r.y + 129.0, 526.0, 26.0), p.muted, .MiddleEllipsis)
+        ui_text(c, tr_value(s, "Keep both saves as %1", alternative), box(x, r.y + 129.0, 526.0, 26.0), p.muted, .MiddleEllipsis)
         if count > 1 {
-            button(c, s, mut hits, box(x, r.y + 164.0, 226.0, 30.0), if s.apply_all { if s.prefs.french { "✓ Appliquer aux $count conflits" } else { "✓ Apply to all $count conflicts" } } else { if s.prefs.french { "Appliquer aux $count conflits" } else { "Apply to all $count conflicts" } }, .ApplyAll, s.apply_all)
+            button(c, s, mut hits, box(x, r.y + 164.0, 226.0, 30.0), if s.apply_all { tr_value(s, "✓ Apply to all %1 conflicts", "$count") } else { tr_value(s, "Apply to all %1 conflicts", "$count") }, .ApplyAll, s.apply_all)
         } else {
             ui_text(c, tr(s, "For a folder, the choice applies to its contents."), box(x, r.y + 164.0, 526.0, 30.0), p.text, .Left)
         }
@@ -140,36 +176,16 @@ priv fn dialog(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs {
             ui_text(c, tr(s, "MiFTP 1.0.0   ·   FTP, FTPS and SFTP   ·   Sol Butterfly"), box(x, r.y + 126.0, 526.0, 28.0), p.text, .Left)
             ui_text(c, "© 2026 Mihawk   ·   GPL-3.0-only", box(x, r.y + 157.0, 526.0, 28.0), p.muted, .Left)
         } else {
-            let rows = [
-                (tr(s, "Type a name"), tr(s, "Select by prefix. Repeat a letter to cycle.")),
-                (tr(s, "Ctrl+click / Shift+click"), tr(s, "Toggle one item or select a range")),
-                (tr(s, "Enter / Backspace"), tr(s, "Open or transfer an item, or go up a folder")),
-                ("Ctrl+L / Ctrl+H", tr(s, "Edit the path or toggle hidden files")),
-                (tr(s, "Ctrl+A / Ctrl+Shift+C"), tr(s, "Select all or copy selected paths")),
-                ("Ctrl+X / Ctrl+C / Ctrl+V", tr(s, "Cut, copy or paste files")),
-                (tr(s, "Ctrl+Shift+N / F2"), tr(s, "Create a folder or rename a selection")),
-                (tr(s, "Delete / Shift+Delete"), tr(s, "Trash locally or delete permanently")),
-                ("Ctrl+E / Ctrl+F", tr(s, "View or edit a file, or search folders")),
-                (tr(s, "Ctrl+S / Ctrl+Shift+S"), tr(s, "Open Site Manager or synchronize folders")),
-                ("Ctrl+N / Ctrl+D", tr(s, "Start a connection or disconnect")),
-                ("Ctrl+T / Ctrl+W", tr(s, "Open or close a connection tab")),
-                (tr(s, "Ctrl+Tab / Ctrl+Shift+Tab"), tr(s, "Switch to the next or previous tab")),
-                (tr(s, "F6 / Shift+F6"), tr(s, "Move between panels and the queue")),
-                (tr(s, "F10 / Shift+F10"), tr(s, "Open the menu bar or context menu")),
-                (tr(s, "Alt+Down"), tr(s, "Folder history, protocol or queue filter")),
-                (tr(s, "Ctrl+Shift+L"), tr(s, "Switch language")),
-                (tr(s, "F5 / Esc / Ctrl+Q"), tr(s, "Refresh, cancel or quit")),
-            ]
+            let rows = shortcut_labels(s)
+            let offset = shortcut_offset(c, rows)
             for i in 0..rows.len() {
                 let top = r.y + 59.0 + i.to_f64()*24.5 + (i/5).to_f64()*9.0
-                if i != 0 && i%5 == 0 { segment(c.cr, x, top - 5.0, x + 526.0, top - 5.0, p.border, 1.0) }
+                if i != 0 && i%5 == 0 { segment(c.cr, x, top - 5.0, r.x + r.w - 22.0, top - 5.0, p.border, 1.0) }
                 let (keys, action) = rows[i]
-                // Leave the complete key chord visible with wider fallback fonts.
-                let offset = std.f64.clamp(font_width(c, keys, c.art.bold, 14.0) + 6.0, 205.0, 246.0)
                 label(c, keys, box(x, top, offset - 4.0, 26.0), 14.0, true, p.accent, .Left)
-                ui_text(c, action, box(x + offset, top, 526.0 - offset, 26.0), p.text, .Left)
+                ui_text(c, action, box(x + offset, top, r.w - 44.0 - offset, 26.0), p.text, .Left)
             }
         }
-        if !s.measuring { button(c, s, mut hits, box(x + 408.0, y, 118.0, 34.0), tr(s, "Close"), .Cancel, true) }
+        if !s.measuring { button(c, s, mut hits, box(r.x + r.w - 140.0, y, 118.0, 34.0), tr(s, "Close"), .Cancel, true) }
     }
 }

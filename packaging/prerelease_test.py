@@ -627,6 +627,8 @@ class PublisherSigning(unittest.TestCase):
              patch.object(sign_macos, "private_command", side_effect=AssertionError("contacted a service")), \
              patch.object(subprocess, "run") as commands:
             sign_macos.sign_package(self.stage, self.target, "arm64", self.root, ["-", "--timestamp=none"])
+            commands.assert_called_with([sign_macos.sys.executable, Path(sign_macos.__file__).with_name("portable_test.py"),
+                                         "--native", "--secure", self.target], check=True)
             for call in commands.call_args_list:
                 self.assertNotIn("submit", call.args[0])
         with ZipFile(self.root / "submission.zip") as archive:

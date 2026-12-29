@@ -23,7 +23,8 @@
   <a href="#your-first-transfer">Quick&nbsp;start</a> &nbsp;·&nbsp;
   <a href="docs/desktop.md">User&nbsp;guide</a> &nbsp;·&nbsp;
   <a href="docs/benchmarks.md">Benchmarks</a> &nbsp;·&nbsp;
-  <a href="README.fr.md" lang="fr">Français</a>
+  <a href="README.fr.md" lang="fr">Français</a> &nbsp;·&nbsp;
+  <a href="README.es.md" lang="es">Español</a>
 </p>
 
 <a href="docs/progress.png">
@@ -42,6 +43,8 @@
 ## Your first transfer
 
 MiFTP puts **your computer on the left** and **the server on the right**. You can browse both sides while files transfer in the background.
+
+Choose **View** to switch between English, French and Spanish. You can also enable [screen reader support](docs/desktop.md#screen-readers) there.
 
 1. **Connect to a server.** Choose FTP, FTPS or SFTP beside **Quickconnect**. Enter the address, port and sign-in details from your provider, then click **Quickconnect**.
 2. **Open your folders.** Choose a folder under **Local site** and another under **Remote site**. Hold <kbd>Ctrl</kbd> to select individual files or <kbd>Shift</kbd> to select a range.

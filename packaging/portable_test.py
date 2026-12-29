@@ -138,6 +138,8 @@ def smoke_release(binary, secure=False, native=False):
             print(f"PASS {binary.name} rendered the desktop and all three bundled PNGs")
             if "settings and queue navigation" in help_text:
                 print(f"PASS {binary.name} SDL input, file selection, drag cancellation, settings and queue tabs")
+            if "including search and multiselect" in help_text:
+                print(f"PASS {binary.name} both panes, language menu, transfer limits, queue search and selection")
             if native:
                 # Pin a single platform driver so SDL cannot silently fall
                 # back to dummy. Controllers use only private test events.

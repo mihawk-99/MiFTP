@@ -88,26 +88,43 @@ else {
 
 $folder = [IO.Directory]::CreateTempSubdirectory("miftp-sign-")
 $copy = Join-Path $folder.FullName $inputFile.Name
-$store = [System.Security.Cryptography.X509Certificates.X509Store]::new("My", "CurrentUser")
-$cert = $null
-$added = $false
 try {
-    Copy-Item -LiteralPath $inputFile.FullName -Destination $copy
-    $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
-        $pfx, $password, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet)
-    if (-not $cert.HasPrivateKey) { throw "Missing signing key" }
-    $hash = $cert.GetCertHashString([System.Security.Cryptography.HashAlgorithmName]::SHA256)
-    if (-not $Rehearse -and $hash -ne $env:WINDOWS_CERT_SHA256) { throw "Wrong publisher certificate" }
-    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-    if ($store.Certificates.Contains($cert)) { throw "Signing certificate already installed on runner" }
-    $store.Add($cert)
-    $added = $true
-    $timestamp = @()
-    if (-not $Rehearse) { $timestamp = @("/tr", "http://timestamp.digicert.com", "/td", "SHA256") }
-    & $tool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint @timestamp $copy
-    Test-MiFTPAuthenticode $copy $cert.Thumbprint
+    $store = [System.Security.Cryptography.X509Certificates.X509Store]::new("My", "CurrentUser")
+    $cert = $null
+    $added = $false
+    try {
+        Copy-Item -LiteralPath $inputFile.FullName -Destination $copy
+        $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            $pfx, $password, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet)
+        if (-not $cert.HasPrivateKey) { throw "Missing signing key" }
+        $hash = $cert.GetCertHashString([System.Security.Cryptography.HashAlgorithmName]::SHA256)
+        if (-not $Rehearse -and $hash -ne $env:WINDOWS_CERT_SHA256) { throw "Wrong publisher certificate" }
+        $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+        if ($store.Certificates.Contains($cert)) { throw "Signing certificate already installed on runner" }
+        $store.Add($cert)
+        $added = $true
+        $timestamp = @()
+        if (-not $Rehearse) { $timestamp = @("/tr", "http://timestamp.digicert.com", "/td", "SHA256") }
+        & $tool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint @timestamp $copy
+        Test-MiFTPAuthenticode $copy $cert.Thumbprint
+    }
+    finally {
+        try {
+            if ($added) { $store.Remove($cert) }
+        }
+        finally {
+            $store.Dispose()
+            if ($cert) { $cert.Dispose() }
+            [Array]::Clear($pfx, 0, $pfx.Length)
+            $password = $null
+        }
+    }
     if ($Rehearse) {
-        Write-Output "PASS $($inputFile.Name) Authenticode rehearsal, temporary certificate, no external timestamp"
+        # Exercise the signed image only after removing the disposable key.
+        # The publisher path has a separate job without signing credentials.
+        $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+        & $python (Join-Path $PSScriptRoot "portable_test.py") --native --secure $copy
+        Write-Output "PASS $($inputFile.Name) signed launch, native desktop and secure transfer rehearsal"
     }
     else {
         [void][IO.Directory]::CreateDirectory($PublisherOutput)
@@ -115,12 +132,5 @@ try {
     }
 }
 finally {
-    try {
-        if ($added) { $store.Remove($cert) }
-    }
-    finally {
-        $store.Dispose()
-        if ($cert) { $cert.Dispose() }
-        $folder.Delete($true)
-    }
+    $folder.Delete($true)
 }

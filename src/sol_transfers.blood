@@ -324,13 +324,14 @@ priv fn add_reading(mut totals: TransferTotals, reading: FileReading) {
     totals.existing = add_size(totals.existing, reading.existing)
 }
 
-priv fn file_rate_text(finished: u64, elapsed: u64, french: bool = false) -> str {
+priv fn file_rate_text(finished: u64, elapsed: u64, lang: Language = .English) -> str {
     if finished == 0 || elapsed == 0 { return "" }
     let rate = finished.to_f64()*1000000000.0/elapsed.to_f64()
     let value = if rate < 0.01 { "<0.01" }
                 else if rate < 10.0 { fmt_fixed2(std.f64.round(rate*100.0).to_u64(), 100) }
                 else { "${rate.to_u64()}" }
-    if french { "  ·  ${value.replace(".", ",")} fichiers/s" } else { "  ·  $value files/s" }
+    if lang is .Spanish { return "  ·  ${value.replace(".", ",")} archivos/s" }
+    if lang is .French { "  ·  ${value.replace(".", ",")} fichiers/s" } else { "  ·  $value files/s" }
 }
 
 priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: TransferSlots, finished: TransferTotals,
@@ -362,14 +363,16 @@ priv fn report_batches(mut s: SolState, mut live: Vec<LiveBatch>, slots: Transfe
     let state = if s.paused { tr(s, "Queue paused") }
                 else if slots.waiting_for_port.load(.Relaxed) > 0 { tr(s, "Waiting for available FTP ports") }
                 else if n == 0 { tr(s, "Preparing transfers") } else { tr(s, "Transferring") }
-    let rate = file_rate_text(totals.finished - totals.scan_results, now - start, s.prefs.french)
+    let rate = file_rate_text(totals.finished - totals.scan_results, now - start, s.prefs.language)
     let left = total - std.num.min(total, handled)
     let eta = if totals.scanning { tr(s, "Scanning…") } else if done == 0 || s.paused { "" }
-              else if s.prefs.live_speed { transfer_eta(left, s.recent_rate.bytes, s.recent_rate.duration, s.prefs.french) }
-              else { transfer_eta(left, done, now - start, s.prefs.french) }
+              else if s.prefs.live_speed { transfer_eta(left, s.recent_rate.bytes, s.recent_rate.duration, s.prefs.language) }
+              else { transfer_eta(left, done, now - start, s.prefs.language) }
     let limit = if live.len() == 1 && !s.paused { flow_limit(slots, live[0].quota, live[0].upload) }
                 else { s.opts.max_workers }
-    s.status = if s.prefs.french { "$state  ·  $n/$limit actifs  ·  ${totals.finished}/${totals.files} fichiers$rate  ·  Reste : ${pane_units(fmt_bytes(left), true)}  $eta" } else { "$state  ·  $n/$limit active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta" }
+    s.status = if s.prefs.language is .Spanish {
+        "$state  ·  $n/$limit activas  ·  ${totals.finished}/${totals.files} archivos$rate  ·  Quedan ${pane_units(fmt_bytes(left), .Spanish)}  $eta"
+    } else if s.prefs.language is .French { "$state  ·  $n/$limit actifs  ·  ${totals.finished}/${totals.files} fichiers$rate  ·  Reste : ${pane_units(fmt_bytes(left), .French)}  $eta" } else { "$state  ·  $n/$limit active  ·  ${totals.finished}/${totals.files} files$rate  ·  ${fmt_bytes(left)} left  $eta" }
 }
 
 priv fn settle_batch(mut s: SolState, mut live: Vec<LiveBatch>, mut finished: TransferTotals, result: BatchResult) -> Option<(u64, u64)> {
@@ -717,8 +720,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob,
         let cmd = std.sys.command("/usr/bin/notify-send")
         let failures = s.failed.len() - first_for_run(s.failed, s.queue_run, failed_before)
         let note = if failures == 0 { s.status.clone() }
-                   else if s.prefs.french { "Échecs de transfert : $failures" }
-                   else { "Failed transfers: $failures" }
+                   else { tr_value(s, "Failed transfers: %1", "$failures") }
         cmd.args = ["--app-name=MiFTP", "--icon=io.github.mihawk99.MiFTP", "--", "MiFTP", move note]
         cmd.timeout_ns = 2000000000
         cmd.stderr = .Null
@@ -730,11 +732,11 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob,
 }
 
 priv fn eta_text(left: u64, bytes: u64, ns: u64) -> str {
-    transfer_eta(left, bytes, ns, false)
+    transfer_eta(left, bytes, ns, .English)
 }
 
-priv fn transfer_eta(left: u64, bytes: u64, ns: u64, french: bool) -> str {
-    eta_label(eta_seconds(left, bytes, ns), french)
+priv fn transfer_eta(left: u64, bytes: u64, ns: u64, lang: Language) -> str {
+    eta_label(eta_seconds(left, bytes, ns), lang)
 }
 
 priv fn eta_seconds(left: u64, bytes: u64, ns: u64) -> u64 {
@@ -743,9 +745,14 @@ priv fn eta_seconds(left: u64, bytes: u64, ns: u64) -> u64 {
     if seconds >= std.u64.MAX.to_f64() { 0u64 } else { seconds.to_u64() }
 }
 
-priv fn eta_label(seconds: u64, french: bool) -> str {
+priv fn eta_label(seconds: u64, lang: Language) -> str {
     if seconds == 0 { return "" }
-    if french {
+    if lang is .Spanish {
+        if seconds >= 3600 { return "Fin en ${seconds/3600} h ${seconds/60%60} min" }
+        if seconds >= 60 { return "Fin en ${seconds/60} min ${seconds%60} s" }
+        return "Fin en ${seconds} s"
+    }
+    if lang is .French {
         if seconds >= 3600 { return "Fin dans ${seconds/3600} h ${seconds/60%60} min" }
         if seconds >= 60 { return "Fin dans ${seconds/60} min ${seconds%60} s" }
         return "Fin dans ${seconds} s"

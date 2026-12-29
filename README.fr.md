@@ -23,7 +23,8 @@
   <a href="#votre-premier-transfert">Démarrage&nbsp;rapide</a> &nbsp;·&nbsp;
   <a href="docs/desktop.md">Guide&nbsp;(EN)</a> &nbsp;·&nbsp;
   <a href="docs/benchmarks.md">Performances</a> &nbsp;·&nbsp;
-  <a href="README.md" lang="en">English</a>
+  <a href="README.md" lang="en">English</a> &nbsp;·&nbsp;
+  <a href="README.es.md" lang="es">Español</a>
 </p>
 
 <a href="docs/progress-fr.png">
@@ -48,6 +49,8 @@ MiFTP affiche **votre ordinateur à gauche** et **le serveur à droite**. Vous p
 3. **Faites glisser votre sélection.** Vers la droite, vous envoyez les fichiers au serveur. Vers la gauche, vous les téléchargez. Vous pouvez aussi [faire glisser des fichiers depuis votre gestionnaire de fichiers](docs/desktop.md#move-copy-and-delete) vers **Site distant**. Les originaux restent en place.
 
 MiFTP mémorise votre dernière connexion réussie. Dans le [Gestionnaire de sites](docs/desktop.md#site-manager), enregistrez plusieurs serveurs, choisissez leurs dossiers de départ et ouvrez-les dans des [onglets distincts](docs/tabs.png).
+
+Le menu **Affichage** permet de changer de langue ou d’activer la prise en charge des [lecteurs d’écran](docs/desktop.md#screen-readers).
 
 Pour FTP et FTPS, ouvrez **Transfert → [Type de transfert](docs/desktop.md#transfer-type)** et choisissez **Binaire**, **Automatique** ou **ASCII**. Le mode Binaire, utilisé par défaut, préserve chaque octet. Le mode Automatique adapte les fins de ligne des fichiers texte courants.
 

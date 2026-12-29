@@ -67,6 +67,7 @@ priv struct Desktop {
     selecting: Option<TextDrag> = .None
     grab: f64 = 0.0
     drops: Vec<str> = []
+    invalid_drop: bool = false
     incoming: IncomingDrop = .Idle
     scroll_time: u64 = 0
     scroll_step: f64 = 0.0
@@ -297,7 +298,11 @@ priv fn present(mut d: Desktop, s: SolState) -> bool needs { Sol } {
         finish_labels(mut base, mut d)
         if std.os.target() is .Linux && d.reader != 0 {
             let summary = if base.reader == 0 { "" } else { reader_frame(base.reader, s, v, d.hits) }
-            Sol.atspi_set(d.reader, terminated(summary), showing, s.prefs.french)
+            let language = match s.prefs.language { .English => 0u32, .French => 1u32, .Spanish => 2u32 }
+            Sol.atspi_set(d.reader, terminated(summary), showing, language)
+        } else if !(std.os.target() is .Linux) && d.reader != 0 {
+            let summary = if base.reader == 0 { "" } else { panel_summary(s) }
+            Sol.screen_set(d.reader, terminated(summary))
         }
     }
     let seconds = (std.perf.now_ns() - d.start).to_f64()/1000000000.0
@@ -831,6 +836,7 @@ priv fn event(mut d: Desktop, mut s: SolState, ev: SdlEvent) needs { Sol, std.sy
         if interrupted || d.incoming is .Discard || !s.queue_notice.is_empty() {
             d.incoming = if ev.kind == 0x1003 { .Idle } else { .Discard }
             d.drops.clear()
+            d.invalid_drop = false
             return
         }
     }
@@ -1114,6 +1120,7 @@ priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.S
 priv fn pump_with_controls(mut d: Desktop, mut s: SolState, filling: bool, controls: (mut SolState) -> ())
     needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
+    sync_reader(mut d, mut s)
     save_preferences(mut d, mut s)
     save_rules(mut s)
     update_desktop_copy(mut s)
@@ -1122,6 +1129,17 @@ priv fn pump_with_controls(mut d: Desktop, mut s: SolState, filling: bool, contr
     refresh_desktop_queue(mut d, mut s)
     desktop_checkpoint(mut d, mut s, controls)
     if desktop_action_pending(s) { return }
+    if std.os.target() is .Linux && d.reader != 0 {
+        let request = Sol.atspi_take(d.reader)
+        if request != 0 {
+            let active = (Sol.flags(d.window) & 0x248) == 0x200
+            let ready = active && d.dragging is .None && d.queue_drag is .None && d.selecting is .None &&
+                        d.divider is .None && d.column is .None && d.outgoing is .None && d.incoming is .Idle
+            let accepted = ready && reader_navigate(mut s, d.layout, d.hits, native_string(request))
+            if accepted { d.dirty = true }
+            Sol.atspi_finish(d.reader, accepted)
+        }
+    }
     scroll_file_drag(mut d, mut s, std.perf.now_ns())
     // Paint the new directory before dropping a large listing. Poll
     // between chunks, without the idle delay or another worker thread.
@@ -1244,8 +1262,9 @@ priv fn apply_queue_step(mut item: PendingQueue) needs { std.sys.Fs, std.tasks.T
 priv fn desktop_queue_step(mut d: Desktop, mut s: SolState, move step: QueueStep) -> Option<PreparedBatch>
     needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
-    if !d.drops.is_empty() || (s.drag is .Some(drag) && drag.external) {
+    if d.invalid_drop || !d.drops.is_empty() || (s.drag is .Some(drag) && drag.external) {
         d.drops.clear()
+        d.invalid_drop = false
         d.incoming = .Discard
     }
     let reading = step is .Load { .. }
@@ -1437,11 +1456,30 @@ priv fn install_window_icon(window: u64, art: SolArt) -> bool needs { Sol } {
 }
 
 // Blood 0.0.23 retains unreachable imports when the target check is inside defer.
-priv fn close_desktop_services(reader: u64, source: u64) needs { Sol } {
-    if std.os.target() is .Linux {
-        Sol.atspi_close(reader)
-        Sol.drag_close(source)
+priv fn close_reader(reader: u64) needs { Sol } {
+    if reader == 0 { return }
+    if std.os.target() is .Linux { Sol.atspi_close(reader) }
+    else { Sol.screen_close(reader) }
+}
+
+priv fn sync_reader(mut d: Desktop, mut s: SolState) needs { Sol } {
+    if s.accessible == (d.reader != 0) { return }
+    d.dirty = true
+    if !s.accessible {
+        close_reader(std.mem.replace(mut d.reader, 0u64))
+        return
     }
+    d.reader = if std.os.target() is .Linux { Sol.atspi_open() } else { Sol.screen_open(d.window) }
+    if d.reader == 0 {
+        // Don't retry on every frame if the accessibility service is absent.
+        s.accessible = false
+        log_line(mut s, true, tr(s, "Screen reader support is unavailable."))
+    }
+}
+
+priv fn close_desktop_services(reader: u64, source: u64) needs { Sol } {
+    close_reader(reader)
+    if std.os.target() is .Linux { Sol.drag_close(source) }
 }
 
 // On 10-bit X11 displays converting every software frame from ARGB8888
@@ -1504,11 +1542,8 @@ priv fn run_sol(launch: Launch, remote: str, check: bool = false) -> u8
     defer { if hand != 0 { Sol.destroy_cursor(hand) } }
     defer { if beam != 0 { Sol.destroy_cursor(beam) } }
     let source = if std.os.target() is .Linux { Sol.drag_source(window) } else { 0u64 }
-    let reader = if std.os.target() is .Linux && std.sys.Env.var("MIFTP_ATSPI") == .Some("1") {
-        Sol.atspi_open()
-    } else { 0u64 }
-    defer close_desktop_services(reader, source)
-    let d = Desktop { window, renderer, art, sky_path, hand, beam, ew, ns, reader, drag_handle: source, start: std.perf.now_ns() }
+    let d = Desktop { window, renderer, art, sky_path, hand, beam, ew, ns, drag_handle: source, start: std.perf.now_ns() }
+    defer close_desktop_services(d.reader, source)
     defer drop_art(d.art)
     let s = SolState {
         default_hosts: std.path.join(home, ".ssh/known_hosts"),
@@ -1528,6 +1563,14 @@ priv fn run_sol(launch: Launch, remote: str, check: bool = false) -> u8
                 return 2
             }
         }
+        if std.os.target() is .Windows && !Sol.check_file_list() {
+            std.sys.Stdio.eprintln("MiFTP desktop file list check failed")
+            return 2
+        }
+        if !(std.os.target() is .Linux) && !Sol.screen_check(window) {
+            std.sys.Stdio.eprintln("MiFTP desktop screen-reader adapter check failed")
+            return 2
+        }
         let issue = check_interactions(mut d, mut s)
         if !issue.is_empty() {
             std.sys.Stdio.eprintln("MiFTP desktop input check failed during $issue")
@@ -1537,6 +1580,9 @@ priv fn run_sol(launch: Launch, remote: str, check: bool = false) -> u8
         return 0
     }
     let config = load_settings(mut s, preferences)
+    s.accessible = s.prefs.screen_reader || std.sys.Env.var("MIFTP_ACCESSIBILITY") == .Some("1") ||
+                   (std.os.target() is .Linux && std.sys.Env.var("MIFTP_ATSPI") == .Some("1"))
+    sync_reader(mut d, mut s)
     d.settings_file = config.clone()
     d.settings_base = settings_text(s)
     d.connection_file = config_file("quickconnect.json")

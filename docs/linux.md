@@ -125,6 +125,7 @@ export FTPSRV_BIN=/path/to/ftpsrv-posix.elf
 python3 tests/e2e_test.py --desktop
 python3 tests/terminal_test.py --loopback
 python3 tests/first_launch_test.py
+python3 tests/file_paste_test.py  # python-xlib, Xvfb and xdotool
 python3 tests/accessibility_test.py
 python3 tests/atspi_test.py
 python3 tests/localization_test.py

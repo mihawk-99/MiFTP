@@ -22,7 +22,7 @@ LIBRARIES = ("SDL3", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "gio
              "fontconfig", "ssl", "crypto", "ssh2", "xml2", "iconv", "z")
 # Fail on unresolved imports. Never substitute libraries from the host PATH.
 SYSTEM_DLLS = {name + ".dll" for name in (
-    "advapi32", "bcrypt", "crypt32", "dnsapi", "dwrite", "gdi32", "imm32", "iphlpapi",
+    "advapi32", "bcrypt", "comctl32", "uiautomationcore", "crypt32", "dnsapi", "dwrite", "gdi32", "imm32", "iphlpapi",
     "kernel32", "msimg32", "msvcrt", "ole32", "oleaut32", "rpcrt4", "setupapi", "shell32",
     "shlwapi", "ucrtbase", "user32", "usp10", "version", "winmm", "ws2_32",
 )}
@@ -133,7 +133,8 @@ def build(prefix, output, blood_object=None, arch="x86_64"):
         runtime = ["-rtlib=compiler-rt"] if arch == "arm64" else []
         subprocess.run([*cc, *runtime, "-municode", "-fuse-ld=lld", "-Wl,--no-insert-timestamp", "-s",
                         "-o", exe, *sorted(ir.glob("*.o")),
-                        *libraries, "-lws2_32", "-lbcrypt", "-lsynchronization"], check=True)
+                        *libraries, "-lws2_32", "-lbcrypt", "-lsynchronization",
+                        "-lcomctl32", "-lole32", "-loleaut32", "-luuid", "-luiautomationcore"], check=True)
         count = copy_dependencies(exe, prefix, arch)
         shutil.copytree(ROOT / "assets/sol", stage / "assets/sol")
         stage.rename(output)

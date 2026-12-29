@@ -153,6 +153,7 @@ def build(obj, target, arch, library_prefix=None, signing_stage=None):
         subprocess.run(["xcrun", "clang", "-arch", arch, "-mmacosx-version-min=15.0", "-O2",
                         "-Wl,-headerpad_max_install_names", "-Wl,-dead_strip", obj,
                         *(ROOT / "native" / (s + ".c") for s in ADAPTERS), *flags,
+                        "-framework", "AppKit", "-framework", "CoreFoundation",
                         "-o", exe], check=True)
         subprocess.run(["strip", "-x", exe], check=True)
         relocate(stage, prefix)

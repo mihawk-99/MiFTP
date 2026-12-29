@@ -12,18 +12,18 @@ test "Language switches in either direction and survives settings and layout res
         let entries = menu_entries(s, .View)
         assert entries[0].caption == "Français"
         activate(mut s, entries[0].action, false)
-        assert s.prefs.french && menu_caption(s, .View) == "Affichage"
+        assert (s.prefs.language is .French) && menu_caption(s, .View) == "Affichage"
         assert action_hint(s, .Page(.Manager)) == "Gestionnaire de sites (Ctrl+S)"
         assert tr(s, "Uncatalogued label") == "Uncatalogued label"
         assert tr_value(s, "Uploading %1", "Delete%1") == "Envoi de Delete%1"
         let t = SolState {}
         assert restore_settings(mut t, settings_text(s))
         view_action(mut t, .Reset)
-        assert t.prefs.french && menu_entries(t, .View)[0].caption == "English"
+        assert (t.prefs.language is .French) && menu_entries(t, .View)[0].caption == "English"
         handle_key(mut t, 'l', 0xc3, true)
-        assert t.prefs.french
+        assert (t.prefs.language is .French)
         handle_key(mut t, 'l', 0xc3, false)
-        assert !t.prefs.french && tr(t, "Delete") == "Delete"
+        assert t.prefs.language is .English && tr(t, "Delete") == "Delete"
     }
 }
 
@@ -46,7 +46,7 @@ test "Language changes leave identically named sites, paths, server messages and
 test "Retrying while disconnected leaves a visible localized result" {
     for fr in [false, true] {
         let s = fixture()
-        s.prefs.french = fr
+        s.prefs.language = if fr { .French } else { .English }
         let job = new_job(s, .Upload)
         job.paths = ["/tmp/Delete"]
         job.destination = "/data"
@@ -71,7 +71,7 @@ test "A restored queue names the reconnect step in the selected language" {
             assert (try std.sys.Fs.write_atomic(path, queue_text(s))).is_ok()
             for fr in [false, true] {
                 let t = fixture()
-                t.prefs.french = fr
+                t.prefs.language = if fr { .French } else { .English }
                 load_queue(mut t, path)
                 assert t.offline.len() == 2 && !t.log.is_empty()
                 let note = t.log[0].text
@@ -85,7 +85,7 @@ test "A restored queue names the reconnect step in the selected language" {
 test "Sync confirms the queue count and the absence of deletions in French" {
     let s = fixture()
     s.connected = true
-    s.prefs.french = true
+    s.prefs.language = .French
     s.remote.path = "/remote"
     open_scan(mut s, true)
     let local = TreeItem { path: "Delete", dir: false, size: 12, modified: "20250101120000" }
@@ -109,7 +109,7 @@ test "Remaining time uses the chosen language for the queue and each file" {
         let live: Vec<LiveBatch> = Vec.new_linear()
         let totals = TransferTotals { total: 1300, done: 100, files: 1 }
         for fr in [false, true] {
-            s.prefs.french = fr
+            s.prefs.language = if fr { .French } else { .English }
             let notices = std.sync.Mutex.new(ChildBoard {})
             defer { let _ = std.sync.Mutex.into_inner(move notices) }
             report_batches(mut s, mut live, transfer_slots(1), totals, 0, 1000000000, notices)
@@ -134,7 +134,7 @@ test "The French connection warnings explain how to recover" {
         let c = canvas(surface, art, 1.0)
         defer drop_canvas(c)
         let s = fixture()
-        s.prefs.french = true
+        s.prefs.language = .French
         for label in [
             "Keyring unavailable. Enter the password to connect.",
             "Keyring unavailable. Quickconnect will need your password next time.",
@@ -150,7 +150,7 @@ test "The French connection warnings explain how to recover" {
 
 test "A translated connection notice never replaces server text" {
     let s = fixture()
-    s.prefs.french = true
+    s.prefs.language = .French
     s.busy = .Connect
     finish_desktop_job(mut s, ConnectionResult { reply: SolReply {}, keyring_missing: true }, true)
     assert s.error && s.status.contains("Trousseau indisponible") && s.field is .Password
@@ -190,7 +190,7 @@ test "Queue child status cells localize results and preserve server diagnostics"
         defer drop_art(art)
         for fr in [false, true] {
             let s = fixture()
-            s.prefs.french = fr
+            s.prefs.language = if fr { .French } else { .English }
             let file = ChildFile { name: "Delete", size: 20, outcome: FILE_OK }
             check_child_label(art, s, file, if fr { "Réussi" } else { "Successful" })
             file.outcome = FILE_SKIPPED
@@ -222,11 +222,64 @@ test "Language shortcut preserves an unfinished path, password and field focus" 
             s.edit_anchor = .Some(1)
             for french in [true, false] {
                 handle_key(mut s, 'l', 0xc3, false)
-                assert s.prefs.french == french
+                assert (s.prefs.language is .French) == french
                 assert s.field == field && s.input == "draft"
                 assert s.cursor == 3 && s.edit_anchor == .Some(1)
                 assert !panel_summary(s).contains("draft")
             }
         }
     }
+}
+
+test "View selects Spanish and remembers it without changing site and transfer data" {
+    provide { Sol } {
+        let s = SolState { field: .User, input: "Delete", status: "Queued" }
+        s.sites.push(Site { name: "Pause", host: "Edit", user: "File" })
+        s.remote_tree.history.push("Queued")
+        let entries = menu_entries(s, .View)
+        assert entries[1].caption == "Español"
+        activate(mut s, entries[1].action, false)
+        assert s.prefs.language is .Spanish && menu_caption(s, .View) == "Ver"
+        assert tr(s, "Delete") == "Eliminar" && tr(s, "Queued") == "En cola"
+        assert tr(s, "Transfer settings") == "Ajustes de transferencia"
+        assert tr(s, "Site Manager") == "Gestor de sitios"
+        assert tr(s, "Last modified") == "Modificado"
+        assert tr_value(s, "Uploading %1", "Delete%1") == "Subiendo Delete%1"
+        assert tr_fields(s, "Copying %1 to %2…", ["Delete%2", "/%1"]) == "Copiando Delete%2 a /%1…"
+        assert tr_fields(s, "%1: %2", ["Cola", "4"]) == "Cola · 4"
+        assert tr_fields(s, "%1 %2 %3 to %4", ["A", "B", "C", "D"]) == "A B C a D"
+        assert editor_notice(s, "Delete") == "Delete" && paste_notice(s, "Upload") == "Upload"
+        assert s.cfg.user == "Delete" && s.status == "Queued"
+        assert menu_entries(s, .RemotePath)[0].caption == "Queued"
+        let t = SolState {}
+        assert restore_settings(mut t, settings_text(s))
+        view_action(mut t, .Reset)
+        assert t.prefs.language is .Spanish && t.sites[0].name == "Pause" && t.sites[0].host == "Edit"
+        let translated = menu_entries(t, .View)
+        assert translated[0].caption == "English" && translated[1].caption == "Français"
+        activate(mut t, translated[1].action, false)
+        assert t.prefs.language is .French && tr(t, "Queued") == "En attente"
+        handle_key(mut t, 'l', 0xc3, false)
+        assert t.prefs.language is .English
+    }
+}
+
+test "A pre-language-menu French layout migrates without resetting transfer settings" {
+    let s = SolState {}
+    assert restore_settings(mut s, "{\"layout\":{\"french\":true,\"max_transfers\":7},\"sites\":[],\"bookmarks\":[]}")
+    assert s.prefs.language is .French && s.prefs.max_transfers == 7
+    view_action(mut s, .Language)
+    let other = SolState {}
+    assert restore_settings(mut other, settings_text(s))
+    assert other.prefs.language is .English && other.prefs.max_transfers == 7
+}
+
+test "Spanish quantities use comma decimals and retain binary units" {
+    assert count_label(0, "archivo", .Spanish) == "0 archivos"
+    assert count_label(1, "carpeta", .Spanish) == "1 carpeta"
+    assert count_label(25000, "carpeta", .Spanish) == "25 000 carpetas"
+    assert pane_units("2.44 MiB", .Spanish) == "2,44 MiB"
+    assert progress_amount("2.44 MiB", .Spanish) == "2,44 MiB"
+    assert progress_amount("3.0%", .Spanish) == "3,0 %"
+    assert eta_label(75, .Spanish) == "Fin en 1 min 15 s"
 }
