@@ -829,6 +829,8 @@ priv struct SolReply {
 // One checked control connection may follow navigation in the same tab.
 // Reuse never shares a listing or skips a transfer's live preflight.
 priv struct BrowserLogin {
+    // Only a completed desktop transfer may start a new idle interval.
+    returned_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     session: std.sync.Mutex<Option<FtpClient>> = std.sync.Mutex.new<Option<FtpClient>>(.None)
 }
 
@@ -838,8 +840,30 @@ priv fn discard_login(login: BrowserLogin) needs { std.sys.Net, SecureIO, std.ta
 }
 
 priv fn close_login(move login: BrowserLogin) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
-    let BrowserLogin { session } = move login
+    let BrowserLogin { session, .. } = move login
     if move std.sync.Mutex.into_inner(move session) is .Some(cli) { FtpClient.close(move cli) }
+}
+
+priv fn can_return_transfer(cli: FtpClient, ssh: bool) -> bool {
+    !cli.control_lost && !cli.unfinished_checks && !cli.incomplete_space &&
+    !cli.listing_denied && !cli.compressed && !cli.feat.pret &&
+    cli.rx_pos == cli.rx_buf.len() && !cli.awaiting_completion &&
+    (ssh || reusable_control(cli) || reusable_range_login(cli))
+}
+
+// Hand back only a checked session from a successful transfer on
+// this tab. A fresh listing must still confirm all file operations.
+priv fn return_transfer(login: BrowserLogin, move cli: FtpClient)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks }
+{
+    cli.refreshing_sftp = false
+    cli.folder_left = 0
+    cli.file_status_ready = false
+    cli.directory_status.created = ""
+    cli.directory_status.transfer = false
+    let old = login.session.with { mut held => std.mem.replace(mut held, .Some(move cli)) }
+    if move old is .Some(previous) { FtpClient.close(move previous) }
+    login.returned_ns.store(std.perf.now_ns(), .Release)
 }
 
 priv fn transfer_login(job: SolJob, login: Option<view BrowserLogin>, browsing: bool = false) -> Option<FtpClient>
@@ -1316,7 +1340,15 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
             let secure_refresh = is_ftps(job.cfg.protocol) && !job.cfg.active && job.cfg.proxy.kind == "direct" &&
                                  !job.cut && !job.recovering && !meter.reuse_stage && job.guards.is_empty()
             let ssh_refresh = fresh_sftp_job(job, meter)
-            let refresh = UploadRefresh { requested: job.op is .Upload && (job.cfg.protocol == "ftp" || secure_refresh || ssh_refresh) &&
+            // Keep the transfer's own live checks. No previously approved
+            // replacement, server copy, resumed job or tree may renew a tab.
+            let offer = login is .Some(_) && job.paths.len() == 1 && !job.approved && !job.cut && !job.recovering &&
+                        job.guards.is_empty() && !meter.reuse_stage && job.resume_tree is .None &&
+                        job.opts.transfer_type is .Binary && !job.cfg.active && !job.cfg.compress &&
+                        job.cfg.proxy.kind == "direct" && !job.feat.pret &&
+                        (selection_origin(job, 0) is .Some(origin) && !origin.dir)
+            let refresh = UploadRefresh { requested: (job.op is .Upload || offer) &&
+                (job.cfg.protocol == "ftp" || secure_refresh || ssh_refresh) &&
                 job.remote.starts_with("/") && job.feat.probed }
             // Keep the completed preflight separate from any earlier
             // confirmation. An empty map proves absence at that time.
@@ -1327,23 +1359,45 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
             reply.summary = .Some(stream_batch(job, slots, meter, notices, move initial, refresh, move observed, move stages,
                                                reply.needs_inventory))
             if move take_refresh(move refresh) is .Some(cli) {
-                defer FtpClient.close(move cli)
+                let reuse = false
+                defer {
+                    if reuse && login is .Some(target) { return_transfer(target, move cli) }
+                    else { FtpClient.close(move cli) }
+                }
                 // The listing must be fresh. A closed worker session
                 // can retry the read on a new connection, never the upload.
                 if !std.tasks.scope_cancelled() && reply.summary is .Some(sum) && sum.failed_files == 0 &&
                    cli.feat == job.feat && !cli.list_unsupported && cli.rx_pos == cli.rx_buf.len() &&
                    (!ssh_refresh || (sum.total_files == 1 && cli.cfg == job.cfg && cli.ssh != 0 && cli.sftp != 0)) &&
                    (!secure_refresh || (cli.cfg == job.cfg && reusable_control(cli) && current_trust(cli))) {
-                    if ssh_refresh {
-                        verify_ssh_host(cli.ssh, job.cfg, mut reply.ssh_prompt)?
-                        cli.refreshing_sftp = true
-                    }
-                    match try read_remote(mut cli, job, mut reply) {
-                        .Ok(_) => return reply,
-                        .Err(FtpError { msg }) => {
-                            let retry = if ssh_refresh { transient_sftp(msg) } else { transient_connection(msg) }
-                            if !retry { fail FtpError { msg } }
-                        },
+                    let fresh = offer && sum.total_files == 1 && sum.completed_files == 1 &&
+                                sum.skipped_files == 0 && cli.cfg == job.cfg
+                    if job.op is .Download {
+                        // A download did not refresh the remote view.
+                        cli.range_view = RangeView {}
+                        cli.directory_status = DirectoryStatus {}
+                        reuse = fresh && can_return_transfer(cli, ssh_refresh)
+                    } else {
+                        if ssh_refresh {
+                            verify_ssh_host(cli.ssh, job.cfg, mut reply.ssh_prompt)?
+                            cli.refreshing_sftp = true
+                        }
+                        if fresh && cli.sftp == 0 && !cli.directory_status.disabled && cli.directory_status.empty_only {
+                            // The first new file changes an empty directory into a
+                            // non-empty one. Learn the real LIST before asking for
+                            // a fresh STAT on the next command.
+                            cli.directory_status = DirectoryStatus {}
+                        }
+                        match try read_remote(mut cli, job, mut reply) {
+                            .Ok(complete) => {
+                                reuse = complete && fresh && can_return_transfer(cli, ssh_refresh)
+                                return reply
+                            },
+                            .Err(FtpError { msg }) => {
+                                let retry = if ssh_refresh { transient_sftp(msg) } else { transient_connection(msg) }
+                                if !retry { fail FtpError { msg } }
+                            },
+                        }
                     }
                 }
             }

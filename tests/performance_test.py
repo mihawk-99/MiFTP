@@ -38,11 +38,12 @@ MIB = 1024 * 1024
 SOCKET_BUDGET = 14000
 # One-way latency in microseconds and aggregate link capacity in Mbit/s.
 LINKS = {"lan": (500, 1000), "wan": (20000, 100), "longhaul": (50000, 1000), "routed": (50000, 1000),
-         "ethernet": (500, 1000), "broadband": (20000, 100), "shifting": (40000, 500),
+         "ethernet": (500, 1000), "broadband": (20000, 100), "distant": (100000, 1000), "distant-100": (100000, 100),
+         "shifting": (40000, 500),
          "variable": (40000, 250), "lossy": (15000, 80)}
 LOSS_PERCENT = {"variable": .02, "lossy": .1}
 ISOLATED_TRIAL = {"shifting", *LOSS_PERCENT}
-ETHERNET = {"ethernet", "routed", "broadband", *ISOLATED_TRIAL}
+ETHERNET = {"ethernet", "routed", "distant", "distant-100", "broadband", *ISOLATED_TRIAL}
 LARGE_CASES = {"large", "large-file", "ftps-large", "ftps-large-file", "sftp-large-file"}
 TLS_CASES = {"ftps", "ftps-large", "ftps-large-file", "ftpsdelay", "ftpssingle"}
 RECOVERED = {"recovered", "recovered-delay"}
@@ -805,6 +806,30 @@ def start_folder(child, listed, upload, action):
     run(*select, "Return")
 
 
+def finish_sequence(child, pressed, count, fz, link, complete, timeout, interval):
+    # Measure successive manual uploads on the same tab. Both clients
+    # get the same pause for their automatic refresh after publication.
+    gap = .8 + 12 * LINKS.get(link, (0,))[0] / 1_000_000
+    times = []
+    for index in range(count):
+        if index:
+            time.sleep(gap)
+            # Filenames sort in reverse test order. Keep all originals
+            # in place and walk up from End to select the next file.
+            moves = ["Up"] * index
+            if fz:
+                run("xdotool", "mousemove", "180", "525", "click", "1",
+                    "key", "--delay", "40", "End", *moves)
+                pressed = trigger("Return")
+            else:
+                run("xdotool", "key", "--delay", "40", "Left", "End", *moves, "ctrl+c", "Right")
+                pressed = trigger("ctrl+v")
+        wait(child, lambda: complete(index + 1), timeout, interval)
+        times.append(round(time.perf_counter() - pressed, 6))
+    return dict(sequence_s=times, warm_s=round(statistics.median(times[1:]), 6),
+                active_s=round(sum(times), 6), gap_s=gap)
+
+
 def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, selection=None, recovered=False, adaptive=False, action=False):
     args = [f"/clients/{client}", "-H", "127.0.0.1", "-P", str(port), "-u", "bench", "-p", "temporary",
             "-j", str(workers), "--no-turbo", "--retries", "2" if adaptive else "0"]
@@ -860,7 +885,7 @@ def same_bytes(source, target):
 
 def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False, nagle=False,
           process_server=False, action=False, wide=CASES["wide"], subfolders=0, link=None, compression=(),
-          large_mib=None, probe_rtt=False, downlink=0, filezilla_plain=False, ftpsrv=None, fixed_streams=None):
+          large_mib=None, probe_rtt=False, downlink=0, filezilla_plain=False, ftpsrv=None, fixed_streams=None, sequence=1):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -868,6 +893,8 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"))
     count, size, delay, rate = wide if case == "wide" else CASES[case]
+    if sequence > 1:
+        count = sequence
     if large_mib is not None:
         size = large_mib * MIB + 11
         if 2 * count * size + 128 * MIB > shutil.disk_usage(root).free:
@@ -886,6 +913,8 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     if case in ("private", "partial", "replace"):
         (target / "payload").mkdir()
     names = ["payload"] if single else [f"payload/{i:06d}.bin" for i in range(count)]
+    if sequence > 1:
+        names = [f"sample-{count - i:02d}.bin" for i in range(count)]
     if selection:
         names = [f"{i:06d}.bin" for i in range(count)]
     if case == "nested":
@@ -942,10 +971,13 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         if downlink:
             mbps = min(mbps, downlink)
         timeout += int((transfers + 2 * subfolders + 16) * 24 * latency / 1e6 + 16 * sum(sizes) / (mbps * 1e6))
+        # High-latency ftpsrv baselines can need more than twice the wire time.
+        if ftpsrv and link.startswith("distant"):
+            timeout += int(32 * sum(sizes) / (mbps * 1e6))
         # An older FTPS receiver can still be advancing one small TCP
         # window per round trip. Measure its full time, including tails.
-        if link in ("longhaul", "routed", "variable") and case in TLS_CASES & LARGE_CASES:
-            timeout = max(timeout, 210)
+        if link in ("longhaul", "routed", "distant", "distant-100", "variable") and case in TLS_CASES & LARGE_CASES:
+            timeout = max(timeout, 420 if link.startswith("distant") else 210)
         if link in LOSS_PERCENT:
             timeout *= 3
     if case == "wide" and delay:
@@ -992,8 +1024,8 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         started = time.perf_counter()
         child = subprocess.Popen(cmd, env=env, cwd=local, stdout=subprocess.PIPE if cli else None)
 
-        def complete():
-            for i in range(count):
+        def complete(length=count):
+            for i in range(length):
                 try:
                     info = (target / names[i]).stat()
                 except FileNotFoundError:
@@ -1034,10 +1066,13 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
 
                     wait(child, started_writing, timeout, interval)
                     first_block = time.perf_counter()
-                elif scaled:
+                if sequence > 1:
+                    timing.update(finish_sequence(child, pressed, count, fz, link, complete, timeout, interval))
+                # The native server has no callback. Observe both filesystems below.
+                if scaled:
                     while (done := scaled_progress(collect(), subfolders))[0] < transfers:
                         wait(child, lambda: scaled_progress(collect(), subfolders) != done, 60)
-                else:
+                elif not ftpsrv:
                     wait(child, lambda: collect()["finished"] >= transfers, timeout, interval)
                 wait(child, complete, timeout if ftpsrv else timeout // 6, interval)
                 if action:
@@ -1049,8 +1084,8 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             if not cli and not fz:
                 def outcome():
                     queue = json.loads((home / ".config/miftp/queue.json").read_bytes())
-                    if selection:
-                        results = [row["outcome"] for row in queue["rows"]]
+                    if selection or sequence > 1:
+                        rows = list(queue["rows"])
                         for key in queue.get("pages", []):
                             try:
                                 data = (home / ".config/miftp/queue.json.parts" / key).read_bytes()
@@ -1059,11 +1094,18 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                                 return None
                             if hashlib.sha256(data).hexdigest() != key:
                                 raise AssertionError("Saved queue page digest mismatch")
-                            results.extend(row["outcome"] for row in json.loads(data))
+                            rows.extend(json.loads(data))
+                        results = [row["outcome"] for row in rows]
                         if len(results) != count or not all(results):
                             return None
                         if len(set(results)) != 1:
                             raise AssertionError(f"Inconsistent outcomes: {Counter(results)}")
+                        if sequence > 1:
+                            root_path = remote if ftpsrv else Path("/")
+                            expected = {(str(local / n), str(root_path / n), True) for n in names}
+                            saved = {(r["local"], r["remote"], r["upload"]) for r in rows}
+                            if saved != expected:
+                                raise AssertionError("Saved queue does not match the individual uploads")
                         return results[0]
                     return queue["rows"][0]["outcome"] if queue["rows"] else None
                 result = wait(child, outcome, max(20, timeout // 6))
@@ -1111,12 +1153,13 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
             timing["cpu_s"] = round(after.ru_utime - usage.ru_utime + after.ru_stime - usage.ru_stime, 6)
     if ftpsrv:
-        if list(target.iterdir()) != [target / "payload"] or not complete() or not same_bytes(source / "payload", target / "payload"):
+        if (set(target.iterdir()) != {target / name for name in names} or not complete() or
+                not all(same_bytes(source / name, target / name) for name in names)):
             raise AssertionError("Native server left a wrong file, timestamp or extra target")
         if probe_rtt:
             timing.update(loaded_latency(samples, first_block, pressed + timing["ready_s"]))
         return dict(client=client, case=case, direction="upload" if upload else "download",
-                    files=count, bytes=size, workers=workers, server="ftpsrv", server_sha256=ftpsrv,
+                    files=count, bytes=sum(sizes), workers=workers, server="ftpsrv", server_sha256=ftpsrv,
                     fixed_streams=None if fz else fixed_streams,
                     first_block_s=round(first_block - pressed, 6), filezilla_plain=filezilla_plain, **timing)
     stores = count if upload and not recovered else 0
@@ -1265,7 +1308,7 @@ def inside(opts):
                                opts["process_server"], opts["action"], opts["wide"], opts["wide_folders"], link,
                                opts.get("compression", ()), opts.get("large_mib"), opts.get("probe_rtt"),
                                opts.get("downlink"), opts.get("filezilla_plain", False), opts.get("ftpsrv"),
-                               opts.get("fixed_streams"))
+                               opts.get("fixed_streams"), opts.get("sequence", 1))
             record.update(profile)
             print(json.dumps(record), flush=True)
 
@@ -1305,7 +1348,7 @@ def summarize(opts, results):
                 samples = [r for r in results if (r["client"], r["case"], r["direction"]) ==
                            (client, case, direction)]
                 medians = [f"{key}={statistics.median(r[key] for r in samples):.6f}"
-                           for key in ("action_s", "ready_s", "setup_s", "action_queue_s", "seconds", "payload_s", "publish_s", "session_spread_s",
+                           for key in ("active_s", "warm_s", "action_s", "ready_s", "setup_s", "action_queue_s", "seconds", "payload_s", "publish_s", "session_spread_s",
                                        "wall_s", "queue_s", "refresh_s", "cpu_s", "peak",
                                        "loaded_median_ms", "loaded_p95_ms") if key in samples[0]]
                 print(f"{client:20} {case:10} {direction:10} median", *medians)
@@ -1326,6 +1369,8 @@ def main():
                       help="Lock all clients to the specified TCP algorithm on the isolated --link route")
     args.add_argument("--fixed-streams", type=int, metavar="N",
                       help="Disable automatic concurrency for a native server comparison and request 1–32 streams")
+    args.add_argument("--sequence", type=int, default=1, metavar="N",
+                      help="Submit 2–8 separate large uploads from one connected desktop with --large-mib per file")
     args.add_argument("--ftpsrv", type=Path, metavar="EXECUTABLE",
                       help="Measure --case large-file --action with a native ftpsrv-posix server and Turbo enabled")
     args.add_argument("--filezilla-plain", action="store_true",
@@ -1333,10 +1378,10 @@ def main():
     args.add_argument("--downlink-mbps", type=int, metavar="RATE",
                       help="Give server replies and downloads an independent link at 1–10000 Mbit/s")
     args.add_argument("--link", choices=LINKS, help="Isolated netem round trip and rate: lan and ethernet 1 ms/1 Gbit, "
-                      "wan and broadband 40 ms/100 Mbit, longhaul and routed 100 ms/1 Gbit, "
+                      "wan and broadband 40 ms/100 Mbit, longhaul and routed 100 ms/1 Gbit, distant 200 ms/1 Gbit, distant-100 200 ms/100 Mbit, "
                       "shifting 80 ms/500 Mbit falling to 80 Mbit for 3 s after 32 MiB, "
                       "variable 80 ms/250 Mbit and lossy 30 ms/80 Mbit with jitter and loss. Ethernet, broadband, "
-                      "routed, shifting, variable and lossy use MTU 1500.")
+                      "routed, distant, distant-100, shifting, variable and lossy use MTU 1500.")
     args.add_argument("--large-mib", type=int, help="MiB per file plus 11 bytes, up to 4096 MiB per workload")
     args.add_argument("--compress-client", metavar="BASENAME", action="append", default=[],
                       help="Enable MODE Z for this MiFTP binary, advertising it to all clients")
@@ -1369,6 +1414,12 @@ def main():
         args.error("Use --case sftp-large-file --action with up to 32 workers and no FTP-specific options")
     if opts.sftp_rtt and (not sftp or opts.link or not 1 <= opts.sftp_rtt <= 500):
         args.error("--sftp-rtt needs --case sftp-large-file without --link and 1–500 ms")
+    if opts.sequence != 1 and (not 2 <= opts.sequence <= 8 or not opts.action or opts.direction != ["upload"] or
+                               opts.case not in (["large-file"], ["ftps-large-file"]) or not opts.large_mib or
+                               opts.link == "shifting" or opts.verify or opts.wait_refresh or opts.probe_rtt or
+                               opts.cli or opts.process_server or opts.nagle or opts.compress_client):
+        args.error("--sequence needs 2–8 uploads, --action --direction upload --large-mib N, "
+                   "--case large-file or ftps-large-file, without network changes or probes")
     if opts.fixed_streams is not None and (not opts.ftpsrv or not 1 <= opts.fixed_streams <= 32):
         args.error("--fixed-streams requires --ftpsrv and a value between 1 and 32")
     if opts.ftpsrv:
@@ -1384,7 +1435,7 @@ def main():
         args.error("--fixed-cc requires --link")
     if opts.downlink_mbps is not None and (opts.link not in ETHERNET or opts.link == "shifting" or
                                            not 1 <= opts.downlink_mbps <= 10000):
-        args.error("--downlink-mbps requires 1–10000 Mbit/s and ethernet, routed, broadband, variable or lossy")
+        args.error("--downlink-mbps requires 1–10000 Mbit/s and ethernet, routed, broadband, distant, distant-100, variable or lossy")
     if opts.probe_rtt and (not opts.link or not opts.action or not opts.case or
                            not set(opts.case) <= LARGE_CASES | {"parallel", "burst", "structured"}):
         args.error("--probe-rtt requires --link, --action and a large file, parallel, burst or structured case")
@@ -1487,7 +1538,7 @@ def main():
                 compression=opts.compress_client, fixed_cc=opts.fixed_cc, downlink=opts.downlink_mbps or 0,
                 filezilla_plain=opts.filezilla_plain, sftp_rtt=opts.sftp_rtt,
                 ftpsrv=hashlib.sha256(opts.ftpsrv.read_bytes()).hexdigest() if opts.ftpsrv else None,
-                fixed_streams=opts.fixed_streams,
+                fixed_streams=opts.fixed_streams, sequence=opts.sequence,
                 process_server=opts.process_server, link=opts.link, wide=(count, size, delay, rate), wide_folders=opts.wide_folders,
                 restart_after=opts.restart_after, large_mib=opts.large_mib, probe_rtt=opts.probe_rtt,
                 wait_refresh=opts.wait_refresh, verify=opts.verify, nagle=opts.nagle,

@@ -43,6 +43,7 @@ pub linear struct FtpClient {
     priv list_backoff: u8 = 0
     priv stat_unsupported: bool = false
     priv long_rtt: bool = false
+    priv control_delay_ns: u64 = 0
     priv no_quota: bool = false
     priv directory_status: DirectoryStatus = DirectoryStatus {}
     priv file_status_ready: bool = false
@@ -132,7 +133,7 @@ pub fn FtpClient.connect(cfg: ServerConfig, feat_hint: ServerFeatures) -> FtpCli
 // A prompt is an authenticated local result of inspecting the host key,
 // never a message supplied by a remote service or a proxy.
 priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt: Option<SshHostPin>,
-                        download_peer: bool = false) -> FtpClient
+                        download_peer: bool = false, ranges: Option<view RangeOpening> = .None) -> FtpClient
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Dns, std.sys.Stdio }
     fails { FtpError }
 {
@@ -218,9 +219,14 @@ priv fn connect_checked(cfg: ServerConfig, feat_hint: ServerFeatures, mut prompt
                 fail FtpError { msg: "Server refused encrypted data connections" }
             }
         }
+        if ranges is .Some(group) && !proxy && cfg.protocol == "ftp" && cli.rx_pos == cli.rx_buf.len() &&
+           banner.text.starts_with("220-Welcome to ftpsrv.elf running on pid ") {
+            admit_additional_ranges(group)
+        }
         let type_started = std.perf.now_ns()
         let tr = cli.send_command("TYPE I")?
-        cli.long_rtt = login_delay >= 15000000 && std.perf.now_ns() - type_started >= 15000000
+        cli.control_delay_ns = std.num.min(login_delay, std.perf.now_ns() - type_started)
+        cli.long_rtt = cli.control_delay_ns >= 15000000
         if !tr.ok() {
             fail FtpError { msg: "TYPE I failed: ${tr.text}" }
         }
@@ -1405,9 +1411,45 @@ priv fn send_file_range(local: std.os.Fd, data: std.os.Fd, p: Payload,
     }
 }
 
+@derive(Copy)
+@repr(C)
+priv struct UploadWindow {
+    limit: u64 = 0
+    busy_us: u64 = 0
+    acked: u64 = 0
+}
+
+@derive(Copy)
+priv enum Sender {
+    Standard
+    Cubic
+    Bbr
+}
+
+// A shrinking queue should not block pause or cancel. Send a small probe
+// after 125 ms at most. The ordinary socket deadline handles a real stall.
+priv fn next_upload_block(data: std.os.Fd, slot: FileMeter, slots: TransferSlots,
+                          mut window: UploadWindow, want: u64) -> u64
+    needs { SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    if std.os.target() is .Linux {
+        let start = std.perf.now_ns()
+        loop {
+            let next = SecureIO.upload_allowance(data.borrow().raw_fd(), mut window, want)
+            if next > 0 { return next }
+            if slots.send.rate.load(.Relaxed) != 0 || slots.limit.load(.Acquire) == 0 { return want }
+            if std.perf.now_ns() - start >= 125000000 { return std.num.min(want, 65536) }
+            if file_stopped(slot) || (try std.tasks.sleep(std.time.millis(1))).is_err() {
+                fail FtpError { msg: "Cancelled" }
+            }
+        }
+    }
+    want
+}
+
 priv fn pump_payload(
     mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, ssh: u64, h: u64, mut p: Payload,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64, timeout: u64, compressed: bool = false, pace: bool = false,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64, timeout: u64, compressed: bool = false, sender: Sender = .Standard,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
     let codec = open_codec(compressed, p.upload)?
     defer release_codec(codec.stream)
@@ -1423,6 +1465,8 @@ priv fn pump_payload(
             send_file_range(local, data, p, slot, slots, current, mut progress, timeout)?
         }
         let block = if active >= 4 { 512u64 * 1024 } else { DATA_CHUNK_BYTES }
+        let window = UploadWindow {}
+        let pace = sender is .Cubic
         let cap = 0u64
         let next_ns = 0u64
         let next_probe = if pace { 2 * DATA_CHUNK_BYTES } else { DATA_CHUNK_BYTES }
@@ -1446,7 +1490,12 @@ priv fn pump_payload(
                     if interval == 0 { next_probe = p.length } else { next_ns = now + interval }
                 }
             }
-            let want = io_chunk(slots.send, std.num.min(block, p.length - progress))
+            let sample = sender is .Bbr && slots.send.rate.load(.Relaxed) == 0
+            let size = if sample && (progress < 8388608 || window.limit != 0) { 262144u64 } else { block }
+            let want = io_chunk(slots.send, std.num.min(size, p.length - progress))
+            if sample && progress >= 262144 {
+                want = next_upload_block(data, slot, slots, mut window, want)?
+            }
             buf.clear()
             let got = try { std.sys.Fs.read_at(local, p.offset + progress, want, mut buf)? }
                       catch { e => fail FtpError { msg: "Local read error: $e" } }
@@ -1567,10 +1616,14 @@ priv fn transfer_payload(
         defer std.sys.Net.close_quiet(move data)
         if p.upload { created = true }
         let large = if p.ranged { cli.ftpsrv_turbo && p.length >= 4194304 } else { p.length >= 33554432 }
-        let pace = if std.os.target() is .Linux && cli.long_rtt && p.upload && large &&
+        let sender: Sender = if std.os.target() is .Linux && cli.long_rtt && p.upload && large &&
            !cli.cfg.active && cli.cfg.proxy.kind == "direct" && slots.send.rate.load(.Acquire) == 0 {
-            SecureIO.bulk_sender(data.borrow().raw_fd()) != 0 && !cli.compressed && slots.outgoing.active.load(.Relaxed) <= 4
-        } else { false }
+            let algo = SecureIO.bulk_sender(data.borrow().raw_fd())
+            let active = slots.outgoing.active.load(.Relaxed)
+            if !cli.compressed && algo == 1 && active <= 4 { .Cubic }
+            else if p.ranged && !cli.compressed && algo == 2 && active <= 2 { .Bbr }
+            else { .Standard }
+        } else { .Standard }
         // After 150 a tiny draft child already exists on the server. Let
         // the current bounded write finish before yielding the row so a
         // pause does not strand an ambiguous empty file. A global pause,
@@ -1580,7 +1633,7 @@ priv fn transfer_payload(
         defer { if boundary { slot.finishing_until.store(0, .Release) } }
         let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)
-        pump_payload(mut cli.io_buf, local, data, tls, 0, 0, mut p, slot, slots, current, mut progress, cli.cfg.timeout, cli.compressed, pace)?
+        pump_payload(mut cli.io_buf, local, data, tls, 0, 0, mut p, slot, slots, current, mut progress, cli.cfg.timeout, cli.compressed, sender)?
     }
     let fin = cli.read_reply()?
     if fin.code != 226 && fin.code != 250 {
@@ -1776,10 +1829,12 @@ priv fn recheck_remote_folder(mut cli: FtpClient, path: str)
 // command is read-only. A path is never accepted from a missing,
 // reordered or unrelated reply. The first traversal still checks
 // each parent before asking about the next component.
-priv fn recheck_range_path(mut cli: FtpClient, folder: str, child: str) -> Option<FtpReply>
+priv fn recheck_range_path(mut cli: FtpClient, folder: str, child: str,
+                           stage: Option<view FileJob> = .None) -> Option<FtpReply>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    if !reusable_range_login(cli) || (!child.is_empty() && parent_remote_dir(child) != folder) {
+    if !reusable_range_login(cli) || (!child.is_empty() && parent_remote_dir(child) != folder) ||
+       (stage is .Some(file) && (child.is_empty() || !cli.feat.size || parent_remote_dir(file.remote_path) != folder)) {
         fail FtpError { msg: "Cannot verify directory listing: $folder" }
     }
     let parents: Vec<str> = []
@@ -1803,12 +1858,18 @@ priv fn recheck_range_path(mut cli: FtpClient, folder: str, child: str) -> Optio
     errdefer { cli.control_lost = true; cli.unfinished_checks = true }
     if !reusable_range_login(cli) { fail FtpError { msg: "Cannot verify directory listing: $folder" } }
     for parent in parents { cli.write_request("MLST $parent", watch)? }
+    if stage is .Some(file) { cli.write_request("SIZE ${file.remote_path}", watch)? }
     if !child.is_empty() { cli.write_request("MLST $child", watch)? }
     for parent in parents {
         let reply = cli.command_reply("MLST", watch)?
         if reply.code != 250 { fail FtpError { msg: "Missing remote folder: $parent" } }
         let entry = mlst_entry(reply, parent)?
         if !entry.is_dir || entry.is_symlink { fail FtpError { msg: "Unsafe remote folder: $parent" } }
+    }
+    // SIZE must produce a distinct 213 and exactly the expected byte count.
+    // Leave the channel unusable if any part of the group is incomplete.
+    if stage is .Some(file) && size_reply(cli.command_reply("SIZE", watch)?)? != file.size {
+        fail FtpError { msg: "Incomplete upload of $child" }
     }
     let result: Option<FtpReply> = .None
     if !child.is_empty() {

@@ -144,12 +144,17 @@ MIFTP_LARGE_TESTS=1 python3 tests/folder_upload_test.py -k large_upload_recovery
 MIFTP_MILLION_TESTS=1 python3 tests/folder_upload_test.py -k large_upload_recovery
 MIFTP_MILLION_TESTS=1 MIFTP_INTERRUPT_INVENTORY=1 python3 tests/folder_upload_test.py -k large_upload_recovery
 # Use a fresh loopback namespace and a private X11 display for each endurance run.
+python3 tests/endurance_test.py --cycles 3 --check-reuse
+python3 tests/endurance_test.py --ftps --cycles 3 --check-reuse
+python3 tests/endurance_test.py --sftp --cycles 3 --check-reuse
 python3 tests/endurance_test.py --cycles 10 --interrupt-every 3
 python3 tests/endurance_test.py --sftp --cycles 100 --control-ms 30 --interrupt-every 23
 python3 tests/endurance_test.py --seconds 21600 --control-ms 19 --interrupt-every 53
 python3 tests/endurance_test.py --seconds 74400 --ftps --control-ms 8 --interrupt-every 97
 python3 tests/publication_test.py
 python3 tests/browsing_test.py
+# Include timing and 256 MiB uploads with one, two and four accepted connections.
+MIFTP_BROWSE_BENCH=1 python3 tests/browsing_test.py -k distant -k test_timing
 python3 tests/proxy_test.py
 python3 tests/secure_test.py
 python3 tests/sftp_writers_test.py
@@ -174,7 +179,7 @@ Use `MIFTP_LARGE_TESTS=1 python3 tests/restart_test.py` to interrupt uploads and
 
 The million-file test needs space for both trees and the queue journal. Allow at least 12 GiB of free space and over two million free inodes in the temporary filesystem. Set `MIFTP_INTERRUPT_INVENTORY=1` to drop the control connection during the final directory check after recovery. This variant uses the desktop's normal timeout and retry budget and checks that the upload needs only one rename and no repeated file writes.
 
-The endurance test keeps one desktop open, uploads and downloads generated files, and checks the bytes, modification times and saved queue. A short run with `--cycles` checks the setup before a longer run with `--seconds`. FTP and FTPS pause every seventh round trip. With SFTP, the fixture uses a temporary host key and adds the requested round-trip delay. Every hundredth cycle sends a file just over 100 MiB. The optional interruption drops the first download on the chosen interval. The FTPS variant generates a temporary certificate for its loopback server. The test prints progress and Linux process statistics once a minute and the number of saved transfers after a clean exit.
+The endurance test keeps one desktop open, uploads and downloads generated files, and checks the bytes, modification times and saved queue. A short run with `--cycles` checks the setup before a longer run with `--seconds`. For 2–10 cycles without interruptions, `--check-reuse` also requires a single login across all transfers and checks that the server sees fresh folder reads. FTP and FTPS pause every seventh round trip. With SFTP, the fixture uses a temporary host key and adds the requested round-trip delay. Every hundredth cycle sends a file just over 100 MiB. The optional interruption drops the first download on the chosen interval. The FTPS variant generates a temporary certificate for its loopback server. The test prints progress and Linux process statistics once a minute and the number of saved transfers after a clean exit.
 
 The optional Dolphin tests run inside a private session bus and temporary home. Use `python3 tests/native_drop_test.py` for X11 with Xvfb, xauth and xdotool. Add `--wayland` for a virtual KWin with qdbus6, pkg-config, a C++20 compiler, Qt 6 and KWaylandClient. Add `--folders` to include empty and nested directories, or `--slow` to delay the file data past mouse release. Use `--portable` to exercise the local file path fallback.
 

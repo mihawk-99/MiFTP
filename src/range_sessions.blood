@@ -22,18 +22,21 @@ priv fn remember_range_view(mut cli: FtpClient, folder: str, entries: Vec<Remote
     for entry in entries { cli.range_view.names.push(entry.name.clone()) }
 }
 
-// Reserve the scanner and at most one secondary stream while a single
+// Reserve the scanner and up to three secondary streams while a single
 // fresh binary upload checks the path, disk space and current target.
-// The peer cannot start a transfer before discovery has succeeded.
-priv fn reserve_range_peer(cli: FtpClient, job: SolJob, opts: EngineOptions, slots: TransferSlots, meter: TransferMeter) -> bool {
+// No peer can send file data before discovery has succeeded.
+priv fn reserve_range_peers(cli: FtpClient, job: SolJob, opts: EngineOptions, slots: TransferSlots, meter: TransferMeter) -> u64 {
     if !cli.long_rtt || !reusable_range_login(cli) || !slots.adaptive.load(.Acquire) || !(job.op is .Upload) ||
        !reusable_scan(cli, job, meter) || job.sizes.len() != 1 || job.sizes[0] <= MIN_RANGE_BYTES || job.approved ||
        !(opts.transfer_type is .Binary) || !(selection_origin(job, 0) is .Some(origin) && !origin.dir) ||
-       has_exclusions(job.filters) || file_stopped(row_meter(meter, 0)) { return false }
+       has_exclusions(job.filters) || file_stopped(row_meter(meter, 0)) { return 0 }
     let limit = flow_limit(slots, meter.quota, true)
-    if file_streams(opts, job.feat, true, job.sizes[0], 1, limit) < 2 { return false }
+    let wanted = file_streams(opts, job.feat, true, job.sizes[0], 1, limit)
+    if wanted < 2 { return 0 }
+    let width = delayed_upload_streams(wanted, cli.control_delay_ns, job.sizes[0], 1, slots.send.rate.load(.Acquire) != 0)
     prepare_scan(meter, slots, true, 1)
-    meter.preparing.load(.Acquire) == 1 && reserve_streams(slots, 1, limit) == 1
+    if meter.preparing.load(.Acquire) != 1 { return 0 }
+    reserve_streams(slots, width - 1, limit)
 }
 
 priv fn close_range_peer(move peer: Option<Result<FtpClient, FtpError>>)
@@ -94,6 +97,76 @@ priv fn reusable_range_login(cli: FtpClient) -> bool {
     cli.ftpsrv_turbo && cli.cfg.protocol == "ftp" && !cli.cfg.compress && !cli.feat.pret &&
     cli.cfg.encoding == "UTF-8" && reusable_control(cli, true) && !cli.control_lost &&
     !cli.unfinished_checks && !cli.incomplete_space && cli.rx_pos == cli.rx_buf.len()
+}
+
+// Let a high-delay upload start its remaining logins only when
+// the server has already admitted a second session. They may
+// finish while the primary checks and reserves the private stage.
+priv struct RangeOpening {
+    admitted: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    login: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    reserved: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    peers: RangePeers = RangePeers {}
+}
+
+priv fn admit_additional_ranges(opening: RangeOpening) {
+    opening.admitted.store(true, .Release)
+    opening.login.notify_all()
+}
+
+priv fn held_ranges(startup: UploadStart) -> u64 { startup.opening.reserved.load(.Acquire) }
+
+priv fn accept_opening(startup: UploadStart, peers: RangePeers, covered: u64, slot: FileMeter,
+                       slots: TransferSlots, mut extra: u64, mut refused: u64)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks }
+{
+    while !startup.opening.done.is_set() {
+        if file_stopped(slot) || std.tasks.scope_cancelled() {
+            // The parent still owns the unfinished logins and their slots.
+            refused += covered
+            return
+        }
+        let _ = startup.opening.done.wait_timeout(20000000)
+    }
+    // Only the planned slices can use these sessions. The user may
+    // have reduced the transfer limit while discovery was running.
+    let held = startup.opening.reserved.swap(0, .AcqRel)
+    extra += covered
+    for i in 0..held {
+        let login = startup.opening.peers.ready.with { mut pool => try pool.pop_linear() }
+        if move login is .Ok(result) {
+            if i < covered { accept_range_peer(peers, move result, mut refused) }
+            else { close_range_peer(.Some(move result)) }
+        } else if i < covered { refused += 1 }
+    }
+    if held > covered { let _ = slots.streams.fetch_sub(held - covered, .Release) }
+}
+
+priv fn close_opening(move opening: RangeOpening) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
+    let RangeOpening { login, done, peers, .. } = move opening
+    end_range_peers(move peers)
+    std.sync.WaitFlag.close(move login)
+    std.sync.WaitFlag.close(move done)
+}
+
+priv fn open_more_ranges(job: SolJob, opening: RangeOpening, slot: FileMeter, n: u64)
+    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+{
+    defer opening.done.notify_all()
+    let _ = opening.login.wait_cancel(.None)
+    if !opening.admitted.load(.Acquire) || file_stopped(slot) || std.tasks.scope_cancelled() { return }
+    scope {
+        let pending: Vec<std.tasks.Task<Result<FtpClient, FtpError>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..n {
+            let login = fork { try FtpClient.connect(job.cfg, job.feat) }
+            pending.push_linear(move login)
+        }
+        for task in move pending {
+            let result = std.tasks.Task.join_ok(move task)
+            opening.peers.ready.with { mut ready => ready.push_linear(move result) }
+        }
+    }
 }
 
 // Reserve a single control connection within this file. No data

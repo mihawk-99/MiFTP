@@ -20,7 +20,9 @@ Open **MiFTP** from your applications menu or run `./miftp`.
 
 MiFTP remembers the last successful connection. The next launch fills in the protocol, host, port, username and starting folder and waits for **Quickconnect**. To connect on launch, use `./miftp -H ftp.example.org -P 21 gui /`.
 
-When you browse a direct, passive FTP connection, MiFTP can keep the login open for eight seconds between folder changes. **F5** still requests a fresh listing. Switching tabs or disconnecting releases the idle login. If the server signs you out, MiFTP can reconnect once to read the folder.
+MiFTP can keep a connection ready in the same tab for up to eight seconds after browsing or transferring a single file in Binary mode. This saves time when you send several files one after another. It works with direct passive FTP and FTPS connections and with eligible password-based SFTP connections. **F5** still fetches a fresh listing.
+
+Each tab has its own login. Disconnecting or closing the tab releases its connection. If the server signs you out, MiFTP can reconnect to read the folder without sending the file again.
 
 ### Site Manager
 
@@ -186,7 +188,7 @@ Open **Transfer → [Transfer settings](settings.png)** or use the sliders on th
 | [Connection](connection.png) | Set the connection and inactivity timeout (1–600 seconds), retries after the first attempt (0–20) and a separate wait when passive FTP ports are busy (0–600 seconds). Defaults are 30, 2 and 135. The CLI options are `--timeout`, `--retries` and `--port-wait`. |
 | Adaptive concurrency | Enabled by default. Temporarily reduces starts for the affected server and direction after connection failures. Successful transfers gradually restore capacity. |
 | Upload and download workers | The [Concurrency tab](concurrency.png) sets separate caps across all sites and for the connected account. Zero inherits the overall limit. The lowest applicable limit wins. |
-| Turbo transfers | Set a maximum of 1–32 streams per file. The default threshold is 8 MiB. On a slow-to-respond ftpsrv connection, adaptive mode can use two upload streams to keep the link responsive. If the server limits logins, MiFTP can divide the file among the accepted connections. |
+| Turbo transfers | Set a maximum of 1–32 streams per file. The default threshold is 8 MiB. On a slow-to-respond ftpsrv connection, adaptive mode usually uses up to two upload streams. For a single file of 256 MiB or more, MiFTP can use up to four when the server takes at least 150 ms to respond. The limits you set still apply. MiFTP divides the work among the connections the server accepts. |
 | Verify SHA-256 | Check file contents before publishing. Uses `XSHA256` when supported. Otherwise MiFTP reads the remote file back, which adds download traffic. |
 | Check originals | Turn this on before a regular upload or download if someone else might edit the file. For synchronization, use [Compare SHA-256](sync.md) when creating the preview. This setting enables **Verify SHA-256** too. On servers without a checksum command, a replacement can read the old file three times and the new file twice. Downloading can require an extra read of the source. This option starts off. |
 | Preserve file modification times | Keep the source date when the server reports it or lets MiFTP set it. This is on by default and helps **Overwrite if newer** skip unchanged files. |

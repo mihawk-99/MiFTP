@@ -114,8 +114,17 @@ priv fn dispatch_desktop_job(mut d: Desktop, mut s: SolState, move job: SolJob, 
                    job.stage_id.is_empty() && job.resume_tree is .None
     prune_sessions(net, s, !can_park(job.op) && !transfer, .Some(job))
     if transfer {
-        let login = tab_login(net, job.tab_id)
-        defer close_login(move login)
+        let id = job.tab_id
+        let next = s.next_ticket
+        let idle = s.tab_read.ticket == 0
+        let login = tab_login(net, id)
         process_job(mut d, mut s, move job, .Some(login), .Some(net))
+        // A new navigation, disconnect or modal dialog takes precedence,
+        // even if the user has switched back to this tab in the meantime.
+        if idle && login.returned_ns.load(.Acquire) != 0 && s.tab_id == id && s.next_ticket == next &&
+           !s.quit && !s.cancel && s.connected && !d.release_login && s.tab_read.ticket == 0 &&
+           s.pending is .None && !modal_open(s) && !s.optimize && !cut_prompt_ready(s) {
+            return_login(net, id, move login)
+        } else { close_login(move login) }
     } else { process_job(mut d, mut s, move job, .None, .Some(net)) }
 }

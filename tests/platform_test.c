@@ -219,6 +219,73 @@ static void check_timeout(void)
     assert(miftp_bulk_sender(fd) == 0);
     uint64_t cap = 0;
     assert(miftp_pace_upload(-1, &cap, mb) == 0 && cap == 0);
+    struct miftp_upload_window window = {0};
+    assert(miftp_upload_allowance(-1, &window, mb) == mb);
+#ifdef TCP_INQ
+    struct tcp_info sample = {
+        .tcpi_min_rtt = 80000,
+        .tcpi_rtt = 80000,
+        .tcpi_busy_time = 80000,
+        .tcpi_delivery_rate = 30000000,
+        .tcpi_bytes_acked = 2 * mb,
+        .tcpi_snd_mss = 1448,
+    };
+    // No override on an ordinary path, a small pipe or early losses.
+    assert(window_allowance(&window, &sample, mb) == mb && !window.limit);
+    sample.tcpi_rtt = 140000;
+    sample.tcpi_delivery_rate = 6000000;
+    assert(window_allowance(&window, &sample, mb) == mb && !window.limit);
+    sample.tcpi_delivery_rate = 30000000;
+    sample.tcpi_total_retrans = 1;
+    assert(window_allowance(&window, &sample, mb) == mb && !window.limit);
+    sample.tcpi_total_retrans = 0;
+    sample.tcpi_unacked = 3000;
+    assert(!window_allowance(&window, &sample, mb));
+    uint64_t initial = window.limit;
+    assert(initial >= 3 * mb && initial < 4 * mb);
+    sample.tcpi_unacked = 0;
+    sample.tcpi_notsent_bytes = initial - 64 * 1024;
+    assert(window_allowance(&window, &sample, mb) == 64 * 1024);
+    // A capacity drop can leave the old peak delivery rate intact.
+    sample.tcpi_rtt = 500000;
+    sample.tcpi_busy_time += 100000;
+    sample.tcpi_bytes_acked += 500000;
+    assert(!window_allowance(&window, &sample, mb) && window.limit < initial);
+    uint64_t drained = window.limit;
+    assert(!window_allowance(&window, &sample, mb) && window.limit == drained);
+    sample.tcpi_rtt = 82000;
+    sample.tcpi_notsent_bytes = 0;
+    sample.tcpi_busy_time += 100000;
+    sample.tcpi_bytes_acked += 3000000;
+    assert(window_allowance(&window, &sample, mb) == mb && window.limit > drained);
+    sample.tcpi_total_retrans++;
+    sample.tcpi_busy_time += 100000;
+    sample.tcpi_bytes_acked += 3000000;
+    assert(window_allowance(&window, &sample, mb) == mb && !window.limit);
+    sample.tcpi_total_retrans = 0;
+    sample.tcpi_rtt = 140000;
+    assert(window_allowance(&window, &sample, mb) == mb && window.limit);
+    sample.tcpi_busy_time = 1;
+    assert(window_allowance(&window, &sample, mb) == mb && !window.limit);
+    // A 200 ms path delivering 100 MB/s needs more than 19 MiB in flight.
+    sample.tcpi_min_rtt = 200000;
+    sample.tcpi_rtt = 235000;
+    sample.tcpi_delivery_rate = 100000000;
+    sample.tcpi_notsent_bytes = 1024 * 1024;
+    sample.tcpi_unacked = 12000;
+    sample.tcpi_snd_mss = 1448;
+    assert(window_allowance(&window, &sample, mb) == mb && window.limit >= 20000000);
+    // On a much slower 200 ms route each sender can build a queue
+    // before it has a full MiB in flight.
+    window = (struct miftp_upload_window){0};
+    sample.tcpi_delivery_rate = 3000000;
+    sample.tcpi_unacked = 500;
+    assert(!window_allowance(&window, &sample, mb));
+    assert(window.limit >= 384 * 1024 && window.limit < mb);
+    sample.tcpi_notsent_bytes = 0;
+    sample.tcpi_unacked = 0;
+    assert(window_allowance(&window, &sample, 65536) == 65536);
+#endif
 #if defined(SO_MAX_PACING_RATE) && defined(TCP_INQ)
     // Guard local, low-bandwidth, idle and uncongested routes.
     assert(upload_rate(0, 10000000, 20000, 9000, mb) == 0);

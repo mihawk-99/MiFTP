@@ -289,8 +289,8 @@ static void limit_unsent(int fd)
 #endif
 }
 
-// Return 1 when the sender should sample CUBIC delivery. A route can
-// lock its congestion algorithm even when BBR is available system-wide.
+// Return 1 to sample CUBIC pacing or 2 for a BBR upload window.
+// A route can lock the algorithm even when BBR is available system-wide.
 int miftp_bulk_sender(int fd)
 {
 #ifdef TCP_CONGESTION
@@ -302,7 +302,7 @@ int miftp_bulk_sender(int fd)
     if (getsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, name, &len) || !bulk_route(info.tcpi_rtt, name)) return 0;
     if (!strcmp(name, "bbr") || try_bbr(fd)) {
         limit_unsent(fd);
-        return 0;
+        return 2;
     }
     if (!strcmp(name, "cubic")) {
         limit_unsent(fd);
@@ -377,6 +377,92 @@ uint64_t miftp_pace_upload(int fd, uint64_t *cap, uint64_t block)
     (void)block;
     return 0;
 #endif
+}
+
+// The send buffer may hold several round trips of data when the
+// bottleneck changes. Only limit new writes. TCP still handles pacing,
+// recovery and congestion control. Each socket starts with fresh counters.
+struct miftp_upload_window {
+    uint64_t limit;
+    uint64_t busy_us;
+    uint64_t acked;
+};
+
+#ifdef TCP_INQ
+static uint64_t window_allowance(struct miftp_upload_window *state, const struct tcp_info *tcp, uint64_t want)
+{
+    const uint64_t base = tcp->tcpi_min_rtt, rtt = tcp->tcpi_rtt;
+    const uint64_t rate = tcp->tcpi_delivery_rate;
+    if (base < 10000 || base > 1000000 || !rtt || rate < 500000 || rate > 1000000000 ||
+        tcp->tcpi_bytes_acked < 512 * 1024 || !tcp->tcpi_busy_time) return want;
+
+    uint64_t limit = state->limit;
+    const uint64_t bdp = rate * base / 1000000;
+    // Allow a full bandwidth-delay product on fast intercontinental
+    // routes. A fixed ceiling would become a throughput cap there.
+    const uint64_t ceiling = bdp > 6 * 1024 * 1024 ? bdp * 3 / 2 : 9 * 1024 * 1024;
+    if (!limit) {
+        // Start only if delay is rising before any loss. On the longest
+        // routes up to four senders share the same bottleneck, so a
+        // smaller per-socket backlog can already delay other traffic.
+        const uint64_t threshold = base >= 150000 ? 320 * 1024 : 1536 * 1024;
+        if (rtt * 100 < base * 114 || bdp < threshold || tcp->tcpi_total_retrans) return want;
+        limit = bdp * 3 / 2 + 96 * 1024;
+        state->busy_us = tcp->tcpi_busy_time;
+        state->acked = tcp->tcpi_bytes_acked;
+    }
+    if (tcp->tcpi_busy_time < state->busy_us || tcp->tcpi_bytes_acked < state->acked) {
+        state->limit = 0;
+        return want;
+    }
+    uint64_t elapsed = tcp->tcpi_busy_time - state->busy_us;
+    if (elapsed > base && tcp->tcpi_bytes_acked > state->acked) {
+        // Delivery rate can retain an earlier peak while a queue drains.
+        // Measure new acknowledgments over at least one baseline RTT.
+        uint64_t bytes = tcp->tcpi_bytes_acked - state->acked;
+        uint64_t sample = bytes > UINT64_MAX / base ? ceiling : bytes * base / elapsed;
+        if (sample > ceiling) sample = ceiling;
+        uint64_t target = sample * 142 / 100 + 96 * 1024;
+        if (rtt * 10 > base * 24) {
+            limit = (limit + target) / 2;
+        } else if (tcp->tcpi_total_retrans >= 3 || (tcp->tcpi_total_retrans && rtt * 10 < base * 15)) {
+            // Relinquish the window once the initial backlog clears.
+            state->limit = 0;
+            return want;
+        } else if (rtt * 10 > base * 17 && target < limit && bdp * 14 / 10 < limit) {
+            limit -= (limit - target) / 8;
+        } else if (rtt * 10 < base * 17) {
+            // As delay falls, probe for newly available bandwidth.
+            if (bdp * 14 / 10 > limit) limit = bdp * 14 / 10;
+            if (target > limit) limit += (target - limit) / 3;
+            if (rtt * 100 < base * 132) limit += limit / 8;
+        }
+        state->acked = tcp->tcpi_bytes_acked;
+        state->busy_us = tcp->tcpi_busy_time;
+    }
+    const uint64_t floor = base >= 150000 ? 384 * 1024 : 768 * 1024;
+    if (limit < floor) limit = floor;
+    if (limit > ceiling) limit = ceiling;
+    state->limit = limit;
+    uint64_t flight = (uint64_t)tcp->tcpi_unacked * tcp->tcpi_snd_mss + tcp->tcpi_notsent_bytes;
+    if (flight >= limit - 32 * 1024) return 0;
+    return limit - flight < want ? limit - flight : want;
+}
+#endif
+
+uint64_t miftp_upload_allowance(int fd, struct miftp_upload_window *state, uint64_t want)
+{
+#ifdef TCP_INQ
+    struct tcp_info info = {0};
+    socklen_t n = sizeof info;
+    if (!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &n) &&
+        n >= offsetof(struct tcp_info, tcpi_busy_time) + sizeof info.tcpi_busy_time)
+        return window_allowance(state, &info, want);
+#else
+    (void)fd;
+    (void)state;
+#endif
+    return want;
 }
 
 // Setting SO_RCVBUF locks the receiver out of Linux TCP autotuning.

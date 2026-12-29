@@ -30,10 +30,21 @@ class BrowseTest(DesktopTest):
         self.local.mkdir()
         self.wan_upload = self._testMethodName.startswith("test_wan_upload")
         self.ranges = self._testMethodName.startswith("test_wan_upload_ftpsrv_range")
+        self.distant = self.ranges and "_distant" in self._testMethodName
         if self.wan_upload:
             block = 1024 * 1024
             self.payload = b"A" * (5 * block) + b"B" * (5 * block + 11) if self.ranges else b"original"
-            (self.local / "sample.bin").write_bytes(self.payload)
+            source = self.local / "sample.bin"
+            if self.distant:
+                with source.open("wb") as stream:
+                    for i in range(256):
+                        stream.write(bytes([i]) * block)
+                    stream.write(b"last eleven")
+            else:
+                source.write_bytes(self.payload)
+            if self._testMethodName.startswith("test_wan_upload_repeat"):
+                (self.local / "alpha.bin").write_bytes(b"first alphabetically")
+                (self.local / "bravo.bin").write_bytes(b"second alphabetically")
         self.env["HOME"] = str(self.local)
         if self._testMethodName in ("test_idle_530_reconnects_once", "test_idle_timeout_reconnects_once"):
             config = self.home / "cfg/miftp/desktop.json"
@@ -100,6 +111,11 @@ class BrowseTest(DesktopTest):
             def pre_process_command(self, line, cmd, arg):
                 case.commands.append(cmd)
                 self.history.append(cmd)
+                if cmd == "TYPE" and case.invalid == "expired_after_upload":
+                    case.invalid = None
+                    self.respond("530 Session expired.")
+                    self.close_when_done()
+                    return
                 if cmd in ("MLSD", "LIST", "NLST") or (case.wan and cmd in ("STAT", "MLST")):
                     case.requests.append((cmd, arg))
                 if case.root_changes and cmd == "LIST" and arg == "/":
@@ -127,11 +143,31 @@ class BrowseTest(DesktopTest):
                         b"-rw-r--r-- 1 0 0 5 Dec 28 20:19 status.log\r\n"
                         b"-rw-r--r-- 1 0 0 7 Dec 28 20:19 vanished\r\n", cmd=cmd)
                 if case.delay:
-                    time.sleep(case.delay)
+                    time.sleep(.17 if case.distant and cmd in ("USER", "TYPE") else case.delay)
                 if case.ftpsrv:
+                    if cmd == "TYPE" and case.invalid == "hold_login" and any(
+                            self.history is history for history in case.sessions[2:]):
+                        case.held += 1
+                        return
                     if cmd == "FEAT":
                         return self.respond("211-Features\r\n MLST type*;size*;modify*;unique*;\r\n EPSV\r\n"
                                             " AVBL\r\n XQUOTA\r\n SIZE\r\n MFMT\r\n TURBO\r\n ALLOC\r\n PSTOR\r\n PRETR\r\n211 End")
+                    if case.parts and cmd == "SIZE" and arg.endswith(".part") and case.invalid in (
+                            "short_stage", "late_target", "pending_stage"):
+                        # Hold the SIZE reply until the next read-only name
+                        # check. A rename must still wait for both replies.
+                        self.waiting_size = True
+                        return
+                    if getattr(self, "waiting_size", False):
+                        self.waiting_size = False
+                        case.paired = cmd, arg
+                        if case.invalid == "short_stage":
+                            self.respond("213 1")
+                        elif case.invalid == "pending_stage":
+                            self.respond("150 Waiting for size")
+                        else:
+                            (case.folder / "sample.bin").write_bytes(b"another writer")
+                            self.respond(f"213 {len(case.payload)}")
                     if cmd == "MLST" and arg and arg.endswith(".part"):
                         occupant = Path(self.fs.ftp2fs(arg))
                         if case.invalid == "stage_taken" and not occupant.exists():
@@ -156,14 +192,15 @@ class BrowseTest(DesktopTest):
                             return self.respond("350 Waiting for more information.")
                         if case.invalid == "swapped_space":
                             return self.respond("213-Quota\r\nDisk usage: 90\r\nDisk limit: 92\r\n213 End.")
-                        return self.respond("213 1" if case.invalid == "volume_full" else "213 90000000")
+                        available = 900_000_000 if case.distant else 90_000_000
+                        return self.respond("213 1" if case.invalid == "volume_full" else f"213 {available}")
                     if cmd == "XQUOTA":
                         if case.invalid == "hold_space":
                             return
                         case.listed.append(time.monotonic())
                         if case.invalid == "swapped_space":
                             return self.respond("213 9000")
-                        total = 92 if case.invalid == "account_full" else 20000000
+                        total = 92 if case.invalid == "account_full" else (800_000_000 if case.distant else 20_000_000)
                         return self.respond(f"213-Quota\r\nDisk usage: 90\r\nDisk limit: {total}\r\n213 End.")
                     if arg == "/sample.bin" and cmd == "MLST" and case.invalid == "after_mlst":
                         (case.folder / "sample.bin").write_bytes(b"another writer")
@@ -287,6 +324,9 @@ class BrowseTest(DesktopTest):
         self.tool("type", str(port))
         self.tool("key", "Return")
         self.wait_for(lambda: len(self.listed) == 1)
+        if self.distant:
+            # Wait for the initial navigation to finish on a busy desktop.
+            time.sleep(.25)
 
     def wait_for(self, condition):
         deadline = time.monotonic() + 10
@@ -337,6 +377,42 @@ class BrowseTest(DesktopTest):
         self.assertEqual(self.rejected, 0)
         self.assertEqual(self.commands.count("USER"), 1, self.commands)
         self.wait_for(lambda: self.closed == 1)
+
+    def test_wan_download_then_new_file_on_same_login(self):
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: (self.local / "sample.bin").is_file())
+        self.assertEqual((self.local / "sample.bin").read_bytes(), b"original")
+        old = self.commands.count("MLSD")
+        (self.folder / "zulu.bin").write_bytes(b"new after the download")
+        self.tool("key", "F5")
+        self.wait_for(lambda: self.commands.count("MLSD") > old)
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: (self.local / "zulu.bin").is_file())
+        self.assertEqual((self.local / "zulu.bin").read_bytes(), b"new after the download")
+        self.assertEqual(self.commands.count("USER"), 1, self.commands)
+        self.assertEqual(self.commands.count("RETR"), 2, self.commands)
+        self.assertEqual(self.rejected, 0)
+        self.tool("key", "ctrl+d")
+        self.wait_for(lambda: self.closed == 1)
+
+    def test_wan_upload_then_expired_login_never_replays_the_upload(self):
+        remote = self.folder / "sample.bin"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: remote.is_file() and "RNTO" in self.commands and
+                      "MLSD" in self.commands[self.commands.index("RNTO"):])
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.invalid = "expired_after_upload"
+        (self.local / "sample.bin").unlink()
+        views = self.commands.count("MLSD")
+        self.tool("key", "F5")
+        self.wait_for(lambda: self.commands.count("MLSD") > views)
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: (self.local / "sample.bin").is_file())
+        self.assertIsNone(self.invalid)
+        self.assertEqual(self.commands.count("USER"), 2, self.commands)
+        self.assertEqual(self.commands.count("STOR"), 1)
+        self.assertEqual(self.commands.count("RNTO"), 1)
+        self.assertEqual((self.local / "sample.bin").read_bytes(), remote.read_bytes())
 
     def test_wan_warm_download_gets_two_fresh_control_views(self):
         self.tool("key", "Right", "End", "Return")
@@ -441,6 +517,24 @@ class BrowseTest(DesktopTest):
         self.assertFalse((self.folder / "sample.bin").exists())
         self.assertEqual([p.read_bytes() for p in self.folder.glob(".miftp-*.part")], [b"keep this"])
 
+    def test_wan_upload_repeat_empty(self):
+        # A successful STAT of an empty directory teaches no named
+        # entries. On the next upload learn against a new full LIST.
+        for i, name in enumerate(("sample.bin", "bravo.bin", "alpha.bin")):
+            previous = len(self.commands)
+            self.tool("key", "Left", "End", *(["Up"] * i), "Return")
+            self.wait_for(lambda: (self.folder / name).is_file() and
+                          "MLSD" in self.commands[self.commands.index("RNTO", previous):])
+            self.assertEqual((self.folder / name).read_bytes(), (self.local / name).read_bytes())
+            checks = self.commands[previous:self.commands.index("STOR", previous)]
+            self.assertIn("MLST", checks)
+            self.assertIn("MLSD", checks)
+            self.assertIn("STAT", checks)
+            self.assertNotIn("LIST", checks)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.assertEqual(self.commands.count("STOR"), 3)
+        self.assertEqual(self.commands.count("RNTO"), 3)
+
     def test_wan_upload_connect_first_server_rechecks_on_fresh_login(self):
         self.invalid = "need_connect"
         self.tool("key", "Left", "End", "Return")
@@ -467,7 +561,12 @@ class BrowseTest(DesktopTest):
         self.server.max_cons_per_ip = count
         self.tool("key", "Left", "End", "Return")
         self.wait_for(lambda: (self.folder / "sample.bin").is_file())
-        self.assertEqual((self.folder / "sample.bin").read_bytes(), self.payload)
+        source = self.local / "sample.bin"
+        with source.open("rb") as original, (self.folder / "sample.bin").open("rb") as saved:
+            while block := original.read(1024 * 1024):
+                if block != saved.read(len(block)):
+                    self.fail(f"Range content mismatch near byte {original.tell()}")
+            self.assertFalse(saved.read(1))
         self.assertEqual(self.commands.count("ALLOC"), 1, self.commands)
         self.assertEqual(self.commands.count("PSTOR"), count, self.commands)
         self.assertEqual(len(set(port for _, _, port in self.parts)), count)
@@ -476,13 +575,81 @@ class BrowseTest(DesktopTest):
             self.assertEqual(start, end)
             self.assertGreater(size, 0)
             end += size
-        self.assertEqual(end, len(self.payload))
+        self.assertEqual(end, source.stat().st_size)
+
+    @unittest.skipUnless(os.getenv("MIFTP_BROWSE_BENCH") == "1", "optional 256 MiB upload")
+    def test_wan_upload_ftpsrv_range_distant(self):
+        self.check_range_upload(4)
+        self.assertEqual(self.rejected, 0)
+
+    @unittest.skipUnless(os.getenv("MIFTP_BROWSE_BENCH") == "1", "optional 256 MiB upload")
+    def test_wan_upload_ftpsrv_range_distant_limit(self):
+        self.check_range_upload(2)
+        self.assertEqual(self.rejected, 2)
+
+    @unittest.skipUnless(os.getenv("MIFTP_BROWSE_BENCH") == "1", "optional 256 MiB upload")
+    def test_wan_upload_ftpsrv_range_distant_one(self):
+        self.check_range_upload(1)
+        self.assertEqual(self.rejected, 1)
+
+    @unittest.skipUnless(os.getenv("MIFTP_BROWSE_BENCH") == "1", "optional 256 MiB upload")
+    def test_wan_upload_ftpsrv_range_distant_cancel(self):
+        self.server.max_cons_per_ip = 4
+        self.held = 0
+        self.invalid = "hold_login"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.held == 2 and "ALLOC" in self.commands)
+        self.tool("key", "Escape")
+        started = time.monotonic()
+        self.wait_for(lambda: self.closed >= 4)
+        self.assertLess(time.monotonic() - started, 3.)
+        self.assertNotIn("PSTOR", self.commands)
+        self.assertNotIn("RNTO", self.commands)
+        self.assertFalse((self.folder / "sample.bin").exists())
+
+    def check_paired_publication(self, problem):
+        self.invalid = problem
+        self.paired = None
+        self.server.max_cons_per_ip = 2
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.paired and self.closed >= 2)
+        self.assertEqual(self.paired, ("MLST", "/sample.bin"))
+        self.assertNotIn("RNFR", self.commands)
+        self.assertNotIn("RNTO", self.commands)
+        if problem == "late_target":
+            self.assertEqual((self.folder / "sample.bin").read_bytes(), b"another writer")
+        else:
+            self.assertNotIn("DELE", self.commands)
+            self.assertFalse((self.folder / "sample.bin").exists())
+            stage, = self.folder.glob("*.part")
+            self.assertEqual(stage.read_bytes(), self.payload)
+
+    def test_wan_upload_ftpsrv_range_size_mismatch(self):
+        self.check_paired_publication("short_stage")
+
+    def test_wan_upload_ftpsrv_range_size_unfinished(self):
+        self.check_paired_publication("pending_stage")
+
+    def test_wan_upload_ftpsrv_range_late_target(self):
+        self.check_paired_publication("late_target")
 
     def test_wan_upload_ftpsrv_range_pair(self):
         self.check_range_upload(2)
         before = self.commands[:self.commands.index("ALLOC")]
         self.assertEqual(before.count("USER"), 2, before)
         self.assertNotIn("STOR", self.commands)
+
+    def test_wan_upload_ftpsrv_range_renews_only_the_publisher(self):
+        self.check_range_upload(2)
+        self.wait_for(lambda: len(self.listed) >= 3)
+        self.assertEqual(self.commands.count("USER"), 2, self.sessions)
+        published, = (s for s in self.sessions if "RNTO" in s)
+        self.assertIn("MLSD", published[published.index("RNTO") + 1:])
+        self.tool("key", "F5")
+        self.wait_for(lambda: len(self.listed) >= 4)
+        self.assertEqual(self.commands.count("USER"), 2, self.sessions)
+        self.tool("key", "ctrl+d")
+        self.wait_for(lambda: self.closed == 2)
 
     def test_wan_upload_ftpsrv_range_one_login(self):
         self.check_range_upload(1)

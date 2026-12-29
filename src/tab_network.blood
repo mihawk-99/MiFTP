@@ -77,9 +77,9 @@ priv fn close_idle_tab(move entry: IdleTab) needs { std.sys.Net, SecureIO, std.t
     FtpClient.close(move unpack_idle_tab(move entry))
 }
 
-priv fn withdraw_session(mut entries: Vec<IdleTab>, index: u64) -> Option<FtpClient> {
+priv fn withdraw_session(mut entries: Vec<IdleTab>, index: u64) -> Option<IdleTab> {
     if index < entries.len() {
-        if move (try entries.swap_remove(index)) is .Ok(entry) { return .Some(move unpack_idle_tab(move entry)) }
+        if move (try entries.swap_remove(index)) is .Ok(entry) { return .Some(move entry) }
     }
     .None
 }
@@ -113,11 +113,13 @@ priv fn prune_sessions(net: TabNetwork, s: SolState, release: bool, next: Option
             move withdraw_session(mut entries, index)
         }
         let .Some(entry) = move expired else { return }
-        FtpClient.close(move entry)
+        close_idle_tab(move entry)
     }
 }
 
-priv fn tab_login(net: TabNetwork, id: u64) -> BrowserLogin {
+priv fn tab_login(net: TabNetwork, id: u64) -> BrowserLogin
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks }
+{
     let saved = net.idle.with { mut entries =>
         let index = entries.len()
         for i in 0..entries.len() {
@@ -125,16 +127,22 @@ priv fn tab_login(net: TabNetwork, id: u64) -> BrowserLogin {
         }
         move withdraw_session(mut entries, index)
     }
-    BrowserLogin { session: std.sync.Mutex.new<Option<FtpClient>>(move saved) }
+    // A queued worker might start after the last desktop cleanup pass.
+    let .Some(entry) = move saved else { return BrowserLogin {} }
+    if entry.until <= std.perf.now_ns() { close_idle_tab(move entry); return BrowserLogin {} }
+    BrowserLogin { session: std.sync.Mutex.new<Option<FtpClient>>(.Some(move unpack_idle_tab(move entry))) }
 }
 
 priv fn return_login(net: TabNetwork, id: u64, move login: BrowserLogin)
     needs { std.sys.Net, SecureIO, std.tasks.Tasks }
 {
-    let BrowserLogin { session } = move login
+    let BrowserLogin { session, returned_ns } = move login
     let .Some(client) = move std.sync.Mutex.into_inner(move session) else { return }
-    if std.tasks.scope_cancelled() { FtpClient.close(move client); return }
-    let item = IdleTab { tab: id, until: std.perf.now_ns() + 8000000000, client: move client }
+    let now = std.perf.now_ns()
+    let returned = returned_ns.load(.Acquire)
+    let until = (if returned == 0 { now } else { returned }) + 8000000000
+    if std.tasks.scope_cancelled() || until <= now { FtpClient.close(move client); return }
+    let item = IdleTab { tab: id, until, client: move client }
     net.idle.with { mut entries => entries.push_linear(move item) }
 }
 

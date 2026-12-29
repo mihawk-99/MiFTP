@@ -245,6 +245,11 @@ class Endurance(DesktopTest):
         self.assertEqual(self.counts["uploads"], cycle)
         if args.interrupt_every:
             self.assertEqual(self.counts["interruptions"], cycle // args.interrupt_every)
+        if args.check_reuse:
+            # Count live server observations, including both explicit
+            # refreshes. FTP records the capacity query, SFTP a directory read.
+            self.assertGreaterEqual(self.counts["views"], 1 + 4 * cycle)
+            self.assertEqual(self.counts["logins"], 1)
         print(json.dumps(dict(elapsed_s=round(time.monotonic()-start, 2), cycles=cycle, bytes=volume,
                               saved=len(rows), **self.counts)), flush=True)
 
@@ -266,7 +271,11 @@ if __name__ == "__main__":
     protocol.add_argument("--sftp", action="store_true", help="Exercise SFTP with Turbo and a disposable host key")
     parser.add_argument("--control-ms", type=int, default=0, help="FTP command delay or SFTP round trip in ms")
     parser.add_argument("--interrupt-every", type=int, default=0, help="Drop the first download on every Nth round trip")
+    parser.add_argument("--check-reuse", action="store_true",
+                        help="Require a single login and fresh listings during a short uninterrupted test")
     limits = parser.parse_args()
+    if limits.check_reuse and (not 2 <= (limits.cycles or 0) <= 10 or limits.interrupt_every):
+        parser.error("--check-reuse needs 2–10 cycles without forced disconnections")
     if (limits.seconds or limits.cycles or 0) <= 0:
         parser.error("Provide a positive duration or cycle count")
     if not 0 <= limits.control_ms <= 50 or limits.interrupt_every < 0:

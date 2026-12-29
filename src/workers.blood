@@ -183,6 +183,14 @@ priv fn file_streams(opts: EngineOptions, feat: ServerFeatures, upload: bool, si
     std.num.max(1, std.num.min(opts.streams_per_file, budget / std.num.max(1, count)))
 }
 
+// A long round trip can leave two senders waiting on the receiver's
+// window. Expand only for a single large file. A rate limit or a
+// refused login during discovery keeps the smaller budget.
+priv fn delayed_upload_streams(wanted: u64, delay_ns: u64, size: u64, files: u64, limited: bool) -> u64 {
+    if limited || files != 1 || delay_ns < 150000000 || size < 268435456 { return std.num.min(wanted, 2) }
+    std.num.min(wanted, 4)
+}
+
 // A busy server can use up its passive port range before TIME_WAIT
 // expires. Spending retries immediately would fail the rest of a large
 // folder. Keep the control connection and wait, with cancellable backoff.
@@ -224,6 +232,7 @@ priv const SCAN_HELD: u64 = 5
 priv const SCAN_FINAL: u64 = 6
 
 priv struct UploadStart {
+    opening: RangeOpening = RangeOpening {}
     range_peer: std.sync.Mutex<Option<Result<FtpClient, FtpError>>> =
         std.sync.Mutex.new<Option<Result<FtpClient, FtpError>>>(.None)
     tree: BranchPool = BranchPool {}
@@ -257,7 +266,8 @@ priv fn release_session(startup: UploadStart, move session: Option<FtpClient>, b
 }
 
 priv fn close_startup(move startup: UploadStart) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
-    let UploadStart { ready, peers, dates_ready, dates, scanner, range_peer, tree, .. } = move startup
+    let UploadStart { ready, peers, dates_ready, dates, scanner, range_peer, tree, opening, .. } = move startup
+    close_opening(move opening)
     close_range_peer(std.sync.Mutex.into_inner(move range_peer))
     close_branch_pool(move tree)
     std.sync.WaitFlag.close(move dates_ready)
@@ -527,12 +537,12 @@ priv fn file_worker(
         let resuming = saved is .Some(_)
         let wanted = if text || job.folder_upload is .Some(_) || job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
                      else { file_streams(file_opts, feat, pool.upload, job.size, count, limit) }
-        // On a delayed link a pair of parallel senders can fill a large
-        // window without eight simultaneous startup bursts. A fixed
-        // worker profile retains the selected stream count.
+        // A fixed profile retains the selected stream count.
         if wanted > 2 && pool.upload && slots.adaptive.load(.Acquire) &&
            session is .Some(cli) && cli.long_rtt && reusable_range_login(cli) {
-            wanted = 2
+            let refused = startup.range_peer.with { mut peer => peer is .Some(.Err(_)) }
+            wanted = delayed_upload_streams(wanted, cli.control_delay_ns, job.size, count,
+                                            refused || slots.send.rate.load(.Acquire) != 0)
         }
         // Discovery can cover the second login with the parent walk.
         // Its stream is already counted. Only the scanner's worker
@@ -540,7 +550,8 @@ priv fn file_worker(
         let early = worker == 0 && wanted > 1 && job.size > MIN_RANGE_BYTES &&
                     session is .Some(cli) && reusable_range_login(cli) &&
                     startup.range_peer.with { mut peer => peer is .Some(_) }
-        let extra = reserve_streams(slots, wanted - (if early { 2 } else { 1 }), limit)
+        let wide = if early { std.num.min(wanted - 2, startup.opening.reserved.load(.Acquire)) } else { 0u64 }
+        let extra = reserve_streams(slots, wanted - (if early { 2 + wide } else { 1 }), limit)
         // Even two cold fixed workers can race for the last permitted
         // login before either is online. Keep a successful session until
         // every peer with a retry has had the chance to hand it a file.
@@ -575,14 +586,13 @@ priv fn file_worker(
         } else if extra > 0 || early {
             // Also return the reservation on failures before the slices start.
             defer { release_slices(slots, mut extra) }
-            let streams = (if early { 2u64 } else { 1u64 }) + extra
+            let streams = (if early { 2u64 + wide } else { 1u64 }) + extra
             let carry = BrowserLogin {}
             defer close_login(move carry)
             if move session is .Some(cli) {
                 if !served && job.remote_path.starts_with("/") { save_range_login(carry, move cli) }
                 else { FtpClient.close(move cli) }
             }
-            session = .None
             let turbo = EngineOptions { streams_per_file: streams, max_workers: streams, ..opts }
             ok = try {
                 turbo_file(cfg, feat, job, slot, slots, current, pool.upload, turbo, mut first, mut extra, carry, if early { .Some(startup) } else { .None })?
@@ -594,6 +604,11 @@ priv fn file_worker(
                     false
                 }
             }
+            // Only the final worker can lend a clean control channel
+            // to the listing. Do not carry it into a different file.
+            session = if ok && refresh.requested && single && !meter.scanning.load(.Acquire) && meter.discovered.load(.Acquire) == 1 {
+                move carry.session.with { mut saved => std.mem.replace(mut saved, .None) }
+            } else { .None }
             // Slices own their own retries. A paused Turbo file resumes
             // as a standard transfer with its original worker budget.
             first.retries_left = opts.max_retries
@@ -1078,18 +1093,30 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
     opts.transfer_type = queued_transfer_type(job)
     if job.cut { opts.verify_sha256 = true }
     let summary = TransferSummary {}
+    let startup = UploadStart {}
+    defer close_startup(move startup)
     scope {
-        let startup = UploadStart {}
-        defer close_startup(move startup)
-        let preconnect = observed is .Some(targets) && targets.is_empty() &&
-                         initial is .Some(cli) && reserve_range_peer(cli, job, opts, slots, meter)
+        let reserved = if observed is .Some(targets) && targets.is_empty() && initial is .Some(cli) {
+            reserve_range_peers(cli, job, opts, slots, meter)
+        } else { 0u64 }
+        let preconnect = reserved > 0
+        let group: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        if reserved > 1 {
+            startup.opening.reserved.store(reserved - 1, .Release)
+            let task = fork { open_more_ranges(job, startup.opening, row_meter(meter, 0), reserved - 1) }
+            group.push_linear(move task)
+        }
         let transfers = fork {
             consume_files(slots, meter, job.cfg, job.feat, opts, queue, job.op is .Upload, started, notices, refresh, startup, .Some(job))
         }
         let report = ScanReport { cut: job.cut, observed: move observed, exclude: compile_exclusions(job.filters), needs_inventory }
         let scan = if preconnect {
             scope {
-                let login = fork { try FtpClient.connect(job.cfg, job.feat) }
+                let login = fork {
+                    defer startup.opening.login.notify_all()
+                    let prompt: Option<SshHostPin> = .None
+                    try connect_checked(job.cfg, job.feat, mut prompt, false, .Some(startup.opening))
+                }
                 let result = try produce_files(job, queue, meter, slots, notices, mut report, move initial, startup)
                 if result.is_err() || !report.issues.is_empty() || file_stopped(row_meter(meter, 0)) {
                     std.tasks.scope_token().cancel()
@@ -1105,6 +1132,10 @@ priv fn stream_batch(job: SolJob, slots: TransferSlots, meter: TransferMeter,
         startup.ready.notify_all()
         startup.peers.notify_all()
         summary = std.tasks.Task.join_ok(move transfers)
+        if !group.is_empty() && !startup.opening.done.is_set() { std.tasks.scope_token().cancel() }
+        for task in move group { std.tasks.Task.join_ok(move task) }
+        let unused_ranges = startup.opening.reserved.swap(0, .AcqRel)
+        release_slices(slots, mut unused_ranges)
         if preconnect {
             let unused = startup.range_peer.with { mut peer => std.mem.replace(mut peer, .None) }
             if unused is .Some(_) { release_counter(slots.streams) }

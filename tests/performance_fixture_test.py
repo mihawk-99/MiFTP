@@ -42,6 +42,36 @@ class IsolatedLink(unittest.TestCase):
                 self.fail("Native server started outside the test namespace")
             start.assert_not_called()
 
+    def test_individual_upload_timing_excludes_typing_and_refresh_gaps(self):
+        for filezilla in (False, True):
+            submitted = []
+            def expect(child, condition, timeout, interval):
+                self.assertTrue(condition())
+            with self.subTest(filezilla=filezilla), patch.object(bench, "wait", side_effect=expect), \
+                    patch.object(bench, "run") as keys, patch.object(bench, "trigger", side_effect=[20., 40.]) as command, \
+                    patch.object(bench.time, "sleep") as pause, \
+                    patch.object(bench.time, "perf_counter", side_effect=[13., 21., 42.]):
+                result = bench.finish_sequence(None, 10., 3, filezilla, "routed",
+                                               lambda n: submitted.append(n) is None, 30, .01)
+                self.assertEqual(submitted, [1, 2, 3])
+                self.assertEqual(result["sequence_s"], [3., 1., 2.])
+                self.assertEqual((result["warm_s"], result["active_s"]), (1.5, 6.))
+                self.assertEqual([c.args for c in pause.call_args_list], [(result["gap_s"],)] * 2)
+                self.assertEqual([c.args.count("Up") for c in keys.call_args_list], [1, 2])
+                self.assertEqual([c.args for c in command.call_args_list],
+                                 [("Return",) if filezilla else ("ctrl+v",)] * 2)
+
+    def test_individual_uploads_require_a_stable_desktop_scenario(self):
+        command = ["benchmark", "--action", "--case", "large-file", "--large-mib", "32", "--direction", "upload"]
+        for extra in (["--sequence", "0"], ["--sequence", "9"], ["--sequence", "3", "--cli"],
+                      ["--sequence", "2", "--link", "shifting"], ["--sequence", "4", "--direction", "download"]):
+            with self.subTest(extra=extra), patch("sys.argv", command + extra), \
+                    patch.object(bench.argparse.ArgumentParser, "error", side_effect=ValueError) as error:
+                with self.assertRaises(ValueError):
+                    bench.main()
+                error.assert_called_once()
+                self.assertIn("--sequence needs", error.call_args.args[0])
+
     def test_new_login_can_replace_a_finished_transfer_without_raising_peak(self):
         stats = dict(connections={})
         active = set()

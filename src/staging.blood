@@ -375,7 +375,21 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
         owned = false
         fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
     }
-    if !first.remote_parent.is_empty() { recheck_remote_folder(mut cli, first.remote_parent)? }
+    let observed: Option<FtpReply> = .None
+    // Only independent reads may overlap. A listing, a replacement
+    // or a stage requiring more than SIZE keeps its original checks.
+    if cli.long_rtt && guard.missing && job.comparison.is_empty() && reusable_range_login(cli) &&
+       (proof is .Ready | .Observed(_) | .Length) && job.remote_path.starts_with("/") &&
+       literal_status_path(job.remote_path) {
+        let folder = parent_remote_dir(job.remote_path)
+        if first.remote_parent == folder || (folder == "/" && first.remote_parent.is_empty()) {
+            let check: Option<view FileJob> = if proof is .Length { .Some(stage) } else { .None }
+            observed = try { recheck_range_path(mut cli, folder, job.remote_path, check)? }
+                       catch { FtpError { msg } => { owned = false; fail FtpError { msg } } }
+            if proof is .Length { proof = .Ready }
+        }
+    }
+    if observed is .None && !first.remote_parent.is_empty() { recheck_remote_folder(mut cli, first.remote_parent)? }
     // Readbacks can complete on an old descriptor. Compare the current
     // temporary name with the one inspected before verification.
     // A legacy replacement already needs a full directory listing.
@@ -389,7 +403,7 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
     }
     if job.comparison.is_empty() {
         if guard.missing && !(proof is .Listed(_)) {
-            require_new_destination(mut cli, job.remote_path, stage.remote_path, stage.size, proof, mut owned, creation_limit(before))?
+            require_new_destination(mut cli, job.remote_path, stage.remote_path, stage.size, proof, mut owned, creation_limit(before), .None, observed)?
         } else { check_remote_facts(mut cli, job.remote_path, guard, proof, mut owned)? }
     }
     // A LIST-only server has now confirmed the complete stage too.
@@ -1628,13 +1642,18 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
                     accept_range_peer(peers, move login, mut refused)
                 }
             }
-            for _ in start..count {
+            let held = if early is .Some(startup) { held_ranges(startup) } else { 0u64 }
+            let covered = if count > start { std.num.min(held, count - start) } else { 0u64 }
+            for _ in start + covered..count {
                 let peer = fork { try FtpClient.connect(cfg, feat) }
                 pending.push_linear(move peer)
             }
             let check = try prepare_ranged_target(cfg, feat, job, slot, slots, upload, verify_target, mut stage,
                                                   mut guard, mut first, carry, mut created, mut allocation)
             if check.is_err() || file_stopped(slot) { std.tasks.scope_token().cancel() }
+            if held > 0 && early is .Some(startup) {
+                accept_opening(startup, peers, covered, slot, slots, mut extra, mut refused)
+            }
             for task in move pending {
                 accept_range_peer(peers, std.tasks.Task.join_ok(move task), mut refused)
             }
@@ -1642,6 +1661,12 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         }
         if result is .Err(FtpError { msg }) { fail FtpError { msg } }
         if file_stopped(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+        if refused > 0 {
+            // Give back refused reservations while the other slices run.
+            let unused = std.num.min(extra, refused)
+            extra -= unused
+            let _ = slots.streams.fetch_sub(unused, .Release)
+        }
         let width = if refused == 0 { opts.streams_per_file } else { count - refused }
         let active = EngineOptions { streams_per_file: width, ..opts }
         if upload {
@@ -1653,7 +1678,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
     if upload {
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let cli = range_login(cfg, feat, .Some(carry))?
-        defer FtpClient.close(move cli)
+        errdefer FtpClient.close(move cli)
         if !allocation.is_empty() && !owns_unpublished(mut cli, stage, before, slots, slot, .Allocation(allocation.clone()))? {
             created = false
             fail FtpError { msg: "Partial upload changed during transfer. Left unchanged: ${stage.remote_path}" }
@@ -1678,6 +1703,7 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
         let strict: view str = if opts.verify_existing { source_sha } else { "" }
         publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, mut first, strict, mut created)?
+        save_range_login(carry, move cli)
     } else {
         let finalized = try finish_turbo_download(cfg, feat, stage, job, slot, slots, opts, first, guard, before, mut downloaded, received, .Some(carry))
         if finalized is .Err(FtpError { msg }) {
