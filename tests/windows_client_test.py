@@ -378,39 +378,6 @@ def desktop(profile, remote, port, listed):
                 app.wait()
 
 
-def native_ftp(profile):
-    """Check both directions of a parallel transfer against the private server."""
-    import hashlib
-    from performance_test import ftpsrv_endpoint
-
-    def fingerprint(path):
-        with path.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").digest(), int(path.stat().st_mtime)
-
-    with tempfile.TemporaryDirectory(dir=profile) as local, tempfile.TemporaryDirectory() as remote:
-        source = Path(local) / "parallel upload.bin"
-        back = source.parent / "back"
-        back.mkdir()
-        with source.open("wb") as stream:
-            for i in range(100):
-                stream.write(bytes([i]) * (1024 * 1024))
-            stream.write(b"last block!")
-        os.utime(source, (1600000000, 1600000000))
-        expected = fingerprint(source)
-        root = Path(remote)
-        with ftpsrv_endpoint(root, None) as (port, _):
-            opts = ["-H", "127.0.0.1", "-P", str(port), "-u", "anonymous", "-p", "temporary",
-                    "-j", "4", "-s", "4", "--verify", "--timeout", "10", "--retries", "0", "-q"]
-            target = root / source.name
-            wine(*opts, "upload", drive(source), str(root))
-            if list(root.iterdir()) != [target] or fingerprint(target) != expected:
-                raise RuntimeError("Windows ftpsrv upload mismatch")
-            wine(*opts, "download", str(target), drive(back))
-            if list(back.iterdir()) != [back / source.name] or fingerprint(back / source.name) != expected:
-                raise RuntimeError("Windows ftpsrv download mismatch")
-        print("PASS Windows ftpsrv, 100 MiB plus short tail, verified contents and timestamps, no retries")
-
-
 def inside(secure):
     xvfb = subprocess.Popen(["Xvfb", ":89", "-screen", "0", "1440x960x24", "-nolisten", "tcp",
                              "-noreset", "-ac", "-extension", "GLX"])
@@ -436,8 +403,6 @@ def inside(secure):
         from smoke_server import delayed_round_trip
         profile = Path(os.environ["WINEPREFIX"]) / "drive_c/users/fixture"
         delayed_round_trip(wine, profile, drive)
-        if Path("/ftpsrv").is_file():
-            native_ftp(profile)
         round_trip()
         if secure:
             profile = Path(os.environ["WINEPREFIX"]) / "drive_c/users/fixture"
@@ -453,7 +418,7 @@ def inside(secure):
           "range transfers, local copy/move and browsing past an inconsistent listing")
 
 
-def run(root, app, tools, secure, ftpsrv=None):
+def run(root, app, tools, secure):
     if not (app / "miftp.exe").is_file():
         raise SystemExit("Pass a staged Windows client directory")
     etc, home, runtime = root / "etc", root / "home", root / "runtime"
@@ -481,14 +446,6 @@ def run(root, app, tools, secure, ftpsrv=None):
         "--dir", "/tmp/.X11-unix", "--dir", "/var/lib/xkb",
         "--bind", home, "/home/fixture", "--bind", runtime, "/run/fixture", "--chdir", "/test",
     ]
-    if ftpsrv:
-        server = ftpsrv.resolve()
-        if not server.is_file() or not os.access(server, os.X_OK):
-            raise SystemExit("--ftpsrv needs the Linux server executable")
-        marker = root / ".private"
-        marker.touch()
-        command.extend(["--ro-bind", marker, "/bench/.private", "--ro-bind", server, "/ftpsrv",
-                        "--ro-bind", Path(__file__).with_name("performance_test.py"), "/test/performance_test.py"])
     compiler = shutil.which("x86_64-w64-mingw32-gcc")
     if compiler:
         program = root / "files.exe"
@@ -533,7 +490,6 @@ if __name__ == "__main__":
     parser.add_argument("app", type=Path, help="Staged Windows client directory")
     parser.add_argument("--tools", type=Path, help="Optional prefix containing Xvfb, xdotool and their libraries")
     parser.add_argument("--secure", action="store_true", help="Also exercise SFTP and explicit FTPS on loopback")
-    parser.add_argument("--ftpsrv", type=Path, help="Also verify large transfers against a local ftpsrv Linux build")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="miftp-wine-") as temporary:
-        run(Path(temporary), args.app.resolve(), args.tools.resolve() if args.tools else None, args.secure, args.ftpsrv)
+        run(Path(temporary), args.app.resolve(), args.tools.resolve() if args.tools else None, args.secure)

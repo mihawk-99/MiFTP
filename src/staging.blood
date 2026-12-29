@@ -234,14 +234,6 @@ priv fn owns_unpublished(mut cli: FtpClient, stage: FileJob, before: Option<std.
 {
     let folder = parent_remote_dir(stage.remote_path)
     let local = (try std.path.parent(stage.local_path)).ok() ?? "."
-    if proof is .Allocation(allocation) && !allocation.is_empty() && cli.long_rtt && reusable_range_login(cli) &&
-       stage.remote_path.starts_with("/") {
-        let .Some(reply) = recheck_range_path(mut cli, folder, stage.remote_path)? else { return false }
-        if reply.code != 250 { return false }
-        let entry = mlst_entry(reply, stage.remote_path)?
-        return !entry.is_dir && !entry.is_symlink && entry.size_known && entry.size == stage.size &&
-               listing_unique(entry) == allocation
-    }
     require_remote_folder(mut cli, folder)?
     let .Some(saved) = failed_upload_snapshot(mut cli, stage.remote_path)? else { return false }
     // Concurrent PSTOR streams update the timestamp independently. An
@@ -375,7 +367,7 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
         owned = false
         fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
     }
-    if !first.remote_parent.is_empty() { recheck_remote_folder(mut cli, first.remote_parent)? }
+    if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
     // Readbacks can complete on an old descriptor. Compare the current
     // temporary name with the one inspected before verification.
     // A legacy replacement already needs a full directory listing.
@@ -1508,7 +1500,7 @@ priv fn transfer_checked_file(
         else if guard.size is .Some(_) || guard.stamp is .Some(_) {
             check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)?
         } else if verify || first.retry_download { confirm_download_source(mut cli, job, slots, slot)? }
-        if !first.remote_parent.is_empty() { recheck_remote_folder(mut cli, first.remote_parent)? }
+        if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
         let _ = transfer_parent(job.local_path, first.local_parent)?
         // Resolve a conflict that already exists while the last write
         // still proves ownership. Publication checks the name again.
@@ -1528,18 +1520,19 @@ priv fn release_slices(slots: TransferSlots, mut extra: u64) {
     }
 }
 
-priv fn prepare_ranged_target(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: FileMeter,
-                             slots: TransferSlots, upload: bool, verify_target: bool, mut stage: FileJob,
-                             mut guard: RemoteGuard, mut first: AttemptGuard, carry: BrowserLogin,
-                             mut created: bool, mut allocation: str)
+priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
+                   upload: bool, opts: EngineOptions, mut first: AttemptGuard, mut extra: u64)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    let check_stage = upload && !stage.reuse_stage && job.comparison.is_empty() && !verify_target &&
-                      carry.session.with { mut held => held is .Some(cli) && cli.long_rtt && reusable_range_login(cli) }
-    if !job.comparison.is_empty() || verify_target || (!first.remote_parent.is_empty() && !check_stage) {
-        let cli = range_login(cfg, feat, .Some(carry))?
-        errdefer FtpClient.close(move cli)
-        if !first.remote_parent.is_empty() { recheck_remote_folder(mut cli, first.remote_parent)? }
+    validate_ftp_path(cfg, job.remote_path)?
+    let stage = stage_job(job, upload)
+    let before = attempt_local_guard(job, upload, mut first)?
+    let guard = if upload { remote_guard(job) } else { download_guard(job, before is .Some(_), opts.conflict) }
+    let verify_target = verify_replacement(feat, job, before is .Some(_), upload, opts)
+    if !job.comparison.is_empty() || verify_target || !first.remote_parent.is_empty() {
+        let cli = FtpClient.connect(cfg, feat)?
+        defer FtpClient.close(move cli)
+        if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
         if !job.comparison.is_empty() { check_sync_file(mut cli, job, upload, false, slots, slot)? }
         else if verify_target && upload { guard.digest = replacement_digest(mut cli, job, true, slots, slot)? }
         else if verify_target {
@@ -1549,104 +1542,22 @@ priv fn prepare_ranged_target(cfg: ServerConfig, feat: ServerFeatures, job: File
             }
             stage.expected_hash = first.remote.clone()
         }
-        save_range_login(carry, move cli)
     }
-    if upload {
-        let prep = range_login(cfg, feat, .Some(carry))?
-        errdefer FtpClient.close(move prep)
-        // Refuse a newly occupied scratch name before ALLOC can truncate it.
-        // Repeat the parent checks in the same read-only command group.
-        if check_stage {
-            let folder = parent_remote_dir(stage.remote_path)
-            let reply = recheck_range_path(mut prep, folder, stage.remote_path)?
-            if !(reply is .Some(info) && mlst_absent(prep.feat, info)) {
-                fail FtpError { msg: "Remote file appeared since listing or cannot be checked: ${stage.remote_path}" }
-            }
-        }
-        // ALLOC may truncate a previous checkpoint. A parallel upload
-        // restarts from zero, but must first confirm the same name.
-        if stage.reuse_stage {
-            let size = previous_stage(mut prep, stage, true, mut first, slots, slot)?
-            if size > 0 { claim_prefix(mut prep, stage, true, size, mut first, slots, slot)? }
-        }
-        prep.preallocate(stage.remote_path, stage.size)?
-        created = true
-        if prep.feat.mlst && (try upload_snapshot(mut prep, stage.remote_path)) is .Ok(.Some(saved)) {
-            allocation = saved.unique.clone()
-        }
-        save_range_login(carry, move prep)
-    }
-}
-
-priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>,
-                   upload: bool, opts: EngineOptions, mut first: AttemptGuard, mut extra: u64,
-                   carry: BrowserLogin, early: Option<view UploadStart>)
-    needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
-{
-    validate_ftp_path(cfg, job.remote_path)?
-    let stage = stage_job(job, upload)
-    let before = attempt_local_guard(job, upload, mut first)?
-    let guard = if upload { remote_guard(job) } else { download_guard(job, before is .Some(_), opts.conflict) }
-    let verify_target = verify_replacement(feat, job, before is .Some(_), upload, opts)
-    let created = false
-    let allocation = ""
-    errdefer {
-        discard_login(carry)
-        if upload && created { let _ = discard_interrupted_upload(cfg, feat, stage, before, slots, slot, allocation) }
-    }
-    // A failed Turbo job may have finished other slices. The failed
+    // A failed Turbo job may have finished several other slices. The failed
     // slices undid their own bytes. Remove the rest before rescheduling.
     errdefer { undo_bytes(slot, current, current.load(.Acquire)) }
-    let downloaded: Option<std.sys.Stat> = .None
-    errdefer { if !upload { discard_owned_download(cfg, stage.local_path, downloaded) } }
-    let received: Vec<ReceivedRange> = []
-    {
-        defer { release_slices(slots, mut extra) }
-        let peers = RangePeers {}
-        defer { end_range_peers(move peers) }
-        // A readback can outlast an idle login. Only warm peers during
-        // bounded metadata checks for a new, independently staged file.
-        let overlap = !verify_target && job.comparison.is_empty() && !stage.reuse_stage &&
-                      carry.session.with { mut parked => parked is .Some(cli) && cli.long_rtt }
-        let count = if overlap || early is .Some(_) { plan_slices(job.size, opts.streams_per_file, opts.chunk_threshold).len() }
-                    else { 1 }
-        let refused = 0u64
-        let result = scope {
-            let pending: Vec<std.tasks.Task<Result<FtpClient, FtpError>, std.tasks.NoError>> = Vec.new_linear()
-            let start = 1u64
-            if early is .Some(startup) {
-                let held = startup.range_peer.with { mut peer => std.mem.replace(mut peer, .None) }
-                if move held is .Some(login) {
-                    extra += 1
-                    start += 1
-                    accept_range_peer(peers, move login, mut refused)
-                }
-            }
-            for _ in start..count {
-                let peer = fork { try FtpClient.connect(cfg, feat) }
-                pending.push_linear(move peer)
-            }
-            let check = try prepare_ranged_target(cfg, feat, job, slot, slots, upload, verify_target, mut stage,
-                                                  mut guard, mut first, carry, mut created, mut allocation)
-            if check.is_err() || file_stopped(slot) { std.tasks.scope_token().cancel() }
-            for task in move pending {
-                accept_range_peer(peers, std.tasks.Task.join_ok(move task), mut refused)
-            }
-            check
-        }
-        if result is .Err(FtpError { msg }) { fail FtpError { msg } }
-        if file_stopped(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
-        let width = if refused == 0 { opts.streams_per_file } else { count - refused }
-        let active = EngineOptions { streams_per_file: width, ..opts }
-        if upload {
-            upload_single_turbo(cfg, feat, active, stage, before, slot, slots, current, mut created, allocation, carry, peers)?
-        } else {
-            received = download_single_turbo(cfg, before is .Some(_), mut downloaded, feat, active, stage, slot, slots, current, carry, peers)?
-        }
-    }
     if upload {
+        let created = false
+        let allocation = ""
+        errdefer {
+            if created { let _ = discard_interrupted_upload(cfg, feat, stage, before, slots, slot, allocation) }
+        }
+        {
+            defer { release_slices(slots, mut extra) }
+            upload_single_turbo(cfg, feat, opts, stage, before, slot, slots, current, mut created, mut allocation, mut first)?
+        }
         if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
-        let cli = range_login(cfg, feat, .Some(carry))?
+        let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
         if !allocation.is_empty() && !owns_unpublished(mut cli, stage, before, slots, slot, .Allocation(allocation.clone()))? {
             created = false
@@ -1673,7 +1584,15 @@ priv fn turbo_file(cfg: ServerConfig, feat: ServerFeatures, job: FileJob, slot: 
         let strict: view str = if opts.verify_existing { source_sha } else { "" }
         publish_upload(mut cli, stage, job, before, guard, mut pending, slots, slot, mut first, strict, mut created)?
     } else {
-        let finalized = try finish_turbo_download(cfg, feat, stage, job, slot, slots, opts, first, guard, before, mut downloaded, received, .Some(carry))
+        let downloaded: Option<std.sys.Stat> = .None
+        errdefer { discard_owned_download(cfg, stage.local_path, downloaded) }
+        let result = try download_single_turbo(cfg, before is .Some(_), mut downloaded, feat, opts, stage, slot, slots, current)
+        release_slices(slots, mut extra)
+        let received = match move result {
+            .Ok(parts) => move parts,
+            .Err(FtpError { msg }) => fail FtpError { msg },
+        }
+        let finalized = try finish_turbo_download(cfg, feat, stage, job, slot, slots, opts, first, guard, before, mut downloaded, received)
         if finalized is .Err(FtpError { msg }) {
             if file_cancelled(slot) && downloaded is .None {
                 fail FtpError { msg: "Cancelled. Could not confirm the partial download. Left unchanged: ${stage.local_path}" }
@@ -1705,8 +1624,7 @@ priv fn owns_turbo_bytes(fd: std.os.Fd, st: std.sys.Stat, approved: str, receive
 
 priv fn finish_turbo_download(cfg: ServerConfig, feat: ServerFeatures, stage: FileJob, job: FileJob, slot: FileMeter, slots: TransferSlots,
                               opts: EngineOptions, first: AttemptGuard, guard: RemoteGuard, before: Option<std.sys.Stat>,
-                              mut downloaded: Option<std.sys.Stat>, received: Vec<ReceivedRange> = [],
-                              carry: Option<view BrowserLogin> = .None)
+                              mut downloaded: Option<std.sys.Stat>, received: Vec<ReceivedRange> = [])
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
@@ -1735,24 +1653,23 @@ priv fn finish_turbo_download(cfg: ServerConfig, feat: ServerFeatures, stage: Fi
                 fail FtpError { msg: "SHA-256 differs from the approved source: ${stage.remote_path}" }
             }
         } else {
-            let cli = range_login(cfg, feat, carry)?
-            errdefer FtpClient.close(move cli)
+            let cli = FtpClient.connect(cfg, feat)?
+            defer FtpClient.close(move cli)
             let source_sha = ""
             verify_sha256_parallel(mut cli, fd, stage.remote_path, stage.size, stage.expected_hash, slots, slot, mut source_sha)?
             if stage.comparison.is_empty() && guard.size is .None {
                 confirm_download_source(mut cli, stage, slots, slot)?
             }
-            if carry is .Some(pool) { save_range_login(pool, move cli) } else { FtpClient.close(move cli) }
         }
         downloaded = .Some(st)
     }
     if !wait_ready(slots, slot) { fail FtpError { msg: "Cancelled" } }
     if !job.comparison.is_empty() || guard.size is .Some(_) || !first.remote_parent.is_empty() {
-        let cli = range_login(cfg, feat, carry)?
+        let cli = FtpClient.connect(cfg, feat)?
         defer FtpClient.close(move cli)
         if !job.comparison.is_empty() { check_sync_file(mut cli, job, false, true, slots, slot)? }
         else { check_remote_guard(mut cli, job.remote_path, guard, .None, slots, slot)? }
-        if !first.remote_parent.is_empty() { recheck_remote_folder(mut cli, first.remote_parent)? }
+        if !first.remote_parent.is_empty() { require_remote_folder(mut cli, first.remote_parent)? }
     }
     let _ = transfer_parent(job.local_path, first.local_parent)?
     if verified {
