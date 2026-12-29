@@ -5,16 +5,57 @@
 """Run an isolated round trip using only the final release file."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from build import VERSION, check_help
 from smoke_server import delayed_round_trip, serving
+
+
+def check_clean(installed, scratch):
+    work = scratch.parent
+    unexpected = [p.relative_to(work) for p in installed.parent.iterdir() if p != installed]
+    for folder in scratch.glob("MiFTP-*"):
+        unexpected.append(folder.relative_to(work))
+        unexpected.extend(p.relative_to(work) for p in folder.rglob("*"))
+    if unexpected or not installed.is_file():
+        raise ValueError(f"Portable cleanup failed. Installed file present: {installed.is_file()}. "
+                         f"Unexpected paths: {unexpected[:12]}")
+
+
+def check_windows_cleanup(run, scratch):
+    # A real Windows read handle prevents deletion. Keep it open past
+    # child exit, synchronizing on an earlier entry in the cleanup order.
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(15)
+        task = pool.submit(run, "-H", "127.0.0.1", "-P", str(listener.getsockname()[1]),
+                           "-u", "fixture", "-p", "fixture", "--retries", "0", "--timeout", "5",
+                           "ls", "/", failure="Unexpected FTP greeting: 421")
+        with listener.accept()[0] as peer:
+            bundle, = scratch.glob("MiFTP-*")
+            marker = bundle / "licenses/miftp/LICENSE"
+            if not marker.is_file():
+                raise AssertionError("Missing portable license before cleanup")
+            with (bundle / "bin/assets/sol/butterfly.png").open("rb"):
+                peer.sendall(b"421 Service not available\r\n")
+                peer.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + 10
+                while marker.exists():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Windows launcher did not begin cleanup")
+                    time.sleep(.01)
+                time.sleep(.25)
+        task.result()
 
 
 def check_font_rules(cmd, app, work, env):
@@ -160,8 +201,11 @@ def smoke_release(binary, secure=False, native=False):
         if secure:
             from secure_smoke import check_protocols
             check_protocols(cmd, app, env, work, remote, back)
-        if list(app.iterdir()) != [installed] or list(scratch.glob("MiFTP-*")):
-            raise ValueError("Portable build left unexpected files")
+        check_clean(installed, scratch)
+        if sys.platform == "win32":
+            check_windows_cleanup(run, scratch)
+            check_clean(installed, scratch)
+            print("PASS Windows launcher cleaned up after a 250 ms file lock and preserved the CLI error")
         print(f"PASS {binary.name} standalone version, CLI, Unicode FTP upload and download, dates, cleanup")
 
 

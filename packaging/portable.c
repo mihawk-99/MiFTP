@@ -89,8 +89,34 @@ static const letter *location(const char *name) {
 }
 
 static int make_folder(const letter *dir) { return CreateDirectoryW(dir, NULL); }
-static void remove_folder(const letter *dir) { RemoveDirectoryW(dir); }
-static void erase(const letter *file) { DeleteFileW(file); }
+
+// A file can still be open briefly after the child exits. Retry only
+// this launch's manifest entries, with one wait budget for the whole tree.
+static void discard(const letter *entry, int directory) {
+    static ULONGLONG deadline;
+    DWORD delay = 10;
+    for (;;) {
+        if (directory ? RemoveDirectoryW(entry) : DeleteFileW(entry)) return;
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return;
+        int transient = error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ||
+                        error == ERROR_ACCESS_DENIED || error == ERROR_USER_MAPPED_FILE ||
+                        error == ERROR_DELETE_PENDING || (directory && error == ERROR_DIR_NOT_EMPTY);
+        ULONGLONG now = GetTickCount64();
+        if (!deadline) deadline = now + 2000;
+        if (!transient || now >= deadline) {
+            fprintf(stderr, "MiFTP could not remove temporary %ls (Windows error %lu).\n",
+                    entry == base ? L"directory" : entry + wcslen(base) + 1, error);
+            return;
+        }
+        DWORD remaining = (DWORD)(deadline - now);
+        Sleep(delay < remaining ? delay : remaining);
+        if (delay < 160) delay *= 2;
+    }
+}
+
+static void remove_folder(const letter *dir) { discard(dir, 1); }
+static void erase(const letter *file) { discard(file, 0); }
 
 static int write_file(const letter *file, const void *data, unsigned long size, int executable) {
     (void)executable;

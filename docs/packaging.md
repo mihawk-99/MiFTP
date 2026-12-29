@@ -30,6 +30,8 @@ If GitHub cannot assign a hosted runner, the [recovery workflow](../.github/work
 
 When all three attempts miss a runner, the next push to `main` can restore one missed preview using updated build tools. It checks the ten most recent main pushes and requires a missing preview tag, a commit in the current branch history, changed packaging or build instructions, and a confirmed runner shortage on every attempt. That commit goes through the full build and test process again. Later pushes do not keep retrying it. A failure to read the build history leaves the current push free to build.
 
+If the Windows packaging step fails, a launcher fix on the next main push can restore that preview. The application inputs must be identical, the preview tag must be missing and the Windows job must have failed during linking or testing. Both revisions share a new build that must pass every platform check.
+
 The publisher can also recover an older revision when every platform passed but GitHub refused to publish it after the workflows changed. Only the next main push can select that revision, and only when the publishing code changed. It uses the previous job results to choose the source. Every download must pass the new run’s checks. A failed publication leaves the other releases free to publish.
 
 Each runner moves a copy of its finished download into an empty folder, loads the artwork and replays desktop gestures through SDL. After the headless rendering test it opens a platform window using X11 under Xvfb, Windows or Cocoa. The checks cover file selection by letter, Shift, Unicode, dragging and cancelling, settings and queue tabs. Each download must preserve bytes and dates in FTP, handle native line endings in Auto and ASCII, reject untrusted FTPS and SFTP servers before login and complete verified uploads and downloads on loopback. Linux also exercises the menus on a virtual display.
@@ -43,6 +45,8 @@ Preview tags include the version, source time in UTC, commit count and full sour
 To rebuild a failed preview after a packaging fix, use **Actions → MiFTP prereleases → Run workflow** and enter the full source commit SHA. The workflow checks that it belongs to the selected branch and uses that revision’s application, resources, dependency lock and tests with the current packaging tools.
 
 To test the release gates locally, run `python3 packaging/prerelease_test.py`. To test a finished file, install pyftpdlib and run `python3 packaging/portable_test.py /path/to/MiFTP-linux-x86_64`. Add `--secure` with AsyncSSH, cryptography and pyOpenSSL installed to exercise encrypted connections. Add `--native` to open and test a window on the current Windows, macOS or X11 desktop. On a headless Linux machine use `xvfb-run -a` before the command. The test uses loopback and a disposable profile. You can run `./MiFTP-linux-x86_64 check-desktop` without connecting to a server or opening your saved queue.
+
+On Windows, the launcher allows up to two seconds in total for temporary file locks to clear after the app exits. It reports any files it cannot remove and preserves the app’s exit status. The Windows release test holds an extracted asset open for 250 ms during cleanup and checks that the temporary folder disappears.
 
 ### Publisher signing
 

@@ -14,15 +14,19 @@ MAX_ATTEMPTS = 3
 NO_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
 
 
-def eligible(run, repo, *, exhausted=False):
-    attempts = (MAX_ATTEMPTS,) if exhausted else range(1, MAX_ATTEMPTS)
+def push_attempt(run, repo, attempts):
     return (run.get("path") == ".github/workflows/prerelease.yml" and
-            run.get("event") == "push" and run.get("status") == "completed" and
-            run.get("conclusion") == "failure" and
+            run.get("event") == "push" and
             (run.get("head_repository") or {}).get("full_name") == repo and
             type(run.get("id")) is int and run["id"] > 0 and
             type(run.get("run_attempt")) is int and run["run_attempt"] in attempts and
             re.fullmatch("[0-9a-f]{40}", run.get("head_sha", "")) is not None)
+
+
+def eligible(run, repo, *, exhausted=False):
+    attempts = (MAX_ATTEMPTS,) if exhausted else range(1, MAX_ATTEMPTS)
+    return (run.get("status") == "completed" and run.get("conclusion") == "failure" and
+            push_attempt(run, repo, attempts))
 
 
 def pages(path):
@@ -86,6 +90,37 @@ def missed_publication(run, repo, head):
     return source
 
 
+def missed_package(run, repo, head):
+    """Share a fresh build after fixing the launcher for the exact same app."""
+    if not push_attempt(run, repo, range(1, MAX_ATTEMPTS + 1)):
+        return None
+    # A failed platform blocks publication even while another runner is queued.
+    if (run.get("status"), run.get("conclusion")) not in (
+            ("completed", "failure"), ("queued", None), ("in_progress", None)):
+        return None
+    prior = run["head_sha"]
+    if (prior == head or subprocess.run(["git", "merge-base", "--is-ancestor", prior, head]).returncode or
+            subprocess.run(["git", "diff", "--quiet", prior, head, "--", "packaging/portable.c"]).returncode != 1 or
+            subprocess.check_output(["git", "tag", "--list", "preview-" + prior, "v*-preview.*.g" + prior])):
+        return None
+    # The runner-recovery workflow checks out only this file, so load the
+    # build grouping logic only during source selection in the full checkout.
+    from preview_source import inputs
+    if inputs(prior) != inputs(head):
+        return None
+    path = f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
+    jobs = [job for page in pages(path) for job in page["jobs"]]
+    if any(job["conclusion"] not in (None, "skipped", "success", "failure") for job in jobs):
+        return None
+    for job in jobs:
+        if (job["run_id"] == run["id"] and job["status"] == "completed" and job["conclusion"] == "failure"
+                and job["name"].startswith(f"preview ({prior}) / windows (")
+                and any(s["name"] == "Link and test the one-file Windows app" and s["conclusion"] == "failure"
+                        for s in job.get("steps", []))):
+            return prior
+    return None
+
+
 def missed_push(repo, current_id, head):
     """Give one missed main preview a single chance on a newer build recipe."""
     path = f"repos/{repo}/actions/workflows/prerelease.yml/runs?branch=main&event=push&per_page=10"
@@ -110,7 +145,7 @@ def missed_push(repo, current_id, head):
             return sha
     # Only the immediately preceding main push can qualify. Use its job
     # metadata for selection only. No artifacts from the failed run are read.
-    return missed_publication(pushes[1], repo, head)
+    return missed_package(pushes[1], repo, head) or missed_publication(pushes[1], repo, head)
 
 
 def recover(event, repo):

@@ -20,6 +20,7 @@ import preview_source
 import retry_preview
 import sign_macos
 from portable import manifest
+from portable_test import check_clean
 from prerelease import ASSETS, download_links, prepare, preview_name, publish, publish_build, pushed, release_files, revisions
 from smoke_server import serving
 
@@ -303,6 +304,58 @@ class BuildIdentity(unittest.TestCase):
         self.source = self.commit("README.md", "original")
         self.builder = self.commit(".github/workflows/file")
         self.repo = "local/test"
+
+    def test_fixed_launcher_can_share_a_new_build_after_a_windows_package_failure(self):
+        old = dict(event="push", path=".github/workflows/prerelease.yml", id=23, head_branch="main",
+                   status="completed", conclusion="failure", run_attempt=1, head_sha=self.builder,
+                   head_repository={"full_name": self.repo})
+        failure = dict(run_id=23, status="completed", conclusion="failure",
+                       name=f"preview ({self.builder}) / windows (windows-11-arm, windows-arm64)",
+                       steps=[dict(name="Link and test the one-file Windows app", conclusion="failure")])
+        head = self.commit("packaging/portable.c")
+
+        def candidate(run=old, failed=failure, commit=head, other=None):
+            with patch.object(retry_preview, "pages", return_value=[
+                    dict(jobs=[other or dict(run_id=23, status="queued", conclusion=None)]),
+                    dict(jobs=[failed])]):
+                return retry_preview.missed_package(run, self.repo, commit)
+
+        prior = candidate()
+        self.assertEqual(prior, self.builder)
+        self.assertEqual(preview_source.builds([head, prior], head),
+                         [dict(commit=head, additional=json.dumps([prior]))])
+        self.assertEqual(candidate(run=dict(old, status="queued", conclusion=None)), prior)
+        for change in (dict(conclusion="cancelled"), dict(event="workflow_dispatch"),
+                       dict(head_repository={"full_name": "another/project"})):
+            self.assertIsNone(candidate(run=dict(old, **change)))
+        for change in (dict(run_id=59), dict(name="a different job"), dict(steps=[]),
+                       dict(status="in_progress", conclusion=None)):
+            self.assertIsNone(candidate(failed=dict(failure, **change)))
+        self.assertIsNone(candidate(other=dict(run_id=23, status="completed", conclusion="cancelled")))
+        self.assertIsNone(candidate(run=dict(old, head_sha=self.source), commit=self.builder))
+        self.assertIsNone(candidate(commit=self.commit("src/file")))
+        self.git("tag", "v1-preview.1.g" + prior, prior)
+        self.assertIsNone(candidate())
+
+    def test_cleanup_reports_leftovers_and_missing_program(self):
+        app, scratch = Path("app"), Path("scratch")
+        app.mkdir()
+        scratch.mkdir()
+        exe = app / "MiFTP.exe"
+        exe.touch()
+        check_clean(exe, scratch)
+        for extra in (app / "unexpected.dll", scratch / "MiFTP-test/bin/locked.dll"):
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, extra.name):
+                check_clean(exe, scratch)
+            self.assertTrue(extra.is_file())
+            extra.unlink()
+        with self.assertRaisesRegex(ValueError, "MiFTP-test"):
+            check_clean(exe, scratch)
+        exe.unlink()
+        with self.assertRaisesRegex(ValueError, "Installed file present: False"):
+            check_clean(exe, scratch)
 
     def test_group_only_matching_application_inputs_and_prefer_the_current_push(self):
         head = self.commit("packaging/file")
