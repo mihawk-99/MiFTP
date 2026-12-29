@@ -237,12 +237,21 @@ void miftp_ack_control(int fd)
 }
 #endif
 
-// A blocking FTP data socket gets one 100 ms interval per call.
+// A blocking FTP data socket gets one 100 ms interval per call. Windows
+// reports an expired interval as WSAETIMEDOUT, not as a retryable
+// EWOULDBLOCK, so there it has to outlast an ordinary stall.
 int miftp_data_timeout(uint64_t handle, uint8_t sending)
 {
     int option = sending ? SO_SNDTIMEO : SO_RCVTIMEO;
 #ifdef _WIN32
-    DWORD ms = 100;
+    if (sending) {
+        // The default 64 KiB buffer holds a single write. The socket then
+        // stays unwritable until the peer acknowledges all of it, which a
+        // delayed ACK can hold back for 100 ms. Keep several writes queued.
+        const int bytes = 1024 * 1024;
+        (void)setsockopt((SOCKET)handle, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof bytes);
+    }
+    DWORD ms = 30000;
     return setsockopt((SOCKET)handle, SOL_SOCKET, option, (const char *)&ms, sizeof ms);
 #else
     if (handle > INT_MAX) return -1;
