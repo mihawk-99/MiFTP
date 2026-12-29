@@ -330,8 +330,9 @@ priv fn omit_folder_files(mut cli: FtpClient, mut upload: FolderUpload, slot: Fi
 }
 
 priv fn finish_folder_upload(mut cli: FtpClient, mut upload: FolderUpload, slot: FileMeter, slots: TransferSlots,
-                             pool: BranchPool, quota: SiteQuota, move omitted: std.Map<u64, str>) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+                             pool: BranchPool, quota: SiteQuota, move omitted: std.Map<u64, str>,
+                             retries: u64, mut used: u64) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if !omitted.is_empty() { omit_folder_files(mut cli, mut upload, slot, slots, move omitted)? }
     let dir = upload.folder.local
@@ -350,7 +351,15 @@ priv fn finish_folder_upload(mut cli: FtpClient, mut upload: FolderUpload, slot:
             check_local_guard(std.path.join(dir, upload.files[i].name), .Some(upload.sources[i]))?
         }
         if folder_identity(dir)? != upload.parent { fail FtpError { msg: "Local folder changed: $dir" } }
-        verify_branches(mut cli, mut upload, pool, slot, slots, quota)?
+        // A slow or disconnected final listing must not replay a single
+        // STOR, cancelled-child deletion or rename. Reconnect only for a
+        // transient read failure and recheck both trees from the start.
+        if move (try verify_branches(mut cli, mut upload, pool, slot, slots, quota)) is .Err(FtpError { msg }) {
+            if used >= retries || !transient_connection(msg) { fail FtpError { msg } }
+            wait_folder_ready(slot, slots)?
+            retry_scanner(mut cli, retries, mut used)?
+            continue
+        }
         if deferred_file(slot) || slots.limit.load(.Acquire) == 0 { continue }
         if file_cancelled(slot) { fail FtpError { msg: "Cancelled" } }
         return upload.published || publish_upload_folder(mut cli, upload.folder, slot, slots)?
@@ -368,9 +377,11 @@ priv fn commit_folder_upload(job: SolJob, move upload: FolderUpload, slot: FileM
         .Some(last) => move last,
         .None => move scan_connection(job.cfg, job.feat, job.opts.max_retries)?,
     }
+    let used = 0u64
     loop {
         let left = std.mem.replace(mut omitted, std.Map.new<u64, str>())
-        let result = try finish_folder_upload(mut cli, mut upload, slot, slots, pool, quota, move left)
+        let result = try finish_folder_upload(mut cli, mut upload, slot, slots, pool, quota, move left,
+                                              job.opts.max_retries, mut used)
         if result is .Ok(true) { break }
         // Never leave a pending RNFR on a reusable session. A pause
         // at this boundary resumes from a fresh inventory and login.

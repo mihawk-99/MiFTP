@@ -85,6 +85,7 @@ def check_imports(sources, target):
     # On LP64 stat_ex forwards the same SftpAttrs as readdir_ex by reference.
     if windows:
         expected["miftp_win_prepare"] = "i32 (i64)"
+        expected["miftp_win_tune_upload"] = "i32 (i64)"
         expected["miftp_win_send"] = "i32 (i64, ptr, i32)"
         expected["miftp_win_recv"] = "i32 (i64, ptr, i32)"
         expected["miftp_win_wait"] = "i32 (i64, i8, i8)"
@@ -115,7 +116,7 @@ def check_imports(sources, target):
             errors.append(f"{name} struct expected ({fields}), got {sorted(records.get(name, []))}")
     if not windows and "miftp_dialog_taskbar" in imports:
         errors.append("unexpected Windows taskbar binding")
-    if {"miftp_ack_control", "miftp_bulk_receiver"} & set(imports):
+    if {"miftp_ack_control", "miftp_bulk_receiver", "miftp_bulk_sender", "miftp_pace_upload"} & set(imports):
         errors.append("unexpected Linux TCP binding")
     for name in ("renameat2", "statvfs", "fchmodat"):
         if name in imports:

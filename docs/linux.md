@@ -141,6 +141,11 @@ python3 tests/upload_status_test.py
 # Optional crash recovery checks. Use separate disposable loopback networks.
 MIFTP_LARGE_TESTS=1 python3 tests/folder_upload_test.py -k large_upload_recovery
 MIFTP_MILLION_TESTS=1 python3 tests/folder_upload_test.py -k large_upload_recovery
+MIFTP_MILLION_TESTS=1 MIFTP_INTERRUPT_INVENTORY=1 python3 tests/folder_upload_test.py -k large_upload_recovery
+# Use a fresh loopback namespace and a private X11 display for each endurance run.
+python3 tests/endurance_test.py --cycles 10 --interrupt-every 3
+python3 tests/endurance_test.py --seconds 21600 --control-ms 19 --interrupt-every 53
+python3 tests/endurance_test.py --seconds 74400 --ftps --control-ms 8 --interrupt-every 97
 python3 tests/publication_test.py
 python3 tests/browsing_test.py
 python3 tests/proxy_test.py
@@ -163,6 +168,10 @@ BLOOD_NO_VERDICT_CACHE=1 MIFTP_TEST_DIR="$PWD/build/previews" blood test
 The wide download and upload tests reach the 4,096-file handoff between discovery and transfers. The upload tests enforce a login limit of one or four with retries disabled. The single-login download test allows one retry. To repeat the 4,100-file FTPS trust-change test, use `MIFTP_LARGE_TESTS=1 python3 tests/secure_test.py --ftps`. The [desktop benchmarks](scale.md#working-with-a-million-visible-rows) have separate X11 and disk requirements.
 
 Use `MIFTP_LARGE_TESTS=1 python3 tests/restart_test.py` to interrupt uploads and downloads during a scan of 4,200 files and one pending subfolder. It checks nine pages of saved child records, verifies the copies on disk and checks that completed files stay untouched.
+
+The million-file test needs space for both trees and the queue journal. Allow at least 12 GiB of free space and over two million free inodes in the temporary filesystem. Set `MIFTP_INTERRUPT_INVENTORY=1` to drop the control connection during the final directory check after recovery. This variant uses the desktop's normal timeout and retry budget and checks that the upload needs only one rename and no repeated file writes.
+
+The endurance test keeps one desktop open, uploads and downloads generated files, and checks the bytes, modification times and saved queue. A short run with `--cycles` checks the setup before a longer run with `--seconds`. The server pauses every seventh round trip. The optional interruption drops the first download on the chosen interval. The FTPS variant generates a temporary certificate for its loopback server. The test prints progress and Linux process statistics once a minute and the number of saved transfers after a clean exit.
 
 The optional Dolphin tests run inside a private session bus and temporary home. Use `python3 tests/native_drop_test.py` for X11 with Xvfb, xauth and xdotool. Add `--wayland` for a virtual KWin with qdbus6, pkg-config, a C++20 compiler, Qt 6 and KWaylandClient. Add `--folders` to include empty and nested directories, or `--slow` to delay the file data past mouse release. Use `--portable` to exercise the local file path fallback.
 

@@ -5,9 +5,10 @@
 
 import logging
 import os
+from pathlib import Path
 import signal
 import socket
-import threading
+import sys
 import time
 import unittest
 
@@ -18,6 +19,9 @@ from pyftpdlib.log import config_logging
 from pyftpdlib.servers import FTPServer
 
 from accessibility_test import DesktopTest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
+from smoke_server import serving
 
 
 class BrowseTest(DesktopTest):
@@ -52,6 +56,7 @@ class BrowseTest(DesktopTest):
             elif self._testMethodName.endswith("_empty"):
                 (self.folder / "photos").rmdir()
         self.commands = []
+        self.sessions = []
         self.requests = []
         self.listed = []
         self.closed = 0
@@ -72,6 +77,8 @@ class BrowseTest(DesktopTest):
 
             def on_connect(self):
                 self.active_test = True
+                self.history = []
+                case.sessions.append(self.history)
 
             def handle_max_cons_per_ip(self):
                 case.rejected += 1
@@ -79,6 +86,7 @@ class BrowseTest(DesktopTest):
 
             def pre_process_command(self, line, cmd, arg):
                 case.commands.append(cmd)
+                self.history.append(cmd)
                 if cmd in ("MLSD", "LIST", "NLST") or (case.wan and cmd in ("STAT", "MLST")):
                     case.requests.append((cmd, arg))
                 if case.root_changes and cmd == "LIST" and arg == "/":
@@ -124,6 +132,28 @@ class BrowseTest(DesktopTest):
                     (case.folder / "sample.bin").rename(case.folder / "changed.bin")
                     (case.folder / "sample.bin").symlink_to("changed.bin")
                     case.invalid = None
+                if cmd == "STAT" and case.invalid == "incomplete_status":
+                    return self.respond("150 Status still pending.")
+                if cmd == "MLSD" and "STAT" in case.commands:
+                    if case.invalid == "reset_passive":
+                        case.invalid = None
+                        return self.respond("425 Use PASV again.")
+                    if case.invalid == "changed_after_status":
+                        (case.folder / "sample.bin").write_bytes(b"another writer")
+                        case.invalid = None
+                if cmd == "STOR" and case.invalid == "refuse_store":
+                    return self.respond("550 Cannot create file.")
+                if cmd == "STOR" and case.invalid in ("need_connect", "refuse_after_create"):
+                    if case.invalid == "refuse_after_create":
+                        (case.folder / os.path.basename(arg)).write_bytes(b"keep this")
+                    case.invalid = None
+                    return self.respond("425 Data connection required.")
+                if cmd == "STOR" and case.invalid == "lost_store":
+                    # A dropped reply must not authorize another STOR over
+                    # an unrecognized occupant of the private stage name.
+                    (case.folder / os.path.basename(arg)).write_bytes(b"keep this")
+                    case.invalid = None
+                    return self.close()
                 if cmd == "EPSV" and case.invalid == "passive":
                     self.respond("invalid reply: 421 now")
                     return
@@ -189,20 +219,13 @@ class BrowseTest(DesktopTest):
         # The server releases its slot at close. on_disconnect can run after
         # a replacement has already been accepted in the same poll cycle.
         self.server.max_cons_per_ip = 1
-        self.thread = threading.Thread(target=self.server.serve_forever, args=(.02,), daemon=True)
-        self.thread.start()
-        self.addCleanup(self.stop_server)
+        port = self.enterContext(serving(self.server))
         for value in ("127.0.0.1", "tester", "temporary"):
             self.tool("type", value)
             self.tool("key", "Tab")
-        self.tool("type", str(self.server.socket.getsockname()[1]))
+        self.tool("type", str(port))
         self.tool("key", "Return")
         self.wait_for(lambda: len(self.listed) == 1)
-
-    def stop_server(self):
-        self.server.close_all()
-        self.thread.join(2)
-        self.assertFalse(self.thread.is_alive())
 
     def wait_for(self, condition):
         deadline = time.monotonic() + 10
@@ -287,10 +310,17 @@ class BrowseTest(DesktopTest):
         self.wait_for(lambda: (self.folder / "sample.bin").is_file())
         self.assertEqual((self.folder / "sample.bin").read_bytes(), b"original")
         before = self.commands[:self.commands.index("STOR")]
+        probe = before.index("STAT")
+        self.assertEqual(before[probe - 1:probe + 2], ["EPSV", "STAT", "MLSD"])
+        # A name probe is only a hint. Both views must follow it, and
+        # the source and destination must still agree at publication.
+        self.assertLess(before.index("MLST"), probe)
         self.assertEqual(before.count("MLSD"), 2, before)
         self.assertEqual(before.count("LIST"), 1, before)
-        self.assertEqual(before.count("STAT"), 2, before)
+        self.assertEqual(before.count("STAT"), 1, before)
         self.assertEqual(before.count("MLST"), 1, before)
+        store = self.commands.index("STOR")
+        self.assertEqual(self.commands[store:store + 6], ["STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"])
 
     def test_wan_upload_new_file(self):
         self.wan_upload_to_new_name()
@@ -298,14 +328,89 @@ class BrowseTest(DesktopTest):
     def test_wan_upload_empty(self):
         self.wan_upload_to_new_name()
 
+    def test_wan_upload_status_invalidates_passive_socket(self):
+        self.invalid = "reset_passive"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: (self.folder / "sample.bin").is_file())
+        probe = self.commands.index("STAT")
+        self.assertEqual(self.commands[probe:probe + 6], ["STAT", "MLSD", "EPSV", "MLSD", "EPSV", "LIST"])
+        self.assertEqual(self.commands.count("STOR"), 1)
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"original")
+
+    def test_wan_upload_incomplete_status_stops_before_listing(self):
+        self.invalid = "incomplete_status"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.closed > 0)
+        # Failure may trigger a display refresh on a fresh login. Never
+        # reuse the connection still awaiting a status completion.
+        self.assertEqual(self.sessions[0][-1], "STAT", self.sessions)
+        self.assertNotIn("STOR", self.commands)
+
+    def test_wan_upload_denied_status_gets_a_second_data_listing(self):
+        self.invalid = "status_disabled"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: (self.folder / "sample.bin").is_file())
+        probe = self.commands.index("STAT")
+        self.assertEqual(self.commands[probe:probe + 4], ["STAT", "MLSD", "EPSV", "LIST"])
+        self.assertEqual(self.commands.count("STOR"), 1)
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"original")
+
+    def test_wan_upload_destination_arrives_between_control_and_data(self):
+        self.invalid = "changed_after_status"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.closed > 0)
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"another writer")
+        self.assertNotIn("STOR", self.commands)
+
+    def test_wan_upload_refused_store_is_never_published(self):
+        self.invalid = "refuse_store"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.closed > 0)
+        self.assertEqual(self.commands.count("STOR"), 1)
+        self.assertNotIn("RNFR", self.commands)
+        self.assertEqual(list(self.folder.iterdir()), [self.folder / "photos"])
+
+    def test_wan_upload_lost_store_reply_preserves_unknown_stage(self):
+        self.invalid = "lost_store"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.commands.count("USER") > 1 and self.closed > 1)
+        self.assertEqual(self.commands.count("STOR"), 1)
+        self.assertNotIn("DELE", self.commands)
+        self.assertNotIn("RNFR", self.commands)
+        self.assertFalse((self.folder / "sample.bin").exists())
+        self.assertEqual([p.read_bytes() for p in self.folder.glob(".miftp-*.part")], [b"keep this"])
+
+    def test_wan_upload_connect_first_server_rechecks_on_fresh_login(self):
+        self.invalid = "need_connect"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: (self.folder / "sample.bin").is_file())
+        self.assertEqual(self.sessions[0][-1], "STOR", self.sessions)
+        first = self.commands.index("STOR")
+        again = self.commands.index("STOR", first + 1)
+        self.assertIn("USER", self.commands[first:again])
+        self.assertTrue({"MLST", "LIST"} & set(self.commands[first:again]), self.commands)
+        self.assertNotIn("DELE", self.commands)
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"original")
+
+    def test_wan_upload_connect_refusal_cannot_replace_a_surprise_stage(self):
+        self.invalid = "refuse_after_create"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.commands.count("USER") > 1 and self.closed > 1)
+        self.assertEqual(self.commands.count("STOR"), 1)
+        self.assertNotIn("DELE", self.commands)
+        self.assertNotIn("RNFR", self.commands)
+        self.assertFalse((self.folder / "sample.bin").exists())
+        self.assertEqual([p.read_bytes() for p in self.folder.glob(".miftp-*.part")], [b"keep this"])
+
     def test_wan_upload_ambiguous_reply_rechecks_directory(self):
         self.invalid = "unknown_missing"
         self.tool("key", "Left", "End", "Return")
         self.wait_for(lambda: (self.folder / "sample.bin").is_file())
         before = self.commands[:self.commands.index("STOR")]
-        self.assertIn("MLST", before)
+        self.assertEqual(before.count("MLST"), 1, before)
         self.assertEqual(before.count("MLSD"), 3, before)
-        self.assertEqual(before.count("LIST"), 2, before)
+        self.assertEqual(before.count("LIST"), 3, before)
+        self.assertNotIn("STAT", before)
 
     def test_wan_upload_late_arrival_prevents_staging(self):
         self.invalid = "arrived"
@@ -361,15 +466,12 @@ class BrowseTest(DesktopTest):
 
         Second.authorizer.add_user("second", "temporary", str(remote), perm="elr")
         server = FTPServer(("127.0.0.1", 0), Second, ioloop=IOLoop())
-        thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 2)
-        self.addCleanup(server.close_all)
+        port = self.enterContext(serving(server))
         self.tool("key", "ctrl+t")
         for value in ("127.0.0.1", "second", "temporary"):
             self.tool("type", value)
             self.tool("key", "Tab")
-        self.tool("type", str(server.socket.getsockname()[1]))
+        self.tool("type", str(port))
         self.tool("key", "Return")
         self.wait_for(lambda: ("XQUOTA", "") in other)
         return other

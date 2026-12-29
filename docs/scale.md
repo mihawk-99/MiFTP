@@ -3,6 +3,18 @@
 
 # Large desktop queues
 
+## Losing a connection after the last of a million files
+
+On December 29 we stopped the Linux desktop after 64 uploads, reopened its saved queue with eight workers, then cut the FTP control connection during the last directory check. At that point the server had already received all 1,000,000 files. The desktop checked the source and the private upload again, then renamed the completed folder once. **It sent each file exactly once across both sessions.** Only the original 64 files needed a readback on restart.
+
+The final folder appeared **961.5 seconds** after restart on F2FS. The full test took 1,439.5 seconds including file creation, the first interruption, verification and cleanup. A separate run on a RAM filesystem with only the first interruption took 686.2 seconds in total. These runs used an isolated local pyftpdlib server. The times include different work and shouldn't be compared as disk speeds.
+
+The test checks every file's contents and modification time, every saved result, the number of uploads and renames, and whether the final folder became visible too soon. A separate run with 100,000 files restarted halfway through. The [Linux test guide](linux.md) lists the dependencies and space requirements.
+
+```sh
+MIFTP_MILLION_TESTS=1 MIFTP_INTERRUPT_INVENTORY=1 python3 tests/folder_upload_test.py FolderUpload.test_large_upload_recovery
+```
+
 ## Working with a million visible rows
 
 We compared `2b10f7a` with the desktop changes during development on December 28. All the X11 measurements below used an optimized generic Linux build, Xvfb and software rendering. The tests wait for the screen to change, including the time needed to deliver input. These are medians on one machine. The programs ran in alternating order and shared the machine with other work.

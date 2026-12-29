@@ -194,6 +194,17 @@ priv fn scan_rows(mut cli: FtpClient, folder: str, mut check: ListingCheck, on_p
     move rows
 }
 
+// Drop the raw MLSD buffer before reading the second view. A prefetched
+// STAT is valid only for this pair and only for a still-small listing.
+priv fn primary_view(mut cli: FtpClient, folder: str, policy: ListingPolicy, mut mode: str, name: str, sibling: str,
+                     filter: Option<view std.Set<str>>, paired: bool, mut status: Option<str>)
+    -> Option<Vec<RemoteEntry>> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let .Some(text) = move request_listing(mut cli, folder, true, policy, false, paired, mut status)? else { return .None }
+    if !cli.directory_status.small { status = .None }
+    .Some(parse_directory_listing(text, true, mut mode, name, sibling, filter)?)
+}
+
 priv fn read_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str, name: str, sibling: str, mut check: ListingCheck,
                    on_primary: Vec<RemoteEntry> -> ())
     -> Option<Vec<RemoteEntry>> needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
@@ -201,21 +212,26 @@ priv fn read_views(mut cli: FtpClient, folder: str, direct: bool, mut mode: str,
     let policy: ListingPolicy = if direct { .Optional } else { .Required }
     let filter: Option<view std.Set<str>> = if check.by_name && check.wanted is .Some(names) { .Some(names) } else { .None }
     if cli.feat.mlsd {
-        if move ftp_listing(mut cli, folder, true, policy, mut mode, true, name, sibling, filter)? is .Some(entries) {
+        let paired = sibling.is_empty() && name.is_empty() && filter is .None
+        let status: Option<str> = .None
+        let primary = primary_view(mut cli, folder, policy, mut mode, name, sibling, filter, paired, mut status)?
+        if move primary is .Some(entries) {
             on_primary(entries)
             let legacy_mode = ""
             // A strict full scan can discard each LIST record immediately
             // after checking it against MLSD. Named lookups still need
             // their independent dispute and denied-listing evidence.
             if !check.by_name && name.is_empty() && sibling.is_empty() {
-                if move companion_listing(mut cli, folder, .Required)? is .Some(text) {
+                if status is .None { status = companion_listing(mut cli, folder, .Required)? }
+                if move status is .Some(text) {
                     parse_listing_rows(text, machine_listing(text), mut legacy_mode, "", "", mut entries, .Some(folder.clone()))?
                     if mode.is_empty() { mode = move legacy_mode }
                 }
                 return .Some(sized_listing(mut cli, folder, move entries)?)
             }
-            let legacy = try { ftp_listing(mut cli, folder, false, .Required, mut legacy_mode, true, name, sibling, filter,
-                                           sibling.is_empty() && name.is_empty() && filter is .None)? } catch {
+            let legacy = try {
+                ftp_listing(mut cli, folder, false, .Required, mut legacy_mode, true, name, sibling, filter, paired, move status)?
+            } catch {
                 FtpError { msg } => {
                     if cli.listing_denied && !sibling.is_empty() { check.denied_primary = .Some(move entries) }
                     fail FtpError { msg }

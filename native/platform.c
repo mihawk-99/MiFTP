@@ -14,6 +14,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
@@ -114,7 +115,9 @@ int miftp_open_windows_hosts(const char *name, FILE **input)
 #include <sys/time.h>
 #ifdef __linux__
 #include <netinet/in.h>
-#include <netinet/tcp.h>
+#include <linux/tcp.h>
+#include <stddef.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #if __has_include(<linux/openat2.h>)
@@ -236,6 +239,146 @@ void miftp_ack_control(int fd)
 #endif
 }
 
+// Keep congestion control local to a single long-distance upload. Only
+// use a registered algorithm available to an unprivileged application.
+// Never request a module, change system defaults or replace a different
+// specialized algorithm selected for this route.
+static int bulk_route(unsigned int rtt_us, const char *current)
+{
+    return rtt_us >= 20000 && (!strcmp(current, "reno") || !strcmp(current, "cubic") ||
+                               !strcmp(current, "htcp") || !strcmp(current, "dctcp-reno") ||
+                               !strcmp(current, "bbr"));
+}
+
+#ifdef TCP_CONGESTION
+static int try_bbr(int fd)
+{
+    char name[32] = {0};
+    FILE *input = fopen("/proc/sys/net/ipv4/tcp_allowed_congestion_control", "re");
+    if (!input) return 0;
+    int ok = 0;
+    while (fscanf(input, "%31s", name) == 1) {
+        if (strcmp(name, "bbr")) continue;
+        ok = !setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", sizeof "bbr");
+        break;
+    }
+    fclose(input);
+    return ok;
+}
+#endif
+
+static void limit_unsent(int fd)
+{
+#ifdef TCP_NOTSENT_LOWAT
+    // Keep unsent data small without limiting bytes in flight or turning
+    // off send-buffer autotuning. Respect smaller application and OS limits.
+    const unsigned int limit = 512 * 1024;
+    unsigned int current = 0;
+    socklen_t len = sizeof current;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &current, &len)) return;
+    if (!current) {
+        FILE *input = fopen("/proc/sys/net/ipv4/tcp_notsent_lowat", "re");
+        if (!input) return;
+        int ok = fscanf(input, "%u", &current);
+        fclose(input);
+        if (ok != 1) return;
+    }
+    if (current > limit) (void)setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &limit, sizeof limit);
+#else
+    (void)fd;
+#endif
+}
+
+// Return 1 when the sender should sample CUBIC delivery. A route can
+// lock its congestion algorithm even when BBR is available system-wide.
+int miftp_bulk_sender(int fd)
+{
+#ifdef TCP_CONGESTION
+    struct tcp_info info = {0};
+    socklen_t len = sizeof info;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len)) return 0;
+    char name[32] = {0};
+    len = sizeof name - 1;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, name, &len) || !bulk_route(info.tcpi_rtt, name)) return 0;
+    if (!strcmp(name, "bbr") || try_bbr(fd)) {
+        limit_unsent(fd);
+        return 0;
+    }
+    if (!strcmp(name, "cubic")) {
+        limit_unsent(fd);
+        return 1;
+    }
+#else
+    (void)fd;
+#endif
+    return 0;
+}
+
+#if defined(SO_MAX_PACING_RATE) && defined(TCP_INQ)
+// Rates in bytes/s, RTTs in microseconds. Bound queue growth while CUBIC
+// still controls the congestion window and responds to loss. Leave fast
+// local links and rates beyond the measurement range to the kernel.
+static uint64_t upload_rate(uint64_t cap, uint64_t delivered, uint32_t rtt_us,
+                            uint32_t base_us, uint64_t block)
+{
+    const uint64_t rtt = rtt_us, base = base_us;
+    if (!block || base < 10000 || !rtt || !delivered || delivered > 1000000000) return 0;
+    if (!cap) {
+        // Wait for a substantial sustained flight. At low bandwidth a
+        // single ACK burst can otherwise trigger a premature ceiling.
+        if (rtt * 2 <= base * 3 || delivered < 1000000 ||
+            delivered * base < 256 * 1024 * 1000000ULL) return 0;
+        return delivered * 11 / 10;
+    }
+    // Sample at most once per baseline RTT or payload block. Target less
+    // than one third of an RTT in the queue. Probe faster as it empties.
+    const uint64_t block_us = block * 1000000 / delivered;
+    const uint64_t period = block_us > base ? block_us : base;
+    const uint64_t target = base + base / 3;
+    if (rtt < target) {
+        uint64_t rise = rtt * 100 < base * 107 ? 120 : 450 * (target - rtt) / period;
+        if (rise > 120) rise = 120;
+        return cap + cap * rise / 1000;
+    }
+    // Don't ratchet down on a single stall or temporary bandwidth dip.
+    if (delivered * 5 < cap * 4) return cap;
+    uint64_t drain = 150 * (rtt - target) / period;
+    if (drain > 50) drain = 50;
+    uint64_t paced = (delivered < cap ? delivered : cap) * (1000 - drain) / 1000;
+    return paced < cap * 90 / 100 ? cap * 90 / 100 : paced;
+}
+#endif
+
+// A limit belongs to one socket for the life of the upload. Never
+// replace a limit applied outside MiFTP. Return the next interval in ns
+// or zero to stop. A zero block releases our limit after a user rate change.
+uint64_t miftp_pace_upload(int fd, uint64_t *cap, uint64_t block)
+{
+#if defined(SO_MAX_PACING_RATE) && defined(TCP_INQ)
+    struct tcp_info info = {0};
+    socklen_t len = sizeof info;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) ||
+        len < offsetof(struct tcp_info, tcpi_delivery_rate) + sizeof info.tcpi_delivery_rate ||
+        info.tcpi_max_pacing_rate != (*cap ? *cap : ULONG_MAX)) return 0;
+    // Give control back to CUBIC when it has to recover lost data.
+    if (!*cap && (!block || info.tcpi_total_retrans)) return 0;
+    uint64_t next = info.tcpi_total_retrans ? 0 :
+        upload_rate(*cap, info.tcpi_delivery_rate, info.tcpi_rtt, info.tcpi_min_rtt, block);
+    if (next != *cap) {
+        unsigned long value = (next < 1000000 || next > 1000000000) ? ULONG_MAX : (unsigned long)next;
+        if (setsockopt(fd, SOL_SOCKET, SO_MAX_PACING_RATE, &value, sizeof value)) return 0;
+        *cap = value == ULONG_MAX ? 0 : next;
+        if (!*cap) return 0;
+    }
+    return (uint64_t)info.tcpi_min_rtt * 1000;
+#else
+    (void)fd;
+    (void)cap;
+    (void)block;
+    return 0;
+#endif
+}
+
 // Setting SO_RCVBUF locks the receiver out of Linux TCP autotuning.
 // Do it only if the effective buffer (Linux doubles the requested size)
 // can reach at least the full automatic ceiling. A restricted /proc or
@@ -288,6 +431,35 @@ int miftp_win_prepare(uint64_t handle)
     if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&current, &size) != 0 || current < bytes)
         (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof bytes);
     return 0;
+}
+
+// The 1 MiB floor handles short stalls. On a long, fast route Winsock
+// may recommend much more once it has seen the peer's receive window.
+// Never shrink the existing queue or grow past 16 MiB on our account.
+static int win_upload_target(int current, ULONG ideal)
+{
+    if (current <= 0 || ideal <= 1024 * 1024) return 0;
+    int target = 2 * 1024 * 1024;
+    while ((ULONG)target < ideal && target < 16 * 1024 * 1024) target *= 2;
+    return target > current && ideal > (ULONG)current ? target : 0;
+}
+
+// Query only, never subscribe or wait for changes. Zero stops further
+// probes on this data socket, including on unsupported providers.
+int miftp_win_tune_upload(uint64_t handle)
+{
+    SOCKET fd = (SOCKET)handle;
+    ULONG ideal = 0;
+    DWORD count = 0;
+    int current = 0, length = sizeof current;
+    if (WSAIoctl(fd, SIO_IDEAL_SEND_BACKLOG_QUERY, NULL, 0, &ideal, sizeof ideal,
+                 &count, NULL, NULL) != 0 || count != sizeof ideal) return 0;
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&current, &length) != 0 ||
+        length != sizeof current || current <= 0 || current >= 16 * 1024 * 1024) return 0;
+    const int target = win_upload_target(current, ideal);
+    if (target && setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&target, sizeof target) != 0)
+        return 0;
+    return target < 16 * 1024 * 1024;
 }
 
 // A single nonblocking syscall, without a runtime readiness wait or a

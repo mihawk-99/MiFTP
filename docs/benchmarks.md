@@ -5,6 +5,120 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 29 · Uploads with matching connection settings
+
+With both clients set to plain FTP and the same TCP algorithm, MiFTP finished a **1 GiB upload in 11.32 seconds** on a simulated 100 ms, 1 Gbit/s connection. FileZilla 3.72.1 took **13.08 seconds**. MiFTP finished first in each of six rounds. Its slowest run took 11.41 seconds and FileZilla’s fastest took 12.18.
+
+Results depend on the link. On a 100 Mbit/s upload the medians differed by 51 ms, with FileZilla ahead. Other traffic on the same link got a response in 53 ms with MiFTP uploading and 327 ms with FileZilla uploading. FileZilla also finished sooner on the link with jitter and packet loss.
+
+| Simulated connection and file size | MiFTP | FileZilla | MiFTP first | Round trip during upload, MiFTP / FileZilla |
+| --- | ---: | ---: | ---: | ---: |
+| 100 ms, 1 Gbit/s · 1 GiB | **11.319 s** | 13.084 s | 6 of 6 | 157 / 158 ms |
+| 100 ms, 1 Gbit/s · 4 GiB | **38.490 s** | 43.672 s | 2 of 2 | 168 / 184 ms |
+| 80 ms, 500 Mbit/s slowing to 80 Mbit/s for 3 seconds · 256 MiB | **9.251 s** | 9.670 s | 4 of 4 | 133 / 226 ms |
+| 40 ms, 100 Mbit/s up, 500 Mbit/s down · 256 MiB | 23.139 s | 23.088 s | 0 of 4 | 53 / 327 ms |
+| 80 ms, 250 Mbit/s up, 1 Gbit/s down, 0.02% loss · 256 MiB | 10.661 s | **10.438 s** | 0 of 4 | 191 / 306 ms |
+| 100 ms, 1 Gbit/s, system TCP choice · 4 GiB | 39.513 s | 39.424 s | 1 of 3 | 185 / 189 ms |
+
+The first five rows lock the isolated route to CUBIC. The last row leaves TCP selection to the OS and client. Three full pairs finished before the test runner stopped during a fourth. Only complete pairs count. The temporary slowdown starts after 32 MiB. The loss profile adds 2 ms of jitter. Times are medians from the desktop action to the completed file with its final name, size and modification time. A separate connection measures how long a one-byte exchange takes during the upload. The last column gives the median of each run’s median. These are local simulations.
+
+Both clients used binary mode, timestamp preservation, no compression and up to eight workers. FileZilla’s standard FTP URL tries to negotiate TLS. For this comparison a private Site Manager profile explicitly selected plain FTP. The server logs showed **zero AUTH attempts** on both sides. The test rotated the launch order and checked every byte after timing. The Linux build’s SHA-256 starts with `5ae5a572751d`.
+
+### Repeat the matching connection tests
+
+Start with the [Linux test setup](linux.md). The harness checks the route, measures the delay and drops its network setup privileges before starting either client. It requires the chosen TCP algorithm to be available on the test host.
+
+```sh
+compare_plain_uploads() {
+    python3 tests/performance_test.py ./miftp --action --workers 8 --filezilla-plain \
+        --case large-file --direction upload --probe-rtt "$@"
+}
+compare_plain_uploads --link routed --fixed-cc cubic --large-mib 1024 --runs 6
+compare_plain_uploads --link routed --fixed-cc cubic --large-mib 4096 --runs 2
+compare_plain_uploads --link shifting --fixed-cc cubic --large-mib 256 --runs 4
+compare_plain_uploads --link broadband --downlink-mbps 500 --fixed-cc cubic --large-mib 256 --runs 4
+compare_plain_uploads --link variable --downlink-mbps 1000 --fixed-cc cubic --large-mib 256 --runs 4
+compare_plain_uploads --link routed --large-mib 4096 --runs 3
+```
+
+### Groups of large files
+
+The same FTP engine with the earlier SFTP implementation (`9a05885877cb`) ran these batches with eight workers on the simulated 100 ms, 1 Gbit/s link. These runs use FileZilla’s default FTP URL and the system TCP choice. Each file includes 11 additional bytes to exercise the final partial block.
+
+| Workload | Preview 493 | Revised MiFTP | FileZilla 3.72.1 | MiFTP first against FileZilla |
+| --- | ---: | ---: | ---: | ---: |
+| 16 files of 32 MiB | 8.906 s | **8.520 s** | 12.288 s | 3 of 4 |
+| 32 files of 32 MiB | 16.965 s | **14.876 s** | 18.689 s | 3 of 3 |
+
+```sh
+python3 tests/performance_test.py ./previous ./miftp --workers 8 --link routed --action \
+    --direction upload --case parallel --large-mib 32 --probe-rtt --runs 4
+python3 tests/performance_test.py ./previous ./miftp --workers 8 --link routed --action \
+    --direction upload --case burst --large-mib 32 --probe-rtt --runs 3
+```
+
+### Small files on the same computer
+
+We uploaded 100,000 files of 1 KiB each in 5,000 folders. The median time from starting the transfer to the finished folder was 27.010 seconds in preview 493 and 27.114 seconds with the revised build over four pairs. The difference was less than 0.4%. The [separate interruption test](scale.md) covers recovery of much larger queues.
+
+```sh
+python3 tests/performance_test.py ./previous ./miftp --workers 8 --action --direction upload \
+    --case wide --process-server --wide-count 100000 --wide-folders 5000 --wide-bytes 1024 \
+    --no-filezilla --runs 4
+```
+
+## December 28–29 · Initial large-file changes
+
+These earlier results use FileZilla’s standard FTP URL. They predate the CUBIC upload pacing changes and the matching plain FTP profile above.
+
+On a simulated 100 ms, 1 Gbit/s route, the median time to upload **1 GiB** fell from **13.40 s to 11.18 s**. FileZilla took **12.72 s**. MiFTP finished first in five of the six pairs. The difference narrowed at 2 GiB. On the 100 Mbit/s connection and the short local link, FileZilla retained a small lead.
+
+These are Linux desktop measurements with a 1,500-byte MTU. Each cell is a median from a connected tab, from starting the transfer until the destination has the right names, sizes and modification times. The fixture compared every byte after timing. Lower is better. The final column counts rounds in which the revised MiFTP finished before FileZilla, pairing by round even when launch order changed.
+
+| Link and workload | Preview 493 | Revised MiFTP | FileZilla 3.72.1 | Earlier finish |
+| --- | ---: | ---: | ---: | ---: |
+| 100 ms, 1 Gbit/s · 1 GiB upload | 13.402 s | **11.181 s** | 12.724 s | 5 of 6 |
+| 100 ms, 1 Gbit/s · 2 GiB upload | — | **20.692 s** | 21.189 s | 4 of 4 |
+| 80 ms, 250 Mbit/s, 0.02% loss · 512 MiB upload | 20.341 s | **19.931 s** | 20.887 s | 5 of 5 |
+| 30 ms, 80 Mbit/s, 0.1% loss · 128 MiB upload | 24.891 s | 14.904 s | 14.941 s | 6 of 6 |
+| 40 ms, 100 Mbit/s · 256 MiB upload | 23.450 s | 23.759 s | 23.658 s | 2 of 5 |
+| 100 ms, 1 Gbit/s · 16 uploads of 8 MiB | 5.545 s | **5.324 s** | 5.863 s | 3 of 5 |
+| 100 ms, 1 Gbit/s · 128 MiB folder upload | 3.916 s | **3.601 s** | 4.324 s | 5 of 5 |
+| 100 ms, 1 Gbit/s · 128 MiB file upload | 3.834 s | **3.301 s** | 3.622 s | 5 of 5 |
+| 100 ms, 1 Gbit/s · 128 MiB FTPS upload | 4.134 s | **3.584 s** | 3.929 s | 5 of 5 |
+| 100 ms, 1 Gbit/s · 128 MiB folder download | 3.283 s | **3.272 s** | 3.953 s | 5 of 5 |
+| 100 ms, 1 Gbit/s · 128 MiB file download | 2.866 s | 2.866 s | 3.349 s | 5 of 5 |
+| 100 ms, 1 Gbit/s · 128 MiB FTPS download | 3.078 s | **3.070 s** | 3.885 s | 5 of 5 |
+| 1 ms, 1 Gbit/s · 128 MiB upload | 1.167 s | 1.166 s | 1.155 s | 0 of 5 |
+| 1 ms, 1 Gbit/s · 128 MiB FTPS upload | 1.204 s | 1.180 s | 1.173 s | 1 of 5 |
+
+Small gaps under 1% are effectively ties here. No earlier build was timed in the 2 GiB group. These are controlled simulations on one machine, with a small number of repetitions. They do not predict every Internet connection or Wi-Fi network.
+
+**How responsive was the link during an upload?** A separate TCP connection exchanged one byte at a time while the upload ran. A new exchange started 100 ms after the previous one finished. The median of each run's median round trip on the 80 ms variable link was **172 ms** for MiFTP and **477 ms** for FileZilla. On the 40 ms broadband link the figures were **92 ms** and **301 ms**. On the 100 ms route with the 1 GiB file, FileZilla had the lower median at **160 ms** versus **184 ms**. The probe measures delay on the shared test link.
+
+MiFTP can now check a directory or request a fresh, private upload while a passive connection opens. It waits for both the data connection and the server's positive reply before sending file contents. It retains staging, a final destination check, and a rename. The 1 GiB runs took about 0.66 s from the desktop action to the first upload command, down from 0.96 s. On eligible long transfers the Linux client also bounds unsent data when using BBR. No global network settings change.
+
+### Repeat the large-file measurements
+
+The host was a Ryzen 7 5700X3D running Linux 7.3.8 with pyftpdlib 2.0.1. The comparison used [preview 493 source](https://github.com/mihawk-99/MiFTP/commit/196060e5bd9eb2b77a7a620d494858801b6e4d3a) and the revised transfer engine, with Linux executable SHA-256 prefixes `78749bc029bd` and `b2187a40cca8`. Both clients used binary mode, timestamp preservation and up to eight workers. Compression was off. Each large single file contains the stated size plus 11 bytes of generated data. A folder case puts the same file in a directory. FTPS uses explicit TLS with a temporary trusted test certificate.
+
+Follow the [Linux test setup](linux.md) first. Use distinct executable names. Omit `./previous` to compare only the current build and FileZilla. The test rotates the clients and uses a separate network namespace with loopback as the only interface. The two loss profiles add 2 ms jitter with 60% correlation and restart the loss sequence for each client. A separate one-byte probe ran during the first six rows only.
+
+```sh
+compare_miftp_desktops() {
+    python3 tests/performance_test.py ./previous ./miftp --action --workers 8 "$@"
+}
+compare_miftp_desktops --link routed --case large-file --large-mib 1024 --direction upload --probe-rtt --runs 6
+python3 tests/performance_test.py ./miftp --action --workers 8 --link routed \
+    --case large-file --large-mib 2048 --direction upload --probe-rtt --runs 4
+compare_miftp_desktops --link variable --case large-file --large-mib 512 --direction upload --probe-rtt --runs 5
+compare_miftp_desktops --link lossy --case large-file --large-mib 128 --direction upload --probe-rtt --runs 6
+compare_miftp_desktops --link broadband --case large-file --large-mib 256 --direction upload --probe-rtt --runs 5
+compare_miftp_desktops --link routed --case parallel --direction upload --probe-rtt --runs 5
+compare_miftp_desktops --link routed --case large --case large-file --case ftps-large-file --runs 5
+compare_miftp_desktops --link ethernet --case large-file --case ftps-large-file --direction upload --runs 5
+```
+
 ## December 28 · Long-distance transfers
 
 On a simulated link with a 100 ms round trip, a 128 MiB FTPS download finished **35% sooner**. MiFTP can reuse an eligible idle connection from the same tab and check file details with fewer requests. An unfamiliar or ambiguous response still triggers the full listing checks.

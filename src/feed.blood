@@ -270,6 +270,7 @@ priv fn drain_scan(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles
 }
 
 priv struct ScanReport {
+    needs_inventory: bool = false
     folder_upload: Option<FolderUpload> = .None
     matches: Vec<RecoveryMatch> = []
     interrupted_read: bool = false
@@ -363,7 +364,7 @@ priv fn inspect_upload(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, mu
     } else if cli.sftp != 0 || turbo {
         remember_target(mut job, upload_info(mut cli, job.remote_path)?, expected)?
     } else {
-        if job.must_create && expected is .None && cli.long_rtt && confirm_new_upload(mut cli, job.remote_path)? { return }
+        if job.must_create && expected is .None && prefer_control_view(cli) && confirm_new_upload(mut cli, job.remote_path)? { return }
         let result = scan_directory(mut cli, .CheckUpload, job.remote_path, retries, slots)?
         remember_target(mut job, (try result.pop()).ok(), expected)?
     }
@@ -1458,8 +1459,15 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
             wide_folder: job.paths.len() >= 128 && named_destinations(job, meter.reuse_stage),
         }
         if upload && !job.recovering && job.guards.is_empty() {
-            inspect_upload(mut scanner[0], queue, mut item, job.paths.len() == 1, job.opts.max_retries, slots,
-                           approved, meter.reuse_stage, job)?
+            if report.needs_inventory {
+                if !item.must_create || approved is .Some(_) || meter.reuse_stage {
+                    fail FtpError { msg: "Cannot verify destination: ${item.remote_path}" }
+                }
+                require_fresh_inventory(mut scanner[0], item.remote_path, job.opts.max_retries, slots)?
+            } else {
+                inspect_upload(mut scanner[0], queue, mut item, job.paths.len() == 1, job.opts.max_retries, slots,
+                               approved, meter.reuse_stage, job)?
+            }
             if approved is .Some(target) && (item.must_create || item.target_size != .Some(target.size) ||
                item.target_ns != target.modified || item.target_mode != target.mode) {
                 fail FtpError { msg: "Destination changed since confirmation: $name" }

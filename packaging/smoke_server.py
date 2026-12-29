@@ -8,9 +8,19 @@ from contextlib import contextmanager
 import filecmp
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import time
+
+
+def loopback_certificate(work, days=1):
+    """Issue a temporary certificate valid only for the private test server."""
+    cert, key = work / "loopback.pem", work / "loopback.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", key, "-out", cert, "-subj", "/CN=loopback", "-days", str(days),
+                    "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True, timeout=15)
+    return cert, key
 
 
 @contextmanager
@@ -36,21 +46,26 @@ def serving(server):
 
 
 def delayed_round_trip(run, profile, drive=str):
-    """Exercise backpressure after STOR and a quiet data channel after 150."""
+    """Check recovery from repeated pauses, and refusal to publish a stalled transfer."""
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import DTPHandler, FTPHandler
     from pyftpdlib.ioloop import IOLoop
     from pyftpdlib.servers import FTPServer
 
     class SlowData(DTPHandler):
-        paused = False
+        checkpoints = (0, 16 * 1024 * 1024, 64 * 1024 * 1024)
+        next_pause = 0
 
         def pause(self):
-            if not self.paused and self.cmd_channel.operation == Handler.pause_at:
-                self.paused = True
-                Handler.pauses += 1
+            if self.cmd_channel.operation != Handler.pause_at or self.next_pause == len(self.checkpoints):
+                return
+            if self.tot_bytes_sent + self.tot_bytes_received < self.checkpoints[self.next_pause]:
+                return
+            self.next_pause += 1
+            Handler.pauses += 1
+            if Handler.pauses == 1:
                 Handler.started = time.monotonic()
-                Handler.release.wait(Handler.delay)
+            Handler.release.wait(Handler.delay)
 
         def recv(self, size):
             self.pause()
@@ -80,15 +95,15 @@ def delayed_round_trip(run, profile, drive=str):
             options = ["-H", "127.0.0.1", "-P", str(port), "-u", "fixture",
                        "-p", "fixture", "-j", "1", "-s", "1", "--no-turbo", "--retries", "0"]
 
-            def exercise(command, *args, timeout=5, failure=None):
+            def exercise(command, *args, timeout=5, failure=None, pauses=1):
                 Handler.pause_at = command
                 Handler.pauses = 0
                 start = time.monotonic()
                 result = run(*options, "--timeout", str(timeout), *args, failure=failure)
-                if Handler.pauses < 1:
-                    raise AssertionError(f"{command} did not encounter the intended stall")
+                if Handler.pauses != pauses:
+                    raise AssertionError(f"{command} encountered {Handler.pauses} pauses, expected {pauses}")
                 if not failure:
-                    print(f"PASS {command} with {Handler.delay:.2f}s pause in {time.monotonic() - start:.2f}s",
+                    print(f"PASS {command} with {pauses} x {Handler.delay:.2f}s pauses in {time.monotonic() - start:.2f}s",
                           flush=True)
                 return result
 
@@ -98,22 +113,22 @@ def delayed_round_trip(run, profile, drive=str):
                 for _ in range(100):
                     output.write(os.urandom(1024 * 1024))
                 output.write(b"uneven final chunk")
-            exercise("STOR", "-q", "upload", drive(original), "/")
+            exercise("STOR", "-q", "upload", drive(original), "/", pauses=3)
             if not filecmp.cmp(original, remote / original.name, shallow=False):
-                raise AssertionError("Delayed Windows upload differed from its source")
+                raise AssertionError("Delayed upload differed from its source")
             if original.name not in exercise("MLSD", "ls", "/"):
-                raise AssertionError("Delayed Windows listing missed the uploaded file")
-            exercise("RETR", "-q", "download", "/" + original.name, drive(local / "back"))
+                raise AssertionError("Delayed listing missed the uploaded file")
+            exercise("RETR", "-q", "download", "/" + original.name, drive(local / "back"), pauses=3)
             if not filecmp.cmp(original, local / "back" / original.name, shallow=False):
-                raise AssertionError("Delayed Windows download differed from its source")
+                raise AssertionError("Delayed download differed from its source")
             capped = local / "limited.bin"
             capped.write_bytes(os.urandom(8 * 1024 * 1024 + 1))
             exercise("STOR", "--upload-limit", "4096", "-q", "upload", drive(capped), "/", timeout=1)
             if not filecmp.cmp(capped, remote / capped.name, shallow=False):
-                raise AssertionError("Rate-limited Windows upload differed from its source")
+                raise AssertionError("Rate-limited upload differed from its source")
             exercise("RETR", "--active", "-q", "download", "/" + capped.name, drive(local / "active"))
             if not filecmp.cmp(capped, local / "active" / capped.name, shallow=False):
-                raise AssertionError("Active Windows download differed from its source")
+                raise AssertionError("Active download differed from its source")
 
             # Measure from the server's stall, excluding portable launcher startup.
             # Release after the client exits so a slow CI machine cannot fake a pass.

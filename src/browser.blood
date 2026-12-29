@@ -802,6 +802,7 @@ priv struct SolJob {
 }
 
 priv struct SolReply {
+    needs_inventory: bool = false
     copy_conflicts: Vec<str> = []
     automatic_copy: bool = false
     certificate: str = ""
@@ -951,8 +952,12 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply, reuse_
         errdefer FtpClient.close(move cli)
         let restored = restored_selection(job, reuse_stage)
         let check = ListingCheck { by_name: named_destinations(job, reuse_stage) || restored }
-        let listing = scan_with_check(mut cli, .List, job.destination, job.opts.max_retries, slots, mut check,
-                                      if restored { .Some(job) } else { .None })?
+        let used = 0u64
+        reply.needs_inventory = !restored && check.by_name && probe_selected_upload(mut cli, job, mut used)?
+        let listing: Vec<RemoteEntry> = if reply.needs_inventory { [] } else {
+            scan_with_check(mut cli, .List, job.destination, job.opts.max_retries - used, slots, mut check,
+                            if restored { .Some(job) } else { .None })?
+        }
         if restored && !check.disputed.is_empty() {
             // A peer may publish between MLSD and LIST. A recovery must
             // check its own journaled sibling as well as its final name.
@@ -1272,7 +1277,8 @@ priv fn execute_job(job: SolJob, meter: TransferMeter, slots: TransferSlots, not
                 .Some(std.mem.replace(mut reply.replacements, std.Map.new<str, Replacement>()))
             } else { .None }
             let stages = std.mem.replace(mut reply.stages, .None)
-            reply.summary = .Some(stream_batch(job, slots, meter, notices, move initial, refresh, move observed, move stages))
+            reply.summary = .Some(stream_batch(job, slots, meter, notices, move initial, refresh, move observed, move stages,
+                                               reply.needs_inventory))
             if move take_refresh(move refresh) is .Some(cli) {
                 defer FtpClient.close(move cli)
                 // The listing must be fresh. A closed worker session

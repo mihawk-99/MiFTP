@@ -139,6 +139,20 @@ static void check_timeout(void)
     length = sizeof bytes;
     assert(getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&bytes, &length) == 0);
     assert(length == sizeof bytes && bytes >= 1024 * 1024);
+    const int mib = 1024 * 1024;
+    assert(!win_upload_target(0, 2 * mib));
+    assert(!win_upload_target(mib, 0));
+    assert(!win_upload_target(mib, mib));
+    assert(win_upload_target(mib, mib + 1) == 2 * mib);
+    assert(win_upload_target(mib, 5 * mib) == 8 * mib);
+    assert(win_upload_target(8 * mib, ULONG_MAX) == 16 * mib);
+    assert(!win_upload_target(16 * mib, ULONG_MAX));
+    assert(!win_upload_target(32 * mib, 16 * mib));
+    assert(!miftp_win_tune_upload(INVALID_SOCKET));
+    const int original = bytes;
+    (void)miftp_win_tune_upload(fd);
+    assert(getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&bytes, &length) == 0);
+    assert(bytes >= original);
     uint8_t byte = 0;
     assert(miftp_win_recv(fd, &byte, 1) == -1);
     assert(miftp_win_wait(fd, 1, 0) == 0);
@@ -194,6 +208,50 @@ static void check_timeout(void)
     assert(miftp_buffer_size(50000, 64 * mb, 32 * mb, 48 * mb) == 0);
     assert(miftp_buffer_size(50000, 16 * mb, 32 * mb, mb) == 16 * mb);
     miftp_bulk_receiver(fd);
+    assert(!bulk_route(1000, "cubic"));
+    assert(!bulk_route(19999, "reno"));
+    assert(bulk_route(20000, "cubic"));
+    assert(bulk_route(125000, "reno"));
+    assert(bulk_route(125000, "bbr"));
+    assert(!bulk_route(1000, "bbr"));
+    assert(!bulk_route(125000, "dctcp"));
+    assert(!bulk_route(125000, "other"));
+    assert(miftp_bulk_sender(fd) == 0);
+    uint64_t cap = 0;
+    assert(miftp_pace_upload(-1, &cap, mb) == 0 && cap == 0);
+#if defined(SO_MAX_PACING_RATE) && defined(TCP_INQ)
+    // Guard local, low-bandwidth, idle and uncongested routes.
+    assert(upload_rate(0, 10000000, 20000, 9000, mb) == 0);
+    assert(upload_rate(0, 2000000, 100000, 40000, mb) == 0);
+    assert(upload_rate(0, 0, 70000, 40000, mb) == 0);
+    assert(upload_rate(0, 10000000, 60000, 40000, mb) == 0);
+    assert(upload_rate(0, 10000000, 60001, 40000, mb) == 11000000);
+    assert(upload_rate(10000000, 10000000, 40500, 40000, mb) == 11200000);
+    assert(upload_rate(10000000, 10000000, 50000, 40000, mb) > 10000000);
+    assert(upload_rate(10000000, 10000000, 60000, 40000, mb) < 10000000);
+    assert(upload_rate(10000000, 8000000, 300000, 40000, mb) == 9000000);
+    assert(upload_rate(10000000, 3000000, 300000, 40000, mb) == 10000000);
+    assert(upload_rate(10000000, 10000000, 300000, 40000, 0) == 0);
+    unsigned long limit = 18000000;
+    if (setsockopt(fd, SOL_SOCKET, SO_MAX_PACING_RATE, &limit, sizeof limit) == 0) {
+        // A change by another owner always takes precedence, even on reset.
+        cap = 20000000;
+        assert(miftp_pace_upload(fd, &cap, 0) == 0);
+        socklen_t size = sizeof limit;
+        assert(getsockopt(fd, SOL_SOCKET, SO_MAX_PACING_RATE, &limit, &size) == 0);
+        assert(limit == 18000000);
+        struct tcp_info tcp = {0};
+        size = sizeof tcp;
+        if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &tcp, &size) == 0 &&
+            size >= offsetof(struct tcp_info, tcpi_delivery_rate) + sizeof tcp.tcpi_delivery_rate) {
+            cap = limit;
+            assert(miftp_pace_upload(fd, &cap, 0) == 0 && cap == 0);
+            size = sizeof limit;
+            assert(getsockopt(fd, SOL_SOCKET, SO_MAX_PACING_RATE, &limit, &size) == 0);
+            assert(limit == ULONG_MAX);
+        }
+    }
+#endif
 #endif
 #if defined(__linux__) && defined(TCP_QUICKACK)
     // A fresh socket cannot race with incoming data resetting this hint.

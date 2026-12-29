@@ -7,6 +7,8 @@ import argparse
 import asyncio
 from collections import Counter, deque
 from contextlib import asynccontextmanager
+import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -51,7 +53,12 @@ async def pipe(reader, writer, latency):
             if due > loop.time():
                 await asyncio.sleep(due - loop.time())
             if not data:
-                writer.write_eof()
+                try:
+                    writer.write_eof()
+                except OSError as error:
+                    # The SSH server may have closed both halves already.
+                    if error.errno != errno.ENOTCONN:
+                        raise
                 break
             writer.write(data)
             await writer.drain()
@@ -97,10 +104,11 @@ async def trial(opts, root, binary, direction):
     folder = source / "data"
     folder.mkdir(parents=True)
     files = {}
-    seed = bytes(range(256)) * ((opts.size + 255) // 256)
 
     def payload(index):
-        return (str(index).encode() + seed)[:opts.size]
+        # Use distinct bytes at different offsets. A repeated 256-byte
+        # sequence can miss reordered blocks in a pipelined large read.
+        return hashlib.shake_256(str(index).encode()).digest(opts.size)
 
     for i in range(opts.files):
         name = f"{i % opts.folders}/file-{i}" if opts.folders else f"file-{i}"

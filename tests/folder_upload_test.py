@@ -507,6 +507,105 @@ class FolderUpload(unittest.TestCase):
         self.assertLess(probes, 256 + 48)
         self.assertFalse(self.exposed)
 
+    def interrupt_final_check(self, retries, *, verb="MLSD", failures=1, change=None, nested=False,
+                              count=256):
+        if retries is not None:
+            self.command[self.command.index("--retries") + 1] = str(retries)
+        if nested:
+            self.split_siblings()
+        attempts = []
+
+        def interrupt(handler, cmd, arg):
+            if len(self.stores) != count or cmd != verb:
+                return
+            final_view = "/set-" in arg if nested else arg.endswith(".part-dir")
+            if cmd != "RNTO" and not final_view:
+                return
+            attempts.append(self.commands["USER"])
+            if len(attempts) <= failures:
+                if change:
+                    change()
+                handler.close()
+                return True
+
+        self.hook = interrupt
+        return attempts
+
+    def test_final_check_reconnects_without_resending_children(self):
+        attempts = self.interrupt_final_check(1)
+        self.result(1)
+        self.assertEqual(len(attempts), 2)
+        self.assertGreater(attempts[-1], attempts[0])
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertEqual(self.commands["RETR"], 0)
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.assertFalse(self.exposed)
+        self.check_tree()
+
+    def test_final_check_restarts_parallel_subfolder_checks(self):
+        attempts = self.interrupt_final_check(2, nested=True, verb="LIST")
+        self.result(1)
+        self.assertGreater(len(attempts), 16)
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.check_tree()
+
+    def test_final_check_slow_inventory_restarts_on_another_login(self):
+        self.command[self.command.index("--timeout") + 1] = "1"
+        self.command[self.command.index("--retries") + 1] = "1"
+        seen = []
+
+        def slow(handler, cmd, arg):
+            if cmd == "MLSD" and arg.endswith(".part-dir") and len(self.stores) == 256:
+                seen.append(self.commands["USER"])
+                if len(seen) == 1:
+                    time.sleep(1.25)
+
+        self.hook = slow
+        self.result(1)
+        self.assertEqual(len(seen), 2)
+        self.assertGreater(seen[1], seen[0])
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertEqual(self.commands["RNTO"], 1)
+        self.check_tree()
+
+    def test_final_check_honors_retry_limit(self):
+        attempts = self.interrupt_final_check(1, failures=3)
+        self.result(4)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.commands["STOR"], 256)
+        self.assertEqual(self.commands["RNFR"], 0)
+        self.assertFalse(self.target.exists())
+
+    def test_final_check_honors_disabled_retries(self):
+        attempts = self.interrupt_final_check(0)
+        self.result(4)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.commands["RNFR"], 0)
+
+    def test_final_check_rechecks_local_sources_after_disconnect(self):
+        path = self.source / "frame 116.jpg"
+        attempts = self.interrupt_final_check(2, verb="LIST", change=lambda: path.write_bytes(b"changed"))
+        self.result(4)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.commands["RNFR"], 0)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(path.read_bytes(), b"changed")
+
+    def test_final_check_rechecks_destination_after_disconnect(self):
+        attempts = self.interrupt_final_check(2, change=lambda: self.target.mkdir())
+        self.result(4)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.commands["RNFR"], 0)
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_final_check_never_retries_ambiguous_rename(self):
+        attempts = self.interrupt_final_check(2, verb="RNTO")
+        self.result(4)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.commands["RNFR"], 1)
+        self.assertFalse(self.target.exists())
+
     def test_new_destination_wins(self):
         def conflict(handler, cmd, arg):
             if cmd == "STOR" and len(self.stores) == 100:
@@ -899,6 +998,14 @@ class FolderUpload(unittest.TestCase):
         self.interrupt_mid_upload(timeout=max(180, after // 100), after=after)
         self.command[self.command.index("-j") + 1] = "8"
         started = time.monotonic()
+        interrupted = os.environ.get("MIFTP_INTERRUPT_INVENTORY") == "1"
+        if interrupted:
+            # Reopen the saved queue with normal desktop timeouts and retries.
+            # Lose the control channel after every byte is already staged.
+            for flag in ("--timeout", "--retries"):
+                i = self.command.index(flag)
+                del self.command[i:i + 2]
+            attempts = self.interrupt_final_check(None, count=count)
         client = self.launch()
         progress = 0
         # Inspect the manifest at most once a second. A million-file
@@ -921,6 +1028,12 @@ class FolderUpload(unittest.TestCase):
         self.assertFalse(row.get("folder_token"))
         self.assertFalse(self.exposed)
         self.assertEqual(self.commands["STOR"], count)
+        if interrupted:
+            self.assertGreaterEqual(len(attempts), 2)
+            self.assertGreater(attempts[1], attempts[0])
+            self.assertEqual(self.commands["RNFR"], 1)
+            print(f"Recovered after {len(attempts)} final inventories in "
+                  f"{time.monotonic() - started:.1f} s", flush=True)
         self.assertEqual(self.commands["RNTO"], 1)
         self.assertEqual(self.commands["RETR"], after)
         self.assertEqual(list(self.site.iterdir()), [self.target])

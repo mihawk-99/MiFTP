@@ -3,6 +3,42 @@
 
 # SFTP transfer measurements
 
+## December 29 · Large downloads on delayed connections
+
+A 128 MiB file took **4.64 seconds instead of 10.05** on a simulated 100 ms connection. MiFTP kept more reads in flight over the same SSH session. With an OpenSSH SFTP subsystem in place of AsyncSSH's file handler, the same test took **4.54 seconds instead of 10.07**. Both comparisons rotated the clients for five rounds.
+
+These Linux measurements compare [preview 493](https://github.com/mihawk-99/MiFTP/commit/196060e5bd9eb2b77a7a620d494858801b6e4d3a) and the revised client (executable SHA-256 prefix `5ae5a572751d`). The clock includes login, folder creation, transfer, any requested verification and exit. All runs used an isolated loopback server and checked the downloaded bytes and modification times. The relay adds delay without imposing a fixed line speed. The OpenSSH cross-check used the same AsyncSSH transport and a separate local `sftp-server` process. These are comparisons between MiFTP builds.
+
+| Added round trip and workload | Preview 493 | Revised MiFTP | Pairs |
+| --- | ---: | ---: | ---: |
+| 100 ms, 128 MiB, AsyncSSH | 10.053 s | **4.644 s** | 5 |
+| 100 ms, 128 MiB, OpenSSH subsystem | 10.074 s | **4.535 s** | 5 |
+| 150 ms, 128 MiB | 14.739 s | **6.645 s** | 3 |
+| 100 ms, 64 MiB, verify with readback | 10.478 s | **5.095 s** | 3 |
+| 100 ms, 16 MiB, capped at 8 MiB/s | 4.076 s | 4.072 s | 2 |
+| 100 ms, four workers, four 32 MiB files | 5.014 s | 4.951 s | 2 |
+| No added delay, 64 MiB | 0.427 s | 0.424 s | 8 |
+| No added delay, 64 MiB, verify with readback | 0.883 s | 0.869 s | 8 |
+
+The first two rows used a repeating pattern. The following rows used distinct data at different offsets to detect misplaced blocks. The local figures come from an eight-pair repeat after builds finished. During compilation an earlier three-pair test with verification took 0.885 s and 0.967 s respectively. Differences on these short transfers are sensitive to other work on the machine.
+
+On the delayed 128 MiB AsyncSSH run the peak rose from 62 to 278 read requests in a 100 ms window. MiFTP uses the wider window only when SFTP startup takes at least 60 ms, at most two transfers are active at the start of the read, the remaining file is at least 8 MiB and no download limit is set. It reduces the request size near the end of the file. The smaller retry mode for servers with limited reads still takes precedence.
+
+To repeat the AsyncSSH cases, supply two optimized builds and allow 11 extra bytes per file to exercise a partial final block.
+
+```sh
+compare_sftp_downloads() {
+    python3 tests/sftp_performance_test.py ./miftp ./previous --direction download "$@"
+}
+compare_sftp_downloads --workers 1 --files 1 --size 134217739 --rtt 100 --runs 5
+compare_sftp_downloads --workers 1 --files 1 --size 134217739 --rtt 150 --runs 3
+compare_sftp_downloads --workers 1 --files 1 --size 67108875 --rtt 100 --verify --runs 3
+compare_sftp_downloads --workers 1 --files 1 --size 16777227 --rtt 100 --download-limit 8192 --runs 2
+compare_sftp_downloads --workers 4 --files 4 --size 33554443 --rtt 100 --runs 2
+compare_sftp_downloads --workers 1 --files 1 --size 67108875 --runs 8
+compare_sftp_downloads --workers 1 --files 1 --size 67108875 --verify --runs 8
+```
+
 ## December 28 · Reusing the connection for one file
 
 A verified transfer of one 16 MiB file plus 11 bytes took **one SSH login** in the revised Linux build (`d866ae39195d`) and two in `2b10f7a`. With one worker and 30 ms of added round-trip delay, median command time fell from 1.729 s to 1.539 s for downloads and from 2.077 s to 1.888 s for uploads. Each direction ran four times per build on private loopback. The test checked file content, modification time and handle counts. These measurements include login and verification.

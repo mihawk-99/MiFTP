@@ -14,6 +14,7 @@ network. These measure real TCP transfers, not a physical LAN or ISP.
 """
 
 import argparse
+import base64
 from collections import Counter
 from contextlib import contextmanager
 import hashlib
@@ -30,13 +31,20 @@ import sys
 import tempfile
 import threading
 import time
+from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 SOCKET_BUDGET = 14000
 # One-way latency in microseconds and aggregate link capacity in Mbit/s.
-LINKS = {"lan": (500, 1000), "wan": (20000, 100), "longhaul": (50000, 1000), "routed": (50000, 1000)}
-TLS_CASES = {"ftps", "ftps-large", "ftpsdelay", "ftpssingle"}
+LINKS = {"lan": (500, 1000), "wan": (20000, 100), "longhaul": (50000, 1000), "routed": (50000, 1000),
+         "ethernet": (500, 1000), "broadband": (20000, 100), "shifting": (40000, 500),
+         "variable": (40000, 250), "lossy": (15000, 80)}
+LOSS_PERCENT = {"variable": .02, "lossy": .1}
+ISOLATED_TRIAL = {"shifting", *LOSS_PERCENT}
+ETHERNET = {"ethernet", "routed", "broadband", *ISOLATED_TRIAL}
+LARGE_CASES = {"large", "large-file", "ftps-large", "ftps-large-file"}
+TLS_CASES = {"ftps", "ftps-large", "ftps-large-file", "ftpsdelay", "ftpssingle"}
 RECOVERED = {"recovered", "recovered-delay"}
 SELECTED_DATES = {"selection-dates", "selection-dates-medium", "selection-dates-wide"}
 # Files per leaf. The scanner uses two extra data channels per folder.
@@ -59,6 +67,7 @@ CASES = {"wide": (4200, 8192, 0, 0), "small": (300, 8192, 0, 0), "delay": (16, 8
          "sparse-fast": (400, 8192, 0, 0),
          "mixed": (12, 0, .04, 0),  # Sizes vary by file in trial().
          "ftps": (300, 8192, 0, 0), "ftps-large": (1, 128 * MIB + 11, 0, 0),
+         "ftps-large-file": (1, 128 * MIB + 11, 0, 0),
          "ftpsdelay": (16, 8192, .04, 0), "ftpssingle": (1, 8192, .04, 0),
          "listonly": (16, 8192, .04, 0),
          "partial": (16, 8192, .04, 0), "replace": (512, 8192, 0, 0),
@@ -77,7 +86,7 @@ def run(*command, check=True):
     return subprocess.run(command, check=check, capture_output=True, text=True, timeout=8).stdout.strip()
 
 
-def wait(child, predicate, timeout=20):
+def wait(child, predicate, timeout=20, interval=.02):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if child.poll() is not None:
@@ -85,7 +94,7 @@ def wait(child, predicate, timeout=20):
         value = predicate()
         if value:
             return value
-        time.sleep(.02)
+        time.sleep(interval)
     raise TimeoutError(f"Client stalled after {timeout}s")
 
 
@@ -120,37 +129,172 @@ def private_loopback():
         raise RuntimeError("Requires an isolated network namespace and temporary filesystem")
 
 
-def shape_link(name, parent_net, command):
+def shape_link(name, parent_net, command, fixed_cc=None, downlink=0):
     """Run only in the new user and network namespaces created by bwrap."""
     private_loopback()
     if os.readlink("/proc/self/ns/net") == parent_net or os.getuid() != 0:
         raise RuntimeError("Refusing to configure the caller's network")
+    if downlink and (name not in ETHERNET or name == "shifting" or not 1 <= downlink <= 10000):
+        raise ValueError("Invalid split link")
     latency, rate = LINKS[name]
     # 'add' deliberately fails if anything has configured lo already.
     tc = shutil.which("tc", path="/usr/sbin:/usr/bin")
     if not tc:
         raise RuntimeError("Missing iproute2 tc in the sandbox")
     limit = "4096"
-    if name == "routed":
-        # Compare jumbo loopback segments with conventional Ethernet MTU.
-        # Allow a full bandwidth-delay product in both directions.
+    if name in ETHERNET or fixed_cc:
         ip = shutil.which("ip", path="/usr/sbin:/usr/bin")
         if not ip:
             raise RuntimeError("Missing iproute2 ip in the sandbox")
+    lock = []
+    if fixed_cc:
+        # Some kernels vary congestion control across fresh connections.
+        # Use one algorithm for all clients in this disposable
+        # namespace for comparisons that exclude per-client selection.
+        allowed = Path("/proc/sys/net/ipv4/tcp_allowed_congestion_control").read_text().split()
+        if fixed_cc not in ("cubic", "bbr") or fixed_cc not in allowed:
+            raise RuntimeError(f"Unavailable fixed TCP algorithm: {fixed_cc}")
+        lock = ["congctl", "lock", fixed_cc]
+    if downlink:
+        # All servers (including the FTPS certificate) still use .1.
+        # Give the client a separate source address for return traffic.
+        subprocess.run([ip, "address", "add", "127.0.0.2/32", "dev", "lo"], check=True)
+        subprocess.run([ip, "route", "replace", "table", "local", "local", "127.0.0.2/32",
+                        "dev", "lo", "src", "127.0.0.1", *lock], check=True)
+    if fixed_cc or downlink:
+        subprocess.run([ip, "route", "replace", "table", "local", "local", "127.0.0.1/32",
+                        "dev", "lo", "src", "127.0.0.2" if downlink else "127.0.0.1", *lock], check=True)
+    if name in ETHERNET:
+        # Compare jumbo loopback segments with conventional Ethernet MTU.
+        # Allow a full bandwidth-delay product in both directions.
         subprocess.run([ip, "link", "set", "dev", "lo", "mtu", "1500"], check=True)
-        limit = "20000"
-    subprocess.run([tc, "qdisc", "add", "dev", "lo", "root", "netem", "delay", f"{latency}us",
-                    "rate", f"{rate}mbit", "limit", limit], check=True)
+        limit = "512" if name == "lossy" else "20000"
+    add = [tc, "qdisc", "add", "dev", "lo"]
+
+    def shape(parent, handle, mbps, seed):
+        # Keep the loss seed stable per direction. The FIFO child prevents
+        # the jitter on this path from reordering adjacent segments.
+        loss = name in LOSS_PERCENT
+        label = ["handle", f"{handle}:"] if loss or downlink else []
+        extra = ["2ms", "60%", "loss", "random", f"{LOSS_PERCENT[name]}%", "seed", str(seed)] if loss else []
+        subprocess.run([*add, *parent, *label, "netem", "delay", f"{latency}us", *extra,
+                        "rate", f"{mbps}mbit", "limit", limit], check=True)
+        if loss:
+            subprocess.run([*add, "parent", f"{handle}:1", "pfifo", "limit", limit], check=True)
+
+    if downlink:
+        subprocess.run([*add, "root", "handle", "1:", "prio", "bands", "2", "priomap", *(["1"] * 16)], check=True)
+        shape(["parent", "1:1"], 10, rate, 2026)
+        shape(["parent", "1:2"], 20, downlink, 2027)
+        subprocess.run([tc, "filter", "add", "dev", "lo", "protocol", "ip", "parent", "1:", "prio", "1",
+                        "u32", "match", "ip", "dst", "127.0.0.1/32", "flowid", "1:1"], check=True)
+    else:
+        shape(["root"], 1, rate, 2026)
     # Run the desktop as an ordinary user in a child user namespace. Its
     # processes cannot alter the link in the outer sandbox. Drop even the
     # capability bounding set before starting any client or test driver.
-    os.execvp("bwrap", ["bwrap", "--unshare-user", "--uid", "1000", "--gid", "1000",
-                        "--bind", "/", "/", "--dev", "/dev", "--chdir", "/bench", "--die-with-parent",
-                        "--cap-add", "CAP_SETPCAP", "setpriv", "--bounding-set=-all",
-                        "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "--", *command])
+    child = ["bwrap", "--unshare-user", "--uid", "1000", "--gid", "1000",
+             "--bind", "/", "/", "--dev", "/dev", "--chdir", "/bench", "--die-with-parent",
+             "--cap-add", "CAP_SETPCAP", "setpriv", "--bounding-set=-all",
+             "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "--", *command]
+    if name != "shifting":
+        return os.execvp("bwrap", child)
+
+    # Only the outer namespace owner changes the link. Count aggregate
+    # loopback traffic here so startup time never determines the change.
+    def sent():
+        for line in Path("/proc/net/dev").read_text().splitlines():
+            if line.strip().startswith("lo:"):
+                return int(line.split(":")[1].split()[8])
+        raise RuntimeError("Missing loopback traffic count")
+
+    def change(mbps):
+        subprocess.run([tc, "qdisc", "change", "dev", "lo", "root", "netem", "delay", f"{latency}us",
+                        "rate", f"{mbps}mbit", "limit", limit], check=True)
+
+    with subprocess.Popen(child) as client:
+        try:
+            while (first := sent()) < 32 * 2**20:
+                if client.poll() is not None:
+                    raise RuntimeError("Transfer ended before the bandwidth change")
+                time.sleep(.01)
+            change(80)
+            start = time.monotonic()
+            time.sleep(3)
+            change(rate)
+            elapsed = time.monotonic() - start
+            last = sent()
+            print(json.dumps(dict(change_start=first, change_end=last, elapsed_s=round(elapsed, 3))), flush=True)
+            if last <= first or client.wait() or sent() < last + 32 * 2**20:
+                raise RuntimeError("Incomplete transfer through bandwidth change")
+        finally:
+            if client.poll() is None:
+                client.kill()
 
 
-def calibrate_link(name):
+@contextmanager
+def echo_pair():
+    """A separate one-byte exchange on the same shaped loopback path."""
+    private_loopback()
+    with socket.socket() as listener, socket.socket() as client:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        client.settimeout(5)
+        client.connect(listener.getsockname())
+        with listener.accept()[0] as peer:
+            peer.settimeout(5)
+            for sock in (client, peer):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            yield client, peer
+
+
+def echo(client, peer):
+    start = time.perf_counter()
+    client.sendall(b"t")
+    peer.sendall(peer.recv(1))
+    if client.recv(1) != b"t":
+        raise RuntimeError("Bad link calibration echo")
+    return start, (time.perf_counter() - start) * 1000
+
+
+@contextmanager
+def latency_probe(enabled):
+    if not enabled:
+        yield None
+        return
+    stopped = threading.Event()
+    samples, errors = [], []
+    with echo_pair() as sockets:
+        def measure():
+            try:
+                while not stopped.is_set():
+                    samples.append(echo(*sockets))
+                    stopped.wait(.1)
+            except Exception as e:
+                errors.append(e)
+
+        thread = threading.Thread(target=measure, daemon=True)
+        thread.start()
+        try:
+            yield samples
+        finally:
+            stopped.set()
+            thread.join()
+    if errors:
+        raise errors[0]
+
+
+def loaded_latency(samples, first, last):
+    # Include a probe that began during the payload and completed afterwards.
+    # Discard idle, startup and finalization samples.
+    values = sorted(ms for when, ms in samples if first <= when < last)
+    if not values:
+        raise RuntimeError("No loaded latency samples. Choose a larger file.")
+    return dict(loaded_probes=len(values), loaded_median_ms=round(statistics.median(values), 3),
+                loaded_p95_ms=round(values[(95 * len(values) - 1) // 100], 3))
+
+
+def calibrate_link(name, fixed_cc=None, downlink=0):
     private_loopback()
     if os.getuid() == 0:
         raise RuntimeError("Benchmark still running as namespace root")
@@ -158,28 +302,33 @@ def calibrate_link(name):
         if line.startswith(("CapEff:", "CapBnd:", "CapInh:", "CapPrm:", "CapAmb:")) and int(line.split()[1], 16):
             raise RuntimeError(f"Benchmark retained setup capabilities ({line})")
     latency, rate = LINKS[name]
-    samples = []
-    with socket.socket() as listener, socket.socket() as client:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
-        client.settimeout(3)
-        client.connect(listener.getsockname())
-        with listener.accept()[0] as peer:
-            peer.settimeout(3)
-            for sock in (client, peer):
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            for _ in range(7):
-                start = time.monotonic_ns()
-                client.sendall(b"t")
-                peer.sendall(peer.recv(1))
-                if client.recv(1) != b"t":
-                    raise RuntimeError("Bad link calibration echo")
-                samples.append((time.monotonic_ns() - start) / 1e6)
+    with echo_pair() as sockets:
+        if downlink and (sockets[0].getsockname()[0], sockets[1].getsockname()[0]) != ("127.0.0.2", "127.0.0.1"):
+            raise RuntimeError("Split link did not use distinct loopback addresses")
+        if fixed_cc:
+            actual = sockets[0].getsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, 32)
+            if actual.split(b"\0")[0] != fixed_cc.encode("ascii"):
+                raise RuntimeError(f"Fixed TCP algorithm was not {fixed_cc}")
+        samples = [echo(*sockets)[1] for _ in range(7)]
     rtt = statistics.median(samples)
     target = latency / 500
-    if not target * .9 <= rtt <= target * 1.5 + 1:
+    if not target - max(target * .1, 4 if name in LOSS_PERCENT else 0) <= rtt <= target * 1.5 + 1:
         raise RuntimeError(f"Unexpected link timing: {rtt:.3f} ms, requested {target} ms")
-    return {"link": name, "link_mbps": rate, "target_rtt_ms": target, "measured_rtt_ms": round(rtt, 3)}
+    profile = {"link": name, "link_mbps": rate, "target_rtt_ms": target, "measured_rtt_ms": round(rtt, 3)}
+    if downlink:
+        profile.update(downlink_mbps=downlink)
+        if name in LOSS_PERCENT:
+            profile.update(downlink_seed=2027)
+    if name == "shifting":
+        profile.update(after_mib=32, temporary_mbps=80, duration_s=3)
+    if fixed_cc:
+        profile["fixed_tcp"] = fixed_cc
+    if name in ETHERNET:
+        profile["mtu"] = 1500
+    if name in LOSS_PERCENT:
+        profile.update(jitter_ms=2, correlation_pct=60, loss_pct=LOSS_PERCENT[name], seed=2026,
+                       queue_limit=512 if name == "lossy" else 20000)
+    return profile
 
 
 def data_finished(stats, now):
@@ -194,6 +343,22 @@ def data_finished(stats, now):
             print(f"{stats['finished']:,}/{stats['expected']:,} data transfers in "
                   f"{stats['deciles'][-1]:.2f} s", file=sys.stderr, flush=True)
     stats["last"] = now
+
+
+def track_connection(stats, active, port, cmd, stamp):
+    """Bound simultaneous transfers even when the queue replaces idle sessions."""
+    if cmd == "data_closed":
+        if port not in active:
+            raise AssertionError("Closing an idle transfer session")
+        active.remove(port)
+    else:
+        if port in active:
+            raise AssertionError("Overlapping transfers on one control session")
+        active.add(port)
+        stats.setdefault("first", stamp)
+        stats["connections"].setdefault(port, stamp)
+    stats["inflight"] = len(active)
+    stats["peak"] = max(stats.get("peak", 0), len(active))
 
 
 @contextmanager
@@ -213,7 +378,7 @@ def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
     event = struct.Struct("dH32s")
     # Creating, visiting and checking a directory produces additional
     # commands even if it contains only one file.
-    capacity = 1024 + 16 * count + 24 * folders
+    capacity = 1024 + 17 * count + 24 * folders
     events = mp.RawArray("B", capacity * event.size)
     written = mp.RawValue("I")
     pools = mp.RawValue("I")
@@ -229,6 +394,7 @@ def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
                 written.value = capacity + 1
 
     cursor = 0
+    active = set()
 
     def collect():
         nonlocal cursor
@@ -245,10 +411,10 @@ def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
             cursor += 1
             cmd = verb.rstrip(b"\0").decode()
             if port:
-                stats["commands"][cmd] += 1
-                if cmd in ("RETR", "STOR"):
-                    stats.setdefault("first", stamp)
-                    stats["connections"].setdefault(port, stamp)
+                if cmd != "data_closed":
+                    stats["commands"][cmd] += 1
+                if cmd in ("RETR", "STOR", "data_closed"):
+                    track_connection(stats, active, port, cmd, stamp)
             elif cmd == "finished":
                 data_finished(stats, stamp)
             else:
@@ -258,6 +424,7 @@ def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
 
     class FTP(FTPHandler):
         authorizer = DummyAuthorizer()
+        transferring = False
 
         def on_connect(self):
             if scaled:
@@ -276,11 +443,22 @@ def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
 
         def pre_process_command(self, line, cmd, arg):
             record(cmd.encode(), self.remote_port)
+            if cmd in ("RETR", "STOR"):
+                self.transferring = True
             # Each login has its own process. Keep other sessions and
             # data sockets running while this command awaits a reply.
             if delay:
                 time.sleep(delay)
             super().pre_process_command(line, cmd, arg)
+
+        def respond(self, resp, *args, **kwargs):
+            # pyftpdlib closes the data socket before sending 226. A
+            # different login can start as soon as the client receives it,
+            # even before the original process runs its completion callback.
+            if self.transferring and resp.startswith("226 "):
+                self.transferring = False
+                record(b"data_closed", self.remote_port)
+            return super().respond(resp, *args, **kwargs)
 
         def log_cmd(self, cmd, arg, respcode, respstr):
             if cmd in ("MFMT", "RNTO") and 200 <= respcode < 300:
@@ -334,7 +512,7 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, 
     lock = threading.Lock()
 
     active = set()
-    measure_peak = case in LEAF_WIDTH or case in SELECTED_DATES
+    measure_peak = case in {"wide", "parallel", "burst"} or case in LEAF_WIDTH or case in SELECTED_DATES
     if measure_peak:
         stats.update(inflight=0, peak=0)
     limit = ADMISSION[case][2] if case in ADMISSION else 0
@@ -346,9 +524,8 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, 
 
     if case in TLS_CASES:
         from pyftpdlib.handlers import TLS_FTPHandler as Handler
-        cert, key = remote.parent / "loopback.pem", remote.parent / "loopback.key"
-        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
-            "-out", str(cert), "-subj", "/CN=loopback", "-days", "1", "-addext", "subjectAltName=IP:127.0.0.1")
+        from smoke_server import loopback_certificate
+        cert, key = loopback_certificate(remote.parent)
     else:
         from pyftpdlib.handlers import FTPHandler as Handler
 
@@ -488,33 +665,55 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, 
         scale_server(FTP)
     FTP.authorizer.add_user("bench", "temporary", str(remote), perm="elradfmwMT")
     server_type = ThreadedFTPServer if delay else FTPServer
+    from smoke_server import serving
     server = server_type(("127.0.0.1", 0), FTP, ioloop=IOLoop())
-    thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
-    thread.start()
-    try:
-        yield server.socket.getsockname()[1], lambda: stats
-    finally:
-        server.close_all()
-        thread.join(timeout=2)
-        if thread.is_alive():
-            raise RuntimeError("Private FTP server did not exit")
-        if mode_z:
-            stats["compressed_bytes"] = sum(FTP.wire)
+    with serving(server) as port:
+        yield port, lambda: stats
+    if mode_z:
+        stats["compressed_bytes"] = sum(FTP.wire)
 
 
-def filezilla(home, local, port, workers):
+def filezilla(home, local, port, workers, ftps=False, plain=False):
+    if ftps and plain:
+        raise ValueError("A plain FTP site cannot represent FTPS")
     config = home / ".config/filezilla"
     config.mkdir(parents=True)
+    # Match MiFTP's binary default even for the extensionless single
+    # file. FileZilla Auto would convert its random bytes as text.
     (config / "filezilla.xml").write_text(f"""<FileZilla3><Settings>
 <Setting name="Greeting version">3.72.1</Setting>
 <Setting name="Update Check">0</Setting>
+<Setting name="Ascii Binary mode">2</Setting>
 <Setting name="Number of Transfers">{workers}</Setting>
 <Setting name="Preserve timestamps">1</Setting>
 <Setting name="Dir doubleclick action">1</Setting>
 </Settings></FileZilla3>""")
-    (config / "trustedcerts.xml").write_text(
-        f'<FileZilla3><InsecureHosts><Host Port="{port}">127.0.0.1</Host></InsecureHosts></FileZilla3>')
-    return ["filezilla", "-a", str(local), f"ftp://bench:temporary@127.0.0.1:{port}/"]
+    if ftps:
+        # Trust only this fixture's freshly generated certificate for
+        # this exact loopback endpoint, in the disposable client home.
+        import ssl
+        cert = home.parent / "loopback.pem"
+        der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+        dates = run("openssl", "x509", "-in", str(cert), "-noout", "-dates")
+        first, last = (ssl.cert_time_to_seconds(line.split("=", 1)[1]) for line in dates.splitlines())
+        trust = (f"<TrustedCerts><Certificate><Data>{der.hex()}</Data><Host>127.0.0.1</Host><Port>{port}</Port>"
+                 f"<ActivationTime>{first}</ActivationTime><ExpirationTime>{last}</ExpirationTime>"
+                 "<TrustSANs>0</TrustSANs></Certificate></TrustedCerts>")
+    else:
+        trust = f'<InsecureHosts><Host Port="{port}">127.0.0.1</Host></InsecureHosts>'
+    (config / "trustedcerts.xml").write_text(f"<FileZilla3>{trust}</FileZilla3>")
+    if plain:
+        # FileZilla's ftp:// URL still attempts AUTH TLS on each login.
+        # Protocol 6 selects an explicitly plain site in this private home.
+        password = base64.b64encode(b"temporary").decode("ascii")
+        (config / "sitemanager.xml").write_text(f"""<FileZilla3><Servers><Server>
+<Host>127.0.0.1</Host><Port>{port}</Port><Protocol>6</Protocol><Type>0</Type>
+<User>bench</User><Pass encoding="base64">{password}</Pass><Logontype>1</Logontype>
+<PasvMode>MODE_PASSIVE</PasvMode><EncodingType>Auto</EncodingType><Name>Loopback</Name>
+<LocalDir>{escape(str(local))}</LocalDir><RemoteDir>1 0</RemoteDir></Server></Servers></FileZilla3>""")
+        return ["filezilla", "-a", str(local), "-c", "0/Loopback"]
+    scheme = "ftpes" if ftps else "ftp"
+    return ["filezilla", "-a", str(local), f"{scheme}://bench:temporary@127.0.0.1:{port}/"]
 
 
 def trigger(key):
@@ -591,8 +790,29 @@ def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, s
     return args + ["gui", "/"]
 
 
+def large_fixture(path, size, index=0):
+    """Make identical, incompressible input for each client without allocating a GiB."""
+    prefix = f"payload-{index}-" if index else "payload-"
+    with path.open("wb") as out:
+        for offset in range(0, size, 4 * MIB):
+            chunk = hashlib.shake_256(f"{prefix}{offset}".encode())
+            out.write(chunk.digest(min(4 * MIB, size - offset)))
+
+
+def same_bytes(source, target):
+    with source.open("rb") as left, target.open("rb") as right:
+        size = os.fstat(left.fileno()).st_size
+        if size <= 4 * MIB:
+            return left.read() == right.read(size + 1)
+        while block := left.read(4 * MIB):
+            if right.read(len(block)) != block:
+                return False
+        return not right.read(1)
+
+
 def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False, nagle=False,
-          process_server=False, action=False, wide=CASES["wide"], subfolders=0, link=None, compression=()):
+          process_server=False, action=False, wide=CASES["wide"], subfolders=0, link=None, compression=(),
+          large_mib=None, probe_rtt=False, downlink=0, filezilla_plain=False):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -600,6 +820,10 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"))
     count, size, delay, rate = wide if case == "wide" else CASES[case]
+    if large_mib is not None:
+        size = large_mib * MIB + 11
+        if 2 * count * size + 128 * MIB > shutil.disk_usage(root).free:
+            raise RuntimeError("Insufficient space for both copies. Use a larger TMPDIR or fewer MiB.")
     if case == "wide" and ((count, size) != CASES["wide"][:2] or subfolders):
         # Both copies coexist until validation. Include a block per file for
         # rounding and metadata, and leave room for the queue and desktop.
@@ -608,7 +832,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     source, target = (local, remote) if upload else (remote, local)
     recovered = case in RECOVERED
     selection = recovered or case == "selection" or case in SELECTED_DATES
-    single = case in ("single", "large-file")
+    single = case in ("single", "large-file", "ftps-large-file")
     if not selection and not single:
         (source / "payload").mkdir()
     if case in ("private", "partial", "replace"):
@@ -645,6 +869,8 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     ident = hashlib.blake2s(str(row).encode(), digest_size=12).hexdigest()
                     f.write(('{"category":"orders","id":"' + ident + '","value":1}\n').encode())
                 f.truncate(sizes[i])
+        elif large_mib is not None:
+            large_fixture(filename, sizes[i], i)
         else:
             filename.write_bytes(hashlib.shake_256(str(i).encode()).digest(sizes[i]))
         os.utime(filename, (1600000000 + i, 1600000000 + i))
@@ -665,11 +891,15 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     timeout = max(30, transfers // 200) if scaled else 30
     if link:
         latency, mbps = LINKS[link]
+        if downlink:
+            mbps = min(mbps, downlink)
         timeout += int((transfers + 2 * subfolders + 16) * 24 * latency / 1e6 + 16 * sum(sizes) / (mbps * 1e6))
         # An older FTPS receiver can still be advancing one small TCP
         # window per round trip. Measure its full time, including tails.
-        if link in ("longhaul", "routed") and case == "ftps-large":
+        if link in ("longhaul", "routed", "variable") and case in TLS_CASES & LARGE_CASES:
             timeout = max(timeout, 210)
+        if link in LOSS_PERCENT:
+            timeout *= 3
     if case == "wide" and delay:
         timeout += int(delay * (12 * count + 24 * subfolders))
     if verify:
@@ -689,9 +919,9 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         server = process_endpoint(remote, stats, count, nagle, scaled, delay, subfolders)
     else:
         server = endpoint(remote, stats, delay, rate, case, wait_refresh, nagle, scaled, bool(compression))
-    with server as (port, collect):
+    with server as (port, collect), latency_probe(probe_rtt) as samples:
         fz = client == "FileZilla"
-        cmd = (filezilla(home, local, port, workers) if fz else
+        cmd = (filezilla(home, local, port, workers, case in TLS_CASES, filezilla_plain) if fz else
                miftp(client, home, local, port, workers, upload, cli, case in TLS_CASES, verify,
                      list(zip(names, sizes)) if selection else None, recovered, case in ADMISSION, action))
         if action and not fz:
@@ -727,17 +957,21 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
                     pressed = start_folder(child, collect, upload, action)
                 elif action:
                     pressed = start_miftp(child, collect, upload)
+                # Resolve short setup differences on the LAN. Checking one
+                # final path is cheap. Preserve the low polling rate on trees.
+                interval = .002 if action and case in LARGE_CASES else .02
                 if scaled:
                     while (done := scaled_progress(collect(), subfolders))[0] < transfers:
                         wait(child, lambda: scaled_progress(collect(), subfolders) != done, 60)
                 else:
-                    wait(child, lambda: collect()["finished"] >= transfers, timeout)
-                wait(child, complete, timeout // 6)
+                    wait(child, lambda: collect()["finished"] >= transfers, timeout, interval)
+                wait(child, complete, timeout // 6, interval)
                 if action:
                     # Both desktops must expose every final name, byte count
                     # and timestamp. The server can finish a RETR while the
                     # final bytes are still in its TCP send buffer.
                     timing["ready_s"] = round(time.perf_counter() - pressed, 6)
+                    timing["poll_ms"] = int(interval * 1000)
             if not cli and not fz:
                 def outcome():
                     queue = json.loads((home / ".config/miftp/queue.json").read_bytes())
@@ -803,6 +1037,8 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
             timing["cpu_s"] = round(after.ru_utime - usage.ru_utime + after.ru_stime - usage.ru_stime, 6)
     stores = count if upload and not recovered else 0
+    if case in TLS_CASES and not (stats["commands"]["AUTH"] and stats["commands"]["PROT"]):
+        raise AssertionError("Missing FTPS control or data negotiation")
     if (stats["finished"] != transfers or stats["commands"]["STOR"] != stores or
             stats["commands"]["RETR"] != transfers - stores):
         raise AssertionError(f"Unexpected transfer counts: {stats}")
@@ -848,7 +1084,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             if (target / name).read_bytes() != (source / name).read_bytes()[::-1]:
                 raise AssertionError(f"Unexpected replacement: {name}")
             continue
-        if (source / name).read_bytes() != (target / name).read_bytes():
+        if not same_bytes(source / name, target / name):
             raise AssertionError(f"Content mismatch: {name}")
         if upload and case in ("wide", "replace") and (source / name).stat().st_mtime_ns != (target / name).stat().st_mtime_ns:
             raise AssertionError(f"Timestamp mismatch: {name}")
@@ -863,9 +1099,15 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         return dict(client=client, case=case, direction="upload", policy="newer", files=count, bytes=0,
                     workers=workers, commands=stats["commands"], **timing)
     seconds = stats["last"] - stats["first"]
+    if probe_rtt:
+        timing.update(loaded_latency(samples, stats["first"], stats["last"]))
     if scaled:
         timing["max_data_gap_s"] = round(stats["max_gap"], 6)
         timing["data_deciles_s"] = stats["deciles"]
+    if filezilla_plain:
+        if stats["commands"]["AUTH"]:
+            raise AssertionError("A plain FTP trial attempted an AUTH negotiation")
+        timing["filezilla_plain"] = True
     timing["session_spread_s"] = round(max(stats["connections"].values()) - stats["first"], 6)
     if upload:
         if process_server or case in ("wide", "replace"):
@@ -918,7 +1160,7 @@ def restart_trial(opts, client):
 def inside(opts):
     private_loopback()
     link = opts.get("link")
-    profile = calibrate_link(link) if link else {}
+    profile = calibrate_link(link, opts.get("fixed_cc"), opts.get("downlink")) if link else {}
     # Make the server's creation mode deterministic for replacement tests.
     os.umask(0o022)
     if opts["process_server"]:
@@ -935,7 +1177,8 @@ def inside(opts):
                 record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
                                opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"],
                                opts["process_server"], opts["action"], opts["wide"], opts["wide_folders"], link,
-                               opts.get("compression", ()))
+                               opts.get("compression", ()), opts.get("large_mib"), opts.get("probe_rtt"),
+                               opts.get("downlink"), opts.get("filezilla_plain", False))
             record.update(profile)
             print(json.dumps(record), flush=True)
 
@@ -958,7 +1201,8 @@ def batches(opts):
                 clients = opts["clients"]
                 offset = n % len(clients)
                 for client in clients[offset:] + clients[:offset]:
-                    if jobs and sockets + cost > SOCKET_BUDGET:
+                    # Reset the loss seed or bandwidth schedule on every new client.
+                    if jobs and (sockets + cost > SOCKET_BUDGET or opts.get("link") in ISOLATED_TRIAL):
                         yield jobs
                         jobs, sockets = [], 0
                     jobs.append((case, direction, client))
@@ -975,7 +1219,8 @@ def summarize(opts, results):
                            (client, case, direction)]
                 medians = [f"{key}={statistics.median(r[key] for r in samples):.6f}"
                            for key in ("action_s", "ready_s", "setup_s", "action_queue_s", "seconds", "payload_s", "publish_s", "session_spread_s",
-                                       "wall_s", "queue_s", "refresh_s", "cpu_s", "peak") if key in samples[0]]
+                                       "wall_s", "queue_s", "refresh_s", "cpu_s", "peak",
+                                       "loaded_median_ms", "loaded_p95_ms") if key in samples[0]]
                 print(f"{client:20} {case:10} {direction:10} median", *medians)
 
 
@@ -990,7 +1235,18 @@ def main():
                       help="Enable MiFTP SHA-256 verification and include readback in transfer times")
     args.add_argument("--process-server", action="store_true",
                       help="Give each plain FTP session its own server process in smoke, small or wide")
-    args.add_argument("--link", choices=LINKS, help="Isolated netem round trip and rate: lan 1 ms/1 Gbit, wan 40 ms/100 Mbit, longhaul 100 ms/1 Gbit, routed 100 ms/1 Gbit at MTU 1500")
+    args.add_argument("--fixed-cc", choices=("cubic", "bbr"),
+                      help="Lock all clients to the specified TCP algorithm on the isolated --link route")
+    args.add_argument("--filezilla-plain", action="store_true",
+                      help="Use a plain FTP Site Manager profile and check that neither client sends AUTH")
+    args.add_argument("--downlink-mbps", type=int, metavar="RATE",
+                      help="Give server replies and downloads an independent link at 1–10000 Mbit/s")
+    args.add_argument("--link", choices=LINKS, help="Isolated netem round trip and rate: lan and ethernet 1 ms/1 Gbit, "
+                      "wan and broadband 40 ms/100 Mbit, longhaul and routed 100 ms/1 Gbit, "
+                      "shifting 80 ms/500 Mbit falling to 80 Mbit for 3 s after 32 MiB, "
+                      "variable 80 ms/250 Mbit and lossy 30 ms/80 Mbit with jitter and loss. Ethernet, broadband, "
+                      "routed, shifting, variable and lossy use MTU 1500.")
+    args.add_argument("--large-mib", type=int, help="MiB per file plus 11 bytes, up to 4096 MiB per workload")
     args.add_argument("--compress-client", metavar="BASENAME", action="append", default=[],
                       help="Enable MODE Z for this MiFTP binary, advertising it to all clients")
     args.add_argument("--nagle", action="store_true",
@@ -1006,12 +1262,30 @@ def main():
     args.add_argument("--no-filezilla", action="store_true")
     args.add_argument("--action", action="store_true",
                       help="Measure a connected desktop's transfer command through final data or publication")
+    args.add_argument("--probe-rtt", action="store_true",
+                      help="Measure round-trip delay under load on a separate loopback socket")
     args.add_argument("--wait-refresh", action="store_true",
                       help="Time the final desktop directory refresh after upload publication")
     args.add_argument("--cli", action="store_true", help="Measure MiFTP command launch through exit (no desktop clients)")
     args.add_argument("--policy", choices=("overwrite", "skip", "resume"), default="overwrite",
                       help="MiFTP conflict policy for CLI trials")
     opts = args.parse_args()
+    if opts.filezilla_plain and (opts.cli or opts.no_filezilla or set(opts.case or []) & TLS_CASES):
+        args.error("--filezilla-plain requires FileZilla and plain FTP cases only")
+    if opts.fixed_cc and not opts.link:
+        args.error("--fixed-cc requires --link")
+    if opts.downlink_mbps is not None and (opts.link not in ETHERNET or opts.link == "shifting" or
+                                           not 1 <= opts.downlink_mbps <= 10000):
+        args.error("--downlink-mbps requires 1–10000 Mbit/s and ethernet, routed, broadband, variable or lossy")
+    if opts.probe_rtt and (not opts.link or not opts.action or not opts.case or
+                           not set(opts.case) <= LARGE_CASES | {"parallel", "burst", "structured"}):
+        args.error("--probe-rtt requires --link, --action and a large file, parallel, burst or structured case")
+    if opts.link == "shifting" and (opts.large_mib is None or opts.large_mib < 128 or not opts.action):
+        args.error("--link shifting requires --action and --large-mib of at least 128")
+    if opts.large_mib is not None and (not opts.case or not set(opts.case) <= LARGE_CASES | {"parallel", "burst"} or
+                                       any(not 1 <= opts.large_mib * CASES[c][0] <= 4096 for c in opts.case)):
+        args.error("--large-mib requires 1–4096 MiB in total per large, large-file, ftps-large, ftps-large-file, "
+                   "parallel or burst trial")
     count, size, delay, rate = CASES["wide"]
     if opts.wide_command_ms:
         if not opts.process_server or "wide" not in (opts.case or []) or not 0 <= opts.wide_command_ms <= 100:
@@ -1031,8 +1305,8 @@ def main():
     if opts.process_server and (not opts.case or not set(opts.case) <= {"smoke", "small", "wide"} or
                                 opts.verify or opts.wait_refresh):
         args.error("--process-server requires --case smoke, small or wide without --verify or --wait-refresh")
-    folders = {"smoke", "delay", "small", "wide", "large", "parallel", "burst", "limited", "nested", "mixed",
-               "onefolder", "structured", "large-file", "ftps-large", *LEAF_WIDTH}
+    folders = {"smoke", "delay", "small", "wide", "parallel", "burst", "limited", "nested", "mixed",
+               "onefolder", "structured", *LARGE_CASES, *LEAF_WIDTH}
     if opts.action and (opts.cli or opts.verify or not set(opts.case or []) <= folders):
         args.error("--action requires a supported desktop file or folder trial without --verify")
     if opts.restart_after is not None:
@@ -1076,8 +1350,6 @@ def main():
     if opts.link:
         tools.append("setpriv")
     if TLS_CASES.intersection(opts.case or []):
-        if not opts.cli and not opts.no_filezilla:
-            args.error("FTPS trials require --no-filezilla or --cli for MiFTP's private test CA")
         tools.append("openssl")
     if not opts.cli:
         tools.extend(["xvfb-run", "Xvfb", "xauth", "dbus-run-session"])
@@ -1102,9 +1374,10 @@ def main():
                                  or not set(opts.compress_client) <= set(clients)):
         args.error("--compress-client needs a named MiFTP binary, --no-filezilla, --action or --cli, and a large-file case")
     data = dict(clients=clients, action=opts.action, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
-                compression=opts.compress_client,
+                compression=opts.compress_client, fixed_cc=opts.fixed_cc, downlink=opts.downlink_mbps or 0,
+                filezilla_plain=opts.filezilla_plain,
                 process_server=opts.process_server, link=opts.link, wide=(count, size, delay, rate), wide_folders=opts.wide_folders,
-                restart_after=opts.restart_after,
+                restart_after=opts.restart_after, large_mib=opts.large_mib, probe_rtt=opts.probe_rtt,
                 wait_refresh=opts.wait_refresh, verify=opts.verify, nagle=opts.nagle,
                 case=opts.case or ["small", "delay", "limited"], direction=opts.direction or ["download", "upload"])
     # Do not inherit any sockets, processes, saved sites, credentials, home or
@@ -1124,6 +1397,7 @@ def main():
                    "--tmpfs", "/tmp", "--dir", "/tmp/.X11-unix", "--dir", "/var/lib/xkb",
                    "--bind", root, "/bench", "--chdir", "/bench",
                    "--ro-bind", Path(__file__).resolve(), "/scripts/performance_test.py",
+                   "--ro-bind", ROOT / "packaging/smoke_server.py", "/scripts/smoke_server.py",
                    "--ro-bind", ROOT / "assets", "/clients/assets",
                    "--ro-bind", modules, "/deps", "--bind", output, "/out", *binds]
         if opts.process_server:
@@ -1143,8 +1417,9 @@ def main():
         if opts.link:
             # SETFCAP is required to remap sandbox UID 0 into the child user namespace.
             command += ["--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_ADMIN", "--cap-add", "CAP_SETFCAP",
-                        "python3", "-c", "import performance_test as p,sys; p.shape_link(sys.argv[1], sys.argv[2], sys.argv[3:])",
-                        opts.link, os.readlink("/proc/self/ns/net")]
+                        "python3", "-c", "import performance_test as p,sys; "
+                        "p.shape_link(sys.argv[1], sys.argv[2], sys.argv[5:], sys.argv[3], int(sys.argv[4]))",
+                        opts.link, os.readlink("/proc/self/ns/net"), opts.fixed_cc or "", str(data["downlink"])]
         if not opts.cli:
             command += ["xvfb-run", "-e", "/out/xvfb.log", "-a", "-s",
                         "-screen 0 1280x960x24 -extension GLX -nolisten tcp", "dbus-run-session", "--"]

@@ -4,14 +4,80 @@
 
 """Exercise the benchmark safeguards without ever configuring the test machine."""
 
+import tempfile
 import unittest
 from collections import Counter
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import performance_test as bench
 
 
 class IsolatedLink(unittest.TestCase):
+    def test_explicit_ftp_uses_a_loopback_site_and_cannot_downgrade_ftps(self):
+        import xml.etree.ElementTree as xml
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            local = home / "a & b"
+            args = bench.filezilla(home, local, 31000, 8, plain=True)
+            self.assertEqual(args[-2:], ["-c", "0/Loopback"])
+            site = xml.parse(home / ".config/filezilla/sitemanager.xml").find("Servers/Server")
+            self.assertEqual([site.findtext(k) for k in ("Host", "Port", "Protocol", "Name", "LocalDir")],
+                             ["127.0.0.1", "31000", "6", "Loopback", str(local)])
+            with self.assertRaises(ValueError):
+                bench.filezilla(home, local, 31000, 8, ftps=True, plain=True)
+
+    def test_new_login_can_replace_a_finished_transfer_without_raising_peak(self):
+        stats = dict(connections={})
+        active = set()
+        for i, (port, cmd) in enumerate([(1, "STOR"), (2, "STOR"), (2, "data_closed"),
+                                         (3, "RETR"), (1, "data_closed"), (3, "data_closed")]):
+            bench.track_connection(stats, active, port, cmd, i)
+        self.assertEqual(stats, dict(first=0, connections={1: 0, 2: 1, 3: 3}, inflight=0, peak=2))
+        with self.assertRaises(AssertionError):
+            bench.track_connection(stats, active, 3, "data_closed", 6)
+        for i in range(1, 4):
+            bench.track_connection(stats, active, i, "RETR", i + 6)
+        self.assertEqual(stats["peak"], 3)
+        with self.assertRaises(AssertionError):
+            bench.track_connection(stats, active, 2, "STOR", 10)
+
+    def test_loaded_latency_uses_only_probes_started_during_data(self):
+        samples = [(i, ms) for i, ms in enumerate([1, *range(20, 0, -1), 2000])]
+        self.assertEqual(bench.loaded_latency(samples, 1, 21),
+                         dict(loaded_probes=20, loaded_median_ms=10.5, loaded_p95_ms=19))
+        self.assertEqual(bench.loaded_latency([(2.9, 215)], 2, 3)["loaded_p95_ms"], 215)
+        with self.assertRaisesRegex(RuntimeError, "larger file"):
+            bench.loaded_latency(samples, 31, 32)
+        with patch.object(bench.socket, "socket") as sock, bench.latency_probe(False) as data:
+            self.assertIsNone(data)
+            sock.assert_not_called()
+
+    def test_large_payload_is_repeatable_and_checked_through_the_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp, "source"), Path(tmp, "copy")
+            for size in (0, 1, 4 * bench.MIB + 11):
+                bench.large_fixture(a, size)
+                bench.large_fixture(b, size)
+                self.assertEqual(a.stat().st_size, size)
+                self.assertTrue(bench.same_bytes(a, b))
+                with b.open("ab") as out:
+                    out.write(b"x")
+                self.assertFalse(bench.same_bytes(a, b))
+                self.assertFalse(bench.same_bytes(b, a))
+            with b.open("r+b") as out:
+                out.truncate(size)
+                out.seek(-1, 2)
+                byte = out.read(1)[0]
+                out.seek(-1, 2)
+                out.write(bytes([byte ^ 1]))
+            self.assertFalse(bench.same_bytes(a, b))
+            bench.large_fixture(b, size, 1)
+            self.assertFalse(bench.same_bytes(a, b))
+            bench.large_fixture(a, size, 1)
+            self.assertTrue(bench.same_bytes(a, b))
+
     def test_large_folder_preparation_is_bounded_progress(self):
         stats = dict(finished=0, commands=Counter())
         before = bench.scaled_progress(stats, 5000)
@@ -41,29 +107,130 @@ class IsolatedLink(unittest.TestCase):
                     patch.object(bench.os, "execvp") as run, patch.object(bench.subprocess, "run") as setup:
                 with self.assertRaises(RuntimeError):
                     bench.shape_link("wan", "parent", ["fixture"])
+                with self.assertRaises(RuntimeError):
+                    bench.shape_link("wan", "parent", ["fixture"], "cubic")
                 setup.assert_not_called()
                 run.assert_not_called()
 
+    def test_fixed_congestion_control_is_optional_and_local_to_the_trial(self):
+        with patch.object(bench, "private_loopback"), patch.object(bench.os, "getuid", return_value=0), \
+                patch.object(bench.os, "readlink", return_value="child"), \
+                patch.object(bench.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
+                patch.object(bench.Path, "read_text", return_value="reno cubic"), \
+                patch.object(bench.os, "execvp") as run, patch.object(bench.subprocess, "run") as setup:
+            for algorithm in ("bbr", "reno", "unknown"):
+                with self.assertRaisesRegex(RuntimeError, "Unavailable"):
+                    bench.shape_link("routed", "parent", ["fixture"], algorithm)
+            setup.assert_not_called()
+            run.assert_not_called()
+            bench.shape_link("routed", "parent", ["fixture"], "cubic")
+            setup.assert_any_call(["/usr/bin/ip", "route", "replace", "table", "local", "local", "127.0.0.1/32",
+                                   "dev", "lo", "src", "127.0.0.1", "congctl", "lock", "cubic"], check=True)
+            run.assert_called_once()
+
+    def test_rejects_mislabeled_tcp_run(self):
+        with patch.object(bench, "private_loopback"), patch.object(bench.os, "getuid", return_value=1000), \
+                patch.object(bench.Path, "read_text", return_value="CapEff: 0000"), \
+                patch.object(bench, "echo_pair") as pair, patch.object(bench, "echo", return_value=(0, 100)):
+            sockets = (Mock(), Mock())
+            pair.return_value.__enter__.return_value = sockets
+            sockets[0].getsockopt.return_value = b"cubic\0\0"
+            with self.assertRaisesRegex(RuntimeError, "Fixed TCP"):
+                bench.calibrate_link("routed", "bbr")
+            self.assertEqual(bench.calibrate_link("routed", "cubic")["fixed_tcp"], "cubic")
+            sockets[0].getsockname.return_value = ("127.0.0.1", 49152)
+            sockets[1].getsockname.return_value = ("127.0.0.1", 2020)
+            with self.assertRaisesRegex(RuntimeError, "distinct loopback"):
+                bench.calibrate_link("routed", "cubic", 500)
+            sockets[0].getsockname.return_value = ("127.0.0.2", 49152)
+            profile = bench.calibrate_link("routed", "cubic", 500)
+            self.assertEqual((profile["link_mbps"], profile["downlink_mbps"]), (1000, 500))
+
+    def test_separate_uplink_and_downlink(self):
+        with patch.object(bench, "private_loopback"), patch.object(bench.os, "getuid", return_value=0), \
+                patch.object(bench.os, "readlink", return_value="child"), \
+                patch.object(bench.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
+                patch.object(bench.Path, "read_text", return_value="reno cubic"), \
+                patch.object(bench.os, "execvp") as run, patch.object(bench.subprocess, "run") as setup:
+            for link, rate in (("wan", 500), ("shifting", 100), ("routed", -1), ("lossy", 10001)):
+                with self.assertRaisesRegex(ValueError, "split link"):
+                    bench.shape_link(link, "parent", ["fixture"], "cubic", rate)
+            setup.assert_not_called()
+            bench.shape_link("variable", "parent", ["fixture"], "cubic", 500)
+            for source, dest in (("127.0.0.1", "127.0.0.2"), ("127.0.0.2", "127.0.0.1")):
+                setup.assert_any_call(["/usr/bin/ip", "route", "replace", "table", "local", "local", dest + "/32",
+                                       "dev", "lo", "src", source, "congctl", "lock", "cubic"], check=True)
+            add = ["/usr/bin/tc", "qdisc", "add", "dev", "lo", "parent"]
+            for band, rate, seed in (("1", "250mbit", "2026"), ("2", "500mbit", "2027")):
+                setup.assert_any_call([*add, "1:" + band, "handle", band + "0:", "netem", "delay", "40000us",
+                                       "2ms", "60%", "loss", "random", "0.02%", "seed", seed, "rate", rate,
+                                       "limit", "20000"], check=True)
+                setup.assert_any_call([*add, band + "0:1", "pfifo", "limit", "20000"], check=True)
+            setup.assert_called_with(["/usr/bin/tc", "filter", "add", "dev", "lo", "protocol", "ip", "parent",
+                                      "1:", "prio", "1", "u32", "match", "ip", "dst", "127.0.0.1/32",
+                                      "flowid", "1:1"], check=True)
+            self.assertIn("--bounding-set=-all", run.call_args.args[1])
+
     def test_profiles_are_add_only_and_drop_permissions(self):
         for name, delay, rate in [("lan", "500us", "1000mbit"), ("wan", "20000us", "100mbit"),
-                                  ("longhaul", "50000us", "1000mbit"), ("routed", "50000us", "1000mbit")]:
+                                  ("longhaul", "50000us", "1000mbit"), ("routed", "50000us", "1000mbit"),
+                                  ("broadband", "20000us", "100mbit"), ("variable", "40000us", "250mbit"),
+                                  ("ethernet", "500us", "1000mbit"), ("lossy", "15000us", "80mbit")]:
             with self.subTest(link=name), patch.object(bench, "private_loopback"), \
                     patch.object(bench.os, "getuid", return_value=0), \
                     patch.object(bench.os, "readlink", return_value="child"), \
                     patch.object(bench.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
                     patch.object(bench.os, "execvp") as run, patch.object(bench.subprocess, "run") as setup:
                 bench.shape_link(name, "parent", ["fixture"])
-                self.assertEqual(setup.call_count, 2 if name == "routed" else 1)
-                if name == "routed":
+                ethernet = name in ("ethernet", "routed", "broadband", "variable", "lossy")
+                self.assertEqual(setup.call_count, 1 + ethernet + (name in ("variable", "lossy")))
+                if ethernet:
                     setup.assert_any_call(["/usr/bin/ip", "link", "set", "dev", "lo", "mtu", "1500"], check=True)
-                setup.assert_called_with(["/usr/bin/tc", "qdisc", "add", "dev", "lo", "root",
-                                          "netem", "delay", delay, "rate", rate, "limit",
-                                          "20000" if name == "routed" else "4096"], check=True)
+                base = ["/usr/bin/tc", "qdisc", "add", "dev", "lo"]
+                if name in ("variable", "lossy"):
+                    loss, limit = ("0.02%", "20000") if name == "variable" else ("0.1%", "512")
+                    setup.assert_any_call([*base, "root", "handle", "1:", "netem", "delay", delay, "2ms", "60%",
+                                           "loss", "random", loss, "seed", "2026", "rate", rate, "limit", limit],
+                                          check=True)
+                    setup.assert_called_with([*base, "parent", "1:1", "pfifo", "limit", limit], check=True)
+                else:
+                    setup.assert_called_with([*base, "root", "netem", "delay", delay, "rate", rate, "limit",
+                                              "20000" if ethernet else "4096"], check=True)
                 args = run.call_args.args[1]
                 self.assertIn("--unshare-user", args)
                 self.assertEqual(args[args.index("--uid") + 1], "1000")
                 self.assertEqual(args[-7:], ["setpriv", "--bounding-set=-all", "--inh-caps=-all",
                                              "--ambient-caps=-all", "--no-new-privs", "--", "fixture"])
+
+    def test_bandwidth_change_requires_progress_on_both_sides_of_the_slowdown(self):
+        def counter(mib):
+            return "lo: " + "0 " * 8 + str(mib * 2**20)
+
+        with patch.object(bench, "private_loopback"), patch.object(bench.os, "getuid", return_value=0), \
+                patch.object(bench.os, "readlink", return_value="child"), \
+                patch.object(bench.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
+                patch.object(bench.subprocess, "Popen") as launch, patch.object(bench.subprocess, "run") as setup, \
+                patch.object(bench.time, "sleep") as delay, patch("builtins.print"):
+            client = launch.return_value.__enter__.return_value
+            client.poll.side_effect = [None, 0]
+            client.wait.return_value = 0
+            with patch.object(bench.Path, "read_text", side_effect=map(counter, [8, 32, 60, 130])):
+                bench.shape_link("shifting", "parent", ["fixture"])
+            self.assertIn("--bounding-set=-all", launch.call_args.args[0])
+            self.assertEqual([call.args[0] for call in delay.call_args_list], [.01, 3])
+            changes = [call.args[0] for call in setup.call_args_list if "change" in call.args[0]]
+            self.assertEqual([args[10] for args in changes], ["80mbit", "500mbit"])
+            for args in changes:
+                self.assertEqual(args[:10], ["/usr/bin/tc", "qdisc", "change", "dev", "lo", "root",
+                                            "netem", "delay", "40000us", "rate"])
+            client.kill.assert_not_called()
+            client.poll.side_effect = None
+            client.poll.return_value = None
+            for samples in ([32, 32], [32, 70, 85]):
+                with patch.object(bench.Path, "read_text", side_effect=map(counter, samples)):
+                    with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                        bench.shape_link("shifting", "parent", ["fixture"])
+            self.assertEqual(client.kill.call_count, 2)
 
     def test_refuses_to_measure_privileged_clients(self):
         with patch.object(bench, "private_loopback"), patch.object(bench.os, "getuid", return_value=1000), \
@@ -80,6 +247,11 @@ class IsolatedLink(unittest.TestCase):
         groups = list(bench.batches(opts))
         self.assertEqual([len(g) for g in groups], [1, 1, 1, 1])
         self.assertEqual([g[0][2] for g in groups], ["FileZilla", "MiFTP", "MiFTP", "FileZilla"])
+        for link in ("variable", "shifting", "lossy"):
+            opts.update(case=["large-file"], link=link)
+            groups = list(bench.batches(opts))
+            self.assertEqual([len(g) for g in groups], [1, 1, 1, 1])
+            self.assertEqual([g[0][2] for g in groups], ["FileZilla", "MiFTP", "MiFTP", "FileZilla"])
 
 
 if __name__ == "__main__":

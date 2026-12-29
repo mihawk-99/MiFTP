@@ -224,6 +224,9 @@ priv fn start_sftp(mut cli: FtpClient, mut prompt: Option<SshHostPin>)
         if SecureIO.ssh_error(ssh) != SSH_AGAIN { fail FtpError { msg: "Cannot start SFTP subsystem" } }
         await_sftp(cli, start)?
     }
+    // Opening the subsystem and exchanging versions takes several
+    // round trips. Exclude user interaction and authentication time.
+    cli.wide_sftp_reads = std.perf.now_ns() - start >= 60000000
     cli.feat = ServerFeatures { probed: true, utf8: true, size: true, mdtm: true, mfmt: true, rest_stream: true }
 }
 
@@ -452,15 +455,22 @@ priv fn sftp_entries(cli: FtpClient, h: u64, folder: str, mut folder_mode: str) 
     entries
 }
 
-// libssh2 can queue four times the requested size. A 448 KiB buffer
-// lets it keep about 62 packets of 30,000 bytes in flight. Taper the
-// window near EOF and retain the 128 KiB cap for tails and probes.
+// libssh2 can queue four times the requested size. Retain the normal
+// 448 KiB window (about 62 requests) for short links, small files and
+// busy queues. On a distant server let one or two streams fill the
+// existing 2 MiB buffers. Limit read-ahead to 8 MiB per such stream.
 priv const SFTP_TAIL_BYTES: u64 = 128 * 1024
+
+priv fn wide_sftp(cli: FtpClient, slots: TransferSlots, length: u64) -> bool {
+    cli.wide_sftp_reads && !cli.small_sftp_reads && length >= 4 * DATA_CHUNK_BYTES &&
+    slots.active.load(.Relaxed) <= 2 && slots.receive.rate.load(.Acquire) == 0
+}
 
 // Even an empty file needs a real read so extra bytes still fail the
 // transfer or independent verification.
-priv fn sftp_chunk(lane: RateLane, space: u64, remaining: u64) -> u64 {
-    let window = std.num.min(448 * 1024, std.num.max(SFTP_TAIL_BYTES, remaining / 4))
+priv fn sftp_chunk(lane: RateLane, space: u64, remaining: u64, wide: bool = false) -> u64 {
+    let maximum = if wide && lane.rate.load(.Relaxed) == 0 { DATA_CHUNK_BYTES } else { 448u64 * 1024 }
+    let window = std.num.min(maximum, std.num.max(SFTP_TAIL_BYTES, remaining / 4))
     let want = std.num.min(window, std.num.max(1, remaining))
     io_chunk(lane, std.num.min(space, want))
 }
@@ -517,13 +527,14 @@ priv fn sftp_digest(mut cli: FtpClient, path: str, expected: u64, slots: Transfe
     needs { SecureIO, std.tasks.Tasks } fails { FtpError }
 {
     let h = sftp_open(cli, path, false, false, false)?
+    let wide = wide_sftp(cli, slots, expected)
     let hash = std.crypto.Sha256.new()
     let first = std.crypto.Sha256.new()
     let result = try {
         let size = 0u64
         loop {
             cli.io_buf.clear()
-            let want = sftp_chunk(slots.receive, DATA_CHUNK_BYTES, expected - size)
+            let want = sftp_chunk(slots.receive, DATA_CHUNK_BYTES, expected - size, wide)
             let got = sftp_read(cli.ctrl_fd, cli.ssh, h, mut cli.io_buf, want,
                                 cli.small_sftp_reads, slot, cli.cfg.timeout, size != 0)?
             if !throttle(slots, slot, slots.receive, got) { fail FtpError { msg: "Cancelled" } }

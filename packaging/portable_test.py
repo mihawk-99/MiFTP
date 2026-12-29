@@ -196,7 +196,7 @@ def smoke_release(binary, secure=False, native=False):
                     if (back / filename).read_bytes() != expected or ("RETR", mode) not in modes:
                         raise ValueError(f"{kind} download used the wrong mode or bytes for {filename}: {modes}")
                 print(f"PASS {binary.name} Auto, ASCII and Binary, including a split CRLF and native line endings")
-        if sys.platform == "win32":
+        if native or sys.platform == "win32":
             delayed_round_trip(run, work)
         if secure:
             from secure_smoke import check_protocols

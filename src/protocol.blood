@@ -16,6 +16,7 @@ pub linear struct FtpClient {
     priv sftp: u64 = 0
     priv refreshing_sftp: bool = false
     priv small_sftp_reads: bool = false
+    priv wide_sftp_reads: bool = false
     priv facts_pending: bool = false
     priv list_unsupported: bool = false
     priv awaiting_completion: bool = false
@@ -430,6 +431,13 @@ priv fn FtpClient.command_for(mut cli: FtpClient, cmd: str, slot: FileMeter) -> 
     fails { FtpError }
 {
     cli.write_request(cmd, slot)?
+    cli.command_reply(cmd, slot)?
+}
+
+priv fn FtpClient.command_reply(mut cli: FtpClient, cmd: str, slot: FileMeter) -> FtpReply
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
+    fails { FtpError }
+{
     errdefer { cli.control_lost = true }
     let reply = cli.reply_for(slot, cmd.starts_with("STAT "))?
     if reply.code == 421 { cli.control_lost = true }
@@ -517,6 +525,44 @@ priv fn open_passive(mut cli: FtpClient, port: u16, absent: str) -> std.os.Fd
         errdefer std.sys.Net.close_quiet(move data)
         if !ftp_reports_missing(cli.feat, cli.reply_for(FileMeter {}, status)?) {
             fail FtpError { msg: "Remote file appeared since listing or cannot be checked: $absent" }
+        }
+    }
+    move data
+}
+
+priv fn open_listing_pair(mut cli: FtpClient, path: str, mut status: Option<str>) -> std.os.Fd
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let port = passive_port(mut cli)?
+    cli.write_request("STAT $path", FileMeter {})?
+    errdefer { cli.control_lost = true }
+    let data = passive_data(cli, port)?
+    {
+        errdefer std.sys.Net.close_quiet(move data)
+        let reply = cli.reply_for(FileMeter {}, true)?
+        status = directory_reply(mut cli, path, reply)?
+    }
+    move data
+}
+
+// RFC 4217 sections 12.5 and 12.7. A passive STOR can travel while the
+// data socket connects. Wait for both the TCP handshake and the server's
+// preliminary reply before sending any bytes or negotiating data TLS.
+// Never replay a STOR here. A lost reply or failed connect retires the
+// login and any retry still has to prove the private stage is absent.
+priv fn open_fresh_stage(mut cli: FtpClient, command: str) -> std.os.Fd
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let port = passive_port(mut cli)?
+    if port == 0 { fail FtpError { msg: "Invalid passive FTP port" } }
+    cli.write_request(command, FileMeter {})?
+    errdefer { cli.control_lost = true }
+    let data = passive_data(cli, port)?
+    {
+        errdefer std.sys.Net.close_quiet(move data)
+        let reply = cli.command_reply(command, FileMeter {})?
+        if reply.code != 150 && reply.code != 125 {
+            fail FtpError { msg: "STOR rejected: ${reply.text}" }
         }
     }
     move data
@@ -653,6 +699,7 @@ pub fn FtpClient.make_dir(mut cli: FtpClient, path: str)
     if cli.sftp != 0 { sftp_change(cli, path, .CreateDir)?; return }
     let r = cli.send_command("MKD $path")?
     if r.code != 257 && r.code != 250 { fail FtpError { msg: r.text } }
+    if prefer_control_view(cli) && cli.directory_status.confirmed { cli.directory_status.created = path.clone() }
 }
 
 pub fn FtpClient.mkdir_recursive(mut cli: FtpClient, path: str)
@@ -999,6 +1046,14 @@ priv enum ListingPolicy { Required, Optional, ExistingCheckpoint, MissingCheckpo
 priv fn listing_text(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy, names_only: bool = false)
     -> Option<str> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
+    let status: Option<str> = .None
+    move request_listing(mut cli, path, use_mlsd, policy, names_only, false, mut status)?
+}
+
+priv fn request_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy, names_only: bool,
+                        paired: bool, mut status: Option<str>)
+    -> Option<str> needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
     cli.listing_denied = false
     if !use_mlsd && cli.list_unsupported { return .None }
     if cli.cfg.compress { data_mode(mut cli, true)? }
@@ -1044,7 +1099,10 @@ priv fn listing_text(mut cli: FtpClient, path: str, use_mlsd: bool, policy: List
             cli.list_backoff = 32
         }
     }
-    let pending = if port == 0 { cli.open_data_socket()? } else {
+    let overlap = paired && use_mlsd && policy is .Required && prefer_control_view(cli) && status_during_connect(mut cli, path)
+    let pending = if overlap {
+        open_listing_pair(mut cli, path, mut status)?
+    } else if port == 0 { cli.open_data_socket()? } else {
         errdefer { cli.control_lost = true }
         passive_data(cli, port)?
     }
@@ -1086,6 +1144,13 @@ priv fn listing_text(mut cli: FtpClient, path: str, use_mlsd: bool, policy: List
             else if cli.close_probes < 16 { cli.close_probes += 1 }
         }
         std.sys.Net.close_quiet(move pending)
+        // Some servers invalidate PASV on any intervening command.
+        // Only an explicit terminal refusal can retry this read-only scan.
+        if overlap && (r.code == 425 || r.code == 503) && cli.rx_pos == cli.rx_buf.len() {
+            cli.directory_status.disabled = true
+            status = .None
+            return move listing_text(mut cli, path, true, policy)?
+        }
         if r.code == 500 || r.code == 502 || r.code == 504 {
             if use_mlsd { cli.feat.mlsd = false } else if !names_only { cli.list_unsupported = true }
             return .None
@@ -1148,7 +1213,7 @@ priv fn listing_text(mut cli: FtpClient, path: str, use_mlsd: bool, policy: List
         fail FtpError { msg: "List completion error: ${fin.text}" }
     }
 
-    if cli.long_rtt && use_mlsd { cli.directory_status.small = raw.len() <= 16384 }
+    if prefer_control_view(cli) && use_mlsd { cli.directory_status.small = raw.len() <= 16384 }
     .Some(decode_ftp(move raw, cli.cfg.encoding, "directory listing")?)
 }
 
@@ -1160,12 +1225,13 @@ priv fn machine_listing(text: str) -> bool {
 
 priv fn ftp_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: ListingPolicy, mut folder_mode: str,
                     defer_sizes: bool = false, name: str = "", sibling: str = "",
-                    names: Option<view std.Set<str>> = .None, paired: bool = false)
+                    names: Option<view std.Set<str>> = .None, paired: bool = false, move prefetched: Option<str> = .None)
     -> Option<Vec<RemoteEntry>>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio }
     fails { FtpError }
 {
-    let content = if paired && cli.long_rtt { companion_listing(mut cli, path, policy)? }
+    let content = if prefetched is .Some(_) { move prefetched }
+                  else if paired && prefer_control_view(cli) { companion_listing(mut cli, path, policy)? }
                   else { listing_text(mut cli, path, use_mlsd, policy)? }
     let .Some(text) = move content else { return .None }
     let machine = use_mlsd || (cli.feat.mlsd && machine_listing(text))
@@ -1233,11 +1299,13 @@ priv fn sized_listing(mut cli: FtpClient, path: str, move entries: Vec<RemoteEnt
 priv struct Payload {
     upload: bool
     must_create: bool = false
+    fresh_stage: bool = false
     offset: u64
     length: u64
     ranged: bool = false
     create_limit: u32 = 0o644
     small_sftp_reads: bool = false
+    wide_sftp_reads: bool = false
     // Keep the descriptor state after each write, before waiting for
     // more data, a final FTP reply or an SFTP close. All PRETR streams
     // of a file must see each other's writes, including on retries.
@@ -1328,7 +1396,7 @@ priv fn send_file_range(local: std.os.Fd, data: std.os.Fd, p: Payload,
 
 priv fn pump_payload(
     mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, ssh: u64, h: u64, mut p: Payload,
-    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64, timeout: u64, compressed: bool = false,
+    slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, mut progress: u64, timeout: u64, compressed: bool = false, pace: bool = false,
 ) needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
     let codec = open_codec(compressed, p.upload)?
     defer release_codec(codec.stream)
@@ -1344,7 +1412,29 @@ priv fn pump_payload(
             send_file_range(local, data, p, slot, slots, current, mut progress, timeout)?
         }
         let block = if active >= 4 { 512u64 * 1024 } else { DATA_CHUNK_BYTES }
+        let cap = 0u64
+        let next_ns = 0u64
+        let next_probe = if pace { 2 * DATA_CHUNK_BYTES } else { DATA_CHUNK_BYTES }
         while progress < p.length {
+            // Use Winsock's live recommendation only on large, uncapped
+            // FTP(S) uploads. Keep the initial budget for busy queues.
+            if std.os.target() is .Windows && h == 0 && !p.ranged && p.length >= 8 * DATA_CHUNK_BYTES &&
+               progress >= next_probe && p.length - progress >= DATA_CHUNK_BYTES &&
+               slots.send.rate.load(.Acquire) == 0 && slots.outgoing.active.load(.Relaxed) <= 4 {
+                let more = std.os.with_win32_socket(data.borrow()) { fd => SecureIO.win_tune_upload(fd) } ?? 0
+                next_probe = if more == 0 { p.length } else {
+                    progress + std.num.min(std.num.min(progress, 32 * DATA_CHUNK_BYTES), p.length - progress)
+                }
+            }
+            // Give CUBIC at least 4 MiB of data before checking for a queue.
+            if std.os.target() is .Linux && pace && progress >= next_probe && p.length - progress >= DATA_CHUNK_BYTES {
+                let now = std.perf.now_ns()
+                if now >= next_ns {
+                    let sample = if slots.send.rate.load(.Acquire) == 0 { block } else { 0u64 }
+                    let interval = SecureIO.pace_upload(data.borrow().raw_fd(), mut cap, sample)
+                    if interval == 0 { next_probe = p.length } else { next_ns = now + interval }
+                }
+            }
             let want = io_chunk(slots.send, std.num.min(block, p.length - progress))
             buf.clear()
             let got = try { std.sys.Fs.read_at(local, p.offset + progress, want, mut buf)? }
@@ -1364,7 +1454,7 @@ priv fn pump_payload(
     loop {
         let space = DATA_CHUNK_BYTES - buf.len()
         let cap = if p.ranged { std.num.min(space, p.length - progress) } else { space }
-        let want = if h != 0 { sftp_chunk(slots.receive, cap, p.length - progress) }
+        let want = if h != 0 { sftp_chunk(slots.receive, cap, p.length - progress, p.wide_sftp_reads) }
                    else { io_chunk(slots.receive, cap) }
         let got = if h != 0 { sftp_read(data, ssh, h, mut buf, want, p.small_sftp_reads, slot, timeout)? }
                   else { receive_block(mut codec, data, tls, mut buf, want, slot, timeout)? }
@@ -1455,10 +1545,20 @@ priv fn transfer_payload(
     {
         let bulk = !p.upload && !p.ranged && p.length >= 33554432 && slots.active.load(.Relaxed) <= 2 &&
                    slots.receive.rate.load(.Relaxed) == 0
-        let data = start_data(mut cli, request, cmd, p.upload, if p.ranged { 0 } else { p.offset },
-                              if p.must_create { path } else { "" }, !p.ranged, bulk)?
+        let overlap = p.fresh_stage && p.upload && !p.ranged && p.offset == 0 && !p.must_create &&
+                      prefer_control_view(cli) && cli.directory_status.transfer && cli.directory_status.confirmed &&
+                      !cli.directory_status.disabled && !cli.cfg.active && cli.cfg.proxy.kind == "direct" &&
+                      !cli.feat.pret && !cli.feat.turbo && !cli.cfg.compress && !cli.compressed
+        let data = if overlap { open_fresh_stage(mut cli, request)? } else {
+            start_data(mut cli, request, cmd, p.upload, if p.ranged { 0 } else { p.offset },
+                       if p.must_create { path } else { "" }, !p.ranged, bulk)?
+        }
         defer std.sys.Net.close_quiet(move data)
         if p.upload { created = true }
+        let pace = if std.os.target() is .Linux && cli.long_rtt && p.upload && p.length >= 33554432 && !p.ranged &&
+           !cli.cfg.active && cli.cfg.proxy.kind == "direct" && slots.send.rate.load(.Acquire) == 0 {
+            SecureIO.bulk_sender(data.borrow().raw_fd()) != 0 && !cli.compressed && slots.outgoing.active.load(.Relaxed) <= 4
+        } else { false }
         // After 150 a tiny draft child already exists on the server. Let
         // the current bounded write finish before yielding the row so a
         // pause does not strand an ambiguous empty file. A global pause,
@@ -1468,7 +1568,7 @@ priv fn transfer_payload(
         defer { if boundary { slot.finishing_until.store(0, .Release) } }
         let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)
-        pump_payload(mut cli.io_buf, local, data, tls, 0, 0, mut p, slot, slots, current, mut progress, cli.cfg.timeout, cli.compressed)?
+        pump_payload(mut cli.io_buf, local, data, tls, 0, 0, mut p, slot, slots, current, mut progress, cli.cfg.timeout, cli.compressed, pace)?
     }
     let fin = cli.read_reply()?
     if fin.code != 226 && fin.code != 250 {
@@ -1477,7 +1577,7 @@ priv fn transfer_payload(
 }
 
 @derive(Copy)
-priv enum UploadTarget { FileStage, NewFolderChild }
+priv enum UploadTarget { FileStage, FreshStage, NewFolderChild }
 
 pub fn FtpClient.upload_file_standard(
     mut cli: FtpClient, local_path: str, remote_path: str, start_off: u64, total_size: u64,
@@ -1489,7 +1589,7 @@ pub fn FtpClient.upload_file_standard(
     defer { let _ = try std.sys.Fs.close(move fd) }
     let _ = try std.sys.advise_file(fd.borrow(), start_off, 0, .Sequential)
     let p = Payload { offset: start_off, length: total_size - start_off, upload: true, create_limit,
-                      must_create: target is .NewFolderChild }
+                      must_create: target is .NewFolderChild, fresh_stage: target is .FreshStage }
     transfer_payload(mut cli, fd, remote_path, mut p, slot, slots, current, mut created)?
 }
 
@@ -1518,6 +1618,7 @@ pub fn FtpClient.download_file_standard(
     }
     created = true
     let p = Payload { offset: start_off, length: expected - start_off, upload: false, small_sftp_reads: cli.small_sftp_reads,
+                      wide_sftp_reads: wide_sftp(cli, slots, expected - start_off),
                       written: opened, verify: verify && start_off == 0 }
     let result = try transfer_payload(mut cli, fd, remote_path, mut p, slot, slots, current, mut created)
     saved = p.written

@@ -23,6 +23,7 @@ from pyftpdlib.servers import FTPServer
 
 from integrity_test import StrictUploadRace
 from proxy_test import SECRET as PROXY_SECRET, USER as PROXY_USER, proxy
+from sftp_performance_test import delayed_port
 
 BINARY = Path(__file__).resolve().parents[1] / "miftp"
 HOST = "127.0.0.1"
@@ -528,6 +529,34 @@ async def bounded_sftp_reads(port, args, root, reads):
                      failure="Download exceeded the expected file size")
         assert not (target / name).exists()
     print("PASS SFTP bounds read-ahead on small files and still rejects unexpected bytes")
+
+
+async def delayed_sftp_reads(port, key, root):
+    folder = root / "server" / "delayed"
+    folder.mkdir()
+    target = root / "delayed-download"
+    target.mkdir()
+    data = hashlib.shake_256(b"MiFTP delayed SFTP").digest(16 * 1024 * 1024 + 173)
+    stamp = 1650000000
+    async with delayed_port(port, 50) as forwarded:
+        hosts = root / "delayed_hosts"
+        hosts.write_bytes(f"[{HOST}]:{forwarded} ".encode() + key.export_public_key())
+        args = ["--sftp", "--known-hosts", hosts, "--retries", "0"]
+        source = folder / "payload"
+        source.write_bytes(data)
+        os.utime(source, (stamp, stamp))
+        # Exercise an unaligned restart, a full data window and a second
+        # independent pass over the remote file for verification.
+        local = target / source.name
+        local.write_bytes(data[:10001])
+        await client(forwarded, args, "--resume", "--verify", "download", "/delayed/payload", target)
+        assert local.read_bytes() == data and int(local.stat().st_mtime) == stamp
+        for name, reason in (("extra", "Download exceeded the expected file size"),
+                             ("short", "Incomplete download")):
+            (folder / name).write_bytes(data)
+            await client(forwarded, args, "download", f"/delayed/{name}", target, failure=reason)
+            assert not (target / name).exists()
+    print("PASS SFTP delayed reads verify a resumed file and reject short and oversized streams")
 
 
 async def short_sftp_reads(port, args, root):
@@ -1123,6 +1152,13 @@ async def ssh(root):
             if path == server_root / "target" and offset == 0:
                 (root / "cancel" / "reading").touch()
                 await asyncio.sleep(3.5)
+            if path.parent.name == "delayed" and offset == 0:
+                if path.name == "extra":
+                    with path.open("ab") as out:
+                        out.write(b"+")
+                elif path.name == "short":
+                    with path.open("r+b") as out:
+                        out.truncate(path.stat().st_size - 1)
             if path.parent.name == "tiny":
                 tiny_reads.append((path.name, offset))
                 if offset == 0 and path.name in ("grew", "was-empty"):
@@ -1260,6 +1296,7 @@ async def ssh(root):
         await failed_sftp_close(port, args, root)
         await cancelled_sftp_read(port, hosts, root)
         await bounded_sftp_reads(port, args, root, tiny_reads)
+        await delayed_sftp_reads(port, host_key, root)
         await short_sftp_reads(port, args, root)
         await short_sftp_readback(port, args, root, readback_writes, readback_reads)
         await paused_sftp_readback(port, hosts, root, readback_writes, readback_reads, False, before_hash=True)
