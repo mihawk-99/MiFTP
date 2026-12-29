@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+ADAPTERS = ("certificate", "compression", "dialog", "encoding", "platform", "trust")
 TARGETS = {
     "x86_64-pc-windows-msvc": bytes.fromhex("64 86"),  # COFF AMD64
     "aarch64-apple-darwin": bytes.fromhex("cf fa ed fe 0c 00 00 01"),  # Mach-O arm64
@@ -67,6 +68,9 @@ def check_imports(sources, target):
         "SSL_ctrl": f"{c_long} (i64, i32, {c_long}, ptr)",
         "SSL_CTX_ctrl": f"{c_long} (i64, i32, {c_long}, i64)",
         "SSL_get_verify_result": f"{c_long} (i64)",
+        "miftp_z_open": "i64 (i8)",
+        "miftp_z_step": "i32 (i64, ptr, i64, ptr, i64, ptr, ptr, i8)",
+        "miftp_z_close": "void (i64)",
         "miftp_rename_new": "i32 (ptr, ptr)",
         "miftp_set_mode": "i32 (ptr, i32)",
         "miftp_local_space": "i32 (ptr, ptr, ptr, ptr)",
@@ -111,7 +115,7 @@ def check_imports(sources, target):
             errors.append(f"{name} struct expected ({fields}), got {sorted(records.get(name, []))}")
     if not windows and "miftp_dialog_taskbar" in imports:
         errors.append("unexpected Windows taskbar binding")
-    if "miftp_ack_control" in imports:
+    if {"miftp_ack_control", "miftp_bulk_receiver"} & set(imports):
         errors.append("unexpected Linux TCP binding")
     for name in ("renameat2", "statvfs", "fchmodat"):
         if name in imports:
@@ -124,7 +128,7 @@ def check_imports(sources, target):
 
 
 def check_native_sources(output, target):
-    expected = {"certificate.c", "dialog.c", "encoding.c", "platform.c", "trust.c"}
+    expected = {name + ".c" for name in ADAPTERS}
     actual = {source.name for source in (output / "native").rglob("*.c")}
     if actual != expected:
         raise ValueError(f"{target}: expected portable adapters {sorted(expected)}, got {sorted(actual)}")

@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99> -->
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+
 # Organize your sites
 
 Open **File → Site Manager** with **Ctrl+S**. To change the desktop language, choose **View → Français** or press **Ctrl+Shift+L** outside a dialog. MiFTP remembers the choice after restart.
@@ -8,7 +11,9 @@ Open **File → Site Manager** with **Ctrl+S**. To change the desktop language, 
 - Select **☆ Favorite** on a profile and save. **★ Favorites** narrows the list across folders and can be combined with search. Favorites appear first among the ten shortcuts in **File** and in the Quickconnect dropdown.
 - In the profile editor, **Ctrl+S** saves and **Enter** saves and connects. **Duplicate** starts a separate profile without copying passwords, keyring access or the favorite flag. **Remove** asks for a second click. Removing a saved profile leaves local and remote files alone.
 
-**Import…** previews changes before merging. **Export…** can write all profiles or the selected site to a new file. Use a `.json` filename for MiFTP JSON or `.xml` for FileZilla XML. Both keep nested folders. Use JSON to keep favorites, proxy settings, SSH agent preferences, trust settings and per-site transfer limits. Exports exclude passwords and keyring access. Review imported hosts and key paths before connecting.
+**Import…** lets you review sites from MiFTP, FileZilla, RustFXP, Total Commander and plain-text FlashFXP files. Check the hosts, protocols and key paths before connecting.
+
+**Export…** writes the selected site or all profiles to a new file. Use **MiFTP JSON** to keep favorites, proxy settings, compression, SSH agent preferences, trust settings and per-site limits. Select **RustFXP JSON** or **FileZilla XML** to share profiles with those apps. Choose the JSON format explicitly. Exports exclude passwords and keyring access. [Format details](desktop.md#import-and-export-sites)
 
 ## Organiser vos sites
 
@@ -20,4 +25,6 @@ Ouvrez **Fichier → Gestionnaire de sites** avec **Ctrl+S**. Pour activer le fr
 - Cliquez sur **☆ Favori**, puis enregistrez. Le filtre **★ Favoris** s’applique à tous les dossiers et se combine avec la recherche. Les favoris figurent en tête des dix raccourcis du menu **Fichier** et de la liste de connexion rapide.
 - Dans la fiche du site, **Ctrl+S** enregistre et **Entrée** enregistre puis ouvre la connexion. **Dupliquer** crée une copie sans mot de passe, accès au trousseau ni statut de favori. **Supprimer** demande confirmation et conserve les fichiers locaux et distants.
 
-**Importer…** affiche un aperçu avant la fusion. **Exporter…** écrit tous les profils ou le site sélectionné dans un nouveau fichier. Utilisez l’extension `.json` pour le format JSON MiFTP ou `.xml` pour le format XML FileZilla. Les deux conservent l’arborescence des dossiers. Choisissez JSON pour conserver les favoris, le proxy, l’agent SSH, les paramètres de confiance et les limites par site. Les mots de passe et l’accès au trousseau sont exclus. Vérifiez les hôtes et les chemins des clés avant de vous connecter à un site importé.
+**Importer…** affiche un aperçu des sites de MiFTP, FileZilla, RustFXP, Total Commander et des fichiers FlashFXP en texte clair. Vérifiez les hôtes, les protocoles et les chemins des clés avant la connexion.
+
+**Exporter…** écrit le site sélectionné ou tous les profils dans un nouveau fichier. Le format **MiFTP JSON** conserve les favoris, le proxy, la compression, l’agent SSH, les paramètres de confiance et les limites par site. Pour partager les profils avec RustFXP ou FileZilla, choisissez le format JSON de RustFXP ou le format XML de FileZilla. Les mots de passe et l’accès au trousseau sont exclus. [Détails des formats](desktop.md#import-and-export-sites)

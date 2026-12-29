@@ -30,6 +30,8 @@ priv fn field_label(s: SolState) -> str {
         .Limit(.PortWait) => "Wait for passive FTP ports in seconds",
         .ExcludeFiles => "Skip files   ·   e.g. *.tmp; .DS_Store",
         .ExcludeFolders => "Skip folders and contents   ·   e.g. .git; cache",
+        .Rule(.Mask) => "Filename pattern", .Rule(.Minimum) => "Min bytes",
+        .Rule(.Maximum) => "Max bytes", .Rule(.Days) => "Last N days",
         .ScheduleTime => if s.schedule.clock { "Local time" } else { "After a delay" },
         .Site(.Folder) => "Folder", .Site(.Find) => "Search sites   Ctrl+F",
         .Site(.Name) => "Site name", .Site(.Local) => "Default local folder",
@@ -60,6 +62,17 @@ priv fn button_label(s: SolState, action: Action, caption: str) -> str {
         return "$caption, ${tr(s, if job.change.apply_to == to { "On" } else { "Off" })}"
     }
     if action is .Manage(.Encoding) { return tr(s, "Filename encoding") }
+    if action is .Manage(.Compress) { return tr(s, "Compression") }
+    if action is .ServerCopies(.Back) { return tr(s, "Previous destination") }
+    if action is .ServerCopies(.Next) { return tr(s, "Next destination") }
+    if action is .ServerCopies(.Select(i)) { return "${tr(s, "Server transfers")}, ${tr(s, "item")} ${i+1}" }
+    if action is .ServerCopies(.Route(mode)) {
+        return "$caption, ${tr(s, if mode == s.copies.route { "On" } else { "Off" })}"
+    }
+    if action is .Rule(.Previous) { return tr(s, "Previous rule") }
+    if action is .Rule(.Next) { return tr(s, "Next rule") }
+    if action is .Rule(.Earlier) { return tr(s, "Move rule up") }
+    if action is .Rule(.Later) { return tr(s, "Move rule down") }
     if action is .Repeat(kind) && s.repeats.form.rule is .Some(rule) {
         let on = match kind {
             .NewOnly => rule.new_only, .Hidden => rule.hidden, .Verify => rule.checksum,
@@ -75,6 +88,9 @@ priv fn button_label(s: SolState, action: Action, caption: str) -> str {
         .Tune(.ToggleTurbo) => "Turbo FTP", .Tune(.ToggleVerify) => "Verify SHA-256",
         .VerifyExisting => "Check originals",
         .ToggleFilters => "Apply exclusions to new transfers and sync",
+        .Rule(.Default(_)) => "Existing files with no matching rule",
+        .Rule(.Action(_)) => "Rule action",
+        .Rule(.Toggle) => "Enabled",
         .MatchCase => "Match case", .Notify | .Schedule(.Notify) => "Desktop notifications",
         .Schedule(.Review) => "Show failures or successful transfers",
         .Schedule(.Disconnect) => "Disconnect the idle transfer tab",
@@ -184,6 +200,15 @@ priv fn reader_sync_row(s: SolState) -> str {
 priv fn panel_focus(s: SolState) -> str {
     if modal_open(s) {
         let title = reader_title(s)
+        if s.page is .ServerCopies {
+            let i = s.copies.selected
+            if i < s.copies.queue.len() && s.dialog_focus is .None | .Cancel | .ServerCopies(.Select(_)) {
+                return "$title. ${tr(s, "item")} ${i+1}, ${server_state(s, s.copies.queue[i].state)}"
+            }
+            if !eligible_copy_tab(s, s.copies.destination) { return "$title. ${tr(s, "Connect another tab")}" }
+            let count = s.remote.marked.len()
+            return "$title. ${tr(s, "Destination")} ${s.copies.destination+1}. ${tr(s, "Selected")} $count"
+        }
         if s.page is .Manager && s.manager.charset is .Some(index) {
             let names = ftp_encodings()
             if index < names.len() { return "$title. ${names[index]}" }

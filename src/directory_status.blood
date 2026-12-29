@@ -1,0 +1,140 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A slow control link can take three round trips to open and close a
+// passive LIST. Some servers offer precisely that same Unix listing in
+// the control channel. Learn the dialect on a single warm login only.
+// A sample can establish format compatibility, never a file fact.
+priv struct DirectoryStatus {
+    sample_path: str = ""
+    sample: str = ""
+    transfer: bool = false
+    small: bool = false
+    confirmed: bool = false
+    empty_only: bool = false
+    disabled: bool = false
+}
+
+priv fn status_directory(path: str) -> bool {
+    path == "/" || (literal_status_path(path) && valid_queue_path(path))
+}
+
+// A fresh single-file upload already checked the complete destination
+// with MLSD plus a matching STAT. Repeat the check immediately before
+// staging with two independent views of the requested name. A generic
+// 550, a legacy server or a missing fact still requires the normal scan.
+priv fn confirm_new_upload(mut cli: FtpClient, path: str) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if !cli.long_rtt || !cli.directory_status.transfer || !cli.directory_status.confirmed ||
+       cli.directory_status.disabled || !cli.feat.mlst || !cli.feat.mlsd || !literal_status_path(path) { return false }
+    let parent = parent_remote_dir(path)
+    if parent != cli.directory_status.sample_path { return false }
+    let probe = probe_mlst(mut cli, path)?
+    if probe is .Found(_) { fail FtpError { msg: "Destination already exists: $path" } }
+    if !(probe is .Missing) { return false }
+    let mode = ""
+    let .Some(rows) = move ftp_listing(mut cli, parent, false, .Required, mut mode, true, basename_of(path), "", .None, true)?
+        else { fail FtpError { msg: "Cannot verify destination: $path" } }
+    if !rows.is_empty() { fail FtpError { msg: "Destination already exists: $path" } }
+    true
+}
+
+// Inspect a single selected source with two fresh control replies on a
+// warm session. MLST must supply the exact path, identity, type, date
+// and size. The parent listing still supplies independent link evidence.
+// A missing fact falls back to the ordinary paired scan.
+priv fn selected_status(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if !cli.long_rtt || !cli.directory_status.transfer || cli.directory_status.disabled ||
+       !cli.feat.mlst || !cli.feat.mlsd || !literal_status_path(path) { return .None }
+    let parent = parent_remote_dir(path)
+    if cli.directory_status.sample_path != parent || cli.directory_status.sample.is_empty() { return .None }
+    let .Found(primary) = move probe_mlst(mut cli, path)? else { return .None }
+    if primary.is_symlink { fail FtpError { msg: "Cannot download a symbolic link: $path" } }
+    if !(primary.stamp is .Remote(_)) || remote_time_ns(primary.modify) is .None ||
+       (!primary.is_dir && !primary.size_known) { return .None }
+    let name = basename_of(path)
+    let mode = ""
+    let .Some(rows) = move ftp_listing(mut cli, parent, false, .Required, mut mode, true, name, "", .None, true)? else {
+        fail FtpError { msg: "Cannot verify the selected source: $path" }
+    }
+    if rows.len() != 1 || rows[0].name != name || !merge_entry(mut primary, rows[0]) || primary.is_symlink {
+        fail FtpError { msg: "Source changed during inspection: $path" }
+    }
+    primary.name = move name
+    .Some(move primary)
+}
+
+priv fn unix_status_body(text: str) -> bool {
+    if text.is_empty() { return true }
+    if !text.ends_with("\n") || text.contains("\n\n") || text.contains("\r") { return false }
+    for line in text.lines() {
+        let columns = listing_columns(line)
+        if columns.count < 9 || columns.fields[0].len() != 10 { return false }
+        let .Some(row) = move unix_row(line, columns) else { return false }
+        if row.joined_size || !listing_name(row.name) || access_bits(row.mode) is .None { return false }
+    }
+    true
+}
+
+priv fn status_body(reply: FtpReply, path: str) -> Option<str> {
+    let first = "213-Status of \"$path\":\n"
+    let last = "213 End of status."
+    if reply.code != 213 || reply.text.len() < first.len() + last.len() ||
+       !reply.text.starts_with(first) || !reply.text.ends_with(last) { return .None }
+    let body = reply.text[first.len()..(reply.text.len()-last.len())].clone()
+    if !unix_status_body(body) { return .None }
+    .Some(move body)
+}
+
+// This is only the second half of a paired scan. Never replace MLSD,
+// a stand-alone LIST, checkpoint lookups or publication checks. The same
+// parsers still reconcile every name, length, mode, duplicate and link.
+priv fn companion_listing(mut cli: FtpClient, path: str, policy: ListingPolicy) -> Option<str>
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if !cli.long_rtt || !cli.directory_status.small || cli.directory_status.disabled || cli.stat_unsupported ||
+       cli.list_unsupported || !cli.feat.mlst || cli.feat.turbo || cli.cfg.encoding != "UTF-8" ||
+       cli.cfg.active || cli.cfg.compress || !status_directory(path) {
+        return move listing_text(mut cli, path, false, policy)?
+    }
+    if !cli.directory_status.transfer {
+        let text = listing_text(mut cli, path, false, policy)?
+        if text is .Some(t) && t.len() <= 16384 {
+            let body = t.replace("\r\n", "\n")
+            if unix_status_body(body) {
+                cli.directory_status.sample_path = path.clone()
+                cli.directory_status.sample = move body
+            }
+        }
+        return move text
+    }
+    if cli.directory_status.confirmed || cli.directory_status.sample_path == path {
+        let reply = cli.send_command("STAT $path")?
+        if reply.code < 200 || reply.code == 421 || reply.code == 530 || (reply.code >= 300 && reply.code < 400) ||
+           reply.code >= 600 || cli.rx_pos != cli.rx_buf.len() {
+            fail FtpError { msg: "Incomplete directory status for $path" }
+        }
+        if move status_body(reply, path) is .Some(body) {
+            let known = cli.directory_status.confirmed
+            // An empty LIST teaches only the empty response format.
+            if (known && (!cli.directory_status.empty_only || body.is_empty())) ||
+               (!known && body == cli.directory_status.sample) {
+                if !known {
+                    cli.directory_status.confirmed = true
+                    cli.directory_status.empty_only = body.is_empty()
+                    cli.directory_status.sample = ""
+                }
+                return .Some(move body)
+            }
+        }
+        // Refused, unknown dialect or the initial sample changed. Fall
+        // back to a fresh LIST and don't keep guessing with this login.
+        cli.directory_status.disabled = true
+    }
+    move listing_text(mut cli, path, false, policy)?
+}

@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A direct route belongs to two already connected sites. The passive
+// response supplies only the port. No menu, profile, DNS lookup or PASV
+// address can redirect the other server to a third host.
+@derive(Copy, Eq, std.Json)
+priv enum CopyRoute { Automatic, Direct, Relay }
+
+@derive(Copy, Eq)
+priv enum RoutePhase { Opening, Checking, Direct, Relay, Verifying, Publishing }
+
+priv struct CopyPulse {
+    index: u64 = 0
+    started: u64 = 0
+    accepted: bool = false
+    offset: u64 = 0
+    path: str = ""
+    phase: RoutePhase = .Opening
+    reason: str = ""
+    size: u64 = 0
+    files: u64 = 0
+    bytes: u64 = 0
+}
+
+priv struct CopyWatch {
+    pulse: std.sync.Mutex<CopyPulse> = std.sync.Mutex.new(CopyPulse {})
+    current: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+priv fn copy_phase(watch: CopyWatch, phase: RoutePhase) {
+    watch.pulse.with { mut pulse =>
+        pulse.phase = phase
+        if phase is .Relay | .Direct { pulse.started = std.perf.now_ns() }
+    }
+}
+
+priv fn direct_unavailable(a: ServerConfig, b: ServerConfig, text: bool, opts: EngineOptions) -> str {
+    if a.protocol != "ftp" || b.protocol != "ftp" { return "Protected connection" }
+    if a.proxy.kind != "direct" || b.proxy.kind != "direct" { return "Proxy connection" }
+    if a.active || b.active { return "Active mode" }
+    if a.compress || b.compress { return "Compression enabled" }
+    if text { return "Converting line endings" }
+    if opts.download_kib != 0 || opts.upload_kib != 0 { return "Speed limit enabled" }
+    ""
+}
+
+priv fn direct_peer(a: std.sys.SocketAddr, b: std.sys.SocketAddr, port: u16) -> Option<std.sys.SocketAddr> {
+    if a.is_v6() != b.is_v6() || port < 1024 || port == a.port() ||
+       (a.ip() == b.ip() && port == b.port()) { return .None }
+    .Some(a.with_port(port))
+}
+
+priv fn server_finish(mut cli: FtpClient, label: str, size: u64 = 0)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    // An FXP client sees no data activity between 150 and 226. Give
+    // long copies a bounded allowance and keep cancellation responsive.
+    let saved = cli.cfg.timeout
+    defer { cli.cfg.timeout = saved }
+    cli.cfg.timeout += std.num.min(43200u64, size / 131072)
+    let reply = cli.read_reply()?
+    if reply.code != 226 && reply.code != 250 { fail FtpError { msg: "$label not confirmed: ${reply.text}" } }
+}
+
+priv fn route_refused(code: u64) -> bool {
+    code == 425 || code == 426 || code == 500 || code == 501 || code == 502 || code == 504 || code == 534
+}
+
+// Return an explanation only if it is safe to try a different route.
+// Once STOR is accepted neither a missing 226 nor a write error can
+// justify another write. The caller discards the pair on an error.
+priv fn direct_copy(mut from: FtpClient, mut to: FtpClient, source: str, stage: str, size: u64,
+                    watch: CopyWatch, offset: u64, log: CopyLog) -> str
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if from.peer.is_v6() != to.peer.is_v6() { return "Different IP versions" }
+    if from.control_tls != 0 || to.control_tls != 0 || from.compressed || to.compressed {
+        return "Incompatible data channels"
+    }
+    if from.feat.pret { prepare_transfer(mut from, "RETR $source")? }
+    if to.feat.pret { prepare_transfer(mut to, "STOR $stage")? }
+    let port = passive_port(mut from)?
+    let .Some(address) = direct_peer(from.peer, to.peer, port) else { return "Invalid passive port" }
+    let offer = to.send_command(active_command(address))?
+    if offer.code != 200 {
+        if offer.code >= 400 && offer.code < 600 && offer.code != 421 && offer.code != 530 {
+            return "Server refused FXP (${offer.code})"
+        }
+        fail FtpError { msg: "Cannot start a direct transfer: ${offer.text}" }
+    }
+    copy_phase(watch, .Direct)
+    if offset != 0 {
+        if from.send_command("REST $offset")?.code != 350 || to.send_command("REST $offset")?.code != 350 {
+            fail FtpError { msg: "Server refused to resume the direct copy." }
+        }
+    }
+    // Have the receiver attach its file to the active data connection
+    // first. For small files a sender can otherwise send EOF before
+    // the receiving server has even processed STOR.
+    let store = to.send_command("STOR $stage")?
+    if store.code != 125 && store.code != 150 {
+        if offset != 0 { fail FtpError { msg: "Cannot resume: ${store.text}" } }
+        if route_refused(store.code) { return "Destination refused FXP (${store.code})" }
+        fail FtpError { msg: "Cannot start server copy: ${store.text}" }
+    }
+    mark_copy_accepted(watch, log)?
+    let fetch = from.send_command("RETR $source")?
+    if fetch.code != 125 && fetch.code != 150 {
+        fail FtpError { msg: "Cannot read $source: ${fetch.text}. Check $stage" }
+    }
+    server_finish(mut from, "Source transfer", size)?
+    server_finish(mut to, "Destination transfer", size)?
+    watch.current.store(size, .Release)
+    ""
+}

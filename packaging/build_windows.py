@@ -13,13 +13,13 @@ import struct
 import subprocess
 import tempfile
 
-from check_targets import ROOT, check_imports, check_native_sources
+from check_targets import ADAPTERS, ROOT, check_imports, check_native_sources
 
 TARGET = "x86_64-pc-windows-msvc"
 TOOLS = "" if os.name == "nt" else "x86_64-w64-mingw32-"
 GCC = TOOLS + "gcc"
 LIBRARIES = ("SDL3", "cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "gio-2.0",
-             "fontconfig", "ssl", "crypto", "ssh2", "xml2", "iconv")
+             "fontconfig", "ssl", "crypto", "ssh2", "xml2", "iconv", "z")
 # Fail on unresolved imports. Never substitute libraries from the host PATH.
 SYSTEM_DLLS = {name + ".dll" for name in (
     "advapi32", "bcrypt", "crypt32", "dnsapi", "dwrite", "gdi32", "imm32", "iphlpapi",
@@ -114,8 +114,7 @@ def build(prefix, output, blood_object=None, arch="x86_64"):
         if blood_object:
             ir.mkdir()
             shutil.copyfile(blood_object, ir / "blood.o")
-            native = [ROOT / "native" / (name + ".c") for name in
-                      ("certificate", "dialog", "encoding", "platform", "trust")]
+            native = [ROOT / "native" / (name + ".c") for name in ADAPTERS]
         else:
             subprocess.run(["blood", "--frozen", "build", "--target", TARGET,
                             "--emit", "ir", "-o", ir], cwd=ROOT, check=True,

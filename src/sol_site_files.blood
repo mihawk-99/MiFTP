@@ -8,13 +8,15 @@ priv const PREVIEW_ROWS: u64 = 6
 priv fn profile_suffix(path: str) -> str {
     let extension = (try std.path.extension(path)).ok() ?? ""
     match std.text.lower(extension) {
-        "xml" => ".xml", "json" => ".json", _ => "",
+        "xml" => ".xml", "json" => ".json", "ini" => ".ini", "dat" => ".dat", _ => "",
     }
 }
 
-priv fn export_xml(path: str, current: bool) -> bool {
+priv fn export_format(path: str, current: SiteExport) -> SiteExport {
     match profile_suffix(path) {
-        ".xml" => true, ".json" => false, _ => current,
+        ".xml" => .FileZilla,
+        ".json" => if current is .RustFXP { .RustFXP } else { .MiFTP },
+        _ => current,
     }
 }
 
@@ -46,13 +48,18 @@ priv fn exchange_action(mut s: SolState, action: Action) {
     s.manager.files.note = ""
     match command {
         .Browse => s.manager.files.work = .Browse,
-        .MiFTP | .FileZilla => {
-            let xml = command is .FileZilla
+        .MiFTP | .FileZilla | .RustFXP => {
+            let format: SiteExport = if command is .FileZilla { .FileZilla }
+                                     else if command is .RustFXP { .RustFXP } else { .MiFTP }
             let path = s.manager.files.path
-            let suffix = if xml { ".xml" } else { ".json" }
+            let suffix = if format is .FileZilla { ".xml" } else { ".json" }
             let end = path.len() - profile_suffix(path).len()
-            s.manager.files.xml = xml
-            s.manager.files.path = "${path[0..end]}$suffix"
+            let automatic = basename_of(path) == "miftp-sites.json" || basename_of(path) == "rustfxp-sites.json"
+            s.manager.files.format = format
+            if automatic && !(format is .FileZilla) {
+                let leaf = if format is .RustFXP { "rustfxp-sites.json" } else { "miftp-sites.json" }
+                s.manager.files.path = std.path.join(parent_remote_dir(path), leaf)
+            } else { s.manager.files.path = "${path[0..end]}$suffix" }
         },
         .SingleSite => s.manager.files.single = !s.manager.list.browsing && s.manager.index is .Some(_),
         .AllSites => s.manager.files.single = false,
@@ -131,7 +138,7 @@ priv fn apply_profiles(mut d: Desktop, mut s: SolState, config: str) needs { std
 }
 
 priv fn site_files_work(mut d: Desktop, mut s: SolState, config: str)
-    needs { Sol, std.sys.Fs, LocalFiles }
+    needs { Sol, SecureIO, std.sys.Fs, LocalFiles }
 {
     if !(s.page is .Manager) || s.manager.files.work is .Idle { return }
     let work = std.mem.replace(mut s.manager.files.work, .Idle)
@@ -152,7 +159,8 @@ priv fn site_files_work(mut d: Desktop, mut s: SolState, config: str)
             if s.manager.files.single && !s.manager.list.browsing && s.manager.index is .Some(i) && i < s.sites.len() {
                 selected.push(s.sites[i].clone())
             } else { selected = s.sites.clone() }
-            let data = site_bundle(selected, s.manager.files.xml)
+            let data = if s.manager.files.format is .RustFXP { rustfxp_export(selected) }
+                       else { site_bundle(selected, s.manager.files.format is .FileZilla) }
             if (try write_profiles(path, data)) is .Err(FtpError { msg }) { s.manager.files.note = tr(s, msg) }
             else {
                 s.manager.files = SiteFiles {}

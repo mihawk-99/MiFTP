@@ -8,7 +8,7 @@ priv enum Transport { Ftp, Ftps, Implicit, Sftp }
 @derive(Copy, Eq)
 priv enum SiteField { Folder, Find, Name, Host, Port, User, Secret, Local, Remote, Limit, Ca, Hosts, Identity, FilePath, ProxyHost, ProxyPort, ProxyUser, ProxySecret }
 @derive(Copy, Eq)
-priv enum SiteCommand { OpenSelection, FolderAt(u64), Favorite, Favorites, Up, ClearFind, New, Duplicate, Delete, Save, Connect, Remember, Active, Agent, Network, Encoding, Charset(u64), SelectFile(SiteField), Direct, Http, Socks, Import, Export, Browse, AllSites, SingleSite, MiFTP, FileZilla, Apply, Previous, Next }
+priv enum SiteCommand { OpenSelection, FolderAt(u64), Favorite, Favorites, Up, ClearFind, New, Duplicate, Delete, Save, Connect, Remember, Active, Compress, Agent, Network, Encoding, Charset(u64), SelectFile(SiteField), Direct, Http, Socks, Import, Export, Browse, AllSites, SingleSite, MiFTP, FileZilla, RustFXP, Apply, Previous, Next }
 
 priv const SITE_ROWS: u64 = 6
 
@@ -55,7 +55,7 @@ priv fn change_site_value(mut m: Manager, key: SiteField, value: str) {
         .FilePath => {
             if value != m.files.path {
                 m.files.path = value.clone()
-                if m.files.mode is .Export { m.files.xml = export_xml(value, m.files.xml) }
+                if m.files.mode is .Export { m.files.format = export_format(value, m.files.format) }
                 m.files.review = .None
                 m.files.note = ""
                 m.files.top = 0
@@ -93,6 +93,7 @@ priv fn site_config(site: Site, secret: str, known_hosts: str, verbose: bool) ->
     ServerConfig {
         agent: site.agent, proxy: site.proxy.clone(), protocol: site.protocol.clone(), encoding: site.encoding.clone(), host: host_name(site.host), user: site.user.clone(),
         port: port.to_u16(), pass: secret.clone(), verbose, active: site.active && site.protocol != "sftp",
+        compress: site.compress && site.protocol != "sftp",
         ca_file: if is_ftps(site.protocol) { site.ca_file.clone() } else { "" },
         identity: if site.protocol == "sftp" { site.identity.clone() } else { "" },
         known_hosts: if site.known_hosts.is_empty() { known_hosts.clone() } else { site.known_hosts.clone() },
@@ -109,6 +110,7 @@ priv fn current_site(s: SolState) -> Site {
         ca_file: s.cfg.ca_file.clone(), identity: s.cfg.identity.clone(),
         known_hosts: if protocol == "sftp" && s.cfg.known_hosts != s.default_hosts { s.cfg.known_hosts.clone() } else { "" },
         agent: s.cfg.agent, proxy: s.cfg.proxy.clone(), maximum: s.quota.maximum, active: s.cfg.active,
+        compress: s.cfg.compress,
         keyring: use_keyring(s.last_connection, ServerConfig { pass: "", ..s.cfg.clone() }),
     }
 }
@@ -128,6 +130,7 @@ priv fn use_site(mut s: SolState, site: Site, secret: str, proxy_secret: str, co
     s.quota = SiteQuota { maximum: site.maximum }
     s.last_connection = .Some(LastConnection {
         host: host_name(site.host), user: site.user.clone(), port: s.cfg.port, remote: site.remote.clone(),
+        compress: s.cfg.compress,
         agent: site.agent, proxy: site.proxy.clone(), protocol: site.protocol.clone(), encoding: site.encoding.clone(), active: s.cfg.active, keyring: site.keyring, identity: site.identity.clone(),
     })
     s.prefs.quick = true
@@ -147,13 +150,13 @@ priv fn choose_protocol(mut s: SolState, kind: Transport) {
         if value != "sftp" && s.manager.draft.user.is_empty() { s.manager.draft.user = "anonymous" }
         s.manager.secret = ""
         s.manager.draft.agent = false
-        if value == "sftp" { s.manager.draft.active = false; s.manager.draft.encoding = "UTF-8" }
+        if value == "sftp" { s.manager.draft.active = false; s.manager.draft.compress = false; s.manager.draft.encoding = "UTF-8" }
         s.manager.draft.protocol = value
         s.manager.note = ""
         s.manager.removing = false
     } else if !s.connected && s.cfg.protocol != value {
         if s.port.is_empty() || s.port == "${protocol_port(s.cfg.protocol)}" { s.port = "${protocol_port(value)}" }
-        if value == "sftp" { s.cfg.active = false; s.cfg.encoding = "UTF-8" }
+        if value == "sftp" { s.cfg.active = false; s.cfg.compress = false; s.cfg.encoding = "UTF-8" }
         s.cfg.agent = false
         s.cfg.protocol = value
         s.cfg.pass = ""
@@ -314,7 +317,7 @@ priv fn manager_action(mut s: SolState, action: Action) {
             }
         },
         .Import | .Export => open_site_files(mut s, command is .Import),
-        .Browse | .MiFTP | .FileZilla | .Apply | .AllSites | .SingleSite => {},
+        .Browse | .MiFTP | .FileZilla | .RustFXP | .Apply | .AllSites | .SingleSite => {},
         .New => {
             let list = std.mem.replace(mut s.manager.list, LibraryView {})
             list.browsing = false
@@ -412,6 +415,12 @@ priv fn manager_action(mut s: SolState, action: Action) {
                 s.manager.draft.active = !s.manager.draft.active
             }
         },
+        .Compress => {
+            if s.manager.draft.protocol != "sftp" {
+                s.manager.draft.compress = !s.manager.draft.compress
+                s.manager.note = if s.manager.draft.compress { tr(s, "Use MODE Z if offered. Resumed transfers use uncompressed data.") } else { "" }
+            }
+        },
         .Remember => s.manager.draft.keyring = !s.manager.draft.keyring,
     }
 }
@@ -447,6 +456,7 @@ priv fn manager_key(mut s: SolState, key: u32, ctrl: bool, shift: bool, enter: b
         return
     }
     if ctrl && key == 'e' { manager_action(mut s, .Manage(.Encoding)); return }
+    if ctrl && shift && key == 'z' { manager_action(mut s, .Manage(.Compress)); return }
     if key == 27 { close_manager(mut s) }
     else if enter { save_profile(mut s, true) }
     else if ctrl && key == 's' { save_profile(mut s, false) }
@@ -589,12 +599,17 @@ priv fn draw_site_login(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, t
         button(c, s, mut hits, box(x + 257.0, y + 60.0, 320.0, 28.0),
                if s.manager.draft.agent { tr(s, "✓  Use SSH agent") } else { tr(s, "Use SSH agent") },
                .Manage(.Agent), s.manager.draft.agent)
-    } else if s.manager.draft.proxy.kind != "direct" {
-        ui_text(c, tr(s, "Passive data via proxy"), box(x + 257.0, y + 60.0, 320.0, 28.0), p.muted, .Center)
     } else {
-        button(c, s, mut hits, box(x + 257.0, y + 60.0, 320.0, 28.0),
-               if s.manager.draft.active { tr(s, "Data mode   ·   Active") } else { tr(s, "Data mode   ·   Passive") },
-               .Manage(.Active), s.manager.draft.active)
+        if s.manager.draft.proxy.kind != "direct" {
+            ui_text(c, tr(s, "Passive data via proxy"), box(x + 257.0, y + 60.0, 174.0, 28.0), p.muted, .Center)
+        } else {
+            button(c, s, mut hits, box(x + 257.0, y + 60.0, 174.0, 28.0),
+                   if s.manager.draft.active { tr(s, "Data mode   ·   Active") } else { tr(s, "Data mode   ·   Passive") },
+                   .Manage(.Active), s.manager.draft.active)
+        }
+        button(c, s, mut hits, box(x + 441.0, y + 60.0, 136.0, 28.0),
+               if s.manager.draft.compress { tr(s, "✓ Compression") } else { tr(s, "Compression") },
+               .Manage(.Compress), s.manager.draft.compress)
     }
     let note = if !s.manager.note.is_empty() { s.manager.note.clone() }
                else if proto == "sftp" { tr(s, "SFTP requires a verified host key. Use absolute paths for custom key files.") }

@@ -16,12 +16,12 @@ import subprocess
 import tempfile
 
 from build import ROOT
+from check_targets import ADAPTERS
 from portable import package, sign
 
 SYSTEM = ("/System/Library/", "/usr/lib/")
 PACKAGES = ("sdl3", "cairo", "pangocairo", "pango", "gio-2.0", "fontconfig",
             "openssl", "libssh2", "libxml-2.0")
-ADAPTERS = ("certificate", "dialog", "encoding", "platform", "trust")
 
 
 def output(*args):
@@ -125,7 +125,7 @@ def pinned_libraries(prefix, stage, arch):
     for name in libs:
         file = prefix / "lib" / f"lib{name}.dylib"
         subprocess.run(["lipo", file, "-verify_arch", arch], check=True)
-    return ["-I", prefix / "include", "-L", prefix / "lib", *("-l" + name for name in libs), "-lxml2"]
+    return ["-I", prefix / "include", "-L", prefix / "lib", *("-l" + name for name in libs), "-lxml2", "-lz"]
 
 
 def apple_libraries():
@@ -134,7 +134,7 @@ def apple_libraries():
              for formula in ("openssl@3", "libxml2")]
     paths.extend([brew / "lib/pkgconfig", brew / "share/pkgconfig"])
     os.environ["PKG_CONFIG_PATH"] = os.pathsep.join(map(str, paths))
-    return brew, [*shlex.split(output("pkg-config", "--cflags", "--libs", *PACKAGES)), "-liconv"]
+    return brew, [*shlex.split(output("pkg-config", "--cflags", "--libs", *PACKAGES)), "-liconv", "-lz"]
 
 
 def build(obj, target, arch, library_prefix=None, signing_stage=None):

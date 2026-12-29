@@ -1,0 +1,164 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Use the desktop queue's window lock. A restored plan only identifies
+// two sites. It never contains logins, trust decisions or proxy secrets.
+@derive(std.Json)
+priv struct SavedPeer {
+    host: str
+    port: u16
+    protocol: str
+    user: str
+    encoding: str
+}
+
+@derive(std.Json)
+priv struct SavedSelection {
+    name: str
+    directory: bool
+    size: u64
+    mode: str
+    modify: str
+    unique: str
+}
+
+@derive(std.Json)
+priv struct SavedCopyOrder {
+    key: str
+    from: SavedPeer
+    to: SavedPeer
+    source: str
+    target: str
+    items: Vec<SavedSelection>
+    route: CopyRoute
+    filters: TransferFilters
+    transfer_type: TransferType
+    preserve_mtime: bool
+    verify_sha256: bool
+    upload_kib: u64
+    download_kib: u64
+    failed: bool
+}
+
+@derive(std.Json)
+priv struct SavedCopyQueue {
+    version: u64
+    orders: Vec<SavedCopyOrder> = []
+}
+
+priv fn save_peer(site: CopySite) -> SavedPeer {
+    SavedPeer { host: site.host.clone(), port: site.port, protocol: site.protocol.clone(),
+                user: site.user.clone(), encoding: site.encoding.clone() }
+}
+
+priv fn resume_peer(move site: SavedPeer) -> Option<CopySite> {
+    if !valid_setting(site.host) || site.host.is_empty() || site.host.contains("/") || site.host.contains("@") ||
+       site.port == 0 || !valid_setting(site.user) || site.user.is_empty() ||
+       !valid_protocol(site.protocol) || !valid_encoding(site.protocol, site.encoding) { return .None }
+    let title = endpoint(site.host, site.port)
+    .Some(CopySite { id: 0, host: move site.host, port: site.port, protocol: move site.protocol,
+                     user: move site.user, encoding: move site.encoding, title })
+}
+
+priv fn save_selection(entry: RemoteEntry) -> SavedSelection {
+    SavedSelection { name: entry.name.clone(), directory: entry.is_dir, size: entry.size,
+                     mode: entry.mode.clone(), modify: entry.modify.clone(), unique: listing_unique(entry) }
+}
+
+priv fn restore_selection(move item: SavedSelection) -> Option<RemoteEntry> {
+    if !server_selection(item.name) || !valid_setting(item.mode) || !valid_setting(item.modify) ||
+       !valid_setting(item.unique) { return .None }
+    let stamp: EntryStamp = if item.unique.is_empty() { .Missing } else { .Remote(move item.unique) }
+    .Some(RemoteEntry { name: move item.name, is_dir: item.directory, size: item.size, mode: move item.mode,
+                        modify: move item.modify, stamp })
+}
+
+priv fn saved_copy_order(row: ServerOrder) -> SavedCopyOrder {
+    let plan: view ServerPlan = row.plan
+    let items: Vec<SavedSelection> = []
+    for item in plan.items { items.push(save_selection(item)) }
+    SavedCopyOrder {
+        key: row.key.clone(), from: save_peer(row.source), to: save_peer(row.target),
+        source: plan.source.clone(), target: plan.target.clone(), items: move items, route: plan.route,
+        filters: plan.filters.clone(), transfer_type: plan.opts.transfer_type, preserve_mtime: plan.opts.preserve_mtime,
+        verify_sha256: plan.opts.verify_sha256, upload_kib: plan.opts.upload_kib, download_kib: plan.opts.download_kib,
+        failed: row.state is .Failed,
+    }
+}
+
+priv fn restore_copy_order(move row: SavedCopyOrder, path: str) -> Option<ServerOrder> needs { std.sys.Fs } {
+    let .Some(source) = move resume_peer(move row.from) else { return .None }
+    let .Some(target) = move resume_peer(move row.to) else { return .None }
+    if (source.host == target.host && source.port == target.port) || row.items.is_empty() ||
+       !valid_copy_path(row.source) || !valid_copy_path(row.target) ||
+       !valid_setting(row.filters.files) || !valid_setting(row.filters.folders) || !valid_existing_rules(row.filters) ||
+       row.key.is_empty() || !valid_stage_id(row.key) { return .None }
+    let names = std.Map.new<str, bool>()
+    let items: Vec<RemoteEntry> = []
+    for selection in move row.items {
+        let .Some(entry) = move restore_selection(move selection) else { return .None }
+        if names.contains_str(entry.name) || !valid_copy_path(join_remote_path(row.source, entry.name)) ||
+           !valid_copy_path(join_remote_path(row.target, entry.name)) { return .None }
+        names.insert(entry.name.clone(), entry.is_dir)
+        items.push(move entry)
+    }
+    let count = items.len()
+    let name = items[0].name.clone()
+    let opts = EngineOptions { transfer_type: row.transfer_type, preserve_mtime: row.preserve_mtime,
+                               verify_sha256: row.verify_sha256, upload_kib: row.upload_kib, download_kib: row.download_kib }
+    let plan = ServerPlan { opts, route: row.route, filters: move row.filters, source: move row.source,
+                            target: move row.target, items: move items }
+    let .Some(receipt) = move restore_copy_log("$path.${row.key}", plan, names) else { return .None }
+    .Some(ServerOrder { key: move row.key, source: move source, target: move target, plan: move plan, count, name,
+                        receipt: move receipt, state: if row.failed { .Failed } else { .Stopped } })
+}
+
+priv fn restore_copy_queue(mut s: SolState, path: str, text: str) -> bool needs { std.sys.Fs } {
+    let .Ok(data) = move (try std.json.decode<SavedCopyQueue>(text)) else { return false }
+    if data.version != 1 { return false }
+    let orders: Vec<ServerOrder> = []
+    let keys = std.Set.new<str>()
+    for item in move data.orders {
+        if !keys.insert_str_view(item.key) { return false }
+        let .Some(row) = move restore_copy_order(move item, path) else { return false }
+        orders.push(move row)
+    }
+    s.copies.queue = move orders
+    if !s.copies.queue.is_empty() {
+        log_line(mut s, false, tr(s, "Server transfers restored. Reconnect both sites, then use Transfer → Server transfers."))
+    }
+    true
+}
+
+priv fn save_copy_queue(mut s: SolState) needs { std.sys.Fs } {
+    if !s.copies.dirty { return }
+    s.copies.dirty = false
+    let path = s.copies.path
+    let data = SavedCopyQueue { version: 1 }
+    for i in 0..s.copies.queue.len() {
+        if s.copies.queue[i].state is .Finished { continue }
+        if s.copies.queue[i].key.is_empty() {
+            let (pid, nonce) = std.sys.Fs.temp_seed(path)
+            s.copies.queue[i].key = "$pid-$nonce"
+        }
+        data.orders.push(saved_copy_order(s.copies.queue[i]))
+    }
+    let text = std.json.encode(data)
+    s.copies.save_failed = path.is_empty() || text.len() > 268435456 || (try std.sys.Fs.write_atomic(path, text)).is_err()
+    if s.copies.save_failed {
+        let warning = tr(s, "Could not save server transfers. Keep this window open.")
+        log_line(mut s, true, warning.clone())
+        s.copies.message = move warning
+        return
+    }
+    // A crash between publication and cleanup may leave an unreferenced
+    // local log. Never remove a receipt still referenced by the manifest.
+    let cleaned = true
+    for file in s.copies.retired {
+        if (try std.sys.Fs.remove(file)) is .Err(e) && !(e.kind is .NotFound) { cleaned = false }
+    }
+    s.copies.retired.clear()
+    if !cleaned { log_line(mut s, true, tr(s, "Some old server transfer logs could not be removed.")) }
+}

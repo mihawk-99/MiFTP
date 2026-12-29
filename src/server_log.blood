@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// The worker writes short independent records, never a new copy of
+// the entire folder inventory per file. Every attempt creates its own
+// file. A torn last record cannot invalidate an earlier attempt.
+@derive(std.Json)
+priv struct CopyRecord {
+    path: str
+    kind: str
+    @std.Json(omit_empty)
+    unique: str = ""
+    @std.Json(omit_empty)
+    stage: str = ""
+    @std.Json(omit_empty)
+    selection: Option<SavedSelection> = .None
+    @std.Json(omit_empty)
+    text: Option<ConvertedCopy> = .None
+}
+
+priv struct CopyLog {
+    file: Option<std.os.Fd> = .None
+    started: Option<CopyRecord> = .None
+}
+
+priv fn start_copy_log(prefix: str, mut receipt: ServerReceipt) -> CopyLog
+    needs { std.sys.Fs } fails { FtpError }
+{
+    if prefix.is_empty() { return CopyLog {} }
+    let name = "$prefix.${receipt.attempts}.log"
+    if receipt.attempts >= 4096 { fail FtpError { msg: "Server transfer retry limit reached." } }
+    let .Ok(fd) = move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 0o600)) else {
+        fail FtpError { msg: "Could not create the server transfer journal." }
+    }
+    receipt.attempts += 1
+    CopyLog { file: .Some(move fd) }
+}
+
+priv fn close_copy_log(move log: CopyLog) needs { std.sys.Fs } {
+    if move log.file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn record_server_copy(log: CopyLog, entry: CopyRecord) needs { std.sys.Fs } fails { FtpError } {
+    if log.file is .Some(fd) {
+        let line = std.bytes.Bytes.new()
+        line.push_str(std.json.encode(entry))
+        line.push_byte('\n')
+        if (try std.sys.Fs.write_all(fd, line.view_of())).is_err() {
+            fail FtpError { msg: "Could not save server transfer progress." }
+        }
+    }
+}
+
+priv fn valid_copy_path(path: str) -> bool {
+    path == "/" || (valid_queue_path(path) && !path.contains(":") && !path.contains("\\"))
+}
+
+priv fn copy_digest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64 {
+        let b = value.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn restore_copy_record(mut saved: ServerReceipt, move record: CopyRecord, plan: ServerPlan,
+                            names: std.Map<str, bool>) -> bool {
+    let base = if plan.source == "/" { 1u64 } else { plan.source.len() + 1 }
+    if !valid_copy_path(record.path) || record.path.len() <= base || !record.path.starts_with(plan.source) ||
+       record.path.byte(base - 1) != '/' { return false }
+    let relative = record.path[base..].clone()
+    let first = 0u64
+    while first < relative.len() && relative.byte(first) != '/' { first += 1 }
+    let .Some(folder) = names.get_view_str(relative[0..first]) else { return false }
+    if first == relative.len() {
+        if folder != (record.kind == "folder") { return false }
+    } else if !folder || !saved.folders.contains_str(parent_remote_dir(record.path)) { return false }
+    if !valid_copy_path(join_remote_path(plan.target, relative)) { return false }
+    if record.kind == "folder" {
+        if !valid_setting(record.unique) || saved.folders.contains_str(record.path) ||
+           saved.files.contains_str(record.path) { return false }
+        let stamp: EntryStamp = if record.unique.is_empty() { .Missing } else { .Remote(move record.unique) }
+        saved.folders.insert(move record.path, move stamp)
+    } else if record.kind == "started" {
+        if saved.partial is .Some(_) { return false }
+        let .Some(item) = move record.selection else { return false }
+        let .Some(original) = move restore_selection(move item) else { return false }
+        if original.is_dir || original.size == 0 || original.name != basename_of(record.path) ||
+           saved.files.contains_str(record.path) || saved.folders.contains_str(record.path) ||
+           !record.stage.starts_with(".miftp-") || !record.stage.ends_with(".part") || record.stage.len() <= 12 ||
+           !valid_stage_id(record.stage[7..record.stage.len()-5]) { return false }
+        let target = join_remote_path(plan.target, relative)
+        let stage = join_remote_path(parent_remote_dir(target), record.stage)
+        if stage == target { return false }
+        saved.partial = .Some(InterruptedCopy { source: move record.path, original, target, stage })
+    } else if record.kind == "file" {
+        if saved.partial is .Some(p) && p.source == record.path { saved.partial = .None }
+        if move record.text is .Some(proof) {
+            if !copy_digest(proof.source) || !copy_digest(proof.saved) { return false }
+            saved.converted.insert(record.path.clone(), move proof)
+        }
+        if saved.folders.contains_str(record.path) || !saved.files.insert(move record.path) { return false }
+    } else if record.kind == "discard" {
+        if saved.partial is .Some(p) && p.source == record.path { saved.partial = .None }
+    } else { return false }
+    true
+}
+
+priv fn restore_copy_log(prefix: str, plan: ServerPlan, names: std.Map<str, bool>) -> Option<ServerReceipt>
+    needs { std.sys.Fs }
+{
+    let saved = ServerReceipt {}
+    let budget = 268435456u64
+    while saved.attempts < 4096 {
+        let path = "$prefix.${saved.attempts}.log"
+        if (try std.sys.Fs.lstat(path)) is .Err(e) && e.kind is .NotFound { break }
+        let .Ok(bytes) = move (try std.sys.Fs.read_regular_bounded_nofollow(path, budget)) else { return .None }
+        budget -= bytes.len()
+        let data = bytes.view_of()
+        let start = 0u64
+        while start < data.len() {
+            let end = std.bytes.find_byte(data, start, data.len(), '\n')
+            if end == data.len() { break }
+            if std.tasks.scope_cancelled() { return .None }
+            let .Ok(line) = move (try std.text.from_utf8_slice(data[start..end])) else { return .None }
+            let .Ok(record) = move (try std.json.decode<CopyRecord>(line)) else { return .None }
+            if !restore_copy_record(mut saved, move record, plan, names) { return .None }
+            start = end + 1
+        }
+        saved.attempts += 1
+    }
+    .Some(move saved)
+}

@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "RustFXP JSON export round trips public profiles without trust or credential paths" {
+    provide { Sol } {
+        let sites: Vec<Site> = [
+            Site { name: "Images", host: "files.example", user: "test", port: "2121", active: true, protocol: "ftps",
+                   folder: "Projects/Remote", keyring: true, compress: true, remote: "/images", ca_file: "/private/trust" },
+            Site { name: "SSH", host: "::1", port: "22", user: "sam", protocol: "sftp", identity: "/private/key",
+                   known_hosts: "/private/hosts", proxy: ProxySettings { kind: "http", host: "proxy.example", port: "8080", user: "proxy-user" } },
+            Site { name: "Data", host: "other.example", protocol: "ftps-implicit", port: "990" },
+        ]
+        let text = rustfxp_export(sites)
+        assert text.contains("rustfxp-sites-backup") && text.contains("HttpConnect") && text.contains("ImplicitTls")
+        assert !text.contains("private") && !text.contains("keyring") && !text.contains("pass_protected")
+        let .Ok(review) = try prepare_profiles(text, "/", []) else { assert false; return }
+        assert review.sites.len() == 3 && review.skipped == 0
+        let a = review.sites[0]
+        assert a.protocol == "ftps" && a.port == "2121" && a.compress && a.active && !a.keyring
+        assert a.folder == "Projects/Remote" && a.remote == "/images" && a.ca_file.is_empty()
+        let b = review.sites[1]
+        assert b.protocol == "sftp" && b.host == "::1" && b.proxy == sites[1].proxy && b.identity.is_empty()
+        assert review.sites[2].protocol == "ftps-implicit" && review.sites[2].user == "anonymous"
+    }
+}
+
+test "RustFXP export is explicit and switching back to MiFTP changes the proposed filename" {
+    let s = fixture()
+    s.sites.push(Site { host: "office.example" })
+    open_manager(mut s, false)
+    manager_action(mut s, .Manage(.Export))
+    manager_action(mut s, .Manage(.RustFXP))
+    assert s.manager.files.format is .RustFXP && basename_of(s.manager.files.path) == "rustfxp-sites.json"
+    assert export_format("/custom.json", s.manager.files.format) is .RustFXP
+    assert export_format("/custom.xml", s.manager.files.format) is .FileZilla
+    manager_action(mut s, .Manage(.MiFTP))
+    assert s.manager.files.format is .MiFTP && basename_of(s.manager.files.path) == "miftp-sites.json"
+}
+
+test "Site imports preserve public RustFXP routes and omit saved secrets and commands" {
+    provide { Sol } {
+        let source = """
+        {"format":"rustfxp-sites-backup","version":1,"sites":[
+        {"name":"Daily","group":"Work\\\\North","host":"box.example","port":2121,"user":"sam",
+         "protocol":"Ftp","security":"ExplicitTls","use_mode_z":true,"data_mode":"Active","remote_path":"/archive",
+         "local_path":"C:\\\\files","pass_protected":"never import","custom_commands":"never import"},
+        {"name":"Direct","host":"[::1]","port":22,"protocol":"Sftp","proxy":{"kind":"Socks5",
+         "host":"via.example","port":1234,"username":"bob","password":"never import"}},
+        {"name":"Bad","host":"bad.example","port":443,"protocol":"Other"}]}
+        """
+        let .Ok(review) = try prepare_profiles(source, "/local", []) else { assert false; return }
+        assert review.sites.len() == 2 && review.skipped == 1
+        let a = review.sites[0]
+        let b = review.sites[1]
+        assert a.name == "Daily" && a.folder == "Work/North" && a.protocol == "ftps" && a.compress && a.active
+        assert a.user == "sam" && a.port == "2121" && a.remote == "/archive" && !a.keyring
+        assert b.protocol == "sftp" && b.host == "::1" && b.proxy.user == "bob" && b.proxy.kind == "socks5"
+        assert !site_bundle(review.sites, false).contains("never import")
+        assert (try prepare_profiles(source.replace("rustfxp-sites-backup", "other"), "/local", [])).is_err()
+        assert (try prepare_profiles(source[0..(source.len() - 3)].clone(), "/local", [])).is_err()
+    }
+}
+
+test "Site imports read Total Commander and text FlashFXP files without URL passwords" {
+    provide { Sol } {
+        let raw = """
+        [connections]
+        1=Lab
+        [Lab]
+        host=ftp.lab
+        username=zoe
+        password=neverimport
+        directory=/project
+        pasvmode=0
+        [UTF8/MIXED]
+        [Work\\Main]
+        IP=[::1]
+        port=990
+        options=2000000000000010000000000000000000000000000000000000
+        path=/media
+        [Work\\SSH]
+        url=sftp://alex:neverimport@[2001:db8::1]/export
+        [Work\\TLS]
+        server=local.lab:2121
+        ServerType=AUTH TLS
+        """
+        let .Ok(review) = try prepare_profiles(raw, "/home/local", []) else { assert false; return }
+        assert review.sites.len() == 4 && review.skipped == 0
+        assert review.sites[0].active && review.sites[0].user == "zoe" && review.sites[0].remote == "/project"
+        assert review.sites[1].host == "::1" && review.sites[1].protocol == "ftps-implicit" && review.sites[1].port == "990"
+        assert review.sites[2].host == "2001:db8::1" && review.sites[2].user == "alex" && review.sites[2].remote == "/export"
+        assert review.sites[2].protocol == "sftp" && review.sites[2].folder == "Work" && review.sites[2].name == "SSH"
+        assert review.sites[2].port == "22" && review.sites[3].port == "2121" && review.sites[3].protocol == "ftps"
+        assert !site_bundle(review.sites, false).contains("neverimport")
+        let .Ok(again) = try prepare_profiles(raw, "/home/local", review.sites) else { assert false; return }
+        assert again.sites.is_empty() && again.duplicates == 4
+    }
+}
+
+test "Site imports reject partial files and skip ambiguous or unsupported connection details" {
+    provide { Sol } {
+        let ini = "[ok]\nURL=sftp://alice@example.test\n"
+        for tail in ["[broken", "[end]\nhost", "\0"] {
+            assert (try prepare_profiles("$ini$tail", "/", [])).is_err()
+        }
+        for item in ["host=other", "Protocol=scp", "port=65536", "Options=123", "ssl=1", "proxy=required"] {
+            let .Ok(review) = try prepare_profiles("$ini$item", "/", []) else { assert false; return }
+            assert review.sites.is_empty() && review.skipped == 1
+        }
+    }
+}
+
+test "Site imports handle UTF-16 and legacy INI encodings with no binary fallback" {
+    provide { SecureIO } {
+        let raw = std.bytes.Bytes.new()
+        let text = "[Café]\r\nhost=lab.example\r\n"
+        raw.push_str(text)
+        for encoding in ["UTF-16LE", "UTF-16BE", "WINDOWS-1252"] {
+            let .Ok(converted) = try convert_ftp(raw, "UTF-8", encoding) else { assert false; return }
+            let data = std.bytes.Bytes.new()
+            if encoding == "UTF-16LE" { data.push_byte(255); data.push_byte(254) }
+            if encoding == "UTF-16BE" { data.push_byte(254); data.push_byte(255) }
+            data.push_bytes(converted.view_of())
+            assert (try profile_text(data)).ok() == .Some(text.clone())
+        }
+        raw.clear()
+        raw.push_str("ESTREAM")
+        assert (try profile_text(raw)).is_err()
+        raw.clear()
+        raw.push_byte(255)
+        raw.push_byte(254)
+        raw.push_byte(1)
+        assert (try profile_text(raw)).is_err()
+    }
+}

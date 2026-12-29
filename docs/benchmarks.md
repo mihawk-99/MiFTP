@@ -5,6 +5,43 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## December 28 · Long-distance transfers
+
+On a simulated link with a 100 ms round trip, a 128 MiB FTPS download finished **35% sooner**. MiFTP can reuse an eligible idle connection from the same tab and check file details with fewer requests. An unfamiliar or ambiguous response still triggers the full listing checks.
+
+The table compares the Linux desktop at [`d7efe32`](https://github.com/mihawk-99/MiFTP/commit/d7efe32f604ec3d82d05a4e821cf9f7585d5c11d) with the revised transfer engine. Each cell is the median of three runs with the client order rotated. The clock starts at the transfer action in a connected tab and stops when the final names, sizes and timestamps are in place. The harness checks the contents byte for byte after timing. Lower is better.
+
+| Simulated link and payload | Direction | Earlier MiFTP | Revised MiFTP | Time saved |
+| --- | --- | ---: | ---: | ---: |
+| 100 ms, 1 Gbit/s · FTP file | Upload | 4.54 s | 3.88 s | 15% |
+| 100 ms, 1 Gbit/s · FTP file | Download | 3.27 s | 2.87 s | 12% |
+| 100 ms, 1 Gbit/s · FTPS folder | Upload | 6.59 s | 4.64 s | 30% |
+| 100 ms, 1 Gbit/s · FTPS folder | Download | 5.66 s | 3.68 s | 35% |
+| 40 ms, 100 Mbit/s · FTP text | Upload | 12.08 s | 5.14 s | 57% |
+| 40 ms, 100 Mbit/s · FTP text | Download | 11.72 s | 4.98 s | 58% |
+
+The first four rows use incompressible data, a 1,500-byte MTU and no compression. FTP sends a single file. Explicit FTPS sends a folder containing one file. The last two rows use generated JSON lines with repeated field names and varying IDs. Enabling [compression](desktop.md#compression) in the revised build cut the payload from 128 MiB to about 47.4 MiB. Compression is off by default and can slow down transfers of archives or video.
+
+On a 1 ms, 1 Gbit/s link, the medians for a 128 MiB folder and for 1,000 files of 1 KiB each changed by less than 1 ms in both directions.
+
+The large queue test uploads 100,000 files of 1 KiB each across 5,000 folders over loopback without added latency. An intermediate build took 17.03 s versus 16.40 s in six runs per build. MiFTP now keeps the next group of files in memory so picking a file in a familiar folder moves the intervening entries only once. Ordinary files also omit the optional copy number from their recovery records. In a fresh three-run comparison the revised queue took **15.95 s** (15.45–16.59 s) versus **16.22 s** (14.71–16.24 s). The ranges overlap, so there is no clear speed advantage for this workload.
+
+A separate recovery test interrupted a folder after 50,000 of 100,000 files. On restart MiFTP verified the completed files and uploaded the rest. The test counted 100,000 uploads and a single folder rename, then checked the contents and history of every file.
+
+These tests use isolated Linux network namespaces, eight available workers and a local server. Actual routes, hardware and servers vary. The SHA-256 prefixes were `1d08d133b9d7` for the earlier build, `d31e5bfb65af` for the long-distance tests and intermediate queue, `e707b1135889` for the revised queue and `30475c13b561` for the LAN tests.
+
+Reproduce the comparisons with two optimized builds named `previous` and `miftp`. The second command enables compression only for `miftp`.
+
+```bash
+python3 tests/performance_test.py ./previous ./miftp --no-filezilla --action --workers 8 --runs 3 \
+  --link routed --case large-file --case ftps-large --direction upload --direction download
+python3 tests/performance_test.py ./previous ./miftp --no-filezilla --action --workers 8 --runs 3 \
+  --link wan --case structured --compress-client miftp --direction upload --direction download
+python3 tests/performance_test.py ./miftp ./previous --no-filezilla --action --workers 8 --runs 3 \
+  --process-server --case wide --wide-count 100000 --wide-folders 5000 --wide-bytes 1024 --direction upload
+MIFTP_LARGE_TESTS=1 python3 tests/folder_upload_test.py -k test_large_upload_recovery
+```
+
 ## December 28 · Scheduling large uploads
 
 MiFTP spreads a new tree across the available connections. Each connection then looks ahead up to 32 jobs for files in a folder it recently checked. This cuts repeated folder queries while keeping the checks for existing names, changed sources and incomplete uploads. Saved queue entries retain their original indices. A crash test stopped the desktop after 71 of 4,200 files had arrived, reduced the limit from 11 connections to five and verified that each remaining file uploaded exactly once.

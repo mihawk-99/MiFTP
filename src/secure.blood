@@ -4,6 +4,10 @@
 namespace miftp
 
 priv shareable extern service SecureIO {
+    fn z_open(upload: bool) -> u64 = "miftp_z_open"
+    fn z_step(stream: u64, @ptr input: [u8], length: u64, @ptr mut output: [u8], size: u64,
+              mut used: u64, mut made: u64, finish: bool) -> i32 = "miftp_z_step"
+    fn z_close(stream: u64) = "miftp_z_close"
     fn transcode(@ptr from: [u8], @ptr to: [u8], @ptr input: [u8], size: u64, @ptr mut out: [u8], capacity: u64)
         -> i64 = "miftp_transcode"
     fn set_mode(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "miftp_set_mode"
@@ -21,6 +25,8 @@ priv shareable extern service SecureIO {
     fn win_peer_address(socket: u64, mut addr: std.os.SockAddrIn, mut length: u32) -> i32 = "getpeername"
     @target(os: "linux")
     fn ack_control(fd: i32) = "miftp_ack_control"
+    @target(os: "linux")
+    fn bulk_receiver(fd: i32) = "miftp_bulk_receiver"
     @target(os: "windows")
     fn win_prepare(socket: u64) -> i32 = "miftp_win_prepare"
     @target(os: "windows")
@@ -128,6 +134,13 @@ priv shareable extern service SecureIO {
     fn release(tls: u64) = "SSL_free"
     @target(os: "linux", os: "macos")
     fn poll(mut fds: std.os.PollBatch, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+}
+
+priv fn stop_transport_socket(fd: std.os.Fd) needs { SecureIO } {
+    // SHUT_RDWR on Unix and SD_BOTH on Windows.
+    if std.os.target() is .Windows {
+        let _ = std.os.with_win32_socket(fd.borrow()) { socket => SecureIO.win_stop_socket(socket, 2) }
+    } else { let _ = SecureIO.stop_socket(fd.borrow().raw_fd(), 2) }
 }
 
 priv fn check_socket_wait(start: u64, timeout: u64) fails { FtpError } {

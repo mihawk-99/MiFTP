@@ -4,7 +4,7 @@
 namespace miftp
 
 @derive(Copy, Eq)
-priv enum Field { ScheduleTime, Fingerprint, QueueSearch, ExcludeFiles, ExcludeFolders, Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
+priv enum Field { ScheduleTime, Fingerprint, QueueSearch, ExcludeFiles, ExcludeFolders, Rule { field: RuleField }, Limit { field: TransferField }, Site { key: SiteField }, None, Host, Port, User, Password, Directory, LocalPath, RemotePath, ItemName, Search, MaxTransfers, Mode, UpLimit, DownLimit, MinSize, MaxSize }
 
 @derive(Copy, Eq)
 priv enum Menu { QueueFilter, TransferType, Transport, Context, File, Edit, View, Transfer, Server, Bookmarks, Help, Sites, LocalPath, RemotePath, Queue }
@@ -13,7 +13,7 @@ priv enum Menu { QueueFilter, TransferType, Transport, Context, File, Edit, View
 priv enum ViewPart { Toolbar, Quick, Log, LocalTree, RemoteTree, Queue, Classic, Motion, LiveSpeed, Language, Balance, Reset }
 
 @derive(Copy, Eq)
-priv enum Page { Recurring, Schedule, SshHost, Editors, Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
+priv enum Page { ServerCopies, Recurring, Schedule, SshHost, Editors, Manager, None, Settings, Shortcuts, About, Search, Synchronize, Delete, Permissions }
 
 @derive(Copy, Eq)
 priv enum TransferTab { Waiting, Failed, Successful }
@@ -29,6 +29,7 @@ priv enum Action {
     Sort { pane: ActivePane, column: Column }
     Open
     PrepareDesktop
+    ServerCopies { command: CopyCommand }
     ViewEdit
     Editor { cmd: EditorAction }
     Edited { index: u64 }
@@ -110,6 +111,7 @@ priv enum Action {
     VerifyExisting
     Adaptive
     ToggleFilters
+    Rule { control: RuleControl }
     MatchCase
     SettingsTab { tab: SettingsTab }
     ResetProfile
@@ -144,6 +146,7 @@ priv struct Drag {
 }
 
 priv struct SolState {
+    copies: ServerCopies = ServerCopies {}
     schedule: SchedulePanel = SchedulePanel {}
     repeats: RecurringSync = RecurringSync {}
     next_start: i64 = 0
@@ -151,6 +154,8 @@ priv struct SolState {
     prepare_out: bool = false
     filters: TransferFilters = TransferFilters {}
     settings_tab: SettingsTab = .General
+    rule_index: u64 = 0
+    rule_invalid: bool = false
     profiles: Vec<TransferProfile> = []
     editor: EditWatch = EditWatch {}
     manager: Manager = Manager {}
@@ -159,6 +164,9 @@ priv struct SolState {
     tab: u64 = 0
     tab_id: u64 = 1
     next_tab: u64 = 2
+    tab_read: TabRead = TabRead {}
+    next_ticket: u64 = 1
+    cancelled_reads: Vec<u64> = []
     quota: SiteQuota = SiteQuota {}
     default_hosts: str = ""
     ssh_folder: str = ""
@@ -293,6 +301,7 @@ priv fn unedited_field_value(s: SolState, field: Field) -> str {
         .QueueSearch => s.queue_search.phrase.clone(),
         .ExcludeFiles => s.filters.files.clone(),
         .ExcludeFolders => s.filters.folders.clone(),
+        .Rule(f) => rule_value(s, f),
         .Limit(f) => "${limit_value(s, f)}",
         .Site(key) => site_value(s.manager, key),
         .Host => s.cfg.host.clone(),
@@ -318,6 +327,7 @@ priv fn blur(mut s: SolState) {
     }
     match s.field {
         .ScheduleTime => s.schedule.value = s.input.trim(),
+        .Rule(key) => save_rule_value(mut s, key),
         .QueueSearch => {
             let text = s.input.clone()
             let mode = s.queue_search.mode
@@ -369,7 +379,7 @@ priv fn edit(mut s: SolState, field: Field) {
     if field is .Host | .User | .Password | .Port { s.prefs.quick = true }
     if field is .QueueSearch { s.queue_focus = true }
     if field is .Host | .User | .Password | .Port | .Directory | .RemotePath | .LocalPath { s.queue_focus = false }
-    if !(field is .ScheduleTime | .QueueSearch | .ExcludeFiles | .ExcludeFolders | .Site(_) | .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
+    if !(field is .ScheduleTime | .QueueSearch | .ExcludeFiles | .ExcludeFolders | .Rule(_) | .Site(_) | .Limit(_) | .MaxTransfers | .UpLimit | .DownLimit | .Search | .MinSize | .MaxSize) { s.active = if field is .LocalPath { .Local } else { .Remote } }
 }
 
 priv fn insert_text(mut s: SolState, text: str) {
@@ -378,11 +388,12 @@ priv fn insert_text(mut s: SolState, text: str) {
     defer { if s.field is .QueueSearch { let phrase = s.input.clone(); let mode = s.queue_search.mode; apply_query(mut s, phrase, mode) } }
     if s.field is .None { return }
     let multiline = text.contains("\n") || text.contains("\r") || text.contains("\t")
-    if s.field is .Site(.Port) | .Site(.ProxyPort) | .Site(.Limit) | .Limit(_) | .Port | .MaxTransfers | .UpLimit | .DownLimit | .MinSize | .MaxSize {
+    if s.field is .Rule(.Minimum) | .Rule(.Maximum) | .Rule(.Days) | .Site(.Port) | .Site(.ProxyPort) | .Site(.Limit) | .Limit(_) | .Port | .MaxTransfers | .UpLimit | .DownLimit | .MinSize | .MaxSize {
         let bytes: [u8] = text
         for b in bytes { if b < '0' || b > '9' { return } }
     }
     let limit: u64 = if s.field is .Site(.Port) | .Site(.ProxyPort) | .Port { 5 } else if s.field is .Site(.Limit) | .Limit(_) | .MaxTransfers { 3 }
+                     else if s.field is .Rule(.Mask) { 255 } else if s.field is .Rule(.Days) { 6 } else if s.field is .Rule(_) { 19 }
                      else if s.field is .UpLimit | .DownLimit { 9 } else if s.field is .MinSize | .MaxSize { 13 } else if s.field is .Mode { 4 } else { 4096 }
     let (first, last) = edit_range(s)
     // Let the schedule validator see the whole time. If a paste cannot

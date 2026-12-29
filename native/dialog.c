@@ -8,7 +8,7 @@
 static SDL_AtomicInt status;
 static char initial[4097], selected[4097];
 static const SDL_DialogFileFilter filters[] = {
-    { "Site profiles", "json;xml" }, { "All files", "*" }
+    { "Site profiles", "json;xml;ini;dat" }, { "All files", "*" }
 };
 
 static const SDL_DialogFileFilter certificates[] = {

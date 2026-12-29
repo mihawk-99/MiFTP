@@ -1,0 +1,411 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Only the worker gets two live connection configurations. History holds
+// tab identities and display names, never a second copy of credentials.
+@derive(Copy, Eq)
+priv enum CopyCommand {
+    Back, Next, Route { mode: CopyRoute }, Select { index: u64 }, Start, Stop, Retry, Resume, Clear, NewTab,
+    RetryFailed, ResumeFailed, ClearCompleted, StopAll,
+}
+
+@derive(Copy, Eq)
+priv enum CopyState { Waiting, Running, Stopping, Stopped, Failed, Finished }
+
+priv struct CopySite {
+    id: u64
+    host: str
+    port: u16
+    protocol: str
+    user: str
+    encoding: str
+    title: str
+}
+
+priv struct ServerOrder {
+    key: str = ""
+    source: CopySite
+    target: CopySite
+    plan: ServerPlan
+    count: u64
+    name: str
+    state: CopyState = .Waiting
+    totals: CopyTotals = CopyTotals {}
+    receipt: ServerReceipt = ServerReceipt {}
+    error: str = ""
+}
+
+priv struct ServerCopies {
+    path: str = ""
+    dirty: bool = false
+    save_failed: bool = false
+    retired: Vec<str> = []
+    route: CopyRoute = .Automatic
+    destination: u64 = 0
+    queue: Vec<ServerOrder> = []
+    selected: u64 = 0
+    pending: bool = false
+    ticket: u64 = 0
+    running: u64 = 0
+    pulse: CopyPulse = CopyPulse {}
+    current: u64 = 0
+    elapsed: u64 = 0
+    poll: u64 = 0
+    message: str = ""
+}
+
+priv fn uses_copy_tab(copies: ServerCopies, id: u64) -> bool {
+    if !copies.pending { return false }
+    for order in copies.queue {
+        if order.state is .Waiting | .Running | .Stopping && (order.source.id == id || order.target.id == id) { return true }
+    }
+    false
+}
+
+priv fn copy_site(id: u64, cfg: ServerConfig, label: str) -> CopySite {
+    let host = endpoint(cfg.host, cfg.port)
+    let title = if label.is_empty() { host } else { "$label · $host" }
+    CopySite { id, host: cfg.host.clone(), port: cfg.port, user: cfg.user.clone(), protocol: cfg.protocol.clone(),
+               encoding: cfg.encoding.clone(), title }
+}
+
+priv fn matches_copy_site(site: CopySite, cfg: ServerConfig) -> bool {
+    site.host == cfg.host && site.port == cfg.port && site.user == cfg.user && site.protocol == cfg.protocol &&
+    site.encoding == cfg.encoding
+}
+
+priv fn eligible_copy_tab(s: SolState, i: u64) -> bool {
+    if !s.connected || i == s.tab || i >= s.tabs.len() { return false }
+    let other: view SiteTab = s.tabs[i]
+    other.connected && other.read.ticket == 0 && (s.cfg.host != other.cfg.host || s.cfg.port != other.cfg.port)
+}
+
+priv fn next_copy_tab(mut s: SolState, back: bool) {
+    let n = s.tabs.len()
+    for i in 0..n {
+        let offset = if back { n - i - 1 } else { i + 1 }
+        let j = (s.copies.destination + offset) % n
+        if eligible_copy_tab(s, j) { s.copies.destination = j; return }
+    }
+    s.copies.destination = s.tab
+}
+
+priv fn show_server_copies(mut s: SolState, index: Option<u64> = .None) {
+    blur(mut s)
+    s.page = .ServerCopies
+    s.copies.destination = index ?? s.tab
+    if !eligible_copy_tab(s, s.copies.destination) { next_copy_tab(mut s, false) }
+    s.copies.message = ""
+    s.dialog_focus = .None
+}
+
+priv fn copy_job(s: SolState, site: CopySite, path: str) -> Option<SolJob> {
+    if site.id == s.tab_id {
+        if !s.connected || !matches_copy_site(site, s.cfg) { return .None }
+        let job = new_job(s, .Remote)
+        job.remote = path.clone()
+        return .Some(move job)
+    }
+    for tab in s.tabs {
+        if tab.id != site.id || !tab.connected || !matches_copy_site(site, tab.cfg) { continue }
+        let cfg = tab.cfg.clone()
+        apply_connection_limits(mut cfg, s.prefs)
+        return .Some(SolJob { op: .Remote, tab_id: tab.id, cfg: move cfg, feat: tab.feat, quota: tab.quota,
+                              remote: path.clone(), local: tab.local.path.clone(), opts: s.opts, hidden: tab.hidden })
+    }
+    .None
+}
+
+// Tab IDs live for one desktop session. Never bind a restored order by
+// the position of its tab, or by just the hostname. Ambiguity stops it.
+priv fn matching_copy_tab(s: SolState, site: CopySite) -> u64 {
+    let found = 0u64
+    if s.connected && matches_copy_site(site, s.cfg) {
+        if s.tab_id == site.id { return s.tab_id }
+        found = s.tab_id
+    }
+    let multiple = false
+    for tab in s.tabs {
+        if tab.id == s.tab_id || !tab.connected || !matches_copy_site(site, tab.cfg) { continue }
+        if tab.id == site.id { return tab.id }
+        if found != 0 { multiple = true }
+        found = tab.id
+    }
+    if multiple { 0 } else { found }
+}
+
+priv fn retire_copy_log(mut desk: ServerCopies, index: u64) {
+    if desk.path.is_empty() || desk.queue[index].key.is_empty() { return }
+    let prefix = "${desk.path}.${desk.queue[index].key}"
+    for i in 0..desk.queue[index].receipt.attempts { desk.retired.push("$prefix.$i.log") }
+}
+
+priv fn retry_order(mut s: SolState, i: u64, resume: bool) {
+    let source = matching_copy_tab(s, s.copies.queue[i].source)
+    let target = matching_copy_tab(s, s.copies.queue[i].target)
+    if source == 0 || target == 0 {
+        s.copies.message = tr(s, "Reconnect both sites to retry this transfer.")
+        return
+    }
+    s.copies.queue[i].source.id = source
+    s.copies.queue[i].target.id = target
+    s.copies.queue[i].plan.resume = resume
+    s.copies.queue[i].error = ""
+    s.copies.queue[i].state = .Waiting
+    s.copies.dirty = true
+    s.copies.pending = true
+}
+
+priv fn stop_order(mut s: SolState, i: u64) {
+    let state = s.copies.queue[i].state
+    if state is .Running {
+        s.copies.queue[i].state = .Stopping
+        s.cancelled_reads.push(s.copies.ticket)
+    } else if state is .Waiting { s.copies.queue[i].state = .Stopped }
+    s.copies.dirty = true
+}
+
+priv fn clear_finished_orders(mut desk: ServerCopies) {
+    let keep: Vec<ServerOrder> = []
+    let selected = 0u64
+    let rows = std.mem.replace(mut desk.queue, [])
+    let n = 0u64
+    for row in move rows {
+        if !(row.state is .Finished) {
+            if n <= desk.selected { selected = keep.len() }
+            if desk.ticket != 0 && n == desk.running { desk.running = keep.len() }
+            keep.push(move row)
+        }
+        n += 1
+    }
+    desk.queue = move keep
+    desk.selected = selected
+}
+
+priv fn select_copy_row(mut s: SolState, key: u32) {
+    let n = s.copies.queue.len()
+    if n == 0 { return }
+    let i = s.copies.selected
+    let step = if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN { 4u64 } else { 1u64 }
+    let next = if key == KEY_HOME { 0u64 } else if key == KEY_END { n - 1 }
+               else if key == KEY_UP || key == KEY_PAGE_UP { i - std.num.min(i, step) }
+               else { std.num.min(n - 1, i + step) }
+    s.copies.selected = next
+    s.dialog_focus = .ServerCopies(.Select(next))
+}
+
+// A double click on Copy can arrive after dispatch. The same selection
+// may be queued for a different site or folder, but never twice to one.
+priv fn pending_server_copy(s: SolState, destination: u64) -> Option<u64> {
+    let tab: view SiteTab = s.tabs[destination]
+    for j in 0..s.copies.queue.len() {
+        let row: view ServerOrder = s.copies.queue[j]
+        if !(row.state is .Waiting | .Running | .Stopping) || row.plan.source != s.remote.path ||
+           row.plan.target != tab.remote.path || row.count != s.remote.marked.len() ||
+           !matches_copy_site(row.source, s.cfg) || !matches_copy_site(row.target, tab.cfg) { continue }
+        let same = for item in row.plan.items {
+            if !s.remote.marked.has_row(item.name) { break false }
+        } else { true }
+        if same { return .Some(j) }
+    }
+    .None
+}
+
+priv fn queue_server_copy(mut s: SolState) {
+    let i = s.copies.destination
+    if !eligible_copy_tab(s, i) || s.remote.marked.is_empty() { return }
+    if s.copies.route is .Direct {
+        let reason = direct_unavailable(s.cfg, s.tabs[i].cfg, s.opts.transfer_type is .Ascii, s.opts)
+        if !reason.is_empty() {
+            s.copies.message = tr_value(s, "Direct FXP unavailable. %1. Choose Automatic.", tr(s, reason))
+            return
+        }
+    }
+    if !valid_copy_path(s.remote.path) || !valid_copy_path(s.tabs[i].remote.path) {
+        s.copies.message = tr(s, "This selection contains an unsupported path.")
+        return
+    }
+    if pending_server_copy(s, i) is .Some(existing) {
+        s.copies.selected = existing
+        s.copies.message = tr(s, "This selection is already in the server transfer queue.")
+        s.dialog_focus = .Cancel
+        return
+    }
+    let items: Vec<RemoteEntry> = []
+    for entry in s.remote.items {
+        if !s.remote.marked.has_row(entry.name) { continue }
+        if (try check_server_item(entry)).is_err() {
+            s.copies.message = tr(s, "Select regular files or folders without links.")
+            return
+        }
+        if !valid_copy_path(join_remote_path(s.remote.path, entry.name)) ||
+           !valid_copy_path(join_remote_path(s.tabs[i].remote.path, entry.name)) {
+            s.copies.message = tr(s, "This selection contains an unsupported path.")
+            return
+        }
+        items.push(entry.clone())
+    }
+    if items.is_empty() || items.len() != s.remote.marked.len() { return }
+    let count = items.len()
+    let name = items[0].name.clone()
+    let plan = ServerPlan { opts: s.opts, route: s.copies.route, filters: s.filters.clone(), source: s.remote.path.clone(),
+                            target: s.tabs[i].remote.path.clone(), items: move items }
+    let source = copy_site(s.tab_id, s.cfg, s.site_label)
+    let dest = copy_site(s.tabs[i].id, s.tabs[i].cfg, s.tabs[i].label)
+    s.copies.queue.push(ServerOrder { source, target: dest, plan: move plan, count, name })
+    s.copies.selected = s.copies.queue.len() - 1
+    s.copies.pending = true
+    s.copies.dirty = true
+    s.dialog_focus = .Cancel
+}
+
+priv fn server_action(mut s: SolState, action: Action) {
+    s.copies.message = ""
+    if action is .Cancel || action is .ServerCopies(.NewTab) {
+        s.page = .None
+        s.dialog_focus = .None
+        if action is .ServerCopies(.NewTab) { new_tab(mut s) }
+        return
+    }
+    let .ServerCopies(cmd) = action else { return }
+    if cmd is .Next | .Back { next_copy_tab(mut s, cmd is .Back); return }
+    if cmd is .Route(mode) { s.copies.route = mode; return }
+    if cmd is .Start { queue_server_copy(mut s); return }
+    let n = s.copies.queue.len()
+    if cmd is .ClearCompleted {
+        clear_finished_orders(mut s.copies)
+        s.dialog_focus = .Cancel
+        return
+    }
+    if cmd is .RetryFailed | .ResumeFailed | .StopAll {
+        for j in 0..n {
+            let state = s.copies.queue[j].state
+            if cmd is .StopAll {
+                if state is .Waiting | .Running { stop_order(mut s, j) }
+            } else if state is .Failed {
+                let partial = s.copies.queue[j].receipt.partial is .Some(_)
+                if cmd is .RetryFailed || partial { retry_order(mut s, j, cmd is .ResumeFailed) }
+            }
+        }
+        s.dialog_focus = .Cancel
+        return
+    }
+    if cmd is .Select(i) && i < n { s.copies.selected = i; return }
+    let i = s.copies.selected
+    if i >= n { return }
+    let state = s.copies.queue[i].state
+    if cmd is .Stop {
+        stop_order(mut s, i)
+    } else if cmd is .Retry | .Resume && state is .Failed | .Stopped {
+        if cmd is .Resume && s.copies.queue[i].receipt.partial is .None { return }
+        retry_order(mut s, i, cmd is .Resume)
+    } else if cmd is .Clear && !(state is .Running | .Stopping | .Waiting) {
+        retire_copy_log(mut s.copies, i)
+        s.copies.dirty = true
+        if (try s.copies.queue.remove(i)).is_err() { return }
+        if s.copies.ticket != 0 && i < s.copies.running { s.copies.running -= 1 }
+        s.copies.selected = if i == 0 { 0 } else { i - 1 }
+    }
+    s.dialog_focus = .Cancel
+}
+
+priv fn refresh_copy_target(mut s: SolState, id: u64, move pane: Browser) {
+    if id == s.tab_id {
+        if s.connected && s.tab_read.ticket == 0 && pane.path == s.remote.path {
+            refresh_file_pane(mut s, .Remote, move pane)
+        }
+        return
+    }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].id != id || !s.tabs[i].connected || s.tabs[i].read.ticket != 0 ||
+           s.tabs[i].remote.path != pane.path { continue }
+        replace_listing(mut s.tabs[i].remote, move pane, s.remote_rows)
+        let tree = std.mem.replace(mut s.tabs[i].remote_tree, FolderTree {})
+        populate_tree(mut tree, s.tabs[i].remote, true)
+        s.tabs[i].remote_tree = move tree
+        return
+    }
+}
+
+priv fn finish_server_order(mut s: SolState, move result: ServerDone) {
+    if s.copies.ticket == 0 || result.ticket != s.copies.ticket { return }
+    let i = s.copies.running
+    let stopped = s.copies.queue[i].state is .Stopping
+    s.copies.ticket = 0
+    let failed = !result.error.is_empty()
+    let state: CopyState = if !failed { .Finished } else if stopped { .Stopped } else { .Failed }
+    s.copies.queue[i].state = state
+    s.copies.queue[i].totals = move result.totals
+    s.copies.queue[i].error = move result.error
+    s.copies.queue[i].receipt = move result.receipt
+    s.copies.dirty = true
+    if failed {
+        s.copies.queue[i].plan.items = move result.retry
+    } else {
+        retire_copy_log(mut s.copies, i)
+        s.copies.queue[i].receipt = ServerReceipt {}
+        s.copies.queue[i].plan.items.clear()
+    }
+    let id = s.copies.queue[i].target.id
+    if move result.refresh is .Some(pane) { refresh_copy_target(mut s, id, move pane) }
+    let title = tr(s, "Server transfers")
+    let summary = server_summary(s, s.copies.queue[i])
+    let note = "$title · ${s.copies.queue[i].target.title} · $summary"
+    if s.tab_id == id || s.tab_id == s.copies.queue[i].source.id { log_line(mut s, failed, note) }
+    if s.busy is .Idle { s.status = note; s.error = state is .Failed }
+}
+
+priv fn next_server_order(mut s: SolState, net: TabNetwork) {
+    for i in 0..s.copies.queue.len() {
+        if !(s.copies.queue[i].state is .Waiting) { continue }
+        let from = copy_job(s, s.copies.queue[i].source, s.copies.queue[i].plan.source)
+        let to = copy_job(s, s.copies.queue[i].target, s.copies.queue[i].plan.target)
+        if move from is .Some(source) && move to is .Some(target) {
+            let ticket = s.next_ticket
+            s.next_ticket += 1
+            let order = (s.remote.column, s.remote.reverse)
+            for tab in s.tabs {
+                if tab.id == target.tab_id { order = (tab.remote.column, tab.remote.reverse); break }
+            }
+            let plan = ServerPlan {
+                log_prefix: if s.copies.save_failed || s.copies.path.is_empty() { "" }
+                            else { "${s.copies.path}.${s.copies.queue[i].key}" },
+                opts: s.copies.queue[i].plan.opts, route: s.copies.queue[i].plan.route, resume: s.copies.queue[i].plan.resume,
+                filters: s.copies.queue[i].plan.filters.clone(),
+                source: s.copies.queue[i].plan.source.clone(), target: s.copies.queue[i].plan.target.clone(),
+                items: s.copies.queue[i].plan.items.clone(),
+            }
+            let work = ServerRun { ticket, source: move source, target: move target, plan: move plan, order,
+                                   receipt: std.mem.replace(mut s.copies.queue[i].receipt, ServerReceipt {}) }
+            net.copy.with { mut run => run = .Some(move work) }
+            net.watch.pulse.with { mut pulse => pulse = CopyPulse {} }
+            net.watch.current.store(0, .Release)
+            s.copies.running = i
+            s.copies.ticket = ticket
+            s.copies.poll = 0
+            s.copies.queue[i].state = .Running
+            let _ = net.actions.try_send(.Copy(ticket))
+            return
+        }
+        s.copies.queue[i].state = .Failed
+        s.copies.dirty = true
+        s.copies.queue[i].error = tr(s, "Reconnect both tabs before retrying.")
+    }
+    s.copies.pending = false
+}
+
+priv fn server_progress(mut d: Desktop, mut s: SolState, net: TabNetwork) {
+    if net.done.try_recv() is .Ok(result) { finish_server_order(mut s, move result); d.dirty = true }
+    if s.copies.ticket == 0 { next_server_order(mut s, net); d.dirty = true }
+    if s.copies.ticket != 0 && std.perf.now_ns() >= s.copies.poll {
+        let now = std.perf.now_ns()
+        s.copies.poll = now + 125000000
+        s.copies.pulse = net.watch.pulse.with { mut pulse => pulse.clone() }
+        s.copies.current = net.watch.current.load(.Acquire)
+        let started = s.copies.pulse.started
+        s.copies.elapsed = if started > 0 && now > started { now - started } else { 0 }
+        d.dirty = true
+    }
+}

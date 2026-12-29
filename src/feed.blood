@@ -5,16 +5,56 @@ namespace miftp
 
 priv const READY_LIMIT: u64 = 4096
 priv const READY_RESUME: u64 = READY_LIMIT*3/4
+priv const SIBLING_WINDOW: u64 = 32
+
+// Keep the next group in reverse order. Taking a sibling only shifts
+// the skipped prefix once, instead of moving it out of the queue and
+// back for every file. Fresh work joins at the other end as usual.
+pub struct ReadyQueue {
+    priv upcoming: Vec<FileJob> = []
+    priv tail: std.VecDeque<FileJob> = std.VecDeque.new<FileJob>()
+}
+
+pub fn ReadyQueue.len(q: ReadyQueue) -> u64 { q.upcoming.len() + q.tail.len() }
+pub fn ReadyQueue.is_empty(q: ReadyQueue) -> bool { q.upcoming.is_empty() && q.tail.is_empty() }
+pub fn ReadyQueue.push_front(mut q: ReadyQueue, move item: FileJob) { q.upcoming.push(move item) }
+pub fn ReadyQueue.push_back(mut q: ReadyQueue, move item: FileJob) { q.tail.push_back(move item) }
+
+priv fn ReadyQueue.get(q: ReadyQueue, i: u64) -> Option<view FileJob> {
+    if i < q.upcoming.len() { return .Some(q.upcoming[q.upcoming.len()-1-i]) }
+    q.tail.get(i-q.upcoming.len())
+}
+
+priv fn ReadyQueue.front(q: ReadyQueue) -> Option<view FileJob> { q.get(0) }
+
+pub fn ReadyQueue.pop_front(mut q: ReadyQueue) -> Option<FileJob> {
+    if q.upcoming.is_empty() { return q.tail.pop_front() }
+    (try q.upcoming.pop()).ok()
+}
+
+priv fn ReadyQueue.take_sibling(mut q: ReadyQueue, offset: u64) -> Option<FileJob> {
+    if offset == 0 { return q.pop_front() }
+    if offset >= q.upcoming.len() {
+        q.upcoming.reverse()
+        // Only the first window is eligible. Fetch two extra windows
+        // so a steady queue doesn't need another refill on every claim.
+        let n = std.num.min(3*SIBLING_WINDOW-q.upcoming.len(), q.tail.len())
+        q.upcoming.reserve(n)
+        for _ in 0..n {
+            if q.tail.pop_front() is .Some(item) { q.upcoming.push(move item) }
+        }
+        q.upcoming.reverse()
+    }
+    if offset >= q.upcoming.len() { return q.pop_front() }
+    (try q.upcoming.remove(q.upcoming.len()-1-offset)).ok()
+}
 
 // A producer enumerates each tree while a fixed number of persistent
 // sessions drain it. Only a priority change needs to reorder existing work.
 priv struct ReadyFiles {
     // An empty identity never authorizes removal of a remote name.
     omitted: std.Map<u64, str> = std.Map.new<u64, str>()
-    files: std.VecDeque<FileJob> = std.VecDeque.new<FileJob>()
-    // Reuse a small scratch buffer while picking a sibling under the
-    // queue lock. It is empty again before the lock is released.
-    skipped: Vec<FileJob> = []
+    files: ReadyQueue = ReadyQueue {}
     paused: Vec<FileJob> = []
     draining: bool = false
     // A refusal with no retry leaves no file at the queue head.
@@ -91,9 +131,9 @@ priv fn file_cancelled(slot: FileMeter) -> bool { slot.cancelled.load(.Acquire) 
 
 // Only look ahead within the same fresh upload row. A paused child, a
 // retry, another row or a restored inventory always keeps its position.
-priv fn sibling_offset(files: std.VecDeque<FileJob>, identity: str) -> u64 {
+priv fn sibling_offset(files: ReadyQueue, identity: str) -> u64 {
     let .Some(head) = files.front() else { return 0 }
-    for i in 0..std.num.min(files.len(), 32) {
+    for i in 0..std.num.min(files.len(), SIBLING_WINDOW) {
         let .Some(job) = files.get(i) else { break }
         if job.row != head.row || !job.wide_folder || !job.must_create || job.suspended ||
            job.reuse_stage || job.login_retries != 0 { break }
@@ -106,13 +146,7 @@ priv fn sibling_offset(files: std.VecDeque<FileJob>, identity: str) -> u64 {
 priv fn pop_ready(mut ready: ReadyFiles, identity: str) -> Option<FileJob> {
     if identity.is_empty() { return ready.files.pop_front() }
     let offset = sibling_offset(ready.files, identity)
-    if offset == 0 { return ready.files.pop_front() }
-    for _ in 0..offset {
-        if ready.files.pop_front() is .Some(item) { ready.skipped.push(move item) }
-    }
-    let next = ready.files.pop_front()
-    while (try ready.skipped.pop()).ok() is .Some(item) { ready.files.push_front(move item) }
-    move next
+    ready.files.take_sibling(offset)
 }
 
 priv fn claim_file(queue: std.sync.Mutex<ReadyFiles>, meter: TransferMeter,
@@ -329,6 +363,7 @@ priv fn inspect_upload(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, mu
     } else if cli.sftp != 0 || turbo {
         remember_target(mut job, upload_info(mut cli, job.remote_path)?, expected)?
     } else {
+        if job.must_create && expected is .None && cli.long_rtt && confirm_new_upload(mut cli, job.remote_path)? { return }
         let result = scan_directory(mut cli, .CheckUpload, job.remote_path, retries, slots)?
         remember_target(mut job, (try result.pop()).ok(), expected)?
     }
@@ -434,12 +469,17 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
         }
         let local = std.path.join(root.local, file.name)
         let remote = join_remote_path(root.remote, file.name)
+        if file.copy_number is .Some(_) {
+            if upload { remote = join_remote_path(root.remote, copy_child_name(file)) }
+            else { local = std.path.join(root.local, copy_child_name(file)) }
+        }
         if report.cut { report.receipt.push(CutItem { local: local.clone(), remote: remote.clone() }) }
         let item = FileJob {
             local_path: move local, remote_path: move remote, size: file.size, child: file.name.clone(),
             source_ns: file.modified, source_mode: if n < sources.len() { sources[n].mode } else { .None },
             remote_identity: if n < sources.len() { std.mem.replace(mut sources[n].identity, "") } else { "" },
-            row, child_index: first + n, must_create: root.must_create, inspect_leaf,
+            row, child_index: first + n, must_create: root.must_create || (file.copy_number is .Some(_) && !saved), inspect_leaf,
+            copy_guard: file.copy_number is .Some(_),
             wide_folder: upload && !saved && files.len() >= 128,
             suspended: saved && (file.cancelled || file.paused), deferred_check: saved && file.paused,
         }
@@ -492,8 +532,10 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
             // Let paused children pass through start_child before checking
             // their contents. Siblings can continue without opening this file.
             if !file.cancelled && !item.deferred_check && !recovery_pending(mut scanner[0], queue, meter, slots, notices, mut item, file,
-                                                    upload, saved, job.opts, mut report) { continue }
+                                                    upload, saved, job.opts, mut report, .Some(job)) { continue }
         }
+        if !item.must_create && !job.recovering && has_existing_rules(job.filters) &&
+           !decide_file(job, mut item, meter, notices, mut report)? { continue }
         if !lend {
             if !feed_file(queue, meter, move item)? {
                 // This complete inventory was already sent to the desktop.
@@ -1060,6 +1102,9 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
                 }
             }
         }
+        if !child_root.must_create && !job.recovering && copies_possible(job) {
+            reserve_child_copies(mut scanner[0], queue, job, child_root, mut page)?
+        }
         // For a wide, flat upload the scanner would otherwise occupy a
         // login in addition to the configured workers. Keep streaming
         // on the original path if any entry might still need SIZE.
@@ -1448,6 +1493,8 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
             if !recovery_pending(mut scanner[0], queue, meter, slots, notices, mut item, file, upload, false,
                                  job.opts, mut report, .Some(job)) { return }
         }
+        if !item.must_create && !job.recovering && has_existing_rules(job.filters) &&
+           !decide_file(job, mut item, meter, notices, mut report)? { return }
         if item.remote_path.starts_with("/") &&
            (reusable_scan(scanner[0], job, meter) || reuse_sftp_scan(scanner[0], job, meter)) {
             prepare_scan(meter, slots, upload, 1)

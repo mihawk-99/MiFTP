@@ -1,0 +1,220 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Server copies are create-only. Treat a fresh reply from each server,
+// destination type/length, source stability and the final name as separate
+// checks. Never turn a refused copy into an overwrite.
+priv fn checked_server_entry(mut cli: FtpClient, path: str) -> RemoteEntry
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let .Some(entry) = move remote_child(mut cli, path, false)? else {
+        fail FtpError { msg: "Cannot confirm the server copy at $path" }
+    }
+    if entry.is_dir || entry.is_symlink || entry.multiple_links || !entry.size_known {
+        fail FtpError { msg: "Cannot verify a regular file at $path" }
+    }
+    move entry
+}
+
+priv fn check_server_target(mut to: FtpClient, target: str, stage: str)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    require_remote_folder(mut to, parent_remote_dir(target))?
+    require_remote_absent(mut to, target)?
+    require_remote_absent(mut to, stage)?
+    if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+}
+
+priv fn copy_permissions(mut to: FtpClient, path: str, move entry: RemoteEntry, limit: u32) -> RemoteEntry
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if (limit & 0o644) == 0o644 { return move entry }
+    let .Some(mode) = access_bits(entry.mode) else {
+        fail FtpError { msg: "Cannot check destination permissions at $path" }
+    }
+    let wanted = mode & limit
+    if mode == wanted { return move entry }
+    set_upload_access(mut to, path, wanted)?
+    let updated = checked_server_entry(mut to, path)?
+    if updated.size != entry.size || updated.stamp != entry.stamp || access_bits(updated.mode) != .Some(wanted) {
+        fail FtpError { msg: "Cannot preserve restricted permissions at $path" }
+    }
+    updated
+}
+
+// A failed rename can mean another writer took either name. Only clean
+// a completed, bounded stage with the same identity and proven content.
+// Never guess ownership on a lost connection or after an interrupted STOR.
+priv fn clean_server_stage(mut from: FtpClient, mut to: FtpClient, item: FileNode, stage: str, proof: TextEvidence,
+                           saved: RemoteEntry, slots: TransferSlots)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if std.tasks.scope_cancelled() || saved.size > DATA_CHUNK_BYTES || item.entry.size > DATA_CHUNK_BYTES ||
+       (saved.size != proof.lf && saved.size != proof.crlf) { return }
+    require_remote_folder(mut to, parent_remote_dir(stage))?
+    if checked_server_entry(mut to, stage)? != saved { return }
+    let slot = FileMeter {}
+    let expected = if proof.lf_hash.is_empty() {
+        recheck_remote_change(mut from, item, false)?
+        hash_remote_size(mut from, item.path, .Some(item.entry.size), slots, slot)?
+    } else { text_hash(proof, saved.size != proof.lf) }
+    if hash_remote_size(mut to, stage, .Some(saved.size), slots, slot)? != expected { return }
+    require_remote_folder(mut to, parent_remote_dir(stage))?
+    if checked_server_entry(mut to, stage)? == saved && !std.tasks.scope_cancelled() { to.remove_file(stage)? }
+}
+
+priv fn finish_server_copy(mut from: FtpClient, mut to: FtpClient, item: FileNode, target: str, stage: str,
+                           proof: TextEvidence, text: bool, opts: EngineOptions, slots: TransferSlots, watch: CopyWatch)
+    -> Option<ConvertedCopy>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    copy_phase(watch, .Verifying)
+    require_remote_folder(mut to, parent_remote_dir(target))?
+    let entry = checked_server_entry(mut to, stage)?
+    if entry.size != proof.lf && entry.size != proof.crlf {
+        fail FtpError { msg: "Incomplete server copy of ${item.path}. Check $stage" }
+    }
+    let limit = access_bits(item.entry.mode) ?? 0o777
+    entry = copy_permissions(mut to, stage, move entry, limit)?
+    if opts.preserve_mtime && to.feat.mfmt && remote_time_ns(item.entry.modify) is .Some(ns) {
+        let wanted = whole_seconds(ns)
+        to.set_mtime(stage, wanted)?
+        let dated = checked_server_entry(mut to, stage)?
+        if dated.size != entry.size || dated.mode != entry.mode ||
+           (entry.stamp is .Remote(_) && dated.stamp != entry.stamp) ||
+           (remote_time_ns(dated.modify) is .Some(actual) && whole_seconds(actual) != wanted) {
+            fail FtpError { msg: "Cannot verify the copied file's timestamp: $stage" }
+        }
+        entry = move dated
+    }
+    let receipt: Option<ConvertedCopy> = .None
+    if opts.verify_sha256 || text {
+        let slot = FileMeter {}
+        let expected = if proof.lf_hash.is_empty() {
+            hash_remote_size(mut from, item.path, .Some(item.entry.size), slots, slot)?
+        } else { text_hash(proof, text && entry.size != proof.lf) }
+        if expected != hash_remote_size(mut to, stage, .Some(entry.size), slots, slot)? {
+            fail FtpError { msg: "Server copy verification failed: $stage" }
+        }
+        if text { receipt = .Some(ConvertedCopy { size: entry.size, source: proof.source_hash.clone(), saved: expected }) }
+    }
+    // Publication failures may leave no stage to resume. Never offer
+    // to restart a write after a possibly successful rename.
+    watch.pulse.with { mut pulse => pulse.accepted = false }
+    errdefer { let _ = try clean_server_stage(mut from, mut to, item, stage, proof, entry, slots) }
+    recheck_remote_change(mut from, item, false)?
+    copy_phase(watch, .Publishing)
+    require_remote_folder(mut to, parent_remote_dir(target))?
+    if checked_server_entry(mut to, stage)? != entry { fail FtpError { msg: "Temporary copy changed: $stage" } }
+    require_remote_absent(mut to, target)?
+    if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+    move_remote(mut to, stage, target)?
+    move receipt
+}
+
+// A refused third-party route can leave a passive listener, an active
+// target or a pending transfer reply on either control connection.
+// Start the relay on fresh sessions, even for single-login servers.
+priv fn reset_direct(mut from: FtpClient, mut to: FtpClient)
+    needs { std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    stop_transport_socket(from.ctrl_fd)
+    stop_transport_socket(to.ctrl_fd)
+    let source = FtpClient.connect(from.cfg, from.feat)?
+    FtpClient.close(std.mem.replace(mut from, move source))
+    let target = FtpClient.connect(to.cfg, to.feat)?
+    FtpClient.close(std.mem.replace(mut to, move target))
+}
+
+priv struct ServerPlan {
+    log_prefix: str = ""
+    opts: EngineOptions
+    route: CopyRoute
+    resume: bool = false
+    filters: TransferFilters
+    source: str
+    target: str
+    items: Vec<RemoteEntry>
+}
+
+priv struct CopyTotals {
+    files: u64 = 0
+    bytes: u64 = 0
+    folders: u64 = 0
+    skipped: u64 = 0
+    direct: u64 = 0
+    relayed: u64 = 0
+    reused: u64 = 0
+    resumed: u64 = 0
+    refused: str = ""
+}
+
+priv fn copy_server_file(mut from: FtpClient, mut to: FtpClient, item: FileNode, target: str, plan: ServerPlan,
+                         mut totals: CopyTotals, mut partial: Option<InterruptedCopy>, slots: TransferSlots, watch: CopyWatch,
+                         mut log: CopyLog)
+    -> Option<ConvertedCopy>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let size = item.entry.size
+    let text = from.sftp == 0 && to.sftp == 0 && ascii_source(plan.opts.transfer_type, item.path)
+    let reason = direct_unavailable(from.cfg, to.cfg, text, plan.opts)
+    if reason.is_empty() && !totals.refused.is_empty() { reason = totals.refused.clone() }
+    if plan.route is .Direct && !reason.is_empty() { fail FtpError { msg: "Direct copy unavailable. $reason" } }
+    let offset = 0u64
+    let digest = ""
+    let stage = ""
+    if plan.resume && partial is .Some(pending) {
+        if text { fail FtpError { msg: "Resume requires a binary file." } }
+        let verified = verify_interrupted(mut from, mut to, item, target, pending, slots, watch)?
+        offset = verified.entry.size
+        stage = move verified.stage
+        digest = move verified.digest
+        watch.pulse.with { mut pulse => pulse.offset = offset }
+        watch.current.store(offset, .Release)
+    } else {
+        stage = join_remote_path(parent_remote_dir(target), scratch_leaf(target))
+        check_server_target(mut to, target, stage)?
+    }
+    if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+    log.started = .None
+    if !text && offset == 0 && size > 0 && !plan.log_prefix.is_empty() {
+        log.started = .Some(CopyRecord { kind: "started", path: item.path.clone(), stage: basename_of(stage),
+                                         selection: .Some(save_selection(item.entry)) })
+    }
+    errdefer {
+        if !text && offset == 0 && size > 0 && (watch.pulse.with { mut pulse => pulse.accepted }) {
+            partial = .Some(InterruptedCopy { source: item.path.clone(), original: item.entry.clone(),
+                                             target: target.clone(), stage: stage.clone() })
+        }
+    }
+    let relay = plan.route is .Relay || !reason.is_empty()
+    let full = offset > 0 && offset == size
+    if !relay && !full {
+        reason = direct_copy(mut from, mut to, item.path, stage, size, watch, offset, log)?
+        if !reason.is_empty() {
+            if plan.route is .Direct || offset != 0 { fail FtpError { msg: reason } }
+            totals.refused = reason.clone()
+            relay = true
+            reset_direct(mut from, mut to)?
+            recheck_remote_change(mut from, item, false)?
+            check_server_target(mut to, target, stage)?
+        }
+    }
+    let proof = if relay && !full {
+        watch.pulse.with { mut pulse => pulse.reason = reason.clone() }
+        let mode = access_bits(item.entry.mode) ?? 0o644
+        relay_servers(mut from, mut to, item.path, stage, size, mode, text,
+                      plan.opts.verify_sha256 && offset == 0, slots, watch, offset, log)?
+    } else { TextEvidence { lf: size, crlf: size } }
+    let opts = plan.opts
+    if offset != 0 { proof.lf_hash = move digest; opts.verify_sha256 = true }
+    let receipt = finish_server_copy(mut from, mut to, item, target, stage, proof, text, opts, slots, watch)?
+    if offset != 0 { totals.resumed += offset; partial = .None }
+    if full { totals.reused += 1 }
+    else if relay { totals.relayed += 1 } else { totals.direct += 1 }
+    totals.files += 1
+    totals.bytes = add_size(totals.bytes, size)
+    move receipt
+}

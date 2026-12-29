@@ -1,0 +1,144 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Each endpoint keeps its own transport, TLS/SSH state and compression
+// stream. Relay one bounded buffer at a time, with backpressure in both
+// directions. No local temporary file or third-party data connection.
+@derive(Copy)
+priv struct RelayLeg {
+    tls: u64 = 0
+    ssh: u64 = 0
+    file: u64 = 0
+    timeout: u64
+    compressed: bool = false
+    small_reads: bool = false
+}
+
+priv fn relay_bytes(source: std.os.Fd, input: RelayLeg, target: std.os.Fd, output: RelayLeg,
+                    size: u64, text: bool, verify: bool, slots: TransferSlots, watch: CopyWatch, mut done: u64) -> TextEvidence
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO } fails { FtpError }
+{
+    let slot = FileMeter {}
+    let decoder = open_codec(input.compressed, false)?
+    defer release_codec(decoder.stream)
+    let encoder = open_codec(output.compressed, true)?
+    defer release_codec(encoder.stream)
+    let buffer = std.bytes.Bytes.with_capacity(262144)
+    let lf = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    let pending = false
+    let compact = std.crypto.Sha256.new()
+    let expanded = std.crypto.Sha256.new()
+    let original = std.crypto.Sha256.new()
+    let proof = TextEvidence {}
+    loop {
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+        buffer.clear()
+        let limit = io_chunk(slots.receive, io_chunk(slots.send, if text { 65536 } else { 262144 }))
+        let count = if input.file != 0 {
+            sftp_read(source, input.ssh, input.file, mut buffer, limit, input.small_reads, slot, input.timeout, done != 0)?
+        } else { receive_block(mut decoder, source, input.tls, mut buffer, limit, slot, input.timeout)? }
+        if count > size - done {
+            fail FtpError { msg: "Source size changed during the server copy" }
+        }
+        if !throttle(slots, slot, slots.receive, count) { fail FtpError { msg: "Cancelled" } }
+        if text {
+            original.update(buffer.view_of())
+            text_block(buffer.view_of(), count == 0, mut pending, mut lf, mut wire)
+            proof.lf += lf.len()
+            proof.crlf += wire.len()
+            compact.update(lf.view_of())
+            expanded.update(wire.view_of())
+        } else if verify { compact.update(buffer.view_of()) }
+        let bytes: view std.bytes.Bytes = if text { wire } else { buffer }
+        if bytes.len() != 0 {
+            if !throttle(slots, slot, slots.send, bytes.len()) { fail FtpError { msg: "Cancelled" } }
+            if output.file != 0 { sftp_write(target, output.ssh, output.file, bytes, slot, output.timeout)? }
+            else { write_block(mut encoder, target, output.tls, bytes, slot, output.timeout)? }
+        }
+        if count == 0 { break }
+        done += count
+        watch.current.store(done, .Release)
+    }
+    if output.file == 0 { finish_data_upload(mut encoder, target, output.tls, slot, output.timeout)? }
+    if text || verify { proof.lf_hash = hex_of_digest(compact.finish()) }
+    if text {
+        proof.source_hash = hex_of_digest(original.finish())
+        proof.crlf_hash = hex_of_digest(expanded.finish())
+    }
+    else { proof.lf = done; proof.crlf = done }
+    proof
+}
+
+priv fn relay_target(source: std.os.Fd, input: RelayLeg, mut to: FtpClient, path: str, size: u64, mode: u32,
+                     text: bool, verify: bool, slots: TransferSlots, watch: CopyWatch, offset: u64, log: CopyLog) -> TextEvidence
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let timeout = to.cfg.timeout
+    let proof = TextEvidence {}
+    let done = offset
+    if to.sftp != 0 {
+        let file = sftp_open(to, path, false, true, offset != 0, mode)?
+        {
+            errdefer { let _ = try sftp_close(to, file) }
+            mark_copy_accepted(watch, log)?
+            if offset != 0 { SecureIO.seek(file, offset) }
+            let output = RelayLeg { ssh: to.ssh, file, timeout }
+            proof = relay_bytes(source, input, to.ctrl_fd, output, size, false, verify, slots, watch, mut done)?
+        }
+        sftp_close(to, file)?
+    } else {
+        if text && to.send_command("TYPE A")?.code != 200 { fail FtpError { msg: "Destination refused ASCII" } }
+        {
+            let fd = start_data(mut to, "STOR $path", "Server copy", true, offset)?
+            defer std.sys.Net.close_quiet(move fd)
+            mark_copy_accepted(watch, log)?
+            let tls = negotiate_tls(fd, to.tls_ctx, to.cfg.host, to.control_tls, timeout)?
+            defer close_tls(tls)
+            let output = RelayLeg { tls, timeout, compressed: to.compressed }
+            proof = relay_bytes(source, input, fd, output, size, text, verify, slots, watch, mut done)?
+        }
+        // Even on an early source EOF, let the destination finish writing
+        // its private stage. Closing the control connection here can drop
+        // buffered data before the user tries to resume.
+        server_finish(mut to, "Destination transfer")?
+        if text && to.send_command("TYPE I")?.code != 200 { fail FtpError { msg: "Cannot restore binary mode" } }
+    }
+    if done != size { fail FtpError { msg: "Source size changed during the server copy" } }
+    proof
+}
+
+priv fn relay_servers(mut from: FtpClient, mut to: FtpClient, source: str, stage: str, size: u64, mode: u32,
+                      text: bool, verify: bool, slots: TransferSlots, watch: CopyWatch, offset: u64, log: CopyLog) -> TextEvidence
+    needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    copy_phase(watch, .Relay)
+    let timeout = from.cfg.timeout
+    let proof = TextEvidence {}
+    if from.sftp != 0 {
+        let file = sftp_open(from, source, false, false, false)?
+        if offset != 0 { SecureIO.seek(file, offset) }
+        {
+            errdefer { let _ = try sftp_close(from, file) }
+            let input = RelayLeg { ssh: from.ssh, file, timeout, small_reads: from.small_sftp_reads }
+            proof = relay_target(from.ctrl_fd, input, mut to, stage, size, mode, false, verify, slots, watch, offset, log)?
+        }
+        sftp_close(from, file)?
+        return proof
+    }
+    // Always read the original bytes so the EOF and source size checks
+    // remain exact. ASCII conversion happens once, at the sending end.
+    {
+        let fd = start_data(mut from, "RETR $source", "Server copy", false, offset, "", true,
+                            size - offset >= 33554432 && slots.receive.rate.load(.Relaxed) == 0)?
+        defer std.sys.Net.close_quiet(move fd)
+        let tls = negotiate_tls(fd, from.tls_ctx, from.cfg.host, from.control_tls, timeout)?
+        defer close_tls(tls)
+        let input = RelayLeg { tls, timeout, compressed: from.compressed }
+        proof = relay_target(fd, input, mut to, stage, size, mode, text, verify, slots, watch, offset, log)?
+    }
+    server_finish(mut from, "Source transfer")?
+    proof
+}

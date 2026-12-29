@@ -17,9 +17,9 @@ For a ready-to-run preview, [choose the Linux download for your computer](packag
 
 ### Libraries
 
-MiFTP uses SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, libxml2, XCB, wayland-client, libsystemd, OpenSSL and libssh2 1.11.1. The C compiler builds the native file picker, drag adapters and optional [AT-SPI announcements](desktop.md#language-and-accessibility). The libssh2 build must export `libssh2_sftp_posix_rename_ex`.
+MiFTP uses SDL3, Cairo, Pango with PangoCairo, GLib with GObject and GIO, Fontconfig, libxml2, XCB, wayland-client, libsystemd, zlib, OpenSSL and libssh2 1.11.1. The C compiler builds the native file picker, drag adapters and optional [AT-SPI announcements](desktop.md#language-and-accessibility). The libssh2 build must export `libssh2_sftp_posix_rename_ex`.
 
-On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig libxml2 libxcb wayland systemd-libs openssl libssh2`. Install development packages where linker files are packaged separately.
+On CachyOS or Arch Linux the packages are `sdl3 cairo pango glib2 fontconfig libxml2 libxcb wayland systemd-libs zlib openssl libssh2`. Install development packages where linker files are packaged separately.
 
 ### Build and launch
 
@@ -48,6 +48,9 @@ Use a remote path starting with `/` to choose a location from the server root. A
 
 # Check both the incoming data and the existing file before replacing it
 ./miftp --ftps -H files.example.org --verify-existing upload ./report.pdf /shared
+
+# Ask for compression when sending text to an FTP or FTPS server that offers it
+./miftp --ftps -H files.example.org --compress upload ./records.jsonl /shared
 
 # Resume a download with a shared 20 MiB/s download cap
 ./miftp -H ftp.example.org -P 21 --resume --download-limit 20480 download /shared/my_folder ./local_dst

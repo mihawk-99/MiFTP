@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Rules are part of the queued transfer, just like its exclusions.
+// The metadata belongs to the existing destination, never the new source.
+@derive(Eq, std.Json)
+priv struct ExistingRule {
+    enabled: bool = true
+    mask: str = "*"
+    minimum: u64 = 0
+    maximum: u64 = 0
+    days: u64 = 0
+    action: str = "skip"
+}
+
+@derive(Copy, Eq)
+priv enum ExistingChoice { Ask, Overwrite, Newer, Resume, Skip, KeepBoth }
+
+priv fn existing_choice(action: str) -> ExistingChoice {
+    match action {
+        "overwrite" => .Overwrite,
+        "newer" => .Newer,
+        "resume" => .Resume,
+        "skip" => .Skip,
+        "copy" => .KeepBoth,
+        _ => .Ask,
+    }
+}
+
+priv fn valid_existing_rules(f: TransferFilters) -> bool {
+    if f.rules.len() > 64 || (!f.fallback.is_empty() && f.fallback != "ask" && existing_choice(f.fallback) is .Ask) { return false }
+    for rule in f.rules {
+        if !valid_setting(rule.mask) || rule.mask.len() > 255 || rule.mask.contains("/") ||
+           rule.days > 365000 || (rule.maximum != 0 && rule.minimum > rule.maximum) ||
+           existing_choice(rule.action) is .Ask { return false }
+    }
+    true
+}
+
+priv fn has_existing_rules(f: TransferFilters) -> bool {
+    !f.rules.is_empty() || !(existing_choice(f.fallback) is .Ask)
+}
+
+priv fn use_existing_rules(job: SolJob) -> bool {
+    // A cut, an edited file, a sync plan and explicit queue policies all
+    // have their own approval and recovery contracts.
+    has_existing_rules(job.filters) && !job.cut && job.guards.is_empty() &&
+        job.edit is .None && job.opts.conflict is .Overwrite && job.op is .Upload | .Download
+}
+
+priv fn existing_decision(f: TransferFilters, name: str, size: u64, modified: Option<i64>, now: i64) -> ExistingChoice {
+    let folded = ""
+    for rule in f.rules {
+        if !rule.enabled || size < rule.minimum || (rule.maximum != 0 && size > rule.maximum) { continue }
+        if rule.days != 0 {
+            let .Some(stamp) = modified else { continue }
+            if now <= 0 || whole_seconds(stamp) < now - rule.days.to_i64()*86400 { continue }
+        }
+        if !rule.mask.is_empty() && rule.mask != "*" {
+            if folded.is_empty() { folded = std.text.lower(name) }
+            if !wildcard(std.text.lower(rule.mask), folded) { continue }
+        }
+        return existing_choice(rule.action)
+    }
+    existing_choice(f.fallback)
+}
+
+priv fn rule_options(opts: EngineOptions, choice: ExistingChoice) -> EngineOptions {
+    if choice is .Newer { return EngineOptions { conflict: .Newer, ..opts } }
+    if choice is .Resume { return EngineOptions { conflict: .Resume, ..opts } }
+    opts
+}
+
+priv fn decide_file(job: SolJob, mut item: FileJob, meter: TransferMeter, notices: std.sync.Mutex<ChildBoard>,
+                    mut report: ScanReport) -> bool fails { FtpError }
+{
+    if item.must_create || !use_existing_rules(job) { return true }
+    let .Some(size) = item.target_size else { fail FtpError { msg: "Cannot check existing file size" } }
+    let name = if job.op is .Upload { basename_of(item.remote_path) } else { basename_of(item.local_path) }
+    let choice = existing_decision(job.filters, name, size, item.target_ns, job.rules_utc)
+    if choice is .KeepBoth {
+        // A copy was assigned a new, unoccupied name before this job
+        // reached a worker. Never grant replacement rights to a late arrival.
+        fail FtpError { msg: "Copy destination changed: $name" }
+    }
+    if choice is .Skip {
+        let child = !item.child.is_empty()
+        if !meter.rows.is_empty() {
+            post_notice(notices, ChildNotice {
+                batch: meter.id, row: item.row, worker: 0, index: item.child_index,
+                revalidated: child, standalone: !child, outcome: FILE_SKIPPED,
+            })
+            settle_recovery(meter, row_meter(meter, item.row), mut report, item.size, FILE_SKIPPED)
+        } else { scan_result(meter, mut report, FILE_SKIPPED) }
+        return false
+    }
+    item.choice = choice
+    true
+}
+
+priv fn copy_child_name(file: ChildFile) -> str {
+    let .Some(number) = file.copy_number else { return file.name.clone() }
+    let leaf = basename_of(file.name)
+    let stem = file.name[0..(file.name.len()-leaf.len())]
+    "$stem${numbered_copy(leaf, number.to_u64())}"
+}
+
+// Reserve sibling names before publishing a directory page to the UI.
+// The copy number travels with the journal so retry uses the exact same
+// file and never treats the original as an interrupted replacement.
+priv fn reserve_child_copies(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, job: SolJob,
+                             root: ScanDir, mut page: FolderResume)
+    needs { std.sys.Net, SecureIO, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let upload = job.op is .Upload
+    let used = std.Set.new<str>()
+    for file in page.files { let _ = used.insert(std.text.lower(basename_of(file.name))) }
+    for dir in page.dirs { let _ = used.insert(std.text.lower(basename_of(dir))) }
+    for i in 0..page.files.len() {
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+        let relative = page.files[i].name.clone()
+        let name = basename_of(relative)
+        let size = 0u64
+        let stamp: Option<i64> = .None
+        if upload {
+            let path = join_remote_path(root.remote, relative)
+            let .Some(entry) = cached_entry(mut cli, queue, path)? else { continue }
+            if entry.is_dir || entry.is_symlink || !entry.size_known { continue }
+            size = entry.size
+            stamp = remote_time_ns(entry.modify)
+        } else {
+            let .Some(st) = local_snapshot(std.path.join(root.local, relative))? else { continue }
+            size = st.len
+            stamp = .Some(st.modified.ns)
+        }
+        if !(existing_decision(job.filters, name, size, stamp, job.rules_utc) is .KeepBoth) { continue }
+        for n in 1..10001 {
+            let candidate = numbered_copy(name, n)
+            let key = std.text.lower(candidate)
+            if used.contains_str(key) { continue }
+            page.files[i].copy_number = .Some(n.to_u16())
+            let path = copy_child_name(page.files[i])
+            let taken = if upload { cached_entry(mut cli, queue, join_remote_path(root.remote, path))? is .Some(_) }
+                        else { !((try std.sys.Fs.lstat(std.path.join(root.local, path))) is .Err(e) && e.kind is .NotFound) }
+            if !taken { let _ = used.insert(move key); break }
+            page.files[i].copy_number = .None
+        }
+        if page.files[i].copy_number is .None { fail FtpError { msg: "Cannot find an unused name for $name" } }
+    }
+}
+
+priv fn copies_possible(job: SolJob) -> bool {
+    if !use_existing_rules(job) { return false }
+    if job.filters.fallback == "copy" { return true }
+    for rule in job.filters.rules { if rule.enabled && rule.action == "copy" { return true } }
+    false
+}

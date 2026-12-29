@@ -163,7 +163,8 @@ priv fn failure_hint(message: str) -> str {
 }
 
 priv fn save_child(child: ChildFile) -> ChildFile {
-    ChildFile { paused: child.paused, cancelled: child.cancelled, name: child.name.clone(), size: child.size, modified: child.modified,
+    ChildFile { paused: child.paused, cancelled: child.cancelled, name: child.name.clone(), copy_number: child.copy_number,
+                size: child.size, modified: child.modified,
                 transferred: child.transferred, outcome: child.outcome,
                 error: if child.outcome == FILE_FAILED { failure_hint(child.error) } else { "" } }
 }
@@ -298,6 +299,9 @@ priv fn valid_inventory(children: Vec<ChildFile>, dirs: Vec<str>, os: std.os.Os,
     }
     for child in children {
         if std.tasks.scope_cancelled() { return false }
+        if child.copy_number is .Some(number) {
+            if number == 0 || number > 10000 || staged || !add_inventory_name(mut names, os, copy_child_name(child)) { return false }
+        }
         if staged && (!group_path(child.name) ||
                       child.modified is .None || child.outcome == FILE_SKIPPED) { return false }
         if (child.cancelled && child.paused) || (child.paused && child.outcome != 0) ||
@@ -318,7 +322,7 @@ priv fn valid_saved_rows(rows: Vec<SavedTransfer>, os: std.os.Os, paged: bool) -
     for r in rows {
         if std.tasks.scope_cancelled() { return false }
         if r.schedule is .Some(t) && (!r.paused || t.start_utc <= 0 || t.start_utc > LAST_SCHEDULE || r.outcome != 0) { return false }
-        if r.filters is .Some(f) && (!valid_setting(f.files) || !valid_setting(f.folders)) { return false }
+        if r.filters is .Some(f) && (!valid_setting(f.files) || !valid_setting(f.folders) || !valid_existing_rules(f)) { return false }
         // Restore has already resolved every part. A stranded header can
         // outlive its child pages, so only validate their keys here.
         if !r.parts.is_empty() {
@@ -334,7 +338,8 @@ priv fn valid_saved_rows(rows: Vec<SavedTransfer>, os: std.os.Os, paged: bool) -
         let staged = !r.folder_token.is_empty()
         if staged && (!valid_part_key(r.folder_token) || r.stage_id.is_empty() ||
                       !r.upload || r.protocol != "ftp" || r.encoding != "UTF-8" || r.policy != "overwrite" || !r.preserve_time ||
-                      !r.scanned || !files || !r.remaining_dirs.is_empty() || r.filters is .Some(_)) { return false }
+                      !r.scanned || !files || !r.remaining_dirs.is_empty() ||
+                      (r.filters is .Some(f) && (has_exclusions(f) || !has_existing_rules(f)))) { return false }
         let interrupted = r.outcome == FILE_FAILED && r.incomplete_scan
         if r.scanned && (!r.started || (r.outcome != 0 && !interrupted)) { return false }
         // A sync comparison authorizes only the selected item. Retry
@@ -393,6 +398,9 @@ priv fn restore_snapshot(mut s: SolState, move saved: SavedQueue, os: std.os.Os 
 priv fn load_queue(mut s: SolState, path: str) needs { std.sys.Fs, std.tasks.Tasks } {
     let actual = load_state_file(mut s, path, .Queue, restore_workspace_queue)
     s.queue_path = move actual
+    if !s.queue_path.is_empty() {
+        s.copies.path = load_state_file(mut s, "$path.servers", .Queue, restore_copy_queue)
+    }
     if !s.offline.is_empty() {
         let n = s.offline.len()
         let note = if n == 1 { tr(s, "Restored 1 transfer. Connect to the original site to continue.") }

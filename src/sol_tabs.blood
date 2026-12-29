@@ -16,6 +16,7 @@ priv struct TabPath {
 // slot when switching, so large listings and selections need no copying.
 // Jobs retain a stable id even when an earlier tab is closed.
 priv struct SiteTab {
+    read: TabRead = TabRead {}
     id: u64 = 0
     cfg: ServerConfig = ServerConfig {}
     port: str = ""
@@ -30,6 +31,8 @@ priv struct SiteTab {
     local_tree: FolderTree = FolderTree {}
     remote_tree: FolderTree = FolderTree {}
     path_edit: Option<TabPath> = .None
+    focus_result: str = ""
+    reveal_paths: Vec<str> = []
     active: ActivePane = .Local
     log: Vec<LogLine> = []
     log_offset: u64 = 0
@@ -69,6 +72,7 @@ priv fn blocks_tab(tabs: TabUsage, id: u64) -> bool {
 }
 
 priv fn tab_in_use(s: SolState, id: u64) -> bool {
+    if uses_copy_tab(s.copies, id) { return true }
     // A normal repaint uses both counts. During a batch split or table
     // replacement only the linked jobs and the current rows are visible.
     if s.running.len() == s.running_tab_slots {
@@ -100,6 +104,9 @@ priv fn put_away(mut s: SolState) -> SiteTab {
     blur(mut s)
     SiteTab {
         path_edit: move path_edit,
+        focus_result: std.mem.replace(mut s.focus_result, ""),
+        reveal_paths: std.mem.replace(mut s.reveal_paths, []),
+        read: std.mem.replace(mut s.tab_read, TabRead {}),
         id: s.tab_id, cfg: std.mem.replace(mut s.cfg, ServerConfig {}),
         port: std.mem.replace(mut s.port, ""), feat: s.feat, connected: s.connected,
         label: std.mem.replace(mut s.site_label, ""), directory: std.mem.replace(mut s.site_local, ""),
@@ -122,6 +129,7 @@ priv fn take_tab(mut s: SolState, index: u64) {
     }
     s.tab = index
     s.tab_id = item.id
+    s.tab_read = move item.read
     s.cfg = move item.cfg
     s.port = move item.port
     s.site_label = move item.label
@@ -146,11 +154,14 @@ priv fn take_tab(mut s: SolState, index: u64) {
     s.drag = .None
     s.menu = .None
     s.typeahead = TypeAhead {}
-    s.reveal_paths.clear()
+    s.focus_result = move item.focus_result
+    s.reveal_paths = move item.reveal_paths
     if !copying(s.busy) {
+        s.busy = s.tab_read.op
         s.error = false
         s.speed = ""
-        s.status = if s.connected { tr_value(s, "Connected to %1", endpoint(s.cfg.host, s.cfg.port)) } else { tr(s, "Ready to connect") }
+        s.status = if s.tab_read.ticket != 0 { s.tab_read.status.clone() }
+                   else if s.connected { tr_value(s, "Connected to %1", endpoint(s.cfg.host, s.cfg.port)) } else { tr(s, "Ready to connect") }
     }
     if item.path_edit is .Some(path) && (path.field is .LocalPath || s.connected) {
         s.field = path.field
@@ -159,7 +170,7 @@ priv fn take_tab(mut s: SolState, index: u64) {
         s.edit_anchor = path.anchor
         s.all_selected = path.all_selected
         s.edit_scroll = path.scroll
-    } else if s.active is .Remote && !s.connected && s.cfg.host.is_empty() && s.prefs.quick { edit(mut s, .Host) }
+    } else if s.tab_read.ticket == 0 && s.active is .Remote && !s.connected && s.cfg.host.is_empty() && s.prefs.quick { edit(mut s, .Host) }
 }
 
 priv fn switch_tab(mut s: SolState, index: u64) {
@@ -200,6 +211,7 @@ priv fn close_tab(mut s: SolState, index: u64) {
     if tab_in_use(s, id) { problem(mut s, tr(s, "Finish or clear this tab’s transfers before closing it.")); return }
     let .Ok(removed) = move (try s.tabs.remove(index)) else { return }
     if index == s.tab {
+        if s.tab_read.ticket != 0 { s.cancelled_reads.push(s.tab_read.ticket) }
         let old = std.mem.replace(mut s.local, Browser {})
         let _ = exchange_snapshot(mut s, mut old)
         let old_tree = std.mem.replace(mut s.local_tree, FolderTree {})
@@ -208,6 +220,7 @@ priv fn close_tab(mut s: SolState, index: u64) {
         let next = std.num.min(s.tabs.len() - 1, index)
         take_tab(mut s, next)
     } else {
+        if removed.read.ticket != 0 { s.cancelled_reads.push(removed.read.ticket) }
         if !removed.local.items.is_empty() { let _ = exchange_snapshot(mut s, mut removed.local) }
         if !removed.local_tree.nodes.is_empty() { let _ = exchange_tree(mut s, mut removed.local_tree) }
         if index < s.tab { s.tab -= 1 }
@@ -274,14 +287,20 @@ priv fn connection_tabs(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>
     for i in first..std.num.min(first + visible, count) {
         let active = i == s.tab
         let online = if active { s.connected } else { s.tabs[i].connected }
+        let read: view TabRead = if active { s.tab_read } else { s.tabs[i].read }
+        let working = read.ticket != 0 && read.answer.is_empty()
+        let failed = !read.answer.is_empty() && !read.answer[0].reply.error.is_empty()
         let title = if active { tab_title(s, s.site_label, s.cfg.host, s.port) }
                     else { tab_title(s, s.tabs[i].label, s.tabs[i].cfg.host, s.tabs[i].port) }
+        if working { title = "$title…" }
         let bounds = box(x, r.y, w - 2.0, r.h)
         let a = Action.SwitchTab(i)
         let close = Action.CloseTab(i)
         fill(c.cr, bounds, 2.0, if active { p.header } else if s.hover == a { p.hovered } else { p.window }, 1.0)
         if active { fill(c.cr, box(x, r.y, w - 2.0, 2.0), 0.0, p.focus, 1.0) }
-        fill(c.cr, box(x + 10.0, r.y + 11.0, 7.0, 7.0), 3.5, if online { 0x27c77c } else { p.muted }, 1.0)
+        let dot = if working { p.accent } else if failed { p.error }
+                  else if online || !read.answer.is_empty() { 0x27c77c } else { p.muted }
+        fill(c.cr, box(x + 10.0, r.y + 11.0, 7.0, 7.0), 3.5, dot, 1.0)
         ui_text(c, title, box(x + 24.0, r.y, w - 54.0, r.h), if active { p.accent } else { p.text }, .Left)
         target(mut hits, bounds, a)
         let cross = box(x + w - 28.0, r.y + 2.0, 24.0, r.h - 4.0)

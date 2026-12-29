@@ -1,0 +1,154 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Only inert, public connection details are part of these schemas.
+// Never ask an external program to open an import or replay its commands.
+@derive(std.Json)
+priv struct ProfileFormat {
+    format: str
+    version: u64
+}
+
+@derive(std.Json)
+priv struct RustProxy {
+    kind: str = "None"
+    host: str = ""
+    port: u64 = 1080
+    username: str = ""
+}
+
+@derive(std.Json)
+priv struct RustSite {
+    name: str = ""
+    group: str = ""
+    protocol: str = "Ftp"
+    security: str = "Plain"
+    host: str
+    port: u64
+    user: str = ""
+    anonymous: bool = false
+    remote_path: str = ""
+    local_path: str = ""
+    data_mode: str = "Global"
+    use_mode_z: bool = false
+    proxy: RustProxy = RustProxy {}
+}
+
+@derive(std.Json)
+priv struct RustLibrary {
+    format: str = "rustfxp-sites-backup"
+    version: u64 = 1
+    sites: Vec<RustSite>
+}
+
+// Map only the shared, public connection fields. In particular never
+// copy key file paths, trust overrides or authorization into this format.
+priv fn rustfxp_export(sites: Vec<Site>) -> str {
+    let items: Vec<RustSite> = []
+    for item in sites {
+        let site = public_site(item)
+        let proxy = RustProxy {}
+        if site.proxy.kind != "direct" {
+            proxy.kind = if site.proxy.kind == "socks5" { "Socks5" } else { "HttpConnect" }
+            proxy.host = site.proxy.host.clone()
+            proxy.port = (try std.num.parse_u64(site.proxy.port)).ok() ?? 0
+            proxy.username = site.proxy.user.clone()
+        }
+        let security = match site.protocol {
+            "ftps-implicit" => "ImplicitTls", "ftps" => "ExplicitTls", _ => "Plain",
+        }
+        let port = (try std.num.parse_u64(site.port)).ok() ?? 0
+        let ssh = site.protocol == "sftp"
+        let anonymous = !ssh && site.user == "anonymous"
+        items.push(RustSite {
+            name: move site.name, group: move site.folder, host: move site.host, port,
+            user: move site.user, anonymous, protocol: if ssh { "Sftp" } else { "Ftp" }, security,
+            data_mode: if ssh { "Global" } else if site.active { "Active" } else { "Passive" },
+            use_mode_z: !ssh && site.compress, proxy: move proxy,
+            local_path: move site.local, remote_path: move site.remote,
+        })
+    }
+    std.json.encode(RustLibrary { sites: move items })
+}
+
+priv fn initial_local_path(value: str, fallback: str) -> str {
+    if absolute_local(std.os.target(), value) { value.clone() } else { fallback.clone() }
+}
+
+priv fn rust_profile(item: RustSite, local: str) -> Option<Site> {
+    let protocol = if item.protocol == "Sftp" { "sftp" }
+        else if item.protocol != "Ftp" { return .None }
+        else if item.security == "ImplicitTls" { "ftps-implicit" }
+        else if item.security == "ExplicitTls" || item.security == "ExplicitSsl" { "ftps" }
+        else if item.security == "Plain" { "ftp" }
+        else { return .None }
+    let proxy = ProxySettings {}
+    if item.proxy.kind != "None" {
+        proxy.kind = if item.proxy.kind == "Socks5" { "socks5" }
+            else if item.proxy.kind == "HttpConnect" { "http" } else { return .None }
+        proxy.host = host_name(item.proxy.host)
+        proxy.port = "${item.proxy.port}"
+        proxy.user = item.proxy.username.clone()
+    }
+    let active = item.data_mode == "Active" && protocol != "sftp"
+    let compress = item.use_mode_z && protocol != "sftp"
+    .Some(Site { name: item.name.clone(), folder: item.group.replace("\\", "/"),
+        host: item.host.clone(), port: "${item.port}", protocol, active, compress, proxy,
+        user: if item.anonymous || item.user.is_empty() { "anonymous" } else { item.user.clone() },
+        local: initial_local_path(item.local_path, local), remote: item.remote_path.clone() })
+}
+
+priv fn json_profiles(text: str, local: str) -> SitePreview fails { FtpError } {
+    let invalid = FtpError { msg: "Invalid MiFTP profile file." }
+    let .Ok(header) = try std.json.decode<ProfileFormat>(text) else { fail invalid }
+    if header.version == 1 {
+        if header.format == "MiFTP" {
+            let .Ok(bundle) = try std.json.decode<SiteBundle>(text) else { fail invalid }
+            return SitePreview { sites: move bundle.sites }
+        }
+        if header.format == "rustfxp-sites-backup" {
+            let .Ok(bundle) = try std.json.decode<RustLibrary>(text) else {
+                fail FtpError { msg: "Invalid RustFXP backup." }
+            }
+            let result = SitePreview {}
+            for item in bundle.sites {
+                if rust_profile(item, local) is .Some(site) { result.sites.push(move site) }
+                else { result.skipped += 1 }
+            }
+            return result
+        }
+    }
+    fail FtpError { msg: "Unsupported profile format." }
+}
+
+// Preserve the existing UTF-8 requirement for XML and JSON. Old INI
+// exports use either a UTF-16 byte order mark or the Windows Western
+// code page. Never pass a binary container to a character decoder.
+priv fn profile_text(raw: std.bytes.Bytes) -> str needs { SecureIO } fails { FtpError } {
+    let invalid = FtpError { msg: "Choose UTF-8, UTF-16 or Windows-1252 site profiles." }
+    let bytes = raw.view_of()
+    if bytes.len() >= 7 && ((try std.text.from_utf8_slice(bytes[0..7])).ok() ?? "") == "ESTREAM" {
+        fail FtpError { msg: "Protected or packed site file. Export plain site profiles first." }
+    }
+    let le = bytes.len() >= 2 && bytes[0] == 255 && bytes[1] == 254
+    let be = bytes.len() >= 2 && bytes[0] == 254 && bytes[1] == 255
+    if !le && !be {
+        let skip = if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { 3u64 } else { 0u64 }
+        if (try std.text.from_utf8_slice(bytes[skip..])) is .Ok(text) { return text }
+        if skip != 0 { fail invalid }
+    }
+    let source = if le { "UTF-16LE" } else if be { "UTF-16BE" } else { "WINDOWS-1252" }
+    let input = std.bytes.Bytes.with_capacity(bytes.len())
+    if le || be { input.push_bytes(bytes[2..]) } else { input.push_bytes(bytes) }
+    let .Ok(decoded) = try convert_ftp(input, source, "UTF-8") else { fail invalid }
+    let .Ok(text) = try decoded.to_str() else { fail invalid }
+    if !looks_like_ini(text) { fail invalid }
+    text
+}
+
+priv fn looks_like_ini(text: str) -> bool {
+    let first = text.trim()
+    first.starts_with("[") || first.starts_with(";") || first.starts_with("#")
+}

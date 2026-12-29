@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Only read-only browser work can leave the active tab. File operations
+// keep using the existing queue, confirmation and cancellation machinery.
+priv fn can_park(op: Operation) -> bool {
+    op is .Connect | .Remote | .ExpandRemote | .Refresh
+}
+
+priv fn tab_control(action: Action) -> bool {
+    action is .NewTab | .SwitchTab(_) | .CloseTab(_) | .NextTab(_)
+}
+
+priv fn tab_requests(s: SolState) -> bool {
+    if s.tab_read.ticket != 0 { return true }
+    for tab in s.tabs { if tab.read.ticket != 0 && tab.read.answer.is_empty() { return true } }
+    false
+}
+
+priv fn cancel_tab_read(mut s: SolState) {
+    if s.tab_read.ticket == 0 { return }
+    s.cancelled_reads.push(s.tab_read.ticket)
+    s.tab_read = TabRead {}
+    if !copying(s.busy) { s.busy = .Idle; s.status = tr(s, "Cancelled") }
+    log_line(mut s, false, tr(s, "Cancelled"))
+}
+
+priv fn dispatch_tab_read(mut s: SolState, net: TabNetwork, move job: SolJob, file: str) {
+    let keyring = job.op is .Connect && use_keyring(s.last_connection, job.cfg)
+    let offer = ((job.cfg.protocol == "ftp" || is_ftps(job.cfg.protocol)) &&
+                 job.cfg.proxy.kind == "direct" && !job.cfg.active) ||
+                (job.op is .Connect && !s.offline.is_empty())
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    s.tab_read = TabRead { ticket, op: job.op, keyring, status: s.status.clone(), start: std.perf.now_ns() }
+    let work = TabWork {
+        job: move job, connection_file: file.clone(), keyring, offer, synced: s.synced,
+        local_order: (s.local.column, s.local.reverse), remote_order: (s.remote.column, s.remote.reverse),
+    }
+    net.starts.with { mut jobs => jobs.insert(ticket, move work) }
+    let _ = net.actions.try_send(.Start(ticket))
+}
+
+priv fn route_tab_read(mut s: SolState, move reply: TabReply) {
+    if reply.tab == s.tab_id && s.tab_read.ticket == reply.ticket {
+        s.tab_read.answer.push(move reply.result)
+        return
+    }
+    for i in 0..s.tabs.len() {
+        if i != s.tab && s.tabs[i].id == reply.tab && s.tabs[i].read.ticket == reply.ticket {
+            s.tabs[i].read.answer.push(move reply.result)
+            return
+        }
+    }
+    // The original tab was closed or the request was cancelled.
+}
+
+priv fn tab_progress(mut d: Desktop, mut s: SolState, net: TabNetwork)
+    needs { Sol, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, SecureIO }
+{
+    if !s.cancelled_reads.is_empty() {
+        for ticket in s.cancelled_reads { let _ = net.actions.try_send(.Cancel(ticket)) }
+        s.cancelled_reads.clear()
+    }
+    while net.replies.try_recv() is .Ok(reply) {
+        route_tab_read(mut s, move reply)
+        d.dirty = true
+    }
+    if s.tab_read.ticket != 0 && !modal_open(s) {
+        let transferring = copying(s.busy)
+        if s.tab_read.answer.is_empty() {
+            if !transferring {
+                s.busy = s.tab_read.op
+                s.elapsed = (std.perf.now_ns() - s.tab_read.start)/1000000000
+            }
+        } else {
+            let request = std.mem.replace(mut s.tab_read, TabRead {})
+            let .Ok(result) = move (try request.answer.pop()) else { return }
+            let status = s.status.clone()
+            let speed = s.speed.clone()
+            let progress = s.progress
+            let elapsed = s.elapsed
+            let op = s.busy
+            s.busy = request.op
+            if !transferring && request.op is .Connect && result.reply.error.is_empty() && large_offline_queue(s.offline) && !s.quit {
+                let _ = desktop_queue_step(mut d, mut s, .Connect { result: move result, keyring: request.keyring })
+            } else { finish_desktop_job(mut s, move result, request.keyring) }
+            if transferring {
+                if s.error { s.last_result = s.status.clone() }
+                s.error = false
+                s.busy = op
+                s.status = status
+                s.speed = speed
+                s.progress = progress
+                s.elapsed = elapsed
+            }
+            d.dirty = true
+        }
+    }
+    if s.copies.dirty { save_copy_queue(mut s) }
+    if s.copies.pending { server_progress(mut d, mut s, net) }
+    let release = d.release_login || (modal_open(s) && !(s.page is .ServerCopies)) || s.optimize || cut_prompt_ready(s)
+    prune_sessions(net, s, release)
+    d.release_login = false
+}
+
+priv fn dispatch_desktop_job(mut d: Desktop, mut s: SolState, move job: SolJob, net: TabNetwork)
+    needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
+{
+    let transfer = copying(job.op) && job.guards.is_empty() && !job.cut && !job.recovering &&
+                   job.stage_id.is_empty() && job.resume_tree is .None
+    prune_sessions(net, s, !can_park(job.op) && !transfer, .Some(job))
+    if transfer {
+        let login = tab_login(net, job.tab_id)
+        defer close_login(move login)
+        process_job(mut d, mut s, move job, .Some(login), .Some(net))
+    } else { process_job(mut d, mut s, move job, .None, .Some(net)) }
+}

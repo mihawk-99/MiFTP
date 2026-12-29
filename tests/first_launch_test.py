@@ -49,9 +49,9 @@ class FirstLaunchTest(DesktopTest):
         self.launch()
         self.key(*menu)
         auto = self.capture("transfer-auto")
-        self.assertIsNotNone(ImageChops.difference(binary, auto).crop((340, 110, 625, 198)).getbbox())
+        self.assertIsNotNone(ImageChops.difference(binary, auto).crop((430, 138, 625, 225)).getbbox())
         # Choosing the middle row by mouse also persists across a restart.
-        self.tool("mousemove", "--window", self.window, "495", "154", "click", "1")
+        self.tool("mousemove", "--window", self.window, "495", "182", "click", "1")
         self.key("ctrl+q")
         self.assertEqual(self.app.wait(5), 0)
         self.assertEqual(json.loads(settings.read_text())["layout"]["transfer_type"], "Ascii")

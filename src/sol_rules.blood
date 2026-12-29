@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+@derive(Copy, Eq)
+priv enum RuleField { Mask, Minimum, Maximum, Days }
+
+@derive(Copy, Eq)
+priv enum RuleControl {
+    Add, Remove, Previous, Next, Earlier, Later, Toggle,
+    Default { choice: ExistingChoice }, Action { choice: ExistingChoice }
+}
+
+priv fn choice_key(value: ExistingChoice) -> str {
+    match value {
+        .Ask => "ask", .Overwrite => "overwrite", .Skip => "skip",
+        .Resume => "resume", .Newer => "newer", .KeepBoth => "copy",
+    }
+}
+
+priv fn choice_label(value: ExistingChoice) -> str {
+    match value {
+        .Ask => "Ask", .Overwrite => "Replace", .Skip => "Skip",
+        .Resume => "Resume", .Newer => "If newer", .KeepBoth => "Keep both",
+    }
+}
+
+priv fn rule_value(s: SolState, field: RuleField) -> str {
+    if s.rule_index >= s.filters.rules.len() { return "" }
+    let r: view ExistingRule = s.filters.rules[s.rule_index]
+    if field is .Mask { return r.mask.clone() }
+    let value = if field is .Minimum { r.minimum } else if field is .Maximum { r.maximum } else { r.days }
+    if value == 0 { "" } else { "$value" }
+}
+
+priv fn save_rule_value(mut s: SolState, key: RuleField) {
+    let i = s.rule_index
+    if i >= s.filters.rules.len() { return }
+    let text = s.input.trim()
+    let old = s.filters.rules[i].clone()
+    if key is .Mask { s.filters.rules[i].mask = text }
+    else {
+        let n = if text.is_empty() { 0u64 } else { (try std.num.parse_u64(text)).ok() ?? std.u64.MAX }
+        if key is .Minimum { s.filters.rules[i].minimum = n }
+        else if key is .Maximum { s.filters.rules[i].maximum = n }
+        else { s.filters.rules[i].days = n }
+    }
+    s.rule_invalid = !valid_existing_rules(s.filters)
+    if s.rule_invalid { s.filters.rules[i] = move old }
+    else { s.sites_changed = true }
+}
+
+priv fn change_rule(mut s: SolState, command: RuleControl) {
+    if !(s.settings_tab is .Rules) { return }
+    blur(mut s)
+    if s.rule_invalid { s.rule_invalid = false; return }
+    let n = s.filters.rules.len()
+    let i = s.rule_index
+    if command is .Default(action) { s.filters.fallback = choice_key(action) }
+    else if command is .Add {
+        if n >= 64 { return }
+        if s.filters.fallback.is_empty() { s.filters.fallback = "ask" }
+        s.filters.rules.push(ExistingRule { enabled: false })
+        s.rule_index = n
+        edit(mut s, .Rule(.Mask))
+    } else if i >= n { return }
+    else if command is .Remove {
+        if (try s.filters.rules.remove(i)).is_err() { return }
+        if i > 0 && i + 1 == n { s.rule_index -= 1 }
+    } else if command is .Previous | .Next {
+        s.rule_index = if command is .Previous { (i + n - 1)%n } else { (i + 1)%n }
+        return
+    } else if command is .Toggle {
+        s.filters.rules[i].enabled = !s.filters.rules[i].enabled
+    } else if command is .Action(action) && !(action is .Ask) {
+        s.filters.rules[i].action = choice_key(action)
+    } else if command is .Earlier | .Later {
+        if (i == 0 && command is .Earlier) || (i + 1 == n && command is .Later) { return }
+        let j = if command is .Earlier { i - 1 } else { i + 1 }
+        let other = s.filters.rules[j].clone()
+        s.filters.rules[j] = s.filters.rules[i].clone()
+        s.filters.rules[i] = other
+        s.rule_index = j
+    }
+    s.sites_changed = true
+}
+
+priv fn rule_choices(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64, fallback: bool, selected: str) needs { Sol } {
+    let left = x
+    for choice in [ExistingChoice.Ask, .Skip, .Overwrite, .Newer, .Resume, .KeepBoth] {
+        if !fallback && choice is .Ask { continue }
+        let width = match choice {
+            .Ask => 67.0, .Skip => 68.0, .Overwrite => 92.0,
+            .Newer => 85.0, .Resume => 87.0, .KeepBoth => 107.0,
+        }
+        let w = if fallback { width } else { width + 14.2 }
+        let command = if fallback { RuleControl.Default(choice) } else { RuleControl.Action(choice) }
+        button(c, s, mut hits, box(left, y, w, 30.0), tr(s, choice_label(choice)), .Rule(command), existing_choice(selected) == choice)
+        left += w + 4.0
+    }
+}
+
+priv fn draw_rules(c: Canvas, s: SolState, mut hits: Vec<Target>, x: f64, y: f64) needs { Sol } {
+    let p = palette(s)
+    let n = s.filters.rules.len()
+    let i = s.rule_index
+    ui_text(c, tr(s, "Existing files with no matching rule"), box(x, y + 99.0, 526.0, 25.0), p.text, .Left)
+    rule_choices(c, s, mut hits, x, y + 128.0, true, s.filters.fallback)
+    segment(c.cr, x, y + 173.0, x + 526.0, y + 173.0, p.border, 1.0)
+    if n < 64 {
+        button(c, s, mut hits, box(x + 298.0, y + 188.0, 108.0, 31.0), tr(s, "Add rule"), .Rule(.Add), false)
+    }
+    if i >= n {
+        ui_text(c, tr(s, "No file rules yet"), box(x, y + 188.0, 282.0, 31.0), p.text, .Left)
+        ui_text(c, tr(s, "Add a rule to keep both copies of *.jpg, for example."), box(x, y + 247.0, 526.0, 27.0), p.muted, .Left)
+        ui_text(c, tr(s, "Rules use the size and age of the existing file."), box(x, y + 282.0, 526.0, 27.0), p.muted, .Left)
+    } else {
+        let rule: view ExistingRule = s.filters.rules[i]
+        let number = if s.prefs.french { "Règle ${i+1} / $n" } else { "Rule ${i+1} of $n" }
+        button(c, s, mut hits, box(x, y + 188.0, 40.0, 31.0), "‹", .Rule(.Previous), false)
+        ui_text(c, number, box(x + 44.0, y + 188.0, 160.0, 31.0), p.accent, .Center)
+        button(c, s, mut hits, box(x + 208.0, y + 188.0, 40.0, 31.0), "›", .Rule(.Next), false)
+        button(c, s, mut hits, box(x + 414.0, y + 188.0, 112.0, 31.0), tr(s, "Remove"), .Rule(.Remove), false)
+        ui_text(c, tr(s, "Filename pattern"), box(x, y + 230.0, 266.0, 25.0), p.text, .Left)
+        text_field(c, s, mut hits, box(x, y + 257.0, 252.0, 31.0), .Rule(.Mask), "")
+        ui_text(c, tr(s, "Enabled"), box(x + 268.0, y + 230.0, 106.0, 25.0), p.text, .Left)
+        button(c, s, mut hits, box(x + 268.0, y + 257.0, 106.0, 31.0), tr(s, if rule.enabled { "On" } else { "Off" }), .Rule(.Toggle), rule.enabled)
+        if n > 1 { ui_text(c, tr(s, "Priority"), box(x + 419.0, y + 230.0, 107.0, 25.0), p.text, .Center) }
+        if i > 0 { button(c, s, mut hits, box(x + 419.0, y + 257.0, 50.0, 31.0), "↑", .Rule(.Earlier), false) }
+        if i+1 < n { button(c, s, mut hits, box(x + 476.0, y + 257.0, 50.0, 31.0), "↓", .Rule(.Later), false) }
+        ui_text(c, tr(s, "Min bytes"), box(x, y + 297.0, 181.0, 24.0), p.text, .Left)
+        ui_text(c, tr(s, "Max bytes"), box(x + 192.0, y + 297.0, 181.0, 24.0), p.text, .Left)
+        ui_text(c, tr(s, "Last N days"), box(x + 384.0, y + 297.0, 142.0, 24.0), p.text, .Left)
+        text_field(c, s, mut hits, box(x, y + 324.0, 182.0, 31.0), .Rule(.Minimum), "")
+        text_field(c, s, mut hits, box(x + 192.0, y + 324.0, 182.0, 31.0), .Rule(.Maximum), "")
+        text_field(c, s, mut hits, box(x + 384.0, y + 324.0, 142.0, 31.0), .Rule(.Days), "")
+        rule_choices(c, s, mut hits, x, y + 371.0, false, rule.action)
+        let note = if s.rule_invalid { "Invalid pattern or range. Previous value kept." }
+                   else if !rule.enabled { "Disabled. Turn on Enabled to use this rule." }
+                   else { "Use * or ?. A blank or zero means no limit." }
+        ui_text(c, tr(s, note), box(x, y + 411.0, 526.0, 26.0), if s.rule_invalid { p.error } else { p.accent }, .Left)
+    }
+    segment(c.cr, x, y + 446.0, x + 526.0, y + 446.0, p.border, 1.0)
+    ui_text(c, tr(s, "First match wins. Move a rule up to give it priority."), box(x, y + 455.0, 526.0, 25.0), p.muted, .Left)
+    ui_text(c, tr(s, "Only new transfers use changes to these rules."), box(x, y + 481.0, 526.0, 25.0), p.muted, .Left)
+}

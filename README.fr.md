@@ -34,7 +34,9 @@
   <a href="docs/sol-fr.png">Bleu&nbsp;Sol</a> &nbsp;·&nbsp;
   <a href="docs/classic-fr.png">Thème&nbsp;clair</a> &nbsp;·&nbsp;
   <a href="docs/manager-fr.png">Gestionnaire&nbsp;de&nbsp;sites</a> &nbsp;·&nbsp;
-  <a href="docs/synchronize-fr.png">Comparaison&nbsp;de&nbsp;dossiers</a>
+  <a href="docs/synchronize-fr.png">Comparaison&nbsp;de&nbsp;dossiers</a> &nbsp;·&nbsp;
+  <a href="docs/server-transfers-fr.png">Transferts&nbsp;entre&nbsp;serveurs</a> &nbsp;·&nbsp;
+  <a href="docs/file-rules-fr.png">Règles&nbsp;de&nbsp;transfert</a>
 </p>
 
 ## Votre premier transfert
@@ -48,6 +50,12 @@ MiFTP affiche **votre ordinateur à gauche** et **le serveur à droite**. Vous p
 MiFTP mémorise votre dernière connexion réussie. Dans le [Gestionnaire de sites](docs/desktop.md#site-manager), enregistrez plusieurs serveurs, choisissez leurs dossiers de départ et ouvrez-les dans des [onglets distincts](docs/tabs.png).
 
 Pour FTP et FTPS, ouvrez **Transfert → [Type de transfert](docs/desktop.md#transfer-type)** et choisissez **Binaire**, **Automatique** ou **ASCII**. Le mode Binaire, utilisé par défaut, préserve chaque octet. Le mode Automatique adapte les fins de ligne des fichiers texte courants.
+
+## Copier entre deux serveurs
+
+Ouvrez chaque serveur dans un onglet. Sélectionnez les fichiers sur le premier serveur, faites-les glisser sur l’autre onglet et choisissez **Copier**. MiFTP peut [transférer les fichiers directement entre deux serveurs FTP compatibles](docs/desktop.md#copy-between-servers) ou les faire transiter par votre ordinateur sans les enregistrer sur le disque. Les originaux restent en place.
+
+Pour les gros fichiers texte et les connexions lentes, essayez la [compression](docs/desktop.md#compression) dans le Gestionnaire de sites. MiFTP l’utilise si le serveur la propose.
 
 ## La file de transfert
 
@@ -77,7 +85,7 @@ Par défaut, MiFTP autorise **16 transferts simultanés**. Dans **Transfert → 
 <details>
 <summary><strong>Puis-je importer mes sites enregistrés ?</strong></summary>
 
-Oui. Dans le **Gestionnaire de sites**, choisissez **Importer…** et sélectionnez un fichier exporté depuis MiFTP ou FileZilla. [Vérifiez la liste](docs/import-sites-fr.png) avant de l’enregistrer. MiFTP n’importe pas les mots de passe. [Guide d’importation et d’exportation](docs/desktop.md#import-and-export-sites)
+Oui. Dans le **Gestionnaire de sites**, choisissez **Importer…** pour lire les profils de MiFTP, FileZilla, RustFXP et Total Commander ainsi que les fichiers FlashFXP en texte clair. [Vérifiez la liste](docs/import-sites-fr.png) avant de l’enregistrer. MiFTP n’importe pas les mots de passe. [Guide d’importation et d’exportation](docs/desktop.md#import-and-export-sites)
 
 </details>
 
@@ -85,6 +93,8 @@ Oui. Dans le **Gestionnaire de sites**, choisissez **Importer…** et sélection
 <summary><strong>Que se passe-t-il si le fichier existe déjà ?</strong></summary>
 
 Choisissez **Garder les deux** pour créer une copie numérotée ou **Ignorer les existants** pour conserver la copie en place. Choisissez **Remplacer** uniquement si vous souhaitez écraser le fichier. [Toutes les options en cas de conflit](docs/desktop.md#when-a-file-already-exists)
+
+Vous faites souvent le même choix ? Dans **Paramètres de transfert → [Règles](docs/desktop.md#rules-for-existing-files)**, vous pouvez par exemple conserver les deux versions de vos photos et décider au cas par cas pour les autres fichiers.
 
 </details>
 

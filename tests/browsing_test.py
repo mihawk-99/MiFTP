@@ -24,6 +24,9 @@ class BrowseTest(DesktopTest):
     def launch(self):
         self.local = self.home / "work"
         self.local.mkdir()
+        self.wan_upload = self._testMethodName.startswith("test_wan_upload")
+        if self.wan_upload:
+            (self.local / "sample.bin").write_bytes(b"original")
         self.env["HOME"] = str(self.local)
         if self._testMethodName in ("test_idle_530_reconnects_once", "test_idle_timeout_reconnects_once"):
             config = self.home / "cfg/miftp/desktop.json"
@@ -33,13 +36,21 @@ class BrowseTest(DesktopTest):
 
     def setUp(self):
         self.start(1280, 800, 1)
-        self.delay = .04 if self._testMethodName == "test_timing" else 0
+        self.supports_quota = self._testMethodName == "test_timing"
+        self.delay = .04 if self.supports_quota else 0
         self.folder = self.home / "remote"
         if self._testMethodName.startswith("test_live_directory"):
             (self.folder / "data/stable").mkdir(parents=True)
             (self.folder / "data/status.log").write_bytes(b"live")
         else:
             (self.folder / "photos").mkdir(parents=True)
+        self.wan = self._testMethodName.startswith("test_wan_")
+        if self.wan:
+            self.delay = .024
+            if not self.wan_upload:
+                (self.folder / "sample.bin").write_bytes(b"original")
+            elif self._testMethodName.endswith("_empty"):
+                (self.folder / "photos").rmdir()
         self.commands = []
         self.requests = []
         self.listed = []
@@ -68,7 +79,7 @@ class BrowseTest(DesktopTest):
 
             def pre_process_command(self, line, cmd, arg):
                 case.commands.append(cmd)
-                if cmd in ("MLSD", "LIST", "NLST"):
+                if cmd in ("MLSD", "LIST", "NLST") or (case.wan and cmd in ("STAT", "MLST")):
                     case.requests.append((cmd, arg))
                 if case.root_changes and cmd == "LIST" and arg == "/":
                     return self.push_dtp_data(
@@ -96,6 +107,23 @@ class BrowseTest(DesktopTest):
                         b"-rw-r--r-- 1 0 0 7 Dec 28 20:19 vanished\r\n", cmd=cmd)
                 if case.delay:
                     time.sleep(case.delay)
+                if cmd == "MLST" and arg == "/sample.bin" and case.invalid == "unknown_missing":
+                    case.invalid = None
+                    self.respond("550 Cannot tell.")
+                    return
+                if cmd == "STAT" and arg == "/" and case.invalid == "arrived" and "MLST" in case.commands:
+                    (case.folder / "sample.bin").write_bytes(b"another writer")
+                    case.invalid = None
+                if cmd == "STAT" and case.invalid == "status_disabled":
+                    self.respond("502 Unsupported command.")
+                    return
+                if cmd == "STAT" and case.invalid == "status_partial":
+                    self.respond('213-Status of "/":\r\n-rw-r--r-- incomplete\r\n213 End of status.')
+                    return
+                if cmd == "STAT" and case.invalid == "status_link":
+                    (case.folder / "sample.bin").rename(case.folder / "changed.bin")
+                    (case.folder / "sample.bin").symlink_to("changed.bin")
+                    case.invalid = None
                 if cmd == "EPSV" and case.invalid == "passive":
                     self.respond("invalid reply: 421 now")
                     return
@@ -139,7 +167,11 @@ class BrowseTest(DesktopTest):
                     self.respond("421 Session expired.")
                     self.close_when_done()
                     return
-                if cmd == "XQUOTA" and case.incomplete:
+                if cmd == "XQUOTA" and case.supports_quota:
+                    # Keep the timing endpoint available on every refresh.
+                    # A definitive refusal is cached on a high-latency login.
+                    self.respond("213-Quota\r\nDisk usage: 0\r\nDisk limit: 1073741824\r\n213 End.")
+                elif cmd == "XQUOTA" and case.incomplete:
                     case.incomplete = False
                     self.respond("350 Incomplete capacity information")
                 else:
@@ -151,7 +183,8 @@ class BrowseTest(DesktopTest):
                 if getattr(self, "active_test", False):
                     case.closed += 1
 
-        Handler.authorizer.add_user("tester", "temporary", str(self.folder), perm="elr")
+        Handler.authorizer.add_user("tester", "temporary", str(self.folder),
+                                    perm="elradfmwMT" if self.wan_upload else "elr")
         self.server = FTPServer(("127.0.0.1", 0), Handler, ioloop=IOLoop())
         # The server releases its slot at close. on_disconnect can run after
         # a replacement has already been accepted in the same poll cycle.
@@ -191,7 +224,16 @@ class BrowseTest(DesktopTest):
             samples.append(round((self.listed[-1] - start) * 1000, 1))
         self.assertEqual(self.commands.count("LIST"), 5)
         self.assertEqual(self.commands.count("MLSD"), 5)
+        self.assertEqual(self.commands.count("XQUOTA"), 5)
         print("ELAPSED", *samples, "LOGINS", self.commands.count("USER"))
+
+    def test_wan_refresh_remembers_unsupported_quota_but_refreshes_directory(self):
+        for expected in (2, 3):
+            self.tool("key", "F5")
+            self.wait_for(lambda: self.commands.count("LIST") == expected)
+        self.assertEqual(self.commands.count("MLSD"), 3)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.assertEqual(self.commands.count("XQUOTA"), 1)
 
     def test_browse_fresh_views_then_download(self):
         self.tool("key", "Right", "End", "Return")
@@ -212,14 +254,77 @@ class BrowseTest(DesktopTest):
         self.assertEqual(self.commands.count("USER"), 1, self.commands)
         self.wait_for(lambda: self.closed == 1)
 
-    def test_tab_change_releases_the_previous_browser(self):
+    def test_wan_warm_download_gets_two_fresh_control_views(self):
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: (self.local / "sample.bin").is_file())
+        self.assertEqual((self.local / "sample.bin").read_bytes(), b"original")
+        self.assertEqual(self.requests[:4], [("MLSD", "/"), ("LIST", "/"),
+                                            ("MLST", "/sample.bin"), ("STAT", "/")])
+        self.assertEqual(self.commands[:self.commands.index("RETR")].count("LIST"), 1)
+
+    def test_wan_refused_status_uses_fresh_list(self):
+        self.invalid = "status_disabled"
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: (self.local / "sample.bin").is_file())
+        self.assertEqual(self.requests[3:5], [("STAT", "/"), ("LIST", "/")])
+
+    def test_wan_partial_status_uses_fresh_list(self):
+        self.invalid = "status_partial"
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: (self.local / "sample.bin").is_file())
+        self.assertEqual(self.requests[3:5], [("STAT", "/"), ("LIST", "/")])
+
+    def test_wan_changed_link_blocks_download(self):
+        self.invalid = "status_link"
+        self.tool("key", "Right", "End", "Return")
+        self.wait_for(lambda: self.closed > 0)
+        self.assertIn(("STAT", "/"), self.requests)
+        self.assertNotIn("RETR", self.commands)
+        self.assertFalse((self.local / "sample.bin").exists())
+
+    def wan_upload_to_new_name(self):
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: (self.folder / "sample.bin").is_file())
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"original")
+        before = self.commands[:self.commands.index("STOR")]
+        self.assertEqual(before.count("MLSD"), 2, before)
+        self.assertEqual(before.count("LIST"), 1, before)
+        self.assertEqual(before.count("STAT"), 2, before)
+        self.assertEqual(before.count("MLST"), 1, before)
+
+    def test_wan_upload_new_file(self):
+        self.wan_upload_to_new_name()
+
+    def test_wan_upload_empty(self):
+        self.wan_upload_to_new_name()
+
+    def test_wan_upload_ambiguous_reply_rechecks_directory(self):
+        self.invalid = "unknown_missing"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: (self.folder / "sample.bin").is_file())
+        before = self.commands[:self.commands.index("STOR")]
+        self.assertIn("MLST", before)
+        self.assertEqual(before.count("MLSD"), 3, before)
+        self.assertEqual(before.count("LIST"), 2, before)
+
+    def test_wan_upload_late_arrival_prevents_staging(self):
+        self.invalid = "arrived"
+        self.tool("key", "Left", "End", "Return")
+        self.wait_for(lambda: self.closed > 0)
+        self.assertNotIn("STOR", self.commands)
+        self.assertEqual((self.folder / "sample.bin").read_bytes(), b"another writer")
+
+    def test_tab_change_keeps_warm_login_until_disconnect(self):
         self.assertEqual(self.closed, 0)
         self.tool("key", "ctrl+t")
-        self.wait_for(lambda: self.closed == 1)
+        time.sleep(.25)
+        self.assertEqual(self.closed, 0)
         self.tool("key", "ctrl+w")
         self.tool("key", "F5")
         self.wait_for(lambda: len(self.listed) == 2)
-        self.assertEqual(self.commands.count("USER"), 2)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.tool("key", "ctrl+d")
+        self.wait_for(lambda: self.closed == 1)
 
     def test_overlapping_control_connection_is_rejected(self):
         with socket.create_connection(self.server.socket.getsockname(), timeout=2) as extra:
@@ -229,7 +334,7 @@ class BrowseTest(DesktopTest):
         self.assertEqual(self.commands.count("USER"), 1)
         self.assertEqual(self.closed, 0)
 
-    def test_round_trip_in_one_event_drain_releases_the_browser(self):
+    def test_round_trip_in_one_event_drain_keeps_its_own_browser(self):
         # Queue both tab switches before SDL can return to the main loop.
         self.app.send_signal(signal.SIGSTOP)
         try:
@@ -237,9 +342,70 @@ class BrowseTest(DesktopTest):
         finally:
             self.app.send_signal(signal.SIGCONT)
         self.wait_for(lambda: len(self.listed) == 2)
-        self.assertEqual(self.closed, 1)
-        self.assertEqual(self.commands.count("USER"), 2)
+        self.assertEqual(self.closed, 0)
+        self.assertEqual(self.commands.count("USER"), 1)
         self.assertEqual(self.rejected, 0)
+
+    def second_tab(self):
+        other = []
+        remote = self.home / "other"
+        remote.mkdir()
+        (remote / "second.txt").write_bytes(b"second server")
+
+        class Second(FTPHandler):
+            authorizer = DummyAuthorizer()
+
+            def pre_process_command(self, line, cmd, arg):
+                other.append((cmd, arg if cmd in ("LIST", "MLSD", "RETR") else ""))
+                super().pre_process_command(line, cmd, arg)
+
+        Second.authorizer.add_user("second", "temporary", str(remote), perm="elr")
+        server = FTPServer(("127.0.0.1", 0), Second, ioloop=IOLoop())
+        thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.close_all)
+        self.tool("key", "ctrl+t")
+        for value in ("127.0.0.1", "second", "temporary"):
+            self.tool("type", value)
+            self.tool("key", "Tab")
+        self.tool("type", str(server.socket.getsockname()[1]))
+        self.tool("key", "Return")
+        self.wait_for(lambda: ("XQUOTA", "") in other)
+        return other
+
+    def test_slow_tab_does_not_block_another_site_or_its_download(self):
+        self.hold = True
+        count = len(self.commands)
+        self.tool("key", "F5")
+        self.wait_for(lambda: "EPSV" in self.commands[count:])
+        other = self.second_tab()
+        self.assertEqual(self.closed, 0)
+        self.tool("key", "F5")
+        self.wait_for(lambda: other.count(("LIST", "/")) == 2)
+        self.tool("key", "ctrl+shift+Tab", "ctrl+w")
+        self.wait_for(lambda: self.closed == 1)
+        self.tool("key", "F5")
+        self.wait_for(lambda: other.count(("LIST", "/")) == 3)
+        self.tool("key", "Right", "End", "Return")
+        target = self.local / "second.txt"
+        self.wait_for(target.is_file)
+        self.assertEqual(target.read_bytes(), b"second server")
+        self.assertEqual(other.count(("USER", "")), 1)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.assertNotIn("RETR", self.commands)
+
+    def test_each_site_reuses_its_own_browser(self):
+        other = self.second_tab()
+        self.tool("key", "ctrl+Tab", "Right", "End", "Return")
+        self.wait_for(lambda: len(self.listed) == 2)
+        self.assertIn(("LIST", "/photos"), self.requests)
+        self.tool("key", "ctrl+Tab", "F5")
+        self.wait_for(lambda: other.count(("LIST", "/")) == 2)
+        self.assertNotIn(("LIST", "/photos"), other)
+        self.assertEqual(other.count(("USER", "")), 1)
+        self.assertEqual(self.commands.count("USER"), 1)
+        self.assertEqual(self.closed, 0)
 
     def test_dialog_releases_without_refresh(self):
         previous = self.commands.copy()

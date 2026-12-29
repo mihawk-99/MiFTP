@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// MODE is per control connection. A REST offset addresses the original
+// bytes, so ranges and restarts need a positive switch back to stream mode.
+priv fn data_mode(mut cli: FtpClient, whole: bool)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks, std.sys.Stdio } fails { FtpError }
+{
+    let use_z = whole && cli.cfg.compress && cli.feat.mode_z && !cli.compression_refused
+    if use_z == cli.compressed { return }
+    errdefer { cli.control_lost = true }
+    let r = cli.send_command(if use_z { "MODE Z" } else { "MODE S" })?
+    if r.code == 200 { cli.compressed = use_z; return }
+    if use_z && r.code != 421 && (r.code == 202 || (r.code >= 400 && r.code < 600)) {
+        cli.compression_refused = true
+        return
+    }
+    fail FtpError { msg: "Cannot switch FTP transfer mode: ${r.text}" }
+}
+
+priv struct DataCodec {
+    stream: u64 = 0
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+    ended: bool = false
+}
+
+priv fn open_codec(enabled: bool, upload: bool) -> DataCodec needs { SecureIO } fails { FtpError } {
+    if !enabled { return DataCodec {} }
+    let stream = SecureIO.z_open(upload)
+    if stream == 0 { fail FtpError { msg: "Cannot initialize MODE Z compression" } }
+    DataCodec { stream, buffer: std.bytes.Bytes.with_capacity(65536) }
+}
+
+priv fn release_codec(handle: u64) needs { SecureIO } {
+    if handle != 0 { SecureIO.z_close(handle) }
+}
+
+// Never return EOF until zlib has consumed its trailer and the underlying
+// stream has closed. A second stream or even one byte of garbage is an error.
+priv fn receive_block(mut codec: DataCodec, data: std.os.Fd, tls: u64, mut out: std.bytes.Bytes,
+                      limit: u64, slot: FileMeter, timeout: u64) -> u64
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    if codec.stream == 0 { return read_wire(data, tls, mut out, limit, slot, timeout)? }
+    let begin = out.len()
+    let room = std.num.min(limit, 131072u64)
+    if room == 0 { fail FtpError { msg: "No space for MODE Z payload" } }
+    loop {
+        if file_stopped(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+        if codec.offset == codec.buffer.len() {
+            codec.offset = 0
+            codec.buffer.clear()
+            let count = read_wire(data, tls, mut codec.buffer, 65536, slot, timeout)?
+            if count == 0 && codec.ended { return 0 }
+        }
+        if codec.ended { fail FtpError { msg: "Unexpected data after MODE Z stream" } }
+        let used = 0u64
+        let made = 0u64
+        out.resize(begin + room, 0)
+        let result = SecureIO.z_step(codec.stream, codec.buffer.view_range(codec.offset, codec.buffer.len()),
+                                     codec.buffer.len() - codec.offset, mut out.slice_mut(begin, begin + room),
+                                     room, mut used, mut made, false)
+        out.truncate(begin + made)
+        if result < 0 { fail FtpError { msg: "Damaged or incomplete MODE Z stream" } }
+        codec.offset += used
+        codec.ended = result == 1
+        if made != 0 { return made }
+    }
+}
+
+priv fn compress_block(mut codec: DataCodec, data: std.os.Fd, tls: u64, input: [u8], finish: bool,
+                       slot: FileMeter, timeout: u64)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    let offset = 0u64
+    while finish || offset < input.len() {
+        if file_stopped(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+        let used = 0u64
+        let made = 0u64
+        codec.buffer.resize(65536, 0)
+        let result = SecureIO.z_step(codec.stream, input[offset..], input.len() - offset,
+                                     mut codec.buffer.slice_mut(0, 65536), 65536, mut used, mut made, finish)
+        if result < 0 { fail FtpError { msg: "Cannot compress FTP data" } }
+        offset += used
+        codec.buffer.truncate(made)
+        if made > 0 { write_wire(data, tls, codec.buffer, slot, timeout)? }
+        if result == 1 { break }
+    }
+}
+
+priv fn write_block(mut codec: DataCodec, data: std.os.Fd, tls: u64, buf: std.bytes.Bytes, slot: FileMeter, timeout: u64)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    if codec.stream != 0 { compress_block(mut codec, data, tls, buf.view_of(), false, slot, timeout)? }
+    else { write_wire(data, tls, buf, slot, timeout)? }
+}
+
+priv fn finish_data_upload(mut codec: DataCodec, data: std.os.Fd, tls: u64, slot: FileMeter, timeout: u64)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks } fails { FtpError }
+{
+    if codec.stream != 0 { compress_block(mut codec, data, tls, "", true, slot, timeout)? }
+    finish_tls_upload(data, tls, slot, timeout)?
+}

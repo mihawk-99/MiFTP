@@ -45,15 +45,20 @@ class IsolatedLink(unittest.TestCase):
                 run.assert_not_called()
 
     def test_profiles_are_add_only_and_drop_permissions(self):
-        for name, delay, rate in [("lan", "500us", "1000mbit"), ("wan", "20000us", "100mbit")]:
+        for name, delay, rate in [("lan", "500us", "1000mbit"), ("wan", "20000us", "100mbit"),
+                                  ("longhaul", "50000us", "1000mbit"), ("routed", "50000us", "1000mbit")]:
             with self.subTest(link=name), patch.object(bench, "private_loopback"), \
                     patch.object(bench.os, "getuid", return_value=0), \
                     patch.object(bench.os, "readlink", return_value="child"), \
-                    patch.object(bench.shutil, "which", return_value="/usr/bin/tc"), \
+                    patch.object(bench.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
                     patch.object(bench.os, "execvp") as run, patch.object(bench.subprocess, "run") as setup:
                 bench.shape_link(name, "parent", ["fixture"])
-                setup.assert_called_once_with(["/usr/bin/tc", "qdisc", "add", "dev", "lo", "root",
-                                               "netem", "delay", delay, "rate", rate, "limit", "4096"], check=True)
+                self.assertEqual(setup.call_count, 2 if name == "routed" else 1)
+                if name == "routed":
+                    setup.assert_any_call(["/usr/bin/ip", "link", "set", "dev", "lo", "mtu", "1500"], check=True)
+                setup.assert_called_with(["/usr/bin/tc", "qdisc", "add", "dev", "lo", "root",
+                                          "netem", "delay", delay, "rate", rate, "limit",
+                                          "20000" if name == "routed" else "4096"], check=True)
                 args = run.call_args.args[1]
                 self.assertIn("--unshare-user", args)
                 self.assertEqual(args[args.index("--uid") + 1], "1000")

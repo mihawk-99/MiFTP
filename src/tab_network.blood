@@ -1,0 +1,251 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// A request owns its connection and its tab's immutable input snapshot.
+// Workers never access the SDL model. Even on cancel, collect the task
+// before accepting another request for that control connection.
+priv struct TabRead {
+    ticket: u64 = 0
+    op: Operation = .Idle
+    start: u64 = 0
+    status: str = ""
+    keyring: bool = false
+    answer: Vec<ConnectionResult> = []
+}
+
+priv struct TabWork {
+    job: SolJob
+    connection_file: str
+    keyring: bool
+    offer: bool
+    synced: bool
+    local_order: (Column, bool)
+    remote_order: (Column, bool)
+}
+
+priv struct TabReply {
+    ticket: u64
+    tab: u64
+    result: ConnectionResult
+}
+
+@derive(Copy)
+priv enum TabCommand {
+    Start { ticket: u64 }
+    Copy { ticket: u64 }
+    Finished { ticket: u64 }
+    Cancel { ticket: u64 }
+    Stop
+}
+
+priv linear struct IdleTab {
+    tab: u64
+    until: u64
+    client: FtpClient
+}
+
+priv struct TabNetwork {
+    copy: std.sync.Mutex<Option<ServerRun>> = std.sync.Mutex.new<Option<ServerRun>>(.None)
+    done: std.sync.Channel<ServerDone> = std.sync.Channel.unbounded<ServerDone>()
+    watch: CopyWatch = CopyWatch {}
+    idle: std.sync.Mutex<Vec<IdleTab>> = std.sync.Mutex.new<Vec<IdleTab>>(Vec.new_linear())
+    starts: std.sync.Mutex<std.Map<u64, TabWork>> = std.sync.Mutex.new(std.Map.new<u64, TabWork>())
+    actions: std.sync.Channel<TabCommand> = std.sync.Channel.unbounded<TabCommand>()
+    replies: std.sync.Channel<TabReply> = std.sync.Channel.unbounded<TabReply>()
+}
+
+priv fn close_tab_network(move net: TabNetwork) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
+    let TabNetwork { idle, starts, actions, replies, copy, done, watch } = move net
+    let CopyWatch { pulse, .. } = move watch
+    let _ = std.sync.Mutex.into_inner(move pulse)
+    let _ = std.sync.Mutex.into_inner(move copy)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move actions)
+    std.sync.Channel.release(move replies)
+    let _ = std.sync.Mutex.into_inner(move starts)
+    for entry in move std.sync.Mutex.into_inner(move idle) { close_idle_tab(move entry) }
+}
+
+priv fn unpack_idle_tab(move entry: IdleTab) -> FtpClient {
+    let IdleTab { client, .. } = move entry
+    move client
+}
+
+priv fn close_idle_tab(move entry: IdleTab) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
+    FtpClient.close(move unpack_idle_tab(move entry))
+}
+
+priv fn withdraw_session(mut entries: Vec<IdleTab>, index: u64) -> Option<FtpClient> {
+    if index < entries.len() {
+        if move (try entries.swap_remove(index)) is .Ok(entry) { return .Some(move unpack_idle_tab(move entry)) }
+    }
+    .None
+}
+
+priv fn tab_present(s: SolState, id: u64) -> bool {
+    if id == s.tab_id { return true }
+    for tab in s.tabs { if tab.id == id { return true } }
+    false
+}
+
+// Never share a control connection across tabs or hold an idle browser
+// login against a different tab opening the same server.
+priv fn prune_sessions(net: TabNetwork, s: SolState, release: bool, next: Option<view SolJob> = .None)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks }
+{
+    let now = std.perf.now_ns()
+    loop {
+        let expired = net.idle.with { mut entries =>
+            let index = entries.len()
+            for i in 0..entries.len() {
+                let e: view IdleTab = entries[i]
+                let tab = e.tab
+                let same_site = next is .Some(job) && e.client.cfg.port == job.cfg.port && e.client.cfg.host == job.cfg.host &&
+                    (job.tab_id != tab || job.op is .Connect)
+                if e.until <= now || !tab_present(s, tab) || same_site ||
+                   (tab == s.tab_id && (release || (!s.connected && s.tab_read.ticket == 0))) {
+                    index = i
+                    break
+                }
+            }
+            move withdraw_session(mut entries, index)
+        }
+        let .Some(entry) = move expired else { return }
+        FtpClient.close(move entry)
+    }
+}
+
+priv fn tab_login(net: TabNetwork, id: u64) -> BrowserLogin {
+    let saved = net.idle.with { mut entries =>
+        let index = entries.len()
+        for i in 0..entries.len() {
+            if entries[i].tab == id { index = i; break }
+        }
+        move withdraw_session(mut entries, index)
+    }
+    BrowserLogin { session: std.sync.Mutex.new<Option<FtpClient>>(move saved) }
+}
+
+priv fn return_login(net: TabNetwork, id: u64, move login: BrowserLogin)
+    needs { std.sys.Net, SecureIO, std.tasks.Tasks }
+{
+    let BrowserLogin { session } = move login
+    let .Some(client) = move std.sync.Mutex.into_inner(move session) else { return }
+    if std.tasks.scope_cancelled() { FtpClient.close(move client); return }
+    let item = IdleTab { tab: id, until: std.perf.now_ns() + 8000000000, client: move client }
+    net.idle.with { mut entries => entries.push_linear(move item) }
+}
+
+priv fn browse_tab(net: TabNetwork, ticket: u64)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
+{
+    let .Some(work) = net.starts.with { mut jobs => jobs.remove(ticket) } else { return }
+    let tab = work.job.tab_id
+    let login = tab_login(net, tab)
+    let held: Option<view BrowserLogin> = if work.offer { .Some(login) } else { .None }
+    let meter = TransferMeter {}
+    let slots = transfer_slots(work.job.opts.max_workers)
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let result = if work.job.op is .Connect { open_connection(work.job, work.connection_file, work.keyring, held) }
+        else { ConnectionResult { reply: execute_job(work.job, meter, slots, notices, held) } }
+    if result.reply.error.is_empty() { return_login(net, tab, move login) }
+    else { close_login(move login) }
+    prepare_refresh(mut result.reply, work.job.op, work.synced, work.local_order, work.remote_order)
+    let _ = net.replies.try_send(TabReply { ticket, tab, result: move result })
+}
+
+priv fn copy_tabs(net: TabNetwork, ticket: u64)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, DesktopEvents }
+{
+    let .Some(work) = net.copy.with { mut next => std.mem.replace(mut next, .None) } else { return }
+    let from = tab_login(net, work.source.tab_id)
+    defer close_login(move from)
+    let to = tab_login(net, work.target.tab_id)
+    defer close_login(move to)
+    let result = run_server_copy(move work, from, to, net.watch)
+    let _ = net.done.try_send(move result)
+}
+
+// Task.cancel interrupts every sibling in its scope. Keep the supervisor
+// and unrelated tabs outside the scope of a single Stop or Escape.
+priv linear struct TabControl {
+    ticket: u64
+    stop: std.tasks.CancelSource
+}
+
+priv fn close_control(move control: TabControl) {
+    let TabControl { stop, .. } = move control
+    std.tasks.CancelSource.close(move stop)
+}
+
+priv fn request_stop(controls: std.sync.Mutex<Vec<TabControl>>, ticket: u64) -> Option<std.tasks.CancelSource> {
+    move controls.with { mut items =>
+        let index = items.len()
+        for i in 0..items.len() {
+            if items[i].ticket == ticket { index = i; break }
+        }
+        if index < items.len() { .Some(items[index].stop.share()) } else { .None }
+    }
+}
+
+priv fn serve_request(net: TabNetwork, ticket: u64, copy: bool, controls: std.sync.Mutex<Vec<TabControl>>)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
+{
+    let .Some(stop) = move request_stop(controls, ticket) else { return }
+    defer std.tasks.CancelSource.close(move stop)
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork {
+            stop.token().wait()
+            token.cancel()
+        }
+        if copy { copy_tabs(net, ticket) } else { browse_tab(net, ticket) }
+        stop.cancel()
+        std.tasks.Task.join_ok(move watcher)
+    }
+    let _ = net.actions.try_send(.Finished(ticket))
+    wake_desktop()
+}
+
+priv fn serve_tabs(net: TabNetwork)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
+{
+    let controls = std.sync.Mutex.new<Vec<TabControl>>(Vec.new_linear())
+    scope {
+        let ids: Vec<u64> = []
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let .Ok(command) = try net.actions.recv() else { break }
+            if command is .Stop { break }
+            if command is .Copy(_) | .Start(_) {
+                let ticket = if command is .Copy(t) { t } else if command is .Start(t) { t } else { continue }
+                let copy = command is .Copy(_)
+                controls.with { mut items => items.push_linear(TabControl { ticket, stop: std.tasks.CancelSource.new() }) }
+                let task = fork { serve_request(net, ticket, copy, controls) }
+                ids.push(ticket)
+                tasks.push_linear(move task)
+                continue
+            }
+            let stop = command is .Cancel(_)
+            let id = if command is .Finished(t) { t } else if command is .Cancel(t) { t } else { continue }
+            for i in 0..ids.len() {
+                if ids[i] != id { continue }
+                if stop { controls.with { mut items => items[i].stop.cancel() }; break }
+                if (try ids.swap_remove(i)).is_err() { break }
+                controls.with { mut items =>
+                    if move (try items.swap_remove(i)) is .Ok(control) { close_control(move control) }
+                }
+                if move (try tasks.swap_remove(i)) is .Ok(task) {
+                    std.tasks.Task.join_ok(move task)
+                }
+                break
+            }
+        }
+        controls.with { mut items => for item in items { item.stop.cancel() } }
+        for task in move tasks { std.tasks.Task.cancel(move task) }
+    }
+    for control in move std.sync.Mutex.into_inner(move controls) { close_control(move control) }
+}

@@ -13,13 +13,15 @@ priv struct SiteBundle {
 @derive(Copy, Eq)
 priv enum SiteFileMode { Closed, Import, Export }
 @derive(Copy, Eq)
+priv enum SiteExport { MiFTP, FileZilla, RustFXP }
+@derive(Copy, Eq)
 priv enum SiteFileWork { Idle, Browse, Read, Merge, Write }
 
 priv struct SiteFiles {
     mode: SiteFileMode = .Closed
     work: SiteFileWork = .Idle
     path: str = ""
-    xml: bool = false
+    format: SiteExport = .MiFTP
     single: bool = false
     waiting: bool = false
     review: Option<SitePreview> = .None
@@ -46,12 +48,9 @@ priv fn site_bundle(sites: Vec<Site>, xml: bool) -> str {
 priv fn prepare_profiles(text: str, folder: str, existing: Vec<Site>) -> SitePreview
     needs { Sol } fails { FtpError }
 {
-    let result = SitePreview {}
-    if text.trim().starts_with("{") {
-        let .Ok(bundle) = try std.json.decode<SiteBundle>(text) else { fail FtpError { msg: "Invalid MiFTP profile file." } }
-        if bundle.format != "MiFTP" || bundle.version != 1 { fail FtpError { msg: "Unsupported profile format." } }
-        result.sites = move bundle.sites
-    } else { result = read_filezilla(text, folder)? }
+    let result = if text.trim().starts_with("{") { json_profiles(text, folder)? }
+                 else if looks_like_ini(text) { ini_profiles(text, folder)? }
+                 else { read_filezilla(text, folder)? }
     resolve_profiles(mut result, existing)
     result
 }
@@ -108,11 +107,11 @@ priv fn write_profiles(path: str, text: str) needs { std.sys.Fs, LocalFiles } fa
 }
 
 priv fn profiles_at(path: str, local: str, existing: Vec<Site>) -> SitePreview
-    needs { Sol, std.sys.Fs } fails { FtpError }
+    needs { Sol, SecureIO, std.sys.Fs } fails { FtpError }
 {
     let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) else {
         fail FtpError { msg: "Choose a regular profile file up to 16 MiB. Links are not followed." }
     }
-    let .Ok(text) = try raw.to_str() else { fail FtpError { msg: "Choose a UTF-8 profile file." } }
+    let text = profile_text(raw)?
     prepare_profiles(text, local, existing)?
 }

@@ -499,6 +499,7 @@ priv fn file_worker(
             if opening { release_counter(pool.opening) }
         }
         let text = ascii_file(opts.transfer_type, job, pool.upload, cfg.protocol)
+        let file_opts = rule_options(opts, job.choice)
         job.stage_id = if text { "" } else { meter.stage_id.clone() }
         job.reuse_stage = !text && (job.reuse_stage || meter.reuse_stage)
         if worker < meter.workers.len() { reset_counter(worker_counter(meter, worker)) }
@@ -522,7 +523,7 @@ priv fn file_worker(
         } else { .None }
         let resuming = saved is .Some(_)
         let wanted = if text || job.folder_upload is .Some(_) || job.revalidate || job.deferred_check || resuming || job.login_retries > 0 { 1 }
-                     else { file_streams(opts, feat, pool.upload, job.size, count, limit) }
+                     else { file_streams(file_opts, feat, pool.upload, job.size, count, limit) }
         let extra = reserve_streams(slots, wanted - 1, limit)
         // Even two cold fixed workers can race for the last permitted
         // login before either is online. Keep a successful session until
@@ -658,9 +659,9 @@ priv fn file_worker(
                 if opening { release_counter(pool.opening); opening = false }
                 // A bad prefix needs a fresh transfer. An interrupted
                 // comparison still needs a verified skip for equal files.
-                let attempt = if attempts > 0 && opts.conflict is .Resume {
-                    EngineOptions { conflict: .SkipSameSize, verify_sha256: true, ..opts }
-                } else { opts }
+                let attempt = if attempts > 0 && file_opts.conflict is .Resume {
+                    EngineOptions { conflict: .SkipSameSize, verify_sha256: true, ..file_opts }
+                } else { file_opts }
                 // A short reply can break pipelined SFTP reads. Only try
                 // smaller requests on a fresh session within the retry
                 // budget. Recheck the source and verify all staged bytes.
@@ -745,7 +746,7 @@ priv fn file_worker(
                     }
                     // A row may have stopped during login, inventory or MDTM.
                     if !wait_ready(slots, slot) || token.is_cancelled() { fail FtpError { msg: "Cancelled" } }
-                    batch_file(mut cli, job, slot, slots, current, pool.upload, attempt, queue, mut first)?
+                    batch_file(mut cli, job, slot, slots, current, pool.upload, attempt, queue, mut first, selection)?
                 }
                 // Readback retries share the file's existing retry limit.
                 attempts = budget - first.retries_left - job.login_retries

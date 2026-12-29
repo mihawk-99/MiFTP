@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Server copies are create-only. Resume applies solely to a private
+// stage for which this live job received transfer acceptance. Never use
+// a destination file as the prefix, even when its size looks plausible.
+priv struct InterruptedCopy {
+    source: str
+    original: RemoteEntry
+    target: str
+    stage: str
+}
+
+priv struct PrefixCheck {
+    length: u64
+    digest: str
+}
+
+// Hash the prefix during an independent read of the source. Also retain
+// the full file digest so a server ignoring REST or writing in the wrong
+// position can never publish an incomplete or incorrectly joined file.
+priv fn check_copy_prefix(mut first: std.crypto.Sha256, data: [u8], start: u64, prefix: PrefixCheck)
+    fails { FtpError }
+{
+    if start >= prefix.length { return }
+    let count = std.num.min(data.len(), prefix.length - start)
+    first.update(data[0..count])
+    if start + count == prefix.length && hex_of_digest(first.finish()) != prefix.digest {
+        fail FtpError { msg: "The temporary file does not match the source. Left unchanged." }
+    }
+}
+
+priv struct VerifiedCopy {
+    stage: str
+    entry: RemoteEntry
+    digest: str
+}
+
+priv fn verify_interrupted(mut from: FtpClient, mut to: FtpClient, item: FileNode, target: str, pending: InterruptedCopy,
+                           slots: TransferSlots, watch: CopyWatch) -> VerifiedCopy
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let stage = pending.stage
+    let folder = parent_remote_dir(target)
+    let leaf = basename_of(stage)
+    if pending.source != item.path || pending.target != target || parent_remote_dir(stage) != folder ||
+       stage == target || !leaf.starts_with(".miftp-") || !leaf.ends_with(".part") ||
+       !same_change_item(item.entry, pending.original, false) {
+        fail FtpError { msg: "Source or destination changed. Cannot resume this server copy." }
+    }
+    copy_phase(watch, .Verifying)
+    require_remote_folder(mut to, folder)?
+    require_remote_absent(mut to, target)?
+    let entry = checked_server_entry(mut to, stage)?
+    let n = entry.size
+    if n == 0 || n > item.entry.size {
+        fail FtpError { msg: "No usable partial file at $stage. Choose Retry to start again." }
+    }
+    if n < item.entry.size && ((from.sftp == 0 && !from.feat.rest_stream) || (to.sftp == 0 && !to.feat.rest_stream)) {
+        fail FtpError { msg: "Both servers must support resuming this file. Choose Retry to start again." }
+    }
+    let slot = FileMeter {}
+    let digest = hash_remote_size(mut to, stage, .Some(n), slots, slot)?
+    let prefix = PrefixCheck { length: n, digest }
+    let full = hash_remote_size(mut from, item.path, .Some(item.entry.size), slots, slot, .Some(prefix))?
+    recheck_remote_change(mut from, item, false)?
+    require_remote_folder(mut to, folder)?
+    require_remote_absent(mut to, target)?
+    if checked_server_entry(mut to, stage)? != entry {
+        fail FtpError { msg: "Temporary file changed. Left unchanged: $stage" }
+    }
+    VerifiedCopy { stage: stage.clone(), entry, digest: full }
+}
+
+priv fn mark_copy_accepted(watch: CopyWatch, log: CopyLog) needs { std.sys.Fs } fails { FtpError } {
+    watch.pulse.with { mut pulse => pulse.accepted = true }
+    if log.started is .Some(record) { record_server_copy(log, record)? }
+}

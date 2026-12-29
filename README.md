@@ -34,7 +34,9 @@
   <a href="docs/sol.png">Sol&nbsp;blue</a> &nbsp;·&nbsp;
   <a href="docs/classic.png">Classic&nbsp;light</a> &nbsp;·&nbsp;
   <a href="docs/manager.png">Site&nbsp;Manager</a> &nbsp;·&nbsp;
-  <a href="docs/synchronize.png">Folder&nbsp;comparison</a>
+  <a href="docs/synchronize.png">Folder&nbsp;comparison</a> &nbsp;·&nbsp;
+  <a href="docs/server-transfers.png">Server&nbsp;transfers</a> &nbsp;·&nbsp;
+  <a href="docs/file-rules.png">File&nbsp;rules</a>
 </p>
 
 ## Your first transfer
@@ -48,6 +50,12 @@ MiFTP puts **your computer on the left** and **the server on the right**. You ca
 MiFTP remembers your last successful connection. Use [Site Manager](docs/desktop.md#site-manager) to save more servers, choose a starting folder for each one and open them in [separate tabs](docs/tabs.png).
 
 For FTP and FTPS, **Transfer → [Transfer type](docs/desktop.md#transfer-type)** lets you choose **Binary**, **Auto** or **ASCII**. Binary is the default and keeps every byte unchanged. Choose Auto to adapt line endings for common text files.
+
+## Copy between servers
+
+Open each server in its own tab. Select the files on the first server, drag them onto the other tab and choose **Copy**. MiFTP can [send files directly between compatible FTP servers](docs/desktop.md#copy-between-servers) or pass them through your computer without saving a second copy on disk. The originals stay in place.
+
+For large text files on slower connections, try [Compression](docs/desktop.md#compression) in Site Manager. MiFTP uses it when the server offers it.
 
 ## The transfer queue
 
@@ -77,7 +85,7 @@ MiFTP starts with a limit of **16 simultaneous transfers**. Open **Transfer → 
 <details>
 <summary><strong>Can I bring over my saved sites?</strong></summary>
 
-Yes. In **Site Manager**, choose **Import** and select a MiFTP or FileZilla export. [Review the sites](docs/import-sites.png) before saving them. MiFTP leaves passwords out of the import. [Import and export guide](docs/desktop.md#import-and-export-sites)
+Yes. **Site Manager → Import** accepts profiles from MiFTP, FileZilla, RustFXP, Total Commander and plain-text FlashFXP files. [Review the sites](docs/import-sites.png) before saving them. MiFTP leaves passwords out of the import. [Import and export guide](docs/desktop.md#import-and-export-sites)
 
 </details>
 
@@ -85,6 +93,8 @@ Yes. In **Site Manager**, choose **Import** and select a MiFTP or FileZilla expo
 <summary><strong>What happens if a file already exists?</strong></summary>
 
 Choose **Rename / keep both** to save a numbered copy or **Skip existing** to leave the destination untouched. Choose **Replace** only when you want to overwrite it. [Compare all conflict options](docs/desktop.md#when-a-file-already-exists)
+
+Often make the same choice? Use **Transfer settings → [Rules](docs/desktop.md#rules-for-existing-files)** to keep both copies of photos, for example, while asking about other files.
 
 </details>
 

@@ -235,6 +235,40 @@ void miftp_ack_control(int fd)
     (void)fd;
 #endif
 }
+
+// Setting SO_RCVBUF locks the receiver out of Linux TCP autotuning.
+// Do it only if the effective buffer (Linux doubles the requested size)
+// can reach at least the full automatic ceiling. A restricted /proc or
+// the usual small SO_*BUF cap leaves the kernel entirely in charge.
+static int miftp_buffer_size(unsigned int rtt_us, int cap, int maximum, int current)
+{
+    const int request = 16 * 1024 * 1024;
+    if (rtt_us < 20000 || cap < request || maximum <= 0 || maximum > request * 2 ||
+        current <= 0 || current >= request * 2) return 0;
+    return request;
+}
+
+void miftp_bulk_receiver(int fd)
+{
+    struct tcp_info info = {0};
+    socklen_t len = sizeof info;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) || info.tcpi_rtt < 20000) return;
+    int current = 0, cap = 0, maximum = 0;
+    len = sizeof current;
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &current, &len)) return;
+    FILE *input = fopen("/proc/sys/net/core/rmem_max", "re");
+    if (!input) return;
+    int ok = fscanf(input, "%d", &cap);
+    fclose(input);
+    if (ok != 1) return;
+    input = fopen("/proc/sys/net/ipv4/tcp_rmem", "re");
+    if (!input) return;
+    ok = fscanf(input, "%*d %*d %d", &maximum);
+    fclose(input);
+    if (ok != 1) return;
+    const int request = miftp_buffer_size(info.tcpi_rtt, cap, maximum, current);
+    if (request) (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &request, sizeof request);
+}
 #endif
 
 #ifdef _WIN32

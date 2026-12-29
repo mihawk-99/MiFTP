@@ -167,6 +167,21 @@ priv fn source_is_newer(mut cli: FtpClient, job: FileJob, upload: bool, queue: s
     newer
 }
 
+priv fn apply_copy_names(mut job: SolJob, move names: std.Map<str, str>, first: str) {
+    if job.paths.len() == 1 {
+        job.target_name = names.get_cloned_str(first) ?? numbered_copy(first, 1)
+    } else if job.aliases.is_empty() { job.aliases = move names }
+    else {
+        // A proposed copy name may itself have appeared before this
+        // preflight. Aliases are indexed by the original source.
+        for path in job.paths {
+            if names.get_cloned_str(transfer_name(job, path)) is .Some(next) {
+                job.aliases.insert(basename_of(path), move next)
+            }
+        }
+    }
+}
+
 priv fn resolve_conflict(mut s: SolState, action: Action) {
     queue_changed(mut s)
     s.confirm = .Idle
@@ -223,20 +238,17 @@ priv fn resolve_conflict(mut s: SolState, action: Action) {
             return
         }
     } else if action is .KeepBoth {
-        if job.paths.len() == 1 {
-            job.target_name = names.get_cloned_str(clashes[0]) ?? numbered_copy(clashes[0], 1)
-        } else if job.aliases.is_empty() { job.aliases = move names }
-        else {
-            // A proposed copy name may itself have appeared before this
-            // preflight. The prompt names destinations, aliases name sources.
-            for path in job.paths {
-                if names.get_cloned_str(transfer_name(job, path)) is .Some(next) {
-                    job.aliases.insert(basename_of(path), move next)
-                }
+        apply_copy_names(mut job, move names, clashes[0])
+    } else if action is .ResumeFile | .IfNewer {
+        // The question lists only unresolved destinations. Choosing
+        // Resume or If newer must not override an automatic Skip (or
+        // another explicit rule) elsewhere in the same selection.
+        if use_existing_rules(job) {
+            if existing_choice(job.filters.fallback) is .Ask {
+                job.filters.fallback = if action is .ResumeFile { "resume" } else { "newer" }
             }
-        }
-    } else if action is .ResumeFile { job.opts.conflict = .Resume }
-    else if action is .IfNewer { job.opts.conflict = .Newer }
+        } else { job.opts.conflict = if action is .ResumeFile { .Resume } else { .Newer } }
+    }
     // A renamed destination is checked again so a concurrent new file
     // produces a fresh prompt instead of being silently replaced.
     job.approved = !(action is .KeepBoth | .Skip)

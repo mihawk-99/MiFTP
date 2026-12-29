@@ -24,7 +24,7 @@ priv fn hit(targets: Vec<Target>, x: f64, y: f64) -> Target {
 }
 
 priv fn interactive(s: SolState) -> bool {
-    (s.busy is .Idle || copying(s.busy)) && s.confirm is .Idle && s.naming is .Idle && s.page is .None
+    s.tab_read.ticket == 0 && (s.busy is .Idle || copying(s.busy)) && !modal_open(s)
 }
 
 priv fn set_transfer_limit(mut s: SolState, n: u64) {
@@ -64,6 +64,14 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         if action is .Cancel | .Optimize { s.stop_test = true }
         return
     }
+    if s.page is .ServerCopies {
+        server_action(mut s, action)
+        if double && action is .ServerCopies(.Select(i)) && i < s.copies.queue.len() &&
+           s.copies.queue[i].state is .Failed && s.copies.queue[i].receipt.partial is .None {
+            server_action(mut s, .ServerCopies(.Retry))
+        }
+        return
+    }
     if s.page is .Recurring { repeat_action(mut s, action); return }
     if s.page is .Synchronize && action is .Repeat(.Open) && !(s.busy is .CompareTree) {
         open_repeat(mut s)
@@ -88,6 +96,7 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         else if action is .Tune(msg) { desktop_tune(mut s, msg) }
         else if action is .Edit(field) && s.page is .Settings { edit(mut s, field) }
         else if action is .SettingsTab(tab) && s.page is .Settings { blur(mut s); s.settings_tab = tab }
+        else if action is .Rule(command) && s.page is .Settings { change_rule(mut s, command) }
         else if action is .ToggleFilters | .MatchCase && s.page is .Settings {
             blur(mut s)
             if action is .ToggleFilters { s.filters.enabled = !s.filters.enabled }
@@ -133,7 +142,10 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         else if action is .Confirm | .Cancel | .Skip | .IfNewer | .ResumeFile | .KeepBoth { resolve_conflict(mut s, action) }
         return
     }
-    if !(s.busy is .Idle) {
+    if s.tab_read.ticket != 0 {
+        if action is .Cancel { cancel_tab_read(mut s); return }
+        if !tab_control(action) { return }
+    } else if !(s.busy is .Idle) {
         if action is .Cancel { s.cancel = true; return }
         if !copying(s.busy) || action is .Create | .Rename { return }
     }
@@ -144,6 +156,7 @@ priv fn activate(mut s: SolState, action: Action, double: bool) needs { Sol } {
         .PrepareDesktop => s.prepare_out = true,
         .ViewEdit => start_edit(mut s),
         .Page(.Editors) => show_edits(mut s),
+        .Page(.ServerCopies) => show_server_copies(mut s),
         .Page(.Manager) => open_manager(mut s, false),
         .Protocol(kind) => choose_protocol(mut s, kind),
         .SetTransferType(kind) => {
@@ -420,6 +433,13 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
         return
     }
     if s.measuring { if key == 27 { s.stop_test = true }; return }
+    if s.page is .ServerCopies {
+        if key == 27 { server_action(mut s, .Cancel) }
+        else if key == KEY_LEFT || key == KEY_RIGHT {
+            server_action(mut s, .ServerCopies(if key == KEY_LEFT { .Back } else { .Next }))
+        } else if enter && !repeated { server_action(mut s, .ServerCopies(.Start)) }
+        return
+    }
     if s.page is .Recurring {
         if key == 27 { close_repeat(mut s) }
         else if key == KEY_LEFT { repeat_action(mut s, .Repeat(.Back)) }
@@ -475,6 +495,12 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
         else { edit_key(mut s, key, ctrl) }
         return
     }
+    // A busy folder read belongs to one tab. The other tabs remain usable.
+    if ctrl && (interactive(s) || (s.tab_read.ticket != 0 && !modal_open(s))) {
+        if !repeated && key == 't' { activate(mut s, .NewTab, false); return }
+        if !repeated && key == 'w' { activate(mut s, .CloseTab(s.tab), false); return }
+        if key == 9 { activate(mut s, .NextTab(shift), false); return }
+    }
     if !interactive(s) {
         if key == 27 { activate(mut s, .Cancel, false) }
         else if enter && !repeated { activate(mut s, .Confirm, false) }
@@ -495,11 +521,9 @@ priv fn handle_key(mut s: SolState, key: u32, mods: u32, repeated: bool)
     }
     // Window shortcuts work in every non-modal field, including the queue filter.
     if ctrl && !shift && key == 's' { activate(mut s, .Page(.Manager), false); return }
-    if ctrl && !repeated && key == 't' { activate(mut s, .NewTab, false); return }
-    if ctrl && !repeated && key == 'w' { activate(mut s, .CloseTab(s.tab), false); return }
-    if ctrl && key == 9 { activate(mut s, .NextTab(shift), false); return }
     if key == 0x4000003a { activate(mut s, .Page(.Shortcuts), false); return }
     if ctrl && shift && key == 's' { activate(mut s, .Page(.Synchronize), false); return }
+    if ctrl && shift && key == 'b' && !repeated { activate(mut s, .Page(.ServerCopies), false); return }
     if ctrl && !shift && key == 'n' && !s.connected { activate(mut s, .FocusConnection, false); return }
     if ctrl && key == 'd' && s.connected { activate(mut s, .Disconnect, false); return }
     if s.queue_focus && ctrl && key == 'f' { edit(mut s, .QueueSearch); return }

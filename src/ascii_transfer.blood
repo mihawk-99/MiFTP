@@ -10,6 +10,9 @@ priv struct TextEvidence {
     crlf: u64 = 0
     lf_hash: str = ""
     crlf_hash: str = ""
+    // A server relay can normalize mixed line endings. Its source
+    // therefore needs an independent receipt for Stop and Retry.
+    source_hash: str = ""
 }
 
 priv fn ascii_file(kind: TransferType, job: FileJob, upload: bool, protocol: str) -> bool {
@@ -65,8 +68,10 @@ priv fn text_hash(proof: TextEvidence, windows: bool) -> str {
 priv fn pump_text(
     mut buf: std.bytes.Bytes, local: std.os.Fd, data: std.os.Fd, tls: u64, upload: bool,
     length: u64, slot: FileMeter, slots: TransferSlots, current: std.sync.Atomic<u64>, timeout: u64,
-    mut written: Option<std.sys.Stat>, mut progress: u64, verify: bool,
+    mut written: Option<std.sys.Stat>, mut progress: u64, verify: bool, compressed: bool,
 ) -> TextEvidence needs { std.sys.Net, SecureIO, std.sys.Fs, std.tasks.Tasks } fails { FtpError } {
+    let codec = open_codec(compressed, upload)?
+    defer release_codec(codec.stream)
     let proof = TextEvidence {}
     let windows = std.os.target() is .Windows
     let pending = false
@@ -86,7 +91,7 @@ priv fn pump_text(
                 if count == 0 { fail FtpError { msg: "Unexpected EOF reading local file" } }
             }
         } else {
-            count = read_wire(data, tls, mut buf, io_chunk(slots.receive, 65536), slot, timeout)?
+            count = receive_block(mut codec, data, tls, mut buf, io_chunk(slots.receive, 65536), slot, timeout)?
             if !throttle(slots, slot, slots.receive, count) { fail FtpError { msg: "Cancelled" } }
         }
         read += count
@@ -95,7 +100,7 @@ priv fn pump_text(
         if upload {
             if crlf.len() > 0 {
                 if !throttle(slots, slot, slots.send, crlf.len()) { fail FtpError { msg: "Cancelled" } }
-                write_wire(data, tls, crlf, slot, timeout)?
+                write_block(mut codec, data, tls, crlf, slot, timeout)?
             }
         } else {
             if lf.len() > length - proof.lf { fail FtpError { msg: "ASCII download exceeded expected size" } }
@@ -115,7 +120,7 @@ priv fn pump_text(
         progress = now
         if done { break }
     }
-    if upload { finish_tls_upload(data, tls, slot, timeout)? }
+    if upload { finish_data_upload(mut codec, data, tls, slot, timeout)? }
     else {
         if length > proof.crlf { fail FtpError { msg: "Incomplete ASCII download" } }
         record_bytes(slot, current, length - progress)
@@ -151,7 +156,7 @@ priv fn send_text(
         let tls = negotiate_tls(data, cli.tls_ctx, cli.cfg.host, cli.control_tls, cli.cfg.timeout)?
         defer close_tls(tls)
         proof = pump_text(mut cli.io_buf, local, data, tls, upload, length, slot, slots, current,
-                          cli.cfg.timeout, mut saved, mut progress, verify)?
+                          cli.cfg.timeout, mut saved, mut progress, verify, cli.compressed)?
     }
     let fin = cli.read_reply()?
     if fin.code != 226 && fin.code != 250 { fail FtpError { msg: "$cmd final reply: ${fin.text}" } }

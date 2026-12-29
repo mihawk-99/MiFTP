@@ -31,13 +31,24 @@ priv struct BatchResult {
 }
 
 priv fn run_batch(inbox: std.sync.Channel<BatchWork>, replies: std.sync.Channel<BatchResult>, slots: TransferSlots,
-                  notices: std.sync.Mutex<ChildBoard>, login: Option<view BrowserLogin> = .None)
+                  notices: std.sync.Mutex<ChildBoard>, login: Option<view BrowserLogin> = .None,
+                  network: Option<view TabNetwork> = .None)
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
     let .Ok(work) = move (try inbox.recv()) else { return }
     let BatchWork { id, job, meter } = move work
     let reply = meter.with { counter =>
-        execute_job(job, counter, slots, notices, if id == 0 { login } else { .None })
+        if id == 0 { execute_job(job, counter, slots, notices, login) }
+        else if network is .Some(net) {
+            // A queued job may originate on another tab, including a
+            // server allowing only a single control connection.
+            let other = tab_login(net, job.tab_id)
+            defer close_login(move other)
+            if job.recovering || job.cut || !job.guards.is_empty() || job.resume_tree is .Some(_) {
+                discard_login(other)
+            }
+            execute_job(job, counter, slots, notices, .Some(other))
+        } else { execute_job(job, counter, slots, notices) }
     }
     std.sync.Shared.release(move meter)
     let _ = replies.try_send(BatchResult { id, job: move job, reply: move reply })
@@ -184,6 +195,7 @@ priv fn submit_desktop_batch(mut d: Desktop, mut s: SolState, mut live: Vec<Live
                              inbox: std.sync.Channel<BatchWork>, move job: SolJob, id: u64, slots: TransferSlots)
     needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
+    if has_existing_rules(job.filters) && job.rules_utc == 0 { job.rules_utc = schedule_now() }
     // A short scan can reach its first durable checkpoint entirely
     // inside the normal 50 ms event wait. Check sooner at dispatch,
     // without polling continuously throughout a large transfer.
@@ -415,7 +427,17 @@ priv fn finish_batch(mut s: SolState, move result: BatchResult, parallel: bool) 
             if s.running[i].focused { result.job.endpoints.caret = .Some(i) }
         }
     }
-    if conflict && parallel {
+    if conflict && result.reply.automatic_copy {
+        let aliases = std.mem.replace(mut result.reply.alternatives, std.Map.new<str, str>())
+        apply_copy_names(mut result.job, move aliases, result.reply.conflicts[0])
+        result.job.replacements.clear()
+        s.queue.push_front(move result.job)
+        s.running.clear()
+        s.pending_rows.clear()
+        s.queue_folders.live.clear()
+        if !parallel { s.busy = .Idle }
+        queue_changed(mut s)
+    } else if conflict && parallel {
         // Defer this prompt until the other drops finish. Recheck against
         // the final directory listing before asking about replacements.
         s.queue.push_front(move result.job)
@@ -458,7 +480,7 @@ priv fn complete_desktop_batch(mut d: Desktop, mut s: SolState, mut live: Vec<Li
     conflict
 }
 
-priv fn browse_while_copying(mut d: Desktop, mut s: SolState)
+priv fn browse_while_copying(mut d: Desktop, mut s: SolState, network: Option<view TabNetwork> = .None)
     needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
     let .Some(job) = std.mem.replace(mut s.pending, .None) else { return }
@@ -468,7 +490,10 @@ priv fn browse_while_copying(mut d: Desktop, mut s: SolState)
     let elapsed = s.elapsed
     let op = s.busy
     begin_job(mut s, move job)
-    if std.mem.replace(mut s.pending, .None) is .Some(nav) { process_job(mut d, mut s, move nav) }
+    if std.mem.replace(mut s.pending, .None) is .Some(nav) {
+        if network is .Some(net) { dispatch_desktop_job(mut d, mut s, move nav, net) }
+        else { process_job(mut d, mut s, move nav) }
+    }
     if s.error { s.last_result = s.status.clone() }
     s.error = false
     s.busy = op
@@ -577,7 +602,8 @@ priv fn finish_folder_saves(s: SolState, mut live: Vec<LiveBatch>) {
     }
 }
 
-priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob, login: Option<view BrowserLogin>)
+priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob, login: Option<view BrowserLogin>,
+                          network: Option<view TabNetwork> = .None)
     needs { Sol, std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, LocalFiles, DesktopEvents }
 {
     s.recent_rate = RateWindow {}
@@ -602,7 +628,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob,
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         if !s.quit && !live.is_empty() {
-            let first = fork { run_batch(inbox, replies, slots, notices, login) }
+            let first = fork { run_batch(inbox, replies, slots, notices, login, network) }
             tasks.push_linear(move first)
         }
         while !live.is_empty() && !s.quit && !s.cancel {
@@ -629,7 +655,7 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob,
                     submit_desktop_batch(mut d, mut s, mut live, inbox, move job, tasks.len(), slots)
                     if s.quit { break }
                     if live.len() > previous {
-                        let task = fork { run_batch(inbox, replies, slots, notices, login) }
+                        let task = fork { run_batch(inbox, replies, slots, notices, login, network) }
                         tasks.push_linear(move task)
                         // Offer remaining slots without a frame of idle time
                         // per drop. Each turn still polls input and replies.
@@ -660,7 +686,8 @@ priv fn process_transfers(mut d: Desktop, mut s: SolState, move initial: SolJob,
                 let settings = d.settings_file.clone()
                 site_files_work(mut d, mut s, settings)
             }
-            if s.pending is .Some(_) && !s.quit && !s.cancel { browse_while_copying(mut d, mut s) }
+            if network is .Some(net) { tab_progress(mut d, mut s, net) }
+            if s.pending is .Some(_) && !s.quit && !s.cancel { browse_while_copying(mut d, mut s, network) }
         }
         if s.quit { slots.preserve.store(true, .Release) }
         std.sync.Channel.close(inbox)

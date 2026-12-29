@@ -756,6 +756,7 @@ priv fn download_target(st: std.sys.Stat) -> Replacement {
 }
 
 priv struct SolJob {
+    rules_utc: i64 = 0
     replacements: std.Map<str, Replacement> = std.Map.new<str, Replacement>()
     start_utc: i64 = 0
     search: PathMatches = PathMatches {}
@@ -801,6 +802,8 @@ priv struct SolJob {
 }
 
 priv struct SolReply {
+    copy_conflicts: Vec<str> = []
+    automatic_copy: bool = false
     certificate: str = ""
     ssh_prompt: Option<SshHostPin> = .None
     edit: Option<EditedFile> = .None
@@ -853,6 +856,7 @@ priv fn transfer_login(job: SolJob, login: Option<view BrowserLogin>, browsing: 
         }
         if (try cli.send_command("TYPE I")).ok() is .Some(reply) &&
            reply.code == 200 && cli.rx_pos == cli.rx_buf.len() {
+            cli.directory_status.transfer = copying(job.op) && !job.recovering && !job.cut && job.guards.is_empty()
             return .Some(move cli)
         }
     }
@@ -1057,8 +1061,12 @@ priv fn inspect_download_target(job: SolJob, name: str) -> Option<Replacement>
 
 priv fn record_replacement(job: SolJob, move name: str, move target: Replacement, mut reply: SolReply) {
     // Automatic policies must recheck the same observation too.
+    let choice = if !target.folder && !job.approved && use_existing_rules(job) {
+        existing_decision(job.filters, name, target.size, target.modified, job.rules_utc)
+    } else { ExistingChoice.Ask }
     reply.replacements.insert_str_view(name, move target)
-    if !job.approved && job.opts.conflict is .Overwrite { reply.conflicts.push(move name) }
+    if choice is .KeepBoth { reply.copy_conflicts.push(move name) }
+    else if choice is .Ask && !job.approved && job.opts.conflict is .Overwrite { reply.conflicts.push(move name) }
 }
 
 priv struct ExistingDownload { name: str, target: Replacement }
@@ -1112,6 +1120,8 @@ priv fn inspect_checked_destinations(job: SolJob, listing: Vec<RemoteEntry>, che
     // invalid target must surface the error even after earlier clashes.
     errdefer {
         reply.conflicts.clear()
+        reply.copy_conflicts.clear()
+        reply.automatic_copy = false
         reply.replacements.clear()
         reply.alternatives.clear()
     }
@@ -1145,6 +1155,12 @@ priv fn inspect_checked_destinations(job: SolJob, listing: Vec<RemoteEntry>, che
         }
     }
     if parallel { inspect_large_download(job, mut reply)? }
+    // Re-run the full check with the new names before presenting any
+    // unresolved questions. Keep the original multi-selection together.
+    if !reply.copy_conflicts.is_empty() {
+        reply.automatic_copy = true
+        reply.conflicts = std.mem.replace(mut reply.copy_conflicts, [])
+    }
     for name in reply.conflicts {
         let n = 1u64
         loop {

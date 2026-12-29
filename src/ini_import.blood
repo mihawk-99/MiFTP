@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Plain Total Commander wcx_ftp.ini, FlashFXP Sites.ini and the
+// [UTF8/MIXED] text variant of Sites.dat share an INI container.
+priv fn ini_key(key: str) -> str {
+    match to_upper_ascii(key) {
+        "URL" | "HOST" | "IP" | "SERVER" | "ADDRESS" | "HOSTNAME" => "address",
+        "USER" | "USERNAME" | "USERID" | "LOGIN" => "user",
+        "ANONYMOUS" | "ANON" => "anon",
+        "DIRECTORY" | "REMOTEDIR" | "REMOTEPATH" | "REMOTE" | "PATH" | "DIR" => "remote",
+        "LOCALDIR" | "LOCALPATH" | "LOCAL" => "local",
+        "SECURITY" | "SERVERTYPE" | "PROTOCOL" => "transport",
+        "SSL" | "TLS" | "FTPS" => "tls",
+        "PASVMODE" | "PASSIVE" | "PASV" => "passive",
+        "OPTIONS" => "options",
+        "PORT" => "port",
+        "PROXY" | "FIREWALL" => "proxy",
+        "GROUP" | "FOLDER" => "group",
+        _ => "",
+    }
+}
+
+priv fn ini_transport(hint: str) -> Option<str> {
+    match to_upper_ascii(hint) {
+        "" | "FTP" | "PLAIN" | "0" | "FALSE" | "OFF" | "NO" => .Some("ftp"),
+        "SFTP" | "SSH" | "SFTP (SSH)" => .Some("sftp"),
+        "FTPSI" | "IMPLICIT" | "IMPLICIT TLS" | "IMPLICIT SSL" | "FTPS-IMPLICIT" | "3" => .Some("ftps-implicit"),
+        "FTPS" | "FTPES" | "TLS" | "SSL" | "EXPLICIT" | "EXPLICIT TLS" | "EXPLICIT SSL" |
+        "AUTH TLS" | "AUTH SSL" | "1" | "2" | "TRUE" | "ON" | "YES" => .Some("ftps"),
+        _ => .None,
+    }
+}
+
+priv fn ini_flag(value: str) -> Option<bool> {
+    match to_upper_ascii(value) {
+        "0" | "FALSE" | "OFF" | "NO" => .Some(false),
+        "1" | "TRUE" | "ON" | "YES" => .Some(true),
+        _ => .None,
+    }
+}
+
+// Parse the host separately from the user info so even URL-style profiles
+// cannot carry a password into the site name, host or local settings.
+priv fn ini_address(mut site: Site, address: str) -> bool {
+    let start = 0u64
+    if (try address.find("://")).ok() is .Some(pos) {
+        if pos == 0 { return false }
+        let .Some(value) = ini_transport(address[0..pos]) else { return false }
+        site.protocol = value
+        start = pos + 3
+    }
+    let target = address[start..].clone()
+    let end = (try target.find("/")).ok() ?? target.len()
+    let authority = target[0..end].clone()
+    if end < target.len() { site.remote = target[end..].clone() }
+    let host = authority.clone()
+    if (try std.text.rfind(authority, "@")).ok() is .Some(at) {
+        let user = authority[0..at].clone()
+        let n = (try user.find(":")).ok() ?? user.len()
+        if n > 0 { site.user = user[0..n].clone() }
+        host = authority[(at + 1)..].clone()
+    }
+    if (try std.sys.Ipv6Addr.parse(host)).is_err() && !host.ends_with("]") {
+        if (try std.text.rfind(host, ":")).ok() is .Some(colon) {
+            site.port = host[(colon + 1)..].clone()
+            if site.port.is_empty() { return false }
+            host = host[0..colon].clone()
+        }
+    }
+    site.host = host_name(host)
+    valid_network_name(site.host)
+}
+
+priv fn ini_profile(header: str, fields: std.Map<str, str>, local: str) -> Option<Site> {
+    if fields.contains_str("invalid") || header.contains("://") || header.contains("@") && header.contains(":") { return .None }
+    let path = header.replace("\\", "/")
+    let group = library_parent(path)
+    let title = if group.is_empty() { path.clone() } else { path[(group.len()+1)..].clone() }
+    if title.is_empty() { return .None }
+    let site = Site { name: title, folder: (fields.get_cloned_str("group") ?? group).replace("\\", "/"), port: "" }
+    if !ini_address(mut site, fields.get_cloned_str("address") ?? "") { return .None }
+    let options = fields.get_cloned_str("options") ?? ""
+    if !options.is_empty() {
+        let digits: [u8] = options
+        if digits.len() != 52 { return .None }
+        for c in digits { if c < '0' || c > '9' { return .None } }
+        site.active = digits[0] == '1'
+        let protocol = if digits[38] == '1' { "sftp" } else if digits[38] != '0' { return .None }
+            else if digits[14] == '0' { "ftp" } else if digits[14] == '1' { "ftps-implicit" }
+            else if digits[14] == '2' || digits[14] == '3' { "ftps" } else { return .None }
+        if site.protocol != "ftp" && site.protocol != protocol { return .None }
+        site.protocol = protocol
+    }
+    for key in ["transport", "tls"] {
+        if fields.get_cloned_str(key) is .Some(value) {
+            let .Some(protocol) = ini_transport(value) else { return .None }
+            if protocol == "ftp" { continue }
+            if site.protocol != "ftp" && site.protocol != protocol { return .None }
+            site.protocol = protocol
+        }
+    }
+    if fields.get_cloned_str("proxy") is .Some(value) && !(ini_flag(value) is .Some(false)) { return .None }
+    if fields.get_cloned_str("passive") is .Some(value) {
+        let .Some(passive) = ini_flag(value) else { return .None }
+        site.active = !passive
+    }
+    if site.protocol == "sftp" { site.active = false }
+    if fields.get_cloned_str("port") is .Some(port) {
+        if !site.port.is_empty() && port != site.port { return .None }
+        site.port = port
+    }
+    if site.port.is_empty() { site.port = "${protocol_port(site.protocol)}" }
+    if fields.get_cloned_str("user") is .Some(user) { site.user = user }
+    if fields.get_cloned_str("anon") is .Some(value) && ini_flag(value) is .Some(true) { site.user = "anonymous" }
+    if fields.get_cloned_str("remote") is .Some(value) { site.remote = value }
+    site.local = initial_local_path(fields.get_cloned_str("local") ?? "", local)
+    .Some(move site)
+}
+
+priv fn finish_ini_section(mut result: SitePreview, title: str, fields: std.Map<str, str>, local: str) {
+    if !fields.contains_str("address") { return }
+    if ini_profile(title, fields, local) is .Some(site) { result.sites.push(move site) }
+    else { result.skipped += 1 }
+}
+
+priv fn ini_profiles(text: str, local: str) -> SitePreview fails { FtpError } {
+    let invalid = FtpError { msg: "Invalid or unsupported INI site file." }
+    if text.contains("\0") || text.len() > 33554432 { fail invalid }
+    let result = SitePreview {}
+    let section = ""
+    let fields = std.Map.new<str, str>()
+    let at = 0u64
+    while at < text.len() {
+        let end = (try text[at..].find("\n")).ok() ?? (text.len() - at)
+        let line = text[at..(at + end)].trim()
+        at += end + 1
+        if line.is_empty() || line.starts_with(";") || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            if line.len() < 3 || !line.ends_with("]") { fail invalid }
+            finish_ini_section(mut result, section, fields, local)
+            fields = std.Map.new<str, str>()
+            section = line[1..(line.len() - 1)].trim()
+            continue
+        }
+        let .Ok(eq) = try line.find("=") else { fail invalid }
+        let key = ini_key(line[0..eq].trim())
+        if key.is_empty() { continue }
+        let value = line[(eq + 1)..].trim()
+        if value.is_empty() { continue }
+        if section.is_empty() { fail invalid }
+        if fields.contains_str(key) { fields.insert("invalid", "1") }
+        else { fields.insert(key, value) }
+    }
+    finish_ini_section(mut result, section, fields, local)
+    if result.sites.is_empty() && result.skipped == 0 { fail invalid }
+    result
+}

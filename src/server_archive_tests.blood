@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn test_server_order() -> ServerOrder {
+    let source = CopySite { id: 1, protocol: "ftp", host: "one.test", port: 21, user: "first",
+                            title: "First", encoding: "UTF-8" }
+    let target = CopySite { id: 2, protocol: "sftp", host: "two.test", port: 22, user: "second",
+                            title: "Second", encoding: "UTF-8" }
+    let plan = ServerPlan { source: "/from", target: "/to", route: .Automatic, opts: EngineOptions {},
+                            filters: TransferFilters {}, items: [RemoteEntry { name: "tree", is_dir: true },
+                                                                RemoteEntry { name: "other", size: 8 }] }
+    ServerOrder { source, target, plan, key: "12-34", count: 2, name: "tree" }
+}
+
+priv fn begun_record() -> CopyRecord {
+    let file = RemoteEntry { name: "item.bin", size: 456, mode: "-rw-------", stamp: .Remote("stable") }
+    CopyRecord { path: "/from/tree/item.bin", kind: "started", stage: ".miftp-56-78.part",
+                 selection: .Some(save_selection(file)) }
+}
+
+test "Server journal confines recovery to selected names and the recorded folder tree" {
+    let names = std.Map.new<str, bool>()
+    names.insert("tree", true)
+    names.insert("other", false)
+    let order = test_server_order()
+    let receipt = ServerReceipt {}
+    for path in ["/from/extra", "/from/tree", "/from/other/item", "/from/tree/item", "/from/tree/../file",
+                 "/from/tree/C:/file", "/from/tree\\dir", "/from/./tree", "/from2/other", "other", "/from//tree"] {
+        let record = CopyRecord { kind: "file", path: path.clone() }
+        assert !restore_copy_record(mut receipt, move record, order.plan, names)
+    }
+    assert !restore_copy_record(mut receipt, begun_record(), order.plan, names)
+    let folder = CopyRecord { path: "/from/tree", kind: "folder", unique: "root" }
+    assert restore_copy_record(mut receipt, move folder, order.plan, names)
+    for stage in ["normal", "../another", ".miftp-12/34.part", ".miftp-.part", ".miftp-1-2.part/other"] {
+        let bad = begun_record()
+        bad.stage = stage.clone()
+        assert !restore_copy_record(mut receipt, move bad, order.plan, names)
+    }
+    let changed = begun_record()
+    changed.path = "/from/tree/changed"
+    assert !restore_copy_record(mut receipt, move changed, order.plan, names)
+    assert restore_copy_record(mut receipt, begun_record(), order.plan, names)
+    let conflict = begun_record()
+    conflict.stage = ".miftp-98-76.part"
+    assert !restore_copy_record(mut receipt, move conflict, order.plan, names)
+    assert receipt.partial is .Some(staged) && staged.target == "/to/tree/item.bin" &&
+           staged.stage == "/to/tree/.miftp-56-78.part" && staged.original.stamp == .Remote("stable")
+    let done = CopyRecord { path: "/from/tree/item.bin", kind: "file" }
+    assert restore_copy_record(mut receipt, done.clone(), order.plan, names)
+    assert receipt.partial is .None && receipt.files.contains_str("/from/tree/item.bin")
+    assert !restore_copy_record(mut receipt, move done, order.plan, names)
+    let invalid = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let proof = ConvertedCopy { size: 7, source: invalid.clone(), saved: invalid }
+    let damaged = CopyRecord { path: "/from/other", kind: "file", text: .Some(move proof) }
+    assert !restore_copy_record(mut receipt, move damaged, order.plan, names)
+}
+
+priv fn copy_roundtrip(root: str) needs { std.sys.Fs } {
+    let name = "$root/queue.json.servers"
+    let row = test_server_order()
+    let manifest = std.json.encode(SavedCopyQueue { version: 1, orders: [saved_copy_order(row)] })
+    let log = "$name.12-34.0.log"
+    let folder = std.json.encode(CopyRecord { path: "/from/tree", kind: "folder", unique: "tree" })
+    let completed = std.json.encode(CopyRecord { path: "/from/other", kind: "file" })
+    let started = std.json.encode(begun_record())
+    let records = "$folder\n$completed\n$started\n"
+    let s = fixture()
+    assert (try std.sys.Fs.write_atomic(log, "$records{")).is_ok()
+    assert restore_copy_queue(mut s, name, manifest)
+    assert s.copies.queue.len() == 1
+    assert s.copies.queue[0].state is .Stopped && !s.copies.pending
+    assert s.copies.queue[0].source.id == 0 && s.copies.queue[0].target.id == 0
+    assert s.copies.queue[0].receipt.attempts == 1 && s.copies.queue[0].receipt.partial is .Some(_)
+    assert s.copies.queue[0].receipt.files.contains_str("/from/other")
+    let discard = std.json.encode(CopyRecord { path: "/from/tree/item.bin", kind: "discard" })
+    assert (try std.sys.Fs.write_atomic("$name.12-34.1.log", "$discard\n")).is_ok()
+    assert restore_copy_queue(mut s, name, manifest)
+    assert s.copies.queue[0].receipt.attempts == 2 && s.copies.queue[0].receipt.partial is .None
+    // A torn last line may be ignored. A broken committed line, invalid
+    // manifest or duplicate order must leave the previous state intact.
+    assert (try std.sys.Fs.write_atomic(log, "$records{\n")).is_ok()
+    assert !restore_copy_queue(mut s, name, manifest)
+    assert (try std.sys.Fs.write_atomic(log, records)).is_ok()
+    let duplicate = SavedCopyQueue { version: 1, orders: [saved_copy_order(row), saved_copy_order(row)] }
+    assert !restore_copy_queue(mut s, name, std.json.encode(duplicate))
+    row.plan.target = "/unsafe/../to"
+    assert restore_copy_order(saved_copy_order(row), name) is .None
+    assert s.copies.queue.len() == 1 && s.copies.queue[0].receipt.attempts == 2
+}
+
+test "Server journal accepts a torn tail and refuses corruption without starting a restored transfer" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-server-log") { root =>
+            copy_roundtrip(root)
+        }).is_ok()
+    }
+}

@@ -1,0 +1,269 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// The queue only keeps a receipt for names created by this run. On
+// retry, compare completed files by content before skipping them. Never
+// adopt a pre-existing file merely because its length looks plausible.
+priv struct ServerReceipt {
+    attempts: u64 = 0
+    partial: Option<InterruptedCopy> = .None
+    files: std.Set<str> = std.Set.new<str>()
+    converted: std.Map<str, ConvertedCopy> = std.Map.new<str, ConvertedCopy>()
+    folders: std.Map<str, EntryStamp> = std.Map.new<str, EntryStamp>()
+}
+
+@derive(std.Json)
+priv struct ConvertedCopy {
+    size: u64
+    source: str
+    saved: str
+}
+
+priv struct ServerRun {
+    ticket: u64
+    source: SolJob
+    target: SolJob
+    plan: ServerPlan
+    receipt: ServerReceipt
+    order: (Column, bool)
+}
+
+priv struct ServerDone {
+    ticket: u64
+    retry: Vec<RemoteEntry> = []
+    totals: CopyTotals = CopyTotals {}
+    receipt: ServerReceipt = ServerReceipt {}
+    refresh: Option<Browser> = .None
+    error: str = ""
+}
+
+priv fn server_selection(name: str) -> bool {
+    // A second server can interpret Windows path separators and drives.
+    listing_name(name) && !name.contains("\\") && !name.contains(":") && valid_setting(name)
+}
+
+priv fn check_server_item(item: RemoteEntry) fails { FtpError } {
+    if !server_selection(item.name) { fail FtpError { msg: "Unsupported name for server transfer: ${item.name}" } }
+    if item.is_symlink { fail FtpError { msg: "Cannot copy a symbolic link: ${item.name}" } }
+    if !item.is_dir && !item.size_known { fail FtpError { msg: "Cannot confirm the size of ${item.name}" } }
+}
+
+priv fn server_tree(mut from: FtpClient, move root: FileNode, dest: str, exclusions: Exclusions, mut totals: CopyTotals,
+                    mut bytes: u64, receipt: ServerReceipt) -> Vec<FileNode>
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let base = root.path.len() + 1
+    let todo: Vec<FileNode> = [move root]
+    let nodes: Vec<FileNode> = []
+    while move (try todo.pop()) is .Ok(node) {
+        if std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+        check_server_item(node.entry)?
+        if node.entry.is_dir {
+            recheck_remote_change(mut from, node, false)?
+            let entries = from.list_dir(node.path)?
+            recheck_remote_change(mut from, node, false)?
+            let seen = std.Set.new<str>()
+            // The journal has one interrupted stage per order. On resume,
+            // follow its ancestors first even if the listing order changed.
+            let next: Option<u64> = .None
+            for entry in move entries {
+                if !server_selection(entry.name) || !seen.insert(entry.name.clone()) {
+                    fail FtpError { msg: "Invalid or duplicate name in ${node.path}" }
+                }
+                let child = join_remote_path(node.path, entry.name)
+                if excluded(exclusions, child[base..], entry.is_dir) { totals.skipped += 1; continue }
+                // Only create paths the recovery journal can represent on
+                // both servers. Reject an entire tree before creating it.
+                if child.len() > 4096 || dest.len() + (child.len() - base + 1) > 4096 {
+                    fail FtpError { msg: "Folder path too long: $child" }
+                }
+                if receipt.partial is .Some(pending) && move_inside(child, pending.source) {
+                    next = .Some(todo.len())
+                }
+                todo.push(FileNode { path: move child, entry: move entry })
+            }
+            if next is .Some(index) {
+                if index + 1 < todo.len() { todo.swap(index, todo.len() - 1) }
+            } else if receipt.partial is .Some(pending) && move_inside(node.path, pending.source) {
+                fail FtpError { msg: "The interrupted file is no longer in the source folder." }
+            }
+        } else if !receipt.files.contains_str(node.path) { bytes = add_size(bytes, node.entry.size) }
+        nodes.push(move node)
+    }
+    nodes
+}
+
+priv fn server_folder(mut to: FtpClient, item: FileNode, target: str, mut receipt: ServerReceipt, log: CopyLog)
+    needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    require_remote_folder(mut to, parent_remote_dir(target))?
+    let previous = (try receipt.folders.get(item.path)).ok()
+    if previous is .None {
+        require_remote_absent(mut to, target)?
+        to.make_dir(target)?
+    }
+    let .Some(confirmed) = move remote_child(mut to, target, false)? else {
+        fail FtpError { msg: "Cannot find the new folder at $target" }
+    }
+    if !confirmed.is_dir || confirmed.is_symlink ||
+       (previous is .Some(id) && id is .Remote(_) && id != confirmed.stamp) {
+        fail FtpError { msg: "Destination folder changed: $target" }
+    }
+    if access_bits(item.entry.mode) is .Some(source) {
+        let actual = access_bits(confirmed.mode)
+        if actual is .None && (source & 0o755) != 0o755 {
+            fail FtpError { msg: "Cannot verify folder permissions: $target" }
+        }
+        if actual is .Some(bits) && bits != (bits & source) {
+            // Narrow newly-created folders before copying any children.
+            // On retry never change access to a pre-existing destination.
+            if previous is .Some(_) { fail FtpError { msg: "Destination permissions changed: $target" } }
+            set_upload_access(mut to, target, bits & source)?
+            let .Some(updated) = move remote_child(mut to, target, false)? else {
+                fail FtpError { msg: "Cannot verify folder permissions: $target" }
+            }
+            if !updated.is_dir || updated.is_symlink || access_bits(updated.mode) != .Some(bits & source) ||
+               updated.stamp != confirmed.stamp {
+                fail FtpError { msg: "Destination folder changed: $target" }
+            }
+        }
+    }
+    if previous is .None {
+        let record = CopyRecord { path: item.path.clone(), kind: "folder", unique: listing_unique(confirmed) }
+        receipt.folders.insert(item.path.clone(), move confirmed.stamp)
+        record_server_copy(log, record)?
+    }
+}
+
+priv fn resume_server_file(mut from: FtpClient, mut to: FtpClient, item: FileNode, target: str, slots: TransferSlots,
+                           receipt: ServerReceipt)
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    require_remote_folder(mut to, parent_remote_dir(target))?
+    let saved = checked_server_entry(mut to, target)?
+    let n = item.entry.size
+    let slot = FileMeter {}
+    let conversion = receipt.converted.get_view_str(item.path)
+    let size = if conversion is .Some(c) { c.size } else { n }
+    if saved.size != size { fail FtpError { msg: "Completed file changed. Left unchanged: $target" } }
+    let original = hash_remote_size(mut from, item.path, .Some(n), slots, slot)?
+    let copy = hash_remote_size(mut to, target, .Some(size), slots, slot)?
+    let valid = if conversion is .Some(c) { original == c.source && copy == c.saved } else { original == copy }
+    if !valid || checked_server_entry(mut to, target)? != saved {
+        fail FtpError { msg: "Completed file changed. Left unchanged: $target" }
+    }
+    recheck_remote_change(mut from, item, false)?
+}
+
+priv fn copy_between_servers(mut from: FtpClient, mut to: FtpClient, plan: ServerPlan, mut result: ServerDone,
+                             watch: CopyWatch)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if plan.items.is_empty() || !valid_copy_path(plan.source) || !valid_copy_path(plan.target) {
+        fail FtpError { msg: "Select files and a destination folder." }
+    }
+    if from.cfg.host == to.cfg.host && from.cfg.port == to.cfg.port {
+        fail FtpError { msg: "Use Copy and Paste for folders on the same server." }
+    }
+    if plan.route is .Direct {
+        let reason = direct_unavailable(from.cfg, to.cfg, false, plan.opts)
+        if !reason.is_empty() { fail FtpError { msg: "Direct copy unavailable. $reason" } }
+    }
+    require_remote_folder(mut from, plan.source)?
+    require_remote_folder(mut to, plan.target)?
+    let slots = transfer_slots(1)
+    update_limits(slots, plan.opts)
+    let filters = compile_exclusions(plan.filters)
+    let names = std.Set.new<str>()
+    let space = storage(mut to, plan.target)?
+    let log = start_copy_log(plan.log_prefix, mut result.receipt)?
+    defer close_copy_log(move log)
+    if !plan.resume && result.receipt.partial is .Some(pending) {
+        record_server_copy(log, CopyRecord { path: pending.source.clone(), kind: "discard" })?
+        result.receipt.partial = .None
+    }
+    let bytes = 0u64
+    for i in 0..plan.items.len() {
+        let entry: view RemoteEntry = plan.items[i]
+        check_server_item(entry)?
+        if !names.insert(entry.name.clone()) { fail FtpError { msg: "Duplicate selection: ${entry.name}" } }
+        let source = join_remote_path(plan.source, entry.name)
+        let dest = join_remote_path(plan.target, entry.name)
+        if !valid_copy_path(source) || !valid_copy_path(dest) {
+            fail FtpError { msg: "This selection contains an unsupported path." }
+        }
+        let root = FileNode { path: source.clone(), entry: plan.items[i].clone() }
+        watch.pulse.with { mut pulse =>
+            pulse.index = i
+            pulse.phase = .Checking
+            pulse.path = source.clone()
+        }
+        // Snapshot descendants before creating anything. Two server
+        // addresses may expose the same filesystem.
+        let tree = server_tree(mut from, move root, dest, filters, mut result.totals, mut bytes, result.receipt)?
+        require_space(space, bytes, true)?
+        for node in move tree {
+            let target = "$dest${node.path[source.len()..]}"
+            watch.current.store(0, .Release)
+            watch.pulse.with { mut pulse =>
+                pulse.path = node.path.clone()
+                pulse.size = if node.entry.is_dir { 0 } else { node.entry.size }
+                pulse.phase = .Checking
+                pulse.accepted = false
+                pulse.offset = 0
+                pulse.files = result.totals.files
+                pulse.bytes = result.totals.bytes
+                pulse.reason = ""
+            }
+            recheck_remote_change(mut from, node, false)?
+            if node.entry.is_dir {
+                server_folder(mut to, node, target, mut result.receipt, log)?
+                result.totals.folders += 1
+            } else if result.receipt.files.contains_str(node.path) {
+                copy_phase(watch, .Verifying)
+                resume_server_file(mut from, mut to, node, target, slots, result.receipt)?
+                result.totals.reused += 1
+                result.totals.files += 1
+                result.totals.bytes = add_size(result.totals.bytes, node.entry.size)
+            } else {
+                let converted = copy_server_file(mut from, mut to, node, target, plan, mut result.totals,
+                                                 mut result.receipt.partial, slots, watch, mut log)?
+                let proof = CopyRecord { path: node.path.clone(), kind: "file", text: converted.clone() }
+                if move converted is .Some(c) { result.receipt.converted.insert(node.path.clone(), move c) }
+                let _ = result.receipt.files.insert(move node.path)
+                record_server_copy(log, proof)?
+            }
+        }
+    }
+    if plan.resume && result.receipt.partial is .Some(_) {
+        fail FtpError { msg: "The interrupted file is no longer in the source folder." }
+    }
+}
+
+priv fn server_login(job: SolJob, held: BrowserLogin) -> FtpClient
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if move transfer_login(job, .Some(held)) is .Some(cli) { return move cli }
+    move FtpClient.connect(job.cfg, job.feat)?
+}
+
+priv fn run_server_copy(move work: ServerRun, source_login: BrowserLogin, target_login: BrowserLogin, watch: CopyWatch)
+    -> ServerDone needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks }
+{
+    let result = ServerDone { ticket: work.ticket, receipt: move work.receipt }
+    try {
+        let from = server_login(work.source, source_login)?
+        defer FtpClient.close(move from)
+        let to = server_login(work.target, target_login)?
+        defer FtpClient.close(move to)
+        copy_between_servers(mut from, mut to, work.plan, mut result, watch)?
+        let refresh = SolReply {}
+        if (try read_remote(mut to, work.target, mut refresh)).is_ok() {
+            prepare_refresh(mut refresh, .Remote, false, (.Name, false), work.order)
+            result.refresh = move refresh.remote
+        }
+    } catch { FtpError { msg } => { result.error = msg; result.retry = move work.plan.items } }
+    result
+}

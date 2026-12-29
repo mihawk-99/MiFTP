@@ -20,6 +20,13 @@ The [desktop guide](desktop.md) covers the controls and recovery choices. Each b
 - [x] **Transfer queue** — Keep selections on the correct files through conflicts and background work. Scroll to expanded folders without walking every preceding row. Reject damaged inventories before retry.
 - [x] Repeat the final build, independent review, complete local test matrix and paired desktop measurements after integration.
 
+### December 28 · Server transfers and slower connections
+
+- [x] Keep Windows uploads, downloads and directory listings alive through 350 ms pauses. Test the configured inactivity limit and cancelling a stalled transfer. The original buffer fix is credited to [dustinlogue in PR #1](https://github.com/mihawk-99/MiFTP/pull/1).
+- [x] [Copy between connected servers](desktop.md#copy-between-servers) directly or through memory. Reject existing targets, check completed files and resume a private stage after restarting the desktop. Test reordered listings, changed prefixes and servers that ignore the restart offset.
+- [x] Keep browsing responsive across slow tabs and reuse eligible connections. [Measure large transfers](benchmarks.md#december-28--long-distance-transfers) with and without optional FTP compression.
+- [x] [Choose rules for existing files](desktop.md#rules-for-existing-files) by filename, size and age. Import saved connections from RustFXP, Total Commander and FlashFXP without importing passwords.
+
 ### December 28 · Folder scheduling and desktop previews
 
 Two optimized builds produced the same Linux executable (SHA-256 prefix `687d02910aa0`). Debug and release each passed 848 Blood tests, with 40 conditional skips. See [the isolated network results](benchmarks.md#december-28--scheduling-large-uploads) and [preview checks](packaging.md#preview-builds).

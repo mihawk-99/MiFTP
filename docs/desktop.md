@@ -37,6 +37,14 @@ Use absolute paths for custom trust and key files. SFTP defaults to `~/.ssh/know
 
 If a server changes its certificate or SSH key, verify the change independently before updating your trust files. MiFTP uses the configured file again on the next connection. For an older or imported profile with relative certificate or key paths, open **Site Manager** and choose each file by its full path before connecting. The original profile remains editable.
 
+Each tab can connect or read a folder while another tab is waiting for a server. Press **Esc** in a busy tab to cancel that read. You can switch to another tab and continue working.
+
+### Compression
+
+For a large text export, log or data file, open **Site Manager**, select the site and enable **Compression** before saving. **Ctrl+Shift+Z** toggles this setting in the site editor. The command-line equivalent is `--compress`. Compression is off by default. Files such as JPEGs, videos and ZIP archives usually gain little from it.
+
+MiFTP requests MODE Z for whole transfers when an FTP or FTPS server offers it. If the server declines, MiFTP continues with normal transfers. Restarts and byte ranges use the original byte positions. If a compressed stream is incomplete, MiFTP stops before publishing the file. SFTP uses its own protocol.
+
 ### Filename encoding
 
 Leave **Encoding** on **UTF-8** for modern servers. If an older FTP or FTPS server uses a different character set, select it in Site Manager with **Ctrl+E**, the arrow keys and **Enter**. Choose the value your server administrator recommends. MiFTP checks that names convert in both directions without losing characters. Changing the setting also changes which queued files can resume. Reconnect with the original encoding before retrying those files. SFTP uses UTF-8.
@@ -45,7 +53,9 @@ Leave **Encoding** on **UTF-8** for modern servers. If an older FTP or FTPS serv
 
 In Site Manager, [Import](import-sites.png) reads MiFTP JSON, FileZilla’s `sitemanager.xml`, or an exported FileZilla XML file. Browse, paste a path or drop the file in the dialog. Review the preview before importing. MiFTP keeps your profiles, skips exact duplicates and numbers name conflicts. It preserves [nested site folders](site-manager.md). If a FileZilla group name contains a slash or cannot form a valid folder path, MiFTP includes the group in the site name instead. Plain FTP, explicit or implicit FTPS and SFTP sites with Unix remote paths are supported. Optional TLS becomes required FTPS. Unsupported entries are counted as skipped. Check key paths, proxy and trust settings before connecting.
 
-[Export](export-sites.png) writes one selected saved site or all saved sites to a new file. Choose MiFTP JSON to retain route, agent and certificate settings, or FileZilla XML to exchange common fields. Neither format includes passwords or grants keyring access. Existing files are never replaced.
+You can also open a RustFXP version 1 site backup, a Total Commander `wcx_ftp.ini` file or a plain-text FlashFXP `Sites.dat` file. Encrypted FlashFXP files are unsupported. MiFTP ignores stored passwords and startup commands. Review the protocol, server address and folders before connecting.
+
+[Export](export-sites.png) writes one selected saved site or all saved sites to a new file. Choose **MiFTP JSON** for the fullest backup, **FileZilla XML** for common connection fields or **RustFXP JSON** for paths, data mode, compression and proxy settings. Select the intended JSON format in the dialog. All formats leave out passwords and keyring access. Existing files are never replaced.
 
 ### Proxies and passwords
 
@@ -123,6 +133,24 @@ MiFTP checks the selection and finishes reading the requested folders before sta
 - [Find files](search.png) searches the local or remote folder. Enter part of a name, or use `*` for any text and `?` for one character. Filter by type and size in KiB. Toggle subfolders and hidden items independently. Choose a result to reveal it in its parent folder.
 - [Synchronize folders](synchronize.png) compares the current trees by relative path, size and modification date. Enable SHA-256 to compare contents. Review the suggestions, click rows to change direction or skip, then choose **Queue selected**. A selected folder creates the directory. Its children have independent choices. MiFTP rechecks the plan before copying and never schedules deletions through sync.
 - **View/Edit** uses the system text editor. Local files open directly. Remote files get private working copies. In **Edit → [Files being edited](edited.png)**, reopen the copy, upload manually or enable automatic uploads on save. MiFTP checks for remote changes before replacing the original. A conflict keeps the local copy. Automatic uploads turn off on restart. **Stop watching** keeps the working copy.
+
+## Copy between servers
+
+1. Connect to the source, press **Ctrl+T**, then connect to the destination. Open the folder where the copies should go.
+2. Return to the source tab and select remote files or folders. Drag the selection onto the destination tab, or choose **Transfer → [Server transfers…](server-transfers.png)** (**Ctrl+Shift+B**).
+3. Check the destination and choose **Copy**. If you have several tabs, use the arrows to change the destination.
+
+| Route | When to use it |
+|---|---|
+| **Automatic** | Try direct transfer between compatible plain FTP servers. If the route is unavailable before the destination accepts the transfer, MiFTP can send the data through your computer. |
+| **Direct FXP** | Require the two servers to transfer data directly. Both servers must allow this. The status shows the current step because MiFTP cannot see the intervening bytes. |
+| **Through this computer** | Stream data through memory. Use this for SFTP, FTPS, proxies, active mode, compression, line ending conversion or a speed limit. Each connection keeps its own protocol. |
+
+Copies keep the originals and require new destination names. MiFTP checks for symbolic links in each selected tree before copying it. Existing targets stop the copy. For two folders on one server, use **Copy** and **Paste** instead.
+
+Open **Server transfers** to stop or retry a job. **Retry** checks previously completed files before reusing them. **Resume** is available for an interrupted binary transfer with a recorded temporary file. It compares the saved prefix with the source and verifies the completed file before renaming it. That extra reading can take time. If either server cannot resume, use **Retry** to start the unfinished file again.
+
+After a restart, unfinished jobs stay stopped. Reconnect both sites in separate tabs with the same account, protocol, port and filename encoding. Select the job and choose **Resume** or **Retry**. MiFTP saves the paths and progress separately from your passwords. Keep MiFTP open if it warns that it could not save the job.
 
 ## Transfer type
 
@@ -233,6 +261,14 @@ If the folder scan finished, MiFTP retries failed files and unfinished siblings.
 When an FTP server drops a working connection and repeatedly refuses new logins with code 421, MiFTP can stop the affected batch instead of waiting through the same delay for each file. Once the server is available, choose **Retry all**. Paused items stay paused and future transfers keep their scheduled start times.
 
 MiFTP opens valid version 1 and version 2 queues directly. If you reopen a queue in build `48b0d29`, failed items remain failed, but you may see a generic message for newer warnings about an unconfirmed rename or publication. Saving in that build replaces the detailed warning. Check the destination before retrying those files.
+
+### Rules for existing files
+
+Open **Transfer → Transfer settings → [Rules](file-rules.png)**. Leave the default on **Ask** to review conflicts that do not match an enabled rule.
+
+For example, choose **Add rule**, enter `*.jpg` under **Filename pattern**, choose **Keep both** and turn on **Enabled**. Move it above broader rules. MiFTP uses the first matching rule and ignores capitalization. You can narrow the match by the size in bytes or the age in days of the file already at the destination.
+
+Rules apply to new uploads and downloads, including files inside merged folders. A queued transfer keeps its original choices. Explicit decisions, moves, edited files, sync plans and server-to-server copies keep their own behavior.
 
 ### When a file already exists
 

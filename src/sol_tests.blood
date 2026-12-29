@@ -2055,6 +2055,58 @@ priv fn preview_listing(mut s: SolState) {
     log_line(mut s, false, tr_value(s, "Directory listing of %1 successful", s.remote.path))
 }
 
+test "Server transfer and file rule previews keep the same selection out of the queue twice" {
+    provide { Sol, std.sys.Host } {
+        let art = load_art()
+        defer drop_art(art)
+        let s = fixture()
+        preview_server(mut s)
+        s.cfg.host = "archive.example.org"
+        s.cfg.protocol = "sftp"
+        s.cfg.port = 22
+        s.remote.path = "/incoming"
+        preview_listing(mut s)
+        new_tab(mut s)
+        blur(mut s)
+        preview_server(mut s)
+        s.cfg.protocol = "ftps"
+        s.cfg.host = "studio.example.org"
+        s.remote.path = "/projects"
+        s.remote.items = [
+            RemoteEntry { name: "Footage", is_dir: true, modify: "20261104140000", mode: "0755" },
+            RemoteEntry { name: "Photos", is_dir: true, modify: "20261103095100", mode: "0755" },
+            RemoteEntry { name: "credits.txt", size: 3248, modify: "20261105163800", mode: "0644" },
+        ]
+        preview_listing(mut s)
+        mark(mut s.remote, 0)
+        show_server_copies(mut s)
+        assert s.copies.destination == 0 && s.cfg.host == "studio.example.org"
+        server_action(mut s, .ServerCopies(.Route(.Direct)))
+        server_action(mut s, .ServerCopies(.Start))
+        assert s.copies.queue.is_empty() && !s.copies.message.is_empty()
+        server_action(mut s, .ServerCopies(.Route(.Automatic)))
+        server_action(mut s, .ServerCopies(.Start))
+        assert s.copies.queue.len() == 1 && s.copies.pending
+        server_action(mut s, .ServerCopies(.Start))
+        assert s.copies.queue.len() == 1 && !s.copies.message.is_empty()
+        s.copies.message = ""
+        s.copies.ticket = 1
+        s.copies.queue[0].state = .Running
+        s.copies.pulse = CopyPulse { phase: .Relay, path: "/projects/Footage/Sunrise.mov", size: 2147483648, files: 3 }
+        s.copies.current = 377487360
+        s.copies.elapsed = 8000000000
+        let _ = sample_frame(art, 1160, 740, s, "server-transfers")
+        french_frame(art, 1160, 740, s, "server-transfers")
+        s.copies = ServerCopies {}
+        s.dialog_focus = .None
+        s.page = .Settings
+        s.settings_tab = .Rules
+        s.filters.rules = [ExistingRule { mask: "*.jpg", action: "copy" }]
+        let _ = sample_frame(art, 1160, 740, s, "file-rules")
+        french_frame(art, 1160, 740, s, "file-rules")
+    }
+}
+
 test "Desktop explorer previews" {
     provide { Sol, std.sys.Host } {
         let art = load_art()

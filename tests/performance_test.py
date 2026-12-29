@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
 SOCKET_BUDGET = 14000
 # One-way latency in microseconds and aggregate link capacity in Mbit/s.
-LINKS = {"lan": (500, 1000), "wan": (20000, 100)}
+LINKS = {"lan": (500, 1000), "wan": (20000, 100), "longhaul": (50000, 1000), "routed": (50000, 1000)}
 TLS_CASES = {"ftps", "ftps-large", "ftpsdelay", "ftpssingle"}
 RECOVERED = {"recovered", "recovered-delay"}
 SELECTED_DATES = {"selection-dates", "selection-dates-medium", "selection-dates-wide"}
@@ -51,6 +51,8 @@ CASES = {"wide": (4200, 8192, 0, 0), "small": (300, 8192, 0, 0), "delay": (16, 8
          "single": (1, 8192, .04, 0), "onefolder": (1, 8192, .04, 0),
          # Each large workload has a short final chunk after full buffers.
          "large": (1, 128 * MIB + 11, 0, 0), "parallel": (16, 8 * MIB + 13, 0, 0),
+         "large-file": (1, 128 * MIB + 11, 0, 0),
+         "structured": (1, 128 * MIB + 11, 0, 0),
          "burst": (32, 4 * MIB + 17, 0, 0),
          "sparse-2": (80, 8192, .01, 0), "sparse-3": (120, 8192, .01, 0),
          "sparse": (40, 8192, .01, 0), "sparse-4": (160, 8192, .01, 0),
@@ -128,8 +130,17 @@ def shape_link(name, parent_net, command):
     tc = shutil.which("tc", path="/usr/sbin:/usr/bin")
     if not tc:
         raise RuntimeError("Missing iproute2 tc in the sandbox")
+    limit = "4096"
+    if name == "routed":
+        # Compare jumbo loopback segments with conventional Ethernet MTU.
+        # Allow a full bandwidth-delay product in both directions.
+        ip = shutil.which("ip", path="/usr/sbin:/usr/bin")
+        if not ip:
+            raise RuntimeError("Missing iproute2 ip in the sandbox")
+        subprocess.run([ip, "link", "set", "dev", "lo", "mtu", "1500"], check=True)
+        limit = "20000"
     subprocess.run([tc, "qdisc", "add", "dev", "lo", "root", "netem", "delay", f"{latency}us",
-                    "rate", f"{rate}mbit", "limit", "4096"], check=True)
+                    "rate", f"{rate}mbit", "limit", limit], check=True)
     # Run the desktop as an ordinary user in a child user namespace. Its
     # processes cannot alter the link in the outer sandbox. Drop even the
     # capability bounding set before starting any client or test driver.
@@ -314,7 +325,7 @@ def process_endpoint(remote, stats, count, nagle, scaled, delay, folders):
 
 
 @contextmanager
-def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, scaled=False):
+def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, scaled=False, mode_z=False):
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import ThrottledDTPHandler
     from pyftpdlib.ioloop import IOLoop
@@ -341,6 +352,10 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, 
     else:
         from pyftpdlib.handlers import FTPHandler as Handler
 
+    if mode_z:
+        from compression_test import compressed_handler
+        Handler = compressed_handler(Handler)
+
     class FTP(Handler):
         authorizer = DummyAuthorizer()
         if case in TLS_CASES:
@@ -357,6 +372,7 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, 
                 super().on_disconnect()
 
         def on_connect(self):
+            super().on_connect()
             if nagle:
                 # Coalesce short control replies until the previous bytes
                 # are acknowledged. Leave the data sockets unchanged.
@@ -482,6 +498,8 @@ def endpoint(remote, stats, delay, rate, case, wait_refresh=False, nagle=False, 
         thread.join(timeout=2)
         if thread.is_alive():
             raise RuntimeError("Private FTP server did not exit")
+        if mode_z:
+            stats["compressed_bytes"] = sum(FTP.wire)
 
 
 def filezilla(home, local, port, workers):
@@ -574,7 +592,7 @@ def miftp(client, home, local, port, workers, upload, cli, ftps, verify=False, s
 
 
 def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, verify=False, nagle=False,
-          process_server=False, action=False, wide=CASES["wide"], subfolders=0, link=None):
+          process_server=False, action=False, wide=CASES["wide"], subfolders=0, link=None, compression=()):
     home = root / "home"
     local, remote = home / "local", root / "ftp"
     local.mkdir(parents=True)
@@ -590,11 +608,12 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     source, target = (local, remote) if upload else (remote, local)
     recovered = case in RECOVERED
     selection = recovered or case == "selection" or case in SELECTED_DATES
-    if not selection and case != "single":
+    single = case in ("single", "large-file")
+    if not selection and not single:
         (source / "payload").mkdir()
     if case in ("private", "partial", "replace"):
         (target / "payload").mkdir()
-    names = ["payload"] if case == "single" else [f"payload/{i:06d}.bin" for i in range(count)]
+    names = ["payload"] if single else [f"payload/{i:06d}.bin" for i in range(count)]
     if selection:
         names = [f"{i:06d}.bin" for i in range(count)]
     if case == "nested":
@@ -618,7 +637,16 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     previous = {}
     for i in range(count):
         filename = source / names[i]
-        filename.write_bytes(hashlib.shake_256(str(i).encode()).digest(sizes[i]))
+        if case == "structured":
+            # Each JSON line mixes unique random identifiers and recurring
+            # field names. Keep the generated file identical across clients.
+            with filename.open("wb") as f:
+                for row in range((sizes[i] + 63) // 64):
+                    ident = hashlib.blake2s(str(row).encode(), digest_size=12).hexdigest()
+                    f.write(('{"category":"orders","id":"' + ident + '","value":1}\n').encode())
+                f.truncate(sizes[i])
+        else:
+            filename.write_bytes(hashlib.shake_256(str(i).encode()).digest(sizes[i]))
         os.utime(filename, (1600000000 + i, 1600000000 + i))
         if recovered:
             existing = target / names[i]
@@ -638,6 +666,10 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
     if link:
         latency, mbps = LINKS[link]
         timeout += int((transfers + 2 * subfolders + 16) * 24 * latency / 1e6 + 16 * sum(sizes) / (mbps * 1e6))
+        # An older FTPS receiver can still be advancing one small TCP
+        # window per round trip. Measure its full time, including tails.
+        if link in ("longhaul", "routed") and case == "ftps-large":
+            timeout = max(timeout, 210)
     if case == "wide" and delay:
         timeout += int(delay * (12 * count + 24 * subfolders))
     if verify:
@@ -656,7 +688,7 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             timing["command_delay_ms"] = delay * 1000
         server = process_endpoint(remote, stats, count, nagle, scaled, delay, subfolders)
     else:
-        server = endpoint(remote, stats, delay, rate, case, wait_refresh, nagle, scaled)
+        server = endpoint(remote, stats, delay, rate, case, wait_refresh, nagle, scaled, bool(compression))
     with server as (port, collect):
         fz = client == "FileZilla"
         cmd = (filezilla(home, local, port, workers) if fz else
@@ -667,6 +699,8 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
             env["HOME"] = str(local)
         if policy != "overwrite":
             cmd.insert(1, "--" + policy)
+        if client in compression:
+            cmd.insert(1, "--compress")
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
         started = time.perf_counter()
         child = subprocess.Popen(cmd, env=env, cwd=local, stdout=subprocess.PIPE if cli else None)
@@ -852,6 +886,10 @@ def trial(root, client, case, workers, upload, cli, policy, wait_refresh=False, 
         end = stats["published"] if upload else stats["last"]
         timing["action_s"] = round(end - pressed, 6)
         timing["setup_s"] = round(stats["first"] - pressed, 6)
+    if compression:
+        if bool(stats["compressed_bytes"]) != (client in compression):
+            raise AssertionError("Unexpected compression negotiation")
+        timing["compressed_bytes"] = stats["compressed_bytes"]
     return dict(client=client, case=case, direction="upload" if upload else "download", policy=policy,
                 files=count, bytes=sum(sizes), seconds=round(seconds, 6), files_s=round(count / seconds, 2),
                 mib_s=round(sum(sizes) / MIB / seconds, 2), workers=workers,
@@ -896,7 +934,8 @@ def inside(opts):
             else:
                 record = trial(Path(tmp), client, case, opts["workers"], direction == "upload", opts["cli"],
                                opts["policy"], opts["wait_refresh"], opts["verify"], opts["nagle"],
-                               opts["process_server"], opts["action"], opts["wide"], opts["wide_folders"], link)
+                               opts["process_server"], opts["action"], opts["wide"], opts["wide_folders"], link,
+                               opts.get("compression", ()))
             record.update(profile)
             print(json.dumps(record), flush=True)
 
@@ -951,7 +990,9 @@ def main():
                       help="Enable MiFTP SHA-256 verification and include readback in transfer times")
     args.add_argument("--process-server", action="store_true",
                       help="Give each plain FTP session its own server process in smoke, small or wide")
-    args.add_argument("--link", choices=LINKS, help="Isolated netem profile: lan (1 ms RTT, 1 Gbit/s) or wan (40 ms RTT, 100 Mbit/s)")
+    args.add_argument("--link", choices=LINKS, help="Isolated netem round trip and rate: lan 1 ms/1 Gbit, wan 40 ms/100 Mbit, longhaul 100 ms/1 Gbit, routed 100 ms/1 Gbit at MTU 1500")
+    args.add_argument("--compress-client", metavar="BASENAME", action="append", default=[],
+                      help="Enable MODE Z for this MiFTP binary, advertising it to all clients")
     args.add_argument("--nagle", action="store_true",
                       help="Enable Nagle's algorithm on the server's FTP control sockets")
     args.add_argument("--case", choices=CASES, action="append")
@@ -991,9 +1032,9 @@ def main():
                                 opts.verify or opts.wait_refresh):
         args.error("--process-server requires --case smoke, small or wide without --verify or --wait-refresh")
     folders = {"smoke", "delay", "small", "wide", "large", "parallel", "burst", "limited", "nested", "mixed",
-               "onefolder", *LEAF_WIDTH}
+               "onefolder", "structured", "large-file", "ftps-large", *LEAF_WIDTH}
     if opts.action and (opts.cli or opts.verify or not set(opts.case or []) <= folders):
-        args.error("--action requires a plain FTP desktop folder without --verify")
+        args.error("--action requires a supported desktop file or folder trial without --verify")
     if opts.restart_after is not None:
         if (opts.case != ["wide"] or opts.direction != ["upload"] or not opts.no_filezilla or opts.cli or
                 opts.action or opts.verify or opts.process_server or opts.nagle or opts.wide_bytes is not None):
@@ -1056,7 +1097,12 @@ def main():
             args.error("Provide executable paths with unique basenames")
         clients.append(path.name)
         binds += ["--ro-bind", path.resolve(), "/clients/" + path.name]
+    if opts.compress_client and (not opts.case or not set(opts.case) <= {"structured", "large", "parallel", "ftps-large"}
+                                 or not (opts.action or opts.cli) or not opts.no_filezilla
+                                 or not set(opts.compress_client) <= set(clients)):
+        args.error("--compress-client needs a named MiFTP binary, --no-filezilla, --action or --cli, and a large-file case")
     data = dict(clients=clients, action=opts.action, workers=opts.workers, runs=opts.runs, cli=opts.cli, policy=opts.policy,
+                compression=opts.compress_client,
                 process_server=opts.process_server, link=opts.link, wide=(count, size, delay, rate), wide_folders=opts.wide_folders,
                 restart_after=opts.restart_after,
                 wait_refresh=opts.wait_refresh, verify=opts.verify, nagle=opts.nagle,
@@ -1082,6 +1128,9 @@ def main():
                    "--ro-bind", modules, "/deps", "--bind", output, "/out", *binds]
         if opts.process_server:
             command += ["--tmpfs", "/dev/shm"]
+        if opts.compress_client:
+            for module in ("compression_test.py", "integrity_test.py"):
+                command += ["--ro-bind", Path(__file__).with_name(module).resolve(), "/scripts/" + module]
         if opts.restart_after:
             for name in ("folder_upload", "restart", "scale", "e2e"):
                 module = f"{name}_test.py"

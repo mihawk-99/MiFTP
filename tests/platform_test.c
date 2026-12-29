@@ -186,6 +186,15 @@ static void check_timeout(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0);
+#ifdef __linux__
+    const int mb = 1024 * 1024;
+    assert(miftp_buffer_size(1000, 32 * mb, 32 * mb, mb) == 0);
+    assert(miftp_buffer_size(50000, 256 * 1024, 32 * mb, mb) == 0);
+    assert(miftp_buffer_size(50000, 64 * mb, 64 * mb, mb) == 0);
+    assert(miftp_buffer_size(50000, 64 * mb, 32 * mb, 48 * mb) == 0);
+    assert(miftp_buffer_size(50000, 16 * mb, 32 * mb, mb) == 16 * mb);
+    miftp_bulk_receiver(fd);
+#endif
 #if defined(__linux__) && defined(TCP_QUICKACK)
     // A fresh socket cannot race with incoming data resetting this hint.
     int quick = 0;

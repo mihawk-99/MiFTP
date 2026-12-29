@@ -90,8 +90,13 @@ priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, s
         return 0
     }
     let finished = file.outcome == FILE_OK || file.outcome == FILE_SKIPPED
+    if selection is .Some(group) && use_existing_rules(group) && !item.copy_guard && file.outcome != FILE_OK {
+        let name = if upload { basename_of(item.remote_path) } else { basename_of(item.local_path) }
+        item.choice = existing_decision(group.filters, name, target_size ?? 0, target_ns, group.rules_utc)
+        if file.outcome == FILE_SKIPPED || item.choice is .Skip { return FILE_SKIPPED }
+    }
     let same_size = target_size == source_size
-    if opts.conflict is .Newer && source_ns is .Some(src) && target_ns is .Some(dst) &&
+    if (opts.conflict is .Newer || item.choice is .Newer) && source_ns is .Some(src) && target_ns is .Some(dst) &&
        whole_seconds(src) <= whole_seconds(dst) && file.outcome != FILE_OK { return FILE_SKIPPED }
     if !opts.verify_sha256 && same_size {
         if opts.conflict is .SkipSameSize && file.outcome != FILE_OK { return FILE_SKIPPED }
@@ -119,7 +124,8 @@ priv fn revalidate_file(mut cli: FtpClient, queue: std.sync.Mutex<ReadyFiles>, s
         confirm_equal_file(mut cli, item, before, remote_ns, mode, slots, slot)?
         return if finished { file.outcome } else { FILE_SKIPPED }
     }
-    if !finished && source_ns is .Some(src) && target_ns is .Some(dst) &&
+    if !finished && file.copy_number is .None && !item.copy_guard && !(item.choice is .KeepBoth) &&
+       source_ns is .Some(src) && target_ns is .Some(dst) &&
        whole_seconds(src) > whole_seconds(dst) {
         // Keep the destination observed before comparison. A worker can
         // start much later, after an edit that still predates the source.

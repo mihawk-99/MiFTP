@@ -95,6 +95,38 @@ class SiteLibraryTest(DesktopTest):
         self.assertEqual(xml.findtext(".//Server/Host"), "node3.invalid")
         self.assertEqual(len(xml.findall(".//Folder")), 2)
 
+    def test_compression_setting_and_rustfxp_export(self):
+        width, height = self.start(1152, 768, 1)
+        self.x, self.y = (width - 876) / 2, (height - 565) / 2
+        self.key("Escape", "ctrl+s", "ctrl+f")
+        self.tool("type", "node3")
+        self.key("Return")
+        self.click(791, 442)
+        self.capture("sites-compression")
+        self.key("ctrl+s")
+        self.key("ctrl+s", "ctrl+f")
+        self.tool("type", "node3")
+        self.key("Return")
+        self.click(189, 527)
+        self.click(363, 335)
+        self.click(592, 221)
+        self.capture("sites-rustfxp")
+        self.click(703, 490)
+        path = self.home / "rustfxp-sites.json"
+        for _ in range(100):
+            if path.exists():
+                break
+            time.sleep(.05)
+        backup = json.loads(path.read_bytes())
+        self.assertEqual((backup["format"], backup["version"]), ("rustfxp-sites-backup", 1))
+        site, = backup["sites"]
+        self.assertEqual(site["host"], "node3.invalid")
+        self.assertTrue(site["use_mode_z"])
+        self.assertFalse({"pass", "pass_protected", "keyring"} & site.keys())
+        self.key("Escape")
+        saved = self.quit_and_read_sites()
+        self.assertEqual([s["host"] for s in saved if s.get("compress")], ["node3.invalid"])
+
     def test_search_and_favorites(self):
         width, height = self.start(1600, 1000, 1)
         self.x, self.y = (width - 876) / 2, (height - 565) / 2

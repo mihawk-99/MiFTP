@@ -32,7 +32,6 @@ test "Upload schedule prefers a verified sibling without reordering other work" 
     assert pop_ready(mut ready, "group32") is .Some(first) && first.child_index == 0
     assert pop_ready(mut ready, "group32") is .Some(sibling) && sibling.child_index == 32
     assert pop_ready(mut ready, "group3") is .Some(next) && next.child_index == 3
-    assert ready.skipped.is_empty()
     for i in 1..35 {
         if i == 3 || i == 32 { continue }
         assert pop_ready(mut ready, "") is .Some(file) && file.child_index == i
@@ -57,6 +56,23 @@ test "Upload schedule respects other rows and suspended, restored or retried chi
         assert pop_ready(mut ready, "desired") is .Some(first) && first.child_index == 0
         assert pop_ready(mut ready, "") is .Some(next) && next.child_index == 1
         assert pop_ready(mut ready, "desired") is .Some(last) && last.child_index == 2
-        assert ready.files.is_empty() && ready.skipped.is_empty()
+        assert ready.files.is_empty()
     }
+}
+
+test "Upload sibling dispatch keeps each lane ordered across refills and retries" {
+    let ready = ReadyFiles {}
+    for i in 0..513 { ready.files.push_back(scheduled_sibling(i, "group${i%8}")) }
+    for i in 0..512 {
+        let expected = (i/8)*8 + 7 - i%8
+        if i%23 == 0 {
+            let retry = scheduled_sibling(9000+i, "retry")
+            retry.login_retries = 1
+            ready.files.push_front(move retry)
+            assert pop_ready(mut ready, "group${expected%8}") is .Some(first) && first.child_index == 9000+i
+        }
+        assert ready.files.len() == 513-i
+        assert pop_ready(mut ready, "group${expected%8}") is .Some(selected) && selected.child_index == expected
+    }
+    assert pop_ready(mut ready, "") is .Some(last) && last.child_index == 512 && ready.files.is_empty()
 }

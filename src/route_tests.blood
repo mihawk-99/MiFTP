@@ -82,3 +82,92 @@ test "SSH agent mode is explicit and separate from saved password and key logins
         assert !parse_options(["--ssh-agent", "--identity", "/tmp/key", "ls"]).error.is_empty()
     }
 }
+
+test "MODE Z is per-site, optional and limited to FTP connections" {
+    assert !parse_options(["ls"]).cfg.compress
+    assert parse_options(["--compress", "ls"]).cfg.compress
+    assert !parse_options(["--sftp", "--compress", "ls"]).error.is_empty()
+    assert !parse_options(["--compress", "--sftp", "ls"]).error.is_empty()
+    assert parse_feat("211-Features\n mode z level=1..9\n211 End").mode_z
+    assert !parse_feat("211-Features\n MODE ZIP\n ZLIB\n211 End").mode_z
+    let s = fixture()
+    s.cfg.compress = true
+    let site = current_site(s)
+    assert site.compress && site_config(site, "", "", false).compress
+    site.protocol = "sftp"
+    assert !site_config(site, "", "", false).compress
+}
+
+test "MODE Z Quickconnect remembers a successful choice without reusing it for SSH" {
+    provide { std.sys.Host } {
+        assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-compress") { dir =>
+            let path = "$dir/settings/compression-quickconnect.json"
+            let profile = LastConnection { host: "example.org", port: 21, user: "tester", remote: "/", keyring: false, compress: true }
+            assert save_connection(path, profile)
+            let s = SolState {}
+            load_connection(mut s, path, false)
+            assert s.cfg.compress
+            profile.protocol = "sftp"
+            profile.port = 22
+            assert save_connection(path, profile)
+            load_connection(mut s, path, false)
+            assert !s.cfg.compress && s.cfg.protocol == "sftp"
+        }).is_ok()
+    }
+}
+
+test "Directory status accepts only the exact calibrated path and complete Unix rows" {
+    let row = "-rw-r----- 1 usr grp 123 Jan 05 06:07 report.txt\n"
+    let link = "lrwxrwxrwx 1 usr grp 1 Jan 05 06:07 report -> x\n"
+    let prefix = "213-Status of \"/files\":\n"
+    let suffix = "213 End of status."
+    let ok = FtpReply { code: 213, text: "$prefix$row$link$suffix" }
+    assert status_body(ok, "/files") == .Some("$row$link")
+    assert status_body(ok, "/other") is .None
+    assert status_body(FtpReply { code: 213, text: "$prefix$suffix" }, "/files") == .Some("")
+    for body in ["missing fields\n", "$row\n", "$row$row\r\n", "$row$link-", "$row$suffix\n"] {
+        assert status_body(FtpReply { code: 213, text: "$prefix$body$suffix" }, "/files") is .None
+    }
+    assert !status_directory("/a*") && !status_directory("/a/../b")
+}
+
+test "Existing destination rules match exact inclusive boundaries in priority order" {
+    let filters = TransferFilters { fallback: "resume", rules: [
+        ExistingRule { enabled: false, action: "skip" },
+        ExistingRule { mask: "*.TÉXT", minimum: 2, maximum: 5, days: 2, action: "newer" },
+        ExistingRule { mask: "a?.*", action: "overwrite" },
+    ] }
+    assert valid_existing_rules(filters)
+    let stamp = Option.Some(1000000000i64)
+    assert existing_decision(filters, "aa.téxt", 2, stamp, 172801) is .Newer
+    assert existing_decision(filters, "aa.téxt", 5, stamp, 172801) is .Newer
+    assert existing_decision(filters, "aa.téxt", 2, stamp, 172802) is .Overwrite
+    assert existing_decision(filters, "aa.téxt", 5, .None, 172801) is .Overwrite
+    assert existing_decision(filters, "file.TÉXT", 6, stamp, 172801) is .Resume
+    assert existing_decision(filters, "file.TÉXT", 1, stamp, 172801) is .Resume
+    filters.rules[1].minimum = 6
+    assert !valid_existing_rules(filters)
+    filters.rules[1].minimum = 0
+    filters.rules[1].action = "replace everything"
+    assert !valid_existing_rules(filters)
+}
+
+test "Manual conflict choice never overrides other automatic decisions in a mixed batch" {
+    for action in [Action.IfNewer, .ResumeFile] {
+        let s = fixture()
+        let job = new_job(s, .Upload)
+        job.paths = ["/src/private.log", "/src/ordinary.txt"]
+        job.destination = "/dest"
+        job.filters.rules = [ExistingRule { mask: "*.log", action: "skip" }]
+        job.rules_utc = 1700000000
+        s.held = .Some(move job)
+        s.conflicts = ["ordinary.txt"]
+        resolve_conflict(mut s, action)
+        let .Some(ready) = move s.pending else { assert false; return }
+        assert ready.approved && use_existing_rules(ready) && ready.rules_utc == 1700000000
+        assert existing_decision(ready.filters, "private.log", 32, .None, ready.rules_utc) is .Skip
+        let decision = existing_decision(ready.filters, "ordinary.txt", 32, .None, ready.rules_utc)
+        assert (action is .ResumeFile && decision is .Resume) || (action is .IfNewer && decision is .Newer)
+        assert existing_choice(s.filters.fallback) is .Ask
+    }
+}

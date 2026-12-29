@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn server_activity(s: SolState) -> str {
+    let p: view CopyPulse = s.copies.pulse
+    let phase = tr(s, match p.phase {
+        .Opening => "Connecting…", .Checking => "Checking files…", .Direct => "Direct FXP",
+        .Relay => "Through this computer", .Verifying => "Verifying…", .Publishing => "Finishing…",
+    })
+    if p.path.is_empty() { return phase }
+    let amount = std.num.min(p.size, s.copies.current)
+    let active = if p.phase is .Relay && p.size > 0 { " · ${fmt_bytes(amount)} / ${fmt_bytes(p.size)}" }
+                 else if p.phase is .Direct { " · ${fmt_bytes(p.size)}" } else { "" }
+    // Only a relay observes payload bytes. Direct FXP has no reliable
+    // progress signal until the two servers return their final replies.
+    if p.phase is .Relay && amount > p.offset && amount < p.size && s.copies.elapsed >= 500000000 {
+        let transferred = amount - p.offset
+        let eta = transfer_eta(p.size - amount, transferred, s.copies.elapsed, s.prefs.french)
+        active.push(" · ${short_speed(transferred, s.copies.elapsed)} · $eta")
+    }
+    let done = if p.files == 0 { "" } else { "${count_label(p.files, if s.prefs.french { "fichier" } else { "file" }, s.prefs.french)} · " }
+    "$done$phase$active · ${basename_of(p.path)}"
+}
+
+priv fn server_state(s: SolState, state: CopyState) -> str {
+    tr(s, match state {
+        .Waiting => "Queued", .Running => "Transferring", .Stopping => "Stopping…",
+        .Stopped => "Stopped", .Failed => "Failed", .Finished => "Completed",
+    })
+}
+
+priv fn server_summary(s: SolState, order: ServerOrder) -> str {
+    if order.state is .Failed && !order.error.is_empty() { return order.error.clone() }
+    if (order.state is .Failed | .Stopped) && (order.source.id == 0 || order.target.id == 0) {
+        if matching_copy_tab(s, order.source) == 0 || matching_copy_tab(s, order.target) == 0 {
+            return tr(s, "Reconnect both sites to retry this transfer.")
+        }
+        return tr(s, "Both sites are connected. Ready to continue.")
+    }
+    if order.state is .Running { return server_activity(s) }
+    if !(order.state is .Finished) { return server_state(s, order.state) }
+    let t: view CopyTotals = order.totals
+    let files = count_label(t.files, if s.prefs.french { "fichier" } else { "file" }, s.prefs.french)
+    let dirs = count_label(t.folders, if s.prefs.french { "dossier" } else { "folder" }, s.prefs.french)
+    let summary = "$files · $dirs · ${fmt_bytes(t.bytes)}"
+    if t.direct > 0 { summary.push(" · ${t.direct} ${tr(s, "via FXP")}") }
+    if t.relayed > 0 { summary.push(" · ${tr(s, "Relayed")} ${t.relayed}") }
+    if t.reused > 0 { summary.push(" · ${tr(s, "Verified")} ${t.reused}") }
+    if t.resumed > 0 { summary.push(" · ${tr(s, "Resumed")} ${fmt_bytes(t.resumed)}") }
+    if t.skipped > 0 { summary.push(" · ${tr(s, "Excluded")} ${t.skipped}") }
+    summary
+}
+
+priv fn draw_server_copies(c: Canvas, v: Layout, s: SolState, mut hits: Vec<Target>) needs { Sol } {
+    let p = palette(s)
+    let r = tool_surface(c, v, s, tr(s, "Server transfers"), 756.0, 554.0)
+    let x = r.x + 20.0
+    let y = r.y + 58.0
+    let desk: view ServerCopies = s.copies
+    let i = desk.destination
+    let ready = eligible_copy_tab(s, i)
+    let count = s.remote.marked.len()
+    let chosen = if s.prefs.french { "Sélection · $count" } else { "Selected · $count" }
+    let first = if s.connected { "${to_upper_ascii(s.cfg.protocol)} · ${endpoint(s.cfg.host, s.cfg.port)}" }
+                else { tr(s, "Not connected") }
+    let other = if ready { "${to_upper_ascii(s.tabs[i].cfg.protocol)} · ${endpoint(s.tabs[i].cfg.host, s.tabs[i].cfg.port)}" }
+                else { tr(s, "Connect another tab") }
+    label(c, "${tr(s, "From")}   $first", box(x, y, 305.0, 27.0), 15.0, true, p.accent, .Left)
+    label(c, "→", box(x+312.0, y, 48.0, 27.0), 21.0, true, p.accent, .Center)
+    let width = if s.tabs.len() > 2 { 262.0 } else { 346.0 }
+    label(c, "${tr(s, "To")}   $other", box(x+370.0, y, width, 27.0), 15.0, true, p.accent, .Left)
+    ui_text(c, s.remote.path, box(x, y+27.0, 330.0, 29.0), p.text, .Path)
+    if ready {
+        ui_text(c, s.tabs[i].remote.path, box(x+370.0, y+27.0, 346.0, 29.0), p.text, .Path)
+        if s.tabs.len() > 2 {
+            button(c, s, mut hits, box(x+638.0, y, 36.0, 27.0), "‹", .ServerCopies(.Back), false)
+            button(c, s, mut hits, box(x+680.0, y, 36.0, 27.0), "›", .ServerCopies(.Next), false)
+        }
+    } else {
+        button(c, s, mut hits, box(x+370.0, y+27.0, 205.0, 29.0), tr(s, "New tab"), .ServerCopies(.NewTab), false)
+    }
+    let mode = desk.route
+    let reason = if ready && !(mode is .Relay) {
+        direct_unavailable(s.cfg, s.tabs[i].cfg, s.opts.transfer_type is .Ascii, s.opts)
+    } else { "" }
+    let blocked = mode is .Direct && !reason.is_empty()
+    button(c, s, mut hits, box(x, y+67.0, 122.0, 32.0), tr(s, "Automatic"), .ServerCopies(.Route(.Automatic)), mode is .Automatic)
+    button(c, s, mut hits, box(x+128.0, y+67.0, 128.0, 32.0), tr(s, "Direct FXP"), .ServerCopies(.Route(.Direct)), mode is .Direct)
+    button(c, s, mut hits, box(x+262.0, y+67.0, 174.0, 32.0), tr(s, "Through this computer"), .ServerCopies(.Route(.Relay)), mode is .Relay)
+    ui_text(c, chosen, box(x+443.0, y+67.0, 136.0, 32.0), p.text, .Center)
+    if ready && count > 0 && !blocked {
+        button(c, s, mut hits, box(x+584.0, y+67.0, 132.0, 32.0), tr(s, "Copy"), .ServerCopies(.Start), true)
+    }
+    let hint = if !ready { "Open the destination folder in a second tab, then return to the source." }
+               else if count == 0 { "Select files or folders on the remote side first." }
+               else if mode is .Direct { "Only direct FTP to FTP. Stop if either server refuses." }
+               else if mode is .Relay { "Stream via this computer without saving a local copy." }
+               else { "Try direct FTP first. Use this computer when a direct transfer is unavailable." }
+    let detail = if blocked { tr_value(s, "Direct FXP unavailable. %1. Choose Automatic.", tr(s, reason)) }
+                 else if !reason.is_empty() && count > 0 { "${tr(s, "Through this computer")} · ${tr(s, reason)}" }
+                 else { tr(s, hint) }
+    ui_text(c, detail, box(x, y+104.0, 716.0, 26.0), if blocked { p.error } else { p.muted }, .Left)
+    let note = if !desk.message.is_empty() { desk.message.clone() }
+               else if desk.save_failed { tr(s, "Could not save server transfers. Keep this window open.") }
+               else { tr(s, "Originals stay on the source server. Existing files are never replaced.") }
+    ui_text(c, note, box(x, y+129.0, 716.0, 25.0), if desk.message.is_empty() && !desk.save_failed { p.muted } else { p.error }, .Left)
+    let n = desk.queue.len()
+    let at = desk.selected
+    let top = if at >= 4 { at - 3 } else { 0u64 }
+    let table = y + 166.0
+    fill(c.cr, box(x, table, 716.0, 158.0), 3.0, p.body, 1.0)
+    fill(c.cr, box(x, table, 716.0, 29.0), 2.0, p.header, 1.0)
+    ui_text(c, "${tr(s, "Queue")} ($n)", box(x+9.0, table, 208.0, 29.0), p.text, .Left)
+    ui_text(c, tr(s, "Destination"), box(x+247.0, table, 302.0, 29.0), p.text, .Left)
+    ui_text(c, tr(s, "Status"), box(x+563.0, table, 144.0, 29.0), p.text, .Left)
+    if n == 0 { ui_text(c, tr(s, "No server transfers yet"), box(x, table+70.0, 716.0, 32.0), p.muted, .Center) }
+    for j in top..std.num.min(n, top + 4) {
+        let row: view ServerOrder = desk.queue[j]
+        let bounds = box(x, table + 29.0 + (j-top).to_f64()*32.0, 716.0, 32.0)
+        let action = Action.ServerCopies(.Select(j))
+        if j == at || s.hover == action { fill(c.cr, bounds, 0.0, if j == at { p.selected } else { p.hovered }, 1.0) }
+        let caption = if row.count == 1 { row.name.clone() } else { "${row.count} · ${row.name}" }
+        ui_text(c, caption, box(x+9.0, bounds.y, 228.0, 32.0), p.text, .Path)
+        ui_text(c, "${row.target.title}  ${row.plan.target}", box(x+247.0, bounds.y, 304.0, 32.0), p.text, .Path)
+        ui_text(c, server_state(s, row.state), box(x+563.0, bounds.y, 144.0, 32.0), if row.state is .Failed { p.error } else { p.accent }, .Left)
+        target(mut hits, bounds, action)
+    }
+    let bottom = r.y + r.h - 53.0
+    if at < n {
+        let row: view ServerOrder = desk.queue[at]
+        let summary = server_summary(s, row)
+        let color = if row.state is .Failed && !row.error.is_empty() { p.error } else { p.text }
+        ui_text(c, summary, box(x, y+330.0, 716.0, 27.0), color, .Path)
+        let route = if row.state is .Running { desk.pulse.reason.clone() } else { row.totals.refused.clone() }
+        let partial = (row.state is .Failed | .Stopped) && row.receipt.partial is .Some(_)
+        let path = if partial { tr(s, "Resume checks the partial file first. Retry starts this file over.") }
+                   else if !route.is_empty() { tr(s, route) }
+                   else { "${row.source.title}  ${row.plan.source}   →   ${row.target.title}  ${row.plan.target}" }
+        ui_text(c, path, box(x, y+359.0, 716.0, 28.0), p.muted, .Path)
+        if row.state is .Running && desk.pulse.phase is .Relay && desk.pulse.size > 0 {
+            let ratio = std.f64.min(1.0, desk.current.to_f64()/desk.pulse.size.to_f64())
+            fill(c.cr, box(x, y+391.0, 716.0, 3.0), 1.0, p.header, 1.0)
+            fill(c.cr, box(x, y+391.0, 716.0*ratio, 3.0), 1.0, p.accent, 1.0)
+        }
+        if n > 1 {
+            let failed = false
+            let resumable = false
+            let done = false
+            for order in desk.queue {
+                if order.state is .Finished { done = true }
+                if order.state is .Failed {
+                    failed = true
+                    if order.receipt.partial is .Some(_) { resumable = true }
+                }
+            }
+            let line = y+400.0
+            if failed { button(c, s, mut hits, box(x, line, 164.0, 30.0), tr(s, "Retry failed"), .ServerCopies(.RetryFailed), false) }
+            if resumable { button(c, s, mut hits, box(x+172.0, line, 176.0, 30.0), tr(s, "Resume failed"), .ServerCopies(.ResumeFailed), false) }
+            if desk.pending { button(c, s, mut hits, box(x+356.0, line, 151.0, 30.0), tr(s, "Stop all"), .ServerCopies(.StopAll), false) }
+            if done { button(c, s, mut hits, box(x+515.0, line, 201.0, 30.0), tr(s, "Clear completed"), .ServerCopies(.ClearCompleted), false) }
+        }
+        if row.state is .Running | .Waiting {
+            button(c, s, mut hits, box(x, bottom, 129.0, 34.0), tr(s, "Stop"), .ServerCopies(.Stop), false)
+        } else if partial {
+            button(c, s, mut hits, box(x, bottom, 92.0, 34.0), tr(s, "Remove"), .ServerCopies(.Clear), false)
+            button(c, s, mut hits, box(x+100.0, bottom, 93.0, 34.0), tr(s, "Retry"), .ServerCopies(.Retry), false)
+            button(c, s, mut hits, box(x+201.0, bottom, 117.0, 34.0), tr(s, "Resume"), .ServerCopies(.Resume), true)
+        } else if !(row.state is .Stopping) {
+            button(c, s, mut hits, box(x, bottom, 129.0, 34.0), tr(s, "Remove"), .ServerCopies(.Clear), false)
+            if row.state is .Failed | .Stopped {
+                button(c, s, mut hits, box(x+138.0, bottom, 146.0, 34.0), tr(s, "Retry"), .ServerCopies(.Retry), false)
+            }
+        }
+        if at > 0 { button(c, s, mut hits, box(x+328.0, bottom, 40.0, 34.0), "‹", .ServerCopies(.Select(at-1)), false) }
+        ui_text(c, "${at+1} / $n", box(x+372.0, bottom, 86.0, 34.0), p.text, .Center)
+        if at + 1 < n { button(c, s, mut hits, box(x+462.0, bottom, 40.0, 34.0), "›", .ServerCopies(.Select(at+1)), false) }
+    }
+    button(c, s, mut hits, box(x+534.0, bottom, 182.0, 34.0), tr(s, if desk.pending { "Run in background" } else { "Close" }), .Cancel, false)
+}
