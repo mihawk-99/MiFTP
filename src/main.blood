@@ -535,16 +535,26 @@ priv fn parse_command(args: Vec<str>, os: std.os.Os = std.os.target()) -> Launch
 // Only the first ordinary binary transfer can use the grouped login.
 // Relative paths, resume, content verification and text conversions
 // retain their original sequence of checks.
-priv fn initial_scan(launch: Launch) -> FirstScan {
+priv fn first_scan_name(path: str) -> bool {
+    path.len() <= 512 && status_directory(path) && parent_remote_dir(path) == "/" &&
+    !path.starts_with("/.") && listing_name(basename_of(path))
+}
+
+priv fn initial_scan(launch: Launch) -> FirstScan needs { std.sys.Fs } {
     let opts = launch.opts
     let pos = launch.pos
     if pos.len() != 3 || opts.transfer_type != .Binary ||
        opts.verify_sha256 || opts.conflict != .Overwrite { return .None }
     if pos[0] == "upload" && pos[2].starts_with("/") {
-        return if pos[2] == "/" && !launch.batch_folders { .Upload } else { .Setup }
+        if pos[2] == "/" && !launch.batch_folders && !has_exclusions(launch.filters) &&
+           (try std.sys.Fs.lstat(pos[1])).ok() is .Some(st) && st.kind is .File {
+            let path = join_remote_path("/", basename_of(pos[1]))
+            if first_scan_name(path) { return .Upload(move path) }
+        }
+        return .Setup
     }
     if pos[0] == "download" && pos[1].starts_with("/") {
-        return if parent_remote_dir(pos[1]) == "/" { .Download } else { .Setup }
+        return if first_scan_name(pos[1]) { .Download(pos[1].clone()) } else { .Setup }
     }
     .None
 }

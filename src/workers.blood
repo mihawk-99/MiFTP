@@ -236,6 +236,7 @@ priv struct UploadStart {
     range_peer: std.sync.Mutex<Option<Result<FtpClient, FtpError>>> =
         std.sync.Mutex.new<Option<Result<FtpClient, FtpError>>>(.None)
     tree: BranchPool = BranchPool {}
+    downloads: std.sync.Mutex<DownloadRound> = std.sync.Mutex.new<DownloadRound>(DownloadRound {})
     loan: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(SCAN_IDLE)
     // A failed listing can release speculative logins before worker
     // zero may take the scanner. A normal handoff releases ready first.
@@ -266,7 +267,8 @@ priv fn release_session(startup: UploadStart, move session: Option<FtpClient>, b
 }
 
 priv fn close_startup(move startup: UploadStart) needs { std.sys.Net, SecureIO, std.tasks.Tasks } {
-    let UploadStart { ready, peers, dates_ready, dates, scanner, range_peer, tree, opening, .. } = move startup
+    let UploadStart { ready, peers, dates_ready, dates, scanner, range_peer, tree, downloads, opening, .. } = move startup
+    let _ = std.sync.Mutex.into_inner(move downloads)
     close_opening(move opening)
     close_range_peer(std.sync.Mutex.into_inner(move range_peer))
     close_branch_pool(move tree)
@@ -431,6 +433,17 @@ priv fn file_worker(
             continue
         }
         if pool.next.load(.Acquire) >= count {
+            if scanning && !pool.upload && !borrowed && !reserved && session is .Some(active) &&
+               direct_bulk_session(active) && !file_stopped(row_meter(meter, 0)) &&
+               (startup.downloads.with { mut batch => !batch.blocked && batch.next < batch.entries.len() }) &&
+               take_transfer(slots, meter.quota, false, true) {
+                defer { release_transfer(slots, meter.quota, false) }
+                session = if move session is .Some(cli) {
+                    let ok = serve_downloads(mut cli, startup.downloads, row_meter(meter, 0), opts.max_retries, slots, true)
+                    if ok { .Some(move cli) } else { FtpClient.close(move cli); .None }
+                } else { .None }
+                continue
+            }
             // A late login refusal can return the last file. Keep a healthy
             // session until its peers have logged in, without holding a slot.
             if !scanning && (session is .None || pool.opening.load(.Acquire) == 0) &&
@@ -495,6 +508,13 @@ priv fn file_worker(
         let .Some(job) = move item else {
             if !pending.is_empty() { break }
             release_transfer(slots, meter.quota, pool.upload)
+            // Another worker can win the only file from a sparse
+            // folder. Keep this login available for nearby siblings.
+            if scanning && !pool.upload && !borrowed && session is .Some(_) &&
+               !file_stopped(row_meter(meter, 0)) && (startup.downloads.with { mut batch => batch.active }) {
+                if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+                continue
+            }
             release_session(startup, move session, borrowed, final_loan)
             borrowed = false
             session = .None
@@ -996,7 +1016,9 @@ priv fn consume_files(
             // high water mark instead of every file ever seen by a long scan.
             let outstanding = if !upload && cfg.protocol == "ftp" { count - std.num.min(complete, count) } else { count }
             let demand = if scanning { std.num.max(outstanding, meter.preparing.load(.Acquire)) } else { outstanding }
-            let wanted = std.num.min(demand, worker_ceiling(slots, meter.quota))
+            let limit = worker_ceiling(slots, meter.quota)
+            if scanning && !upload && limit > 1 && (startup.downloads.with { mut batch => batch.active }) { limit -= 1 }
+            let wanted = std.num.min(demand, limit)
             while tasks.len() < wanted {
                 let id = tasks.len()
                 let worker = fork {

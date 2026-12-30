@@ -26,7 +26,7 @@ priv fn group_path(name: str) -> bool {
 }
 
 priv fn collect_upload_tree(root: str, slot: FileMeter, mut page: FolderResume, mut sources: Vec<std.sys.Stat>,
-                            mut branches: Vec<UploadBranch>) -> bool
+                            mut branches: Vec<UploadBranch>, parallel: bool) -> bool
     needs { std.sys.Fs, SecureIO } fails { FtpError }
 {
     if page.dirs.len() > GROUP_BRANCH_LIMIT { return false }
@@ -60,11 +60,17 @@ priv fn collect_upload_tree(root: str, slot: FileMeter, mut page: FolderResume, 
         branches.push(UploadBranch { name: relative, local })
     }
     branches.sort_by { a, b => std.text.cmp(a.name, b.name) }
-    // For large inventories the worker pool amortizes staging and final
-    // checks even with fewer files per folder. Short jobs still pay the
-    // full setup cost, so keep their more conservative threshold.
-    let minimum = if page.files.len() >= 512 && branches.len() >= 8 { 12u64 } else { 16u64 }
-    page.files.len() >= minimum*branches.len()
+    group_tree_size(page.files.len(), branches.len(), parallel)
+}
+
+// Parallel branch checks on a direct LAN can amortize one publication
+// across sparse leaves. Keep the original limits for short jobs, fewer
+// workers and servers without a clean direct control channel.
+priv fn group_tree_size(files: u64, branches: u64, parallel: bool) -> bool {
+    let minimum = if parallel && files >= 1024 && branches >= 8 { 4u64 }
+                  else if files >= 512 && branches >= 8 { 12u64 }
+                  else { 16u64 }
+    files >= minimum*branches
 }
 
 // Every directory has at least one descendant file. The journal need

@@ -102,6 +102,16 @@ class FTP(socketserver.StreamRequestHandler):
                         else:
                             conn.sendall(f"-rw-r--r-- 1 ftp ftp {len(PAYLOAD)} Jan 01 2020 target\r\n".encode())
                     reply = "226 Complete"
+                elif cmd == "LIST" and arg == "/times/3" and getattr(s, "show_link", False):
+                    # MLST, both readbacks and the directory listing still
+                    # describe the original. Only this name exposes the link.
+                    s.link_checks += 1
+                    self.wfile.write(b"150 Opening\r\n")
+                    conn, _ = data.accept()
+                    data.close()
+                    with conn:
+                        conn.sendall(b"lrwxrwxrwx 1 ftp ftp 7 Jan 01 2020 3 -> renamed\r\n")
+                    reply = "226 Listing complete"
                 elif cmd == "LIST":
                     data.close()
                     reply = "502 LIST unsupported"
@@ -404,6 +414,18 @@ def check_newer(server, root):
         assert server.inspected == (["/times/3"] if writes else []), server.inspected
     assert server.files["/times/3"] == b"updated"
     print("PASS preserve 40 dates, list once per batch without MDTM, replace only the changed file")
+
+    server.show_link = True
+    server.link_checks = 0
+    server.listings.clear()
+    server.rename_started = False
+    (tree / "3").write_bytes(b"another version")
+    changed = subprocess.run([*args, "--newer", "--retries", "0", "upload", str(tree), "/"],
+                             capture_output=True, timeout=15)
+    assert changed.returncode == 1 and server.link_checks == 1, changed
+    assert server.listings == ["/times"] and not server.rename_started
+    assert server.files["/times/3"] == b"updated"
+    print("PASS literal LIST blocks a late link even with matching MLST, contents and timestamp")
 
 
 def check_cancel(server, root):

@@ -44,9 +44,8 @@ pub linear struct FtpClient {
     // gets at most one extra status request per 32 subsequent files.
     priv probe_budget: u64 = 64
     priv dated_stage: bool = false
-    priv cold_scan: FirstScan = .None
+    priv first_file: Option<FirstFile> = .None
     priv checked_destination: str = ""
-    priv compact_source_parent: bool = false
     priv allo_unsupported: bool = false
     priv compressed: bool = false
     priv compression_refused: bool = false
@@ -316,9 +315,14 @@ priv fn grouped_login(mut cli: FtpClient, first: FirstScan, login_delay: u64) ->
 
     // Only remember a definite unsupported reply, just as
     // space_reply does. Positive quotas still need a fresh check.
-    let probe_quota = first is .Upload && !cli.feat.avbl && !cli.feat.xquota
+    let probe_quota = first is .Upload(_) && !cli.feat.avbl && !cli.feat.xquota
+    let name = if first is .Upload(path) | .Download(path) { path.clone() } else { "" }
+    // Only the exact requested name can consume this observation.
+    // Both independent directory scans still occur after login.
     write_commands(mut cli, "TYPE I", MLST_OPTIONS, "OPTS UTF8 ON",
-                   if probe_quota { "XQUOTA /" } else if first is .Download { "MLST /" } else { "" })?
+                   if probe_quota { "XQUOTA /" } else { "" },
+                   if name.is_empty() { "" } else { "MLST $name" },
+                   if name.is_empty() { "" } else { "EPSV" })?
     let tr = cli.command_reply("TYPE I", FileMeter {})?
     let facts = cli.command_reply("OPTS MLST", FileMeter {})?
     let encoding = cli.command_reply("OPTS UTF8", FileMeter {})?
@@ -332,22 +336,20 @@ priv fn grouped_login(mut cli: FtpClient, first: FirstScan, login_delay: u64) ->
             fail FtpError { msg: "Incomplete FTP storage reply" }
         }
         cli.no_quota = quota.code == 500 || quota.code == 502
-    } else if first is .Download {
-        let dir = cli.command_reply("MLST", FileMeter {})?
-        if !query_complete(dir) { fail FtpError { msg: "Incomplete FTP setup" } }
-        // Directory size is only a hint to try a bounded status reply.
-        // Require the complete, independent parent row before a download.
-        if dir.code == 250 && move (try mlst_entry(dir, "/")) is .Ok(entry) &&
-           entry.is_dir && !entry.is_symlink && entry.size_known && entry.size > 0 &&
-           entry.size <= 4096 && !listing_unique(entry).is_empty() && access_bits(entry.mode) is .Some(_) {
-            cli.compact_source_parent = true
-        }
+    }
+    if !name.is_empty() {
+        let reply = cli.command_reply("MLST", FileMeter {})?
+        if !query_complete(reply) || (reply.ok() && reply.code != 250) { fail FtpError { msg: "Incomplete FTP setup" } }
+        ready_for_next(mut cli)
+        // OPTS controls which facts were requested. A refusal cannot
+        // invalidate facts the server did return for the exact name.
+        let probe = parse_probe(mut cli, name, move reply)?
+        cli.first_file = .Some(FirstFile { path: move name, probe: move probe })
     }
     cli.feat.unix_mode = facts.ok()
     if cli.control_lost || cli.rx_pos != cli.rx_buf.len() { fail FtpError { msg: "Incomplete FTP setup" } }
     // UTF8 is already advertised. A server with permanent UTF-8 may
     // decline the optional switch, just as on an ordinary FTP login.
-    if cli.feat.unix_mode { cli.cold_scan = first }
     true
 }
 
@@ -1234,6 +1236,10 @@ priv fn request_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: L
             cli.list_backoff = 32
         }
     }
+    // A grouped upload probe may have reserved the passive port.
+    // A terminal 425 or 503 can retry that read once with a new EPSV.
+    let reserved = use_mlsd && !paired && policy is .Required && cli.reserved_port != 0 &&
+                   !cli.directory_status.new_path.is_empty()
     let overlap = paired && use_mlsd && policy is .Required && prefer_control_view(cli) && status_during_connect(mut cli, path)
     let pending = if overlap {
         open_listing_pair(mut cli, path, mut status)?
@@ -1267,9 +1273,9 @@ priv fn request_listing(mut cli: FtpClient, path: str, use_mlsd: bool, policy: L
     }
 
     if r.code != 150 && r.code != 125 {
-        if try_early && (r.code == 425 || r.code == 503) && cli.rx_pos == cli.rx_buf.len() {
+        if (try_early || reserved) && (r.code == 425 || r.code == 503) && cli.rx_pos == cli.rx_buf.len() {
             std.sys.Net.close_quiet(move pending)
-            cli.connect_before_list = true
+            if try_early { cli.connect_before_list = true }
             return move listing_text(mut cli, path, use_mlsd, policy, names_only)?
         }
         // A negative LIST reply can arrive before the server retires
@@ -1998,11 +2004,11 @@ priv fn range_queries(mut cli: FtpClient, a: str, b: str) -> (FtpReply, FtpReply
 @derive(Copy)
 priv enum UploadProbe { Folder, File, Child }
 
-// Recheck a name in a previously listed empty folder using two live
-// replies. The only other eligible folder is one that MKD just named
-// explicitly. Check that parent again before issuing any file command.
+// A new file can join a small directory after two live replies agree.
+// The producer still requires fresh MLSD and independent link evidence.
+// Folder creation and its first child still require an empty listing.
 // No transfer, rename or directory creation is queued with these probes.
-priv fn empty_destination(mut cli: FtpClient, path: str, probe: UploadProbe) -> bool
+priv fn probe_new_destination(mut cli: FtpClient, path: str, probe: UploadProbe) -> bool
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let child = probe is .Child
@@ -2010,34 +2016,48 @@ priv fn empty_destination(mut cli: FtpClient, path: str, probe: UploadProbe) -> 
     let parent = parent_remote_dir(path)
     if child {
         if !cli.directory_status.created_exact || cli.directory_status.created != parent ||
-           cli.directory_status.new_path != parent || !can_probe_empty_folder(cli, path) { return false }
+           cli.directory_status.new_path != parent || !can_probe_new_upload(cli, path) { return false }
         cli.directory_status.created_exact = false
     }
     let watch = FileMeter {}
-    errdefer { cli.control_lost = true; cli.unfinished_checks = true }
+    // Only a failed idle-session check can restart on a new login.
+    // Incomplete probes on a live connection must stop the operation.
+    let live = child
+    errdefer { cli.control_lost = true; cli.unfinished_checks = live }
     let first = if child { "MLST $parent" } else { "TYPE I" }
-    cli.write_request(first, watch)?
-    cli.write_request("MLST $path", watch)?
-    cli.write_request("STAT $parent", watch)?
-    if prepare { cli.write_request("EPSV", watch)? }
+    write_commands(mut cli, first, "MLST $path", "STAT $parent", if prepare { "EPSV" } else { "" })?
     let header = cli.command_reply(first, watch)?
     if child {
         if header.code != 250 { fail FtpError { msg: "Cannot verify remote folder: $parent" } }
         let info = mlst_entry(header, parent)?
         if !info.is_dir || info.is_symlink { fail FtpError { msg: "Unsafe remote folder: $parent" } }
     } else if header.code != 200 { fail FtpError { msg: "FTP session expired" } }
+    live = true
     let item = cli.command_reply("MLST", watch)?
-    if !query_complete(item) { fail FtpError { msg: "Incomplete FTP reply for $path" } }
+    if !query_complete(item) || (item.ok() && item.code != 250) { fail FtpError { msg: "Incomplete FTP reply for $path" } }
     let response = cli.command_reply("STAT $parent", watch)?
     if !query_complete(response) { fail FtpError { msg: "Incomplete directory status for $parent" } }
     let port = 0u16
     if prepare {
         let passive = cli.command_reply("EPSV", watch)?
-        if !query_complete(passive) { fail FtpError { msg: "Incomplete FTP reply for EPSV" } }
+        if !query_complete(passive) || (passive.ok() && passive.code != 229) {
+            fail FtpError { msg: "Incomplete FTP reply for EPSV" }
+        }
         if passive.code == 229 { port = parse_epsv_port(passive.text) ?? 0 }
     }
     let .Some(body) = move directory_reply(mut cli, parent, response)? else { return false }
-    if !body.is_empty() || !mlst_absent(cli.feat, item) { return false }
+    if !mlst_absent(cli.feat, item) {
+        // Do not repeat an inconclusive probe as a fresh absence hint.
+        // The ordinary conflict scan must see both directory listings.
+        if probe is .File { cli.directory_status.disabled = true }
+        return false
+    }
+    if !body.is_empty() {
+        if !(probe is .File) { return false }
+        let mode = ""
+        let rows = parse_directory_listing(body, false, mut mode, basename_of(path))?
+        if !rows.is_empty() { cli.directory_status.disabled = true; return false }
+    }
     // Publication can share checks only for the name verified here.
     // A sibling in the same destination never inherits this proof.
     cli.directory_status.new_path = path.clone()
@@ -2050,7 +2070,8 @@ priv fn empty_destination(mut cli: FtpClient, path: str, probe: UploadProbe) -> 
 
 // Write one buffer, then consume one complete reply per command. The
 // caller must retire the session if any command is left outstanding.
-priv fn write_commands(mut cli: FtpClient, first: str, second: str, third: str = "", fourth: str = "")
+priv fn write_commands(mut cli: FtpClient, first: str, second: str, third: str = "", fourth: str = "",
+                       fifth: str = "", sixth: str = "")
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if cli.sftp != 0 || cli.cfg.encoding != "UTF-8" || cli.unfinished_checks || cli.incomplete_space ||
@@ -2059,9 +2080,10 @@ priv fn write_commands(mut cli: FtpClient, first: str, second: str, third: str =
     }
     cli.reserved_port = 0
     cli.reserved_child = ""
-    let wire = std.bytes.Bytes.with_capacity(first.len() + second.len() + third.len() + fourth.len() + 8)
-    for i in 0..4 {
-        let cmd: view str = if i == 0 { first } else if i == 1 { second } else if i == 2 { third } else { fourth }
+    let wire = std.bytes.Bytes.with_capacity(first.len() + second.len() + third.len() + fourth.len() + fifth.len() + sixth.len() + 12)
+    for i in 0..6 {
+        let cmd: view str = if i == 0 { first } else if i == 1 { second } else if i == 2 { third }
+                            else if i == 3 { fourth } else if i == 4 { fifth } else { sixth }
         if cmd.is_empty() { continue }
         check_command(cmd, cli.cfg.verbose)?
         wire.push_str(cmd)
@@ -2072,26 +2094,40 @@ priv fn write_commands(mut cli: FtpClient, first: str, second: str, third: str =
     write_wire(cli.ctrl_fd, cli.control_tls, wire, FileMeter {}, cli.cfg.timeout)?
 }
 
+priv fn initial_parent_status(mut cli: FtpClient, parent: str, path: str, mut listing: Option<str>)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    errdefer { cli.unfinished_checks = true; cli.control_lost = true }
+    write_commands(mut cli, "STAT $parent", "EPSV")?
+    let response = cli.command_reply("STAT $parent", FileMeter {})?
+    ready_for_next(mut cli)
+    if !query_complete(response) || cli.control_lost { fail FtpError { msg: "Incomplete FTP status for $parent" } }
+    if response.code == 213 && response.text.starts_with("213-Status of ") {
+        listing = status_body(response, parent)
+        if listing is .None { fail FtpError { msg: "Invalid source folder reply for $path" } }
+    }
+}
+
 // Ask for both views before opening a data channel. A port reservation
 // never authorizes a RETR. Only a caller that has reconciled the two
 // replies and checked its local destination can consume it.
-priv fn source_views(mut cli: FtpClient, path: str, parent: str, mut listing: Option<str>, warm: bool) -> MlstProbe
+priv fn source_views(mut cli: FtpClient, path: str, parent: str, mut listing: Option<str>, activate: bool = false) -> MlstProbe
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let status = "STAT $parent"
-    write_commands(mut cli, "MLST $path", status, "EPSV")?
+    write_commands(mut cli, if activate { "TYPE I" } else { "" }, "MLST $path", status, "EPSV")?
+    // The tab may reconnect an expired idle session. Once TYPE has
+    // succeeded, a bad observation must stop this transfer instead.
+    if activate && cli.command_reply("TYPE I", FileMeter {})?.code != 200 {
+        fail FtpError { msg: "FTP session expired" }
+    }
     errdefer { cli.unfinished_checks = true; cli.control_lost = true }
     let record = cli.command_reply("MLST", FileMeter {})?
     let view_reply = cli.command_reply(status, FileMeter {})?
     if !query_complete(view_reply) { fail FtpError { msg: "Incomplete FTP status" } }
     ready_for_next(mut cli)
     if cli.control_lost { fail FtpError { msg: "Incomplete FTP reply for $path" } }
-    if warm {
-        listing = directory_reply(mut cli, parent, view_reply)?
-    } else if view_reply.code == 213 && view_reply.text.starts_with("213-Status of ") {
-        listing = status_body(view_reply, parent)
-        if listing is .None { fail FtpError { msg: "Invalid source folder reply for $path" } }
-    }
+    listing = directory_reply(mut cli, parent, view_reply, true)?
     parse_probe(mut cli, path, move record)?
 }
 
@@ -2175,17 +2211,18 @@ priv fn ready_for_next(mut cli: FtpClient) needs { std.sys.Net, std.tasks.Tasks,
     }
 }
 
-// After a completed STOR, group MFMT with the two reads it already needs.
-// Both names and the source must still pass their checks before RNFR.
-priv fn check_timed_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, timestamp: i64) -> (FtpReply, FtpReply)
+// After STOR, ask for both machine and literal status in the same
+// round trip. A dangling link can return a missing-file code for MLST.
+priv fn check_timed_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, timestamp: i64) -> (FtpReply, FtpReply, FtpReply)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     let watch = FileMeter {}
     errdefer { cli.unfinished_checks = true; cli.control_lost = true }
     let date = epoch_to_mfmt_utc(timestamp)
-    write_commands(mut cli, "MFMT $date ${stage.remote_path}", "SIZE ${stage.remote_path}", "MLST ${job.remote_path}")?
+    let status = "STAT ${job.remote_path}"
+    write_commands(mut cli, "MFMT $date ${stage.remote_path}", "SIZE ${stage.remote_path}", "MLST ${job.remote_path}", status)?
     let set = cli.command_reply("MFMT", watch)?
-    // Drain both reads after a complete refusal. Only a synchronized
+    // Drain all reads after a complete refusal. Only a synchronized
     // control channel can be used to verify ownership during cleanup.
     if !query_complete(set) || (set.ok() && set.code != 213 && set.code != 200 && set.code != 250) ||
        (set.code == 213 && !dated_reply(set, date, stage.remote_path)) {
@@ -2195,10 +2232,11 @@ priv fn check_timed_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, tim
         fail FtpError { msg: "Incomplete upload of ${job.remote_path}" }
     }
     let result = cli.command_reply("MLST", watch)?
-    if (result.code != 250 && result.code != 550) || cli.rx_pos != cli.rx_buf.len() {
+    let literal = cli.command_reply(status, watch)?
+    if (result.code != 250 && result.code != 550) || !query_complete(literal) || cli.rx_pos != cli.rx_buf.len() {
         fail FtpError { msg: "Cannot verify file details for ${job.remote_path}" }
     }
-    (move set, move result)
+    (move set, move result, move literal)
 }
 
 priv fn query_complete(reply: FtpReply) -> bool {

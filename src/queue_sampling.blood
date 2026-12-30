@@ -9,6 +9,11 @@ namespace miftp
 priv struct BatchSamples {
     seen: u64 = 0
     pending: Vec<u64> = []
+    // Only large, fully discovered batches need this secondary index.
+    // MAX always takes the full row path, even for a file of that size.
+    idle: Vec<u64> = []
+    // With an idle index the rate sampler needs only these offsets.
+    started: Vec<u64> = []
     done: u64 = 0
     existing: u64 = 0
 }
@@ -23,6 +28,14 @@ priv struct RowChanges {
     active: std.Set<u64> = std.Set.new<u64>()
 }
 
+// Match the acquire reads in read_meter. Any published result goes
+// through normal settlement, even if the file never started.
+priv fn idle_meter(slot: FileMeter, total: u64) -> bool {
+    slot.results.load(.Acquire) == 0 && !slot.incomplete_scan.load(.Acquire) &&
+    slot.started.load(.Acquire) == 0 && slot.total.load(.Relaxed) == total &&
+    slot.done.load(.Relaxed) == 0 && slot.existing.load(.Relaxed) == 0
+}
+
 priv fn sample_batch(mut rows: Vec<TransferRow>, mut batch: LiveBatch, mut changes: RowChanges, now: u64) -> FileReading {
     let state = std.mem.replace(mut batch.samples, BatchSamples {})
     let reading = batch.meter.with { meter =>
@@ -33,11 +46,26 @@ priv fn sample_batch(mut rows: Vec<TransferRow>, mut batch: LiveBatch, mut chang
         sum.existing = add_size(sum.existing, state.existing)
         let keep = 0u64
         let previous = state.pending.len()
+        state.started.clear()
+        if sum.scanning || previous+(end-state.seen) < PAGE_ROWS { state.idle.clear() }
+        else if state.idle.len() < end {
+            state.idle.reserve(end-state.idle.len())
+            while state.idle.len() < end { state.idle.push(std.u64.MAX) }
+        }
         // Previously sampled and newly discovered rows are disjoint.
         // Compact in place, adding new indices only if they are still live.
         for k in 0..previous + (end-state.seen) {
             let i = if k < previous { state.pending[k] } else { state.seen + (k-previous) }
             let index = batch.first + i
+            // Always read the worker's counters. The matching idle reading
+            // contributes no bytes and cannot change filtering or rates.
+            // Skip the much larger desktop row while this remains true.
+            if !state.idle.is_empty() && state.idle[i] != std.u64.MAX && idle_meter(meter.rows[i], state.idle[i]) {
+                if keep != k { state.pending[keep] = i }
+                keep += 1
+                continue
+            }
+            if !state.idle.is_empty() { state.idle[i] = std.u64.MAX }
             let part = row_reading(meter, i)
             if changes.watch_active {
                 // Active children can appear before their parent's first sample.
@@ -76,6 +104,13 @@ priv fn sample_batch(mut rows: Vec<TransferRow>, mut batch: LiveBatch, mut chang
                 state.done = add_size(state.done, part.done)
                 state.existing = add_size(state.existing, part.existing)
             } else {
+                if !state.idle.is_empty() && rows[index].started { state.started.push(i) }
+                else if !state.idle.is_empty() && part.started == 0 && part.done == 0 && part.existing == 0 &&
+                        !part.incomplete_scan && rows[index].size == part.total && rows[index].outcome == 0 &&
+                        rows[index].progress == 0.0 && rows[index].transferred == 0 && !rows[index].incomplete_scan &&
+                        !rows[index].scanned && rows[index].children.is_empty() {
+                    state.idle[i] = part.total
+                }
                 if keep < previous { state.pending[keep] = i }
                 else { state.pending.push(i) }
                 keep += 1
@@ -119,6 +154,35 @@ priv fn started_matches(mut s: SolState, first: u64, last: u64) -> Vec<u64> {
         }
     }
     move hidden
+}
+
+// A dense suffix of flat live matches often keeps the same logical
+// positions. A finished match closes its gap. In the Waiting filter,
+// new starts at the head can also offset earlier active completions.
+// In both cases only the length and the last membership word change.
+priv fn trim_live_matches(mut search: QueueSearch, remaining: u64, removed: Vec<u64>, hidden: Vec<u64>) -> bool {
+    let n = search.order.len()
+    if n == 0 || n != search.lines.len() || removed.is_empty() || removed.len() > n { return false }
+    let first = search.order[0]
+    let end = remaining+removed.len()
+    if first+n != end || search.order[n-1]+1 != end { return false }
+    if hidden.is_empty() {
+        if removed[0] < first { return false }
+    } else if hidden.len() != removed.len() || removed[removed.len()-1] >= first ||
+              hidden[0] != first || hidden[hidden.len()-1]+1 != first+hidden.len() { return false }
+    search.dirty = false
+    search.lines.truncate(n-removed.len())
+    search.order.truncate(n-removed.len())
+    if search.order.is_empty() { search.included.clear() }
+    else {
+        search.included.truncate((remaining+63) >> 6)
+        let tail = remaining & 63
+        if tail != 0 {
+            let word = remaining >> 6
+            search.included[word] = search.included[word] & ((1u64 << tail)-1)
+        }
+    }
+    true
 }
 
 // Only removed slots shift later indices. Child, job and offline offsets
@@ -280,7 +344,10 @@ priv fn update_pending_rows(mut s: SolState, move changes: RowChanges) {
         }
     }
     if shift {
-        shift_matches(mut s.queue_search, removed, hidden)
+        if !s.queue.is_empty() || !s.offline.is_empty() ||
+           !trim_live_matches(mut s.queue_search, s.pending_rows.len(), removed, hidden) {
+            shift_matches(mut s.queue_search, removed, hidden)
+        }
         refresh_queue_cursor(mut s)
     }
 }

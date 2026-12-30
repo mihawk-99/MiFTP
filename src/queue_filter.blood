@@ -248,6 +248,10 @@ priv fn queue_match(term: QueuePattern, name: str) -> bool {
         if term.may_fold && !std.text.is_ascii(name) && possible_ascii_fold(name) {
             return matches_pattern(term.text, name)
         }
+        if term.text.len() == 1 {
+            let b = term.text.byte(0)
+            return std.bytes.find_byte2(name, 0, name.len(), b, std.text.ascii_upper(b)) < name.len()
+        }
         return ascii_contains(name, term.text)
     }
     if term.suffix {
@@ -280,6 +284,18 @@ priv fn queue_match(term: QueuePattern, name: str) -> bool {
 // A leading star already covers the directory prefix when the leaf
 // starts on a grapheme boundary. Combining marks can join the slash.
 priv fn queue_path_match(term: QueuePattern, path: str) -> bool {
+    // Fixed-width globs on ordinary ASCII names can match the entire
+    // path or just the final component. A '?' can also consume a slash
+    // in a whole-path match. Keep Unicode and CRLF on the grapheme path.
+    if term.ascii && term.question && !term.has_star && !term.slash && !path.ends_with("/") &&
+       std.text.is_ascii(path) && std.bytes.find_byte(path, 0, path.len(), '\r') == path.len() {
+        if term.text.len() > path.len() { return false }
+        let start = path.len()-term.text.len()
+        if start > 0 && (path.byte(start-1) != '/' || std.bytes.find_byte(path, start, path.len(), '/') < path.len()) {
+            return false
+        }
+        return glob_match(term.text, path[start..], true)
+    }
     if queue_match(term, path) { return true }
     if !term.glob || term.slash { return false }
     if path.ends_with("/") { return queue_match(term, basename_of(path)) }
@@ -676,14 +692,26 @@ priv fn queue_projection(mut s: SolState) -> QueueSearch {
         match_waiting(mut out, term, mut s.queue.slots[slot], j, base, s.paused)
         base += s.queue.slots[slot].paths.len()
     }
+    // A keyboard command can finish a private scan early, and any
+    // subsequent edit rematches the list here. Keep the same compact
+    // representation until a folder actually needs detailed lines.
+    if base == 0 && s.queue.is_empty() && s.offline.len() >= INTERACTIVE_SEARCH_ROWS { out.layout = .Offline }
     for i in 0..s.offline.len() {
         let in_scope = scoped(out.mode, s.offline[i].op, false, s.paused || s.offline[i].paused, s.offline[i].priority, true, s.offline[i].start_utc)
         if !in_scope && (!(out.mode is .Paused) || s.offline[i].children.is_empty()) { continue }
         let hit = QueueHit { index: base+i, offline: true, offset: i }
         let matched = match_parent(mut s.offline[i], term, out.revision)
         if s.offline[i].children.is_empty() {
-            if matched { append_hit(mut out, hit) }
+            if matched {
+                if out.layout is .Offline { append_parent(mut out, i) }
+                else { append_hit(mut out, hit) }
+            }
             continue
+        }
+        if out.layout is .Offline {
+            out.lines.reserve(out.order.len())
+            for parent in out.order { out.lines.push(QueueHit { index: parent, offline: true, offset: parent }) }
+            out.layout = .Detailed
         }
         if !matched {
             let slice = NameSlice { start: 0 }

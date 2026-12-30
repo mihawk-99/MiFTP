@@ -10,7 +10,7 @@ import re
 import subprocess
 
 
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 5
 NO_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
 
 
@@ -46,7 +46,9 @@ def unassigned_jobs(event, repo):
             # No step ran. Require GitHub's own capacity error as well.
             if (job["run_id"] != run or job["status"] != "completed" or
                     job["conclusion"] not in ("failure", "cancelled") or
-                    job.get("runner_id") or job.get("runner_name") or job.get("steps")):
+                    job.get("run_attempt", attempt) != attempt or
+                    not {"runner_id", "runner_name", "steps"} <= job.keys() or
+                    job["runner_id"] or job["runner_name"] or job["steps"] != []):
                 return None
             job_id = job["id"]
             notes = pages(f"{root}/check-runs/{job_id}/annotations?per_page=100")

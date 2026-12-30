@@ -54,7 +54,10 @@ priv fn ReadyQueue.take_sibling(mut q: ReadyQueue, offset: u64) -> Option<FileJo
 priv struct ReadyFiles {
     // A scheduling hint only. No worker takes a second job or reserves
     // another slot while waiting for its current file to finish.
-    probed: std.Set<u64> = std.Set.new<u64>()
+    // Record the claim number so a lost hint loses priority after one
+    // window. The queue can still drain if all names are being checked.
+    probed: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    sibling_claims: u64 = 0
     // An empty identity never authorizes removal of a remote name.
     omitted: std.Map<u64, str> = std.Map.new<u64, str>()
     files: ReadyQueue = ReadyQueue {}
@@ -132,6 +135,10 @@ priv fn deferred_file(slot: FileMeter) -> bool {
 
 priv fn file_cancelled(slot: FileMeter) -> bool { slot.cancelled.load(.Acquire) }
 
+priv fn probing_sibling(ready: ReadyFiles, index: u64) -> bool {
+    ready.probed.lookup(index) is .Some(at) && ready.sibling_claims - at < SIBLING_WINDOW
+}
+
 // Only look ahead within the same fresh upload row. A paused child, a
 // retry, another row or a restored inventory always keeps its position.
 priv fn next_sibling(queue: std.sync.Mutex<ReadyFiles>, current: FileJob, identity: str) -> str {
@@ -145,10 +152,10 @@ priv fn next_sibling(queue: std.sync.Mutex<ReadyFiles>, current: FileJob, identi
             let .Some(key) = job.folder_upload else { break }
             // A grouped transfer has one row, but different branches
             // are interleaved. Child indices need not be increasing.
-            if key.identity == identity && job.remote_path.len() <= 512 && !ready.probed.contains(job.child_index) &&
+            if key.identity == identity && job.remote_path.len() <= 512 && !probing_sibling(ready, job.child_index) &&
                literal_status_path(job.remote_path) && parent == parent_remote_dir(job.remote_path) {
                 path = job.remote_path.clone()
-                let _ = ready.probed.insert(job.child_index)
+                ready.probed.insert(job.child_index, ready.sibling_claims)
                 break
             }
         }
@@ -156,26 +163,35 @@ priv fn next_sibling(queue: std.sync.Mutex<ReadyFiles>, current: FileJob, identi
     }
 }
 
-priv fn sibling_offset(files: ReadyQueue, identity: str, preferred: str) -> u64 {
+// A worker without a usable prediction can take an unprobed sibling.
+// Taking the first name unconditionally can invalidate a peer's STAT
+// and put an entire group of workers into prediction backoff.
+priv fn sibling_offset(ready: ReadyFiles, identity: str, preferred: str) -> u64 {
     let chosen: Option<u64> = .None
-    let .Some(head) = files.front() else { return 0 }
-    for i in 0..std.num.min(files.len(), SIBLING_WINDOW) {
-        let .Some(job) = files.get(i) else { break }
+    let fallback: Option<u64> = .None
+    let .Some(head) = ready.files.front() else { return 0 }
+    for i in 0..std.num.min(ready.files.len(), SIBLING_WINDOW) {
+        let .Some(job) = ready.files.get(i) else { break }
         if job.row != head.row || !job.wide_folder || !job.must_create || job.suspended ||
            job.reuse_stage || job.login_retries != 0 { break }
         let .Some(parent) = job.folder_upload else { break }
         if parent.identity == identity {
-            if preferred.is_empty() || preferred == job.remote_path { return i }
-            if chosen is .None { chosen = .Some(i) }
+            if preferred == job.remote_path { return i }
+            if fallback is .None { fallback = .Some(i) }
+            if chosen is .Some(_) { continue }
+            if probing_sibling(ready, job.child_index) { continue }
+            if preferred.is_empty() { return i }
+            chosen = .Some(i)
         }
     }
-    chosen ?? 0
+    chosen ?? (fallback ?? 0)
 }
 
 priv fn pop_ready(mut ready: ReadyFiles, identity: str, preferred: str = "") -> Option<FileJob> {
-    let offset = if identity.is_empty() { 0u64 } else { sibling_offset(ready.files, identity, preferred) }
+    let offset = if identity.is_empty() { 0u64 } else { sibling_offset(ready, identity, preferred) }
     let job = ready.files.take_sibling(offset)
     if !ready.probed.is_empty() && job is .Some(file) && file.wide_folder && file.folder_upload is .Some(_) {
+        ready.sibling_claims += 1
         let _ = ready.probed.remove(file.child_index)
     }
     move job
@@ -527,7 +543,7 @@ priv fn enqueue_children(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<Read
             // and let Retry select the failed child alone.
             let entry: Option<RemoteEntry> = if !upload { .None }
                 else if item.must_create && files.len() == 1 && !saved && !scanner.is_empty() &&
-                        empty_destination(mut scanner[0], item.remote_path, .Child)? { .None }
+                        probe_new_destination(mut scanner[0], item.remote_path, .Child)? { .None }
                 else if !scanner.is_empty() { cached_entry(mut scanner[0], queue, item.remote_path)? }
                 else {
                     let .Found { entry, sibling: .None } = move inventoried_name(queue, item.remote_path) else {
@@ -974,6 +990,9 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
     let entered: Option<std.sys.Stat> = .None
     let root_identity = ""
     let stack: Vec<str> = []
+    let samples = 0u64
+    let pending: Vec<DownloadLeaf> = []
+    let ready: Vec<DownloadLeaf> = []
     let first = 0u64
     let slot = row_meter(meter, row)
     // Hold the parent open while work can still arrive for this directory.
@@ -1055,7 +1074,28 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
             let selected = root.must_create || root.target is .Some(_)
             if !selected { ensure_download_dir(dir.local)? }
             let warm = prepare && !has_exclusions(job.filters)
-            let rows = download_listing(mut scanner[0], dir.remote, retries, slots, meter, startup, warm)?
+            // Start the ordinary workers first. A few complete leaves
+            // establish whether directory scans are limiting the feed.
+            let sample = samples < 3 && !pending.is_empty() && pending[pending.len()-1].path == dir.remote
+            let preview: Option<Vec<RemoteEntry>> = if sample || (pending.is_empty() && ready.is_empty()) { .None } else {
+                download_page(mut scanner[0], dir.remote, mut pending, mut ready, startup, meter, slots, retries)?
+            }
+            let rows = if move preview is .Some(entries) { move entries } else {
+                download_listing(mut scanner[0], dir.remote, retries, slots, meter, startup, warm)?
+            }
+            if relative.is_empty() && warm && root.must_create && job.opts.conflict is .Overwrite &&
+               direct_bulk_session(scanner[0]) && !prefer_control_view(scanner[0]) && !scanner[0].list_unsupported &&
+               flow_limit(slots, meter.quota, false) >= 4 {
+                pending = download_candidates(dir.remote, rows)
+                if !pending.is_empty() { startup.downloads.with { mut batch => batch.active = true } }
+            } else if sample {
+                let _ = try pending.pop()
+                samples += 1
+                if !complete_leaf(rows, flow_limit(slots, meter.quota, false) / 2) {
+                    pending = []
+                    startup.downloads.with { mut batch => batch.active = false }
+                }
+            }
             // A single scanner can also block in MDTM. Use the same
             // cancellation scope even without a peer. A reservation
             // implies a flat listing, except that one file
@@ -1097,7 +1137,9 @@ priv fn scan_tree(mut scanner: Vec<FtpClient>, queue: std.sync.Mutex<ReadyFiles>
         let branches: Vec<UploadBranch> = []
         if group && !page.dirs.is_empty() {
             group = scanner[0].feat.unix_mode &&
-                    collect_upload_tree(root.local, slot, mut page, mut local_files, mut branches)?
+                    collect_upload_tree(root.local, slot, mut page, mut local_files, mut branches,
+                                        direct_bulk_session(scanner[0]) && !scanner[0].long_rtt &&
+                                        flow_limit(slots, meter.quota, true) >= 8)?
         }
         if group && groupable_sources(page.files, local_files, branches, queued_transfer_type(job)) {
             if report.capacity is .Some(_) {
@@ -1530,7 +1572,9 @@ priv fn scan_source(mut scanner: Vec<FtpClient>, job: SolJob, i: u64, entries: s
                 if !item.must_create || approved is .Some(_) || meter.reuse_stage {
                     fail FtpError { msg: "Cannot verify destination: ${item.remote_path}" }
                 }
-                require_fresh_inventory(mut scanner[0], item.remote_path, job.opts.max_retries, slots)?
+                let stage = if meter.stage_id.is_empty() || ascii_file(job.opts.transfer_type, item, true, job.cfg.protocol) { "" }
+                            else { journal_leaf(meter.stage_id, true, item.local_path, item.remote_path) }
+                require_fresh_inventory(mut scanner[0], item.remote_path, stage, job.opts.max_retries, slots)?
             } else {
                 inspect_upload(mut scanner[0], queue, mut item, job.paths.len() == 1, job.opts.max_retries, slots,
                                approved, meter.reuse_stage, job)?

@@ -345,8 +345,8 @@ priv fn can_group_publication_checks(cli: FtpClient, stage: FileJob, job: FileJo
     cli.feat.size && !cli.size_unsupported && cli.feat.mfmt &&
     ((cli.checked_destination == job.remote_path && !cli.checked_destination.is_empty() && direct_bulk_session(cli)) ||
      (!cli.directory_status.new_path.is_empty() && job.remote_path == cli.directory_status.new_path &&
-      cli.directory_status.confirmed && can_probe_empty_folder(cli, job.remote_path))) &&
-    literal_status_path(stage.remote_path) &&
+      cli.directory_status.confirmed && can_probe_new_upload(cli, job.remote_path))) &&
+    literal_status_path(stage.remote_path) && literal_status_path(job.remote_path) && !cli.stat_unsupported &&
     parent_remote_dir(job.remote_path) == parent_remote_dir(stage.remote_path)
 }
 
@@ -393,8 +393,9 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
         fail FtpError { msg: "Partial upload changed or could not be verified. Left unchanged: ${stage.remote_path}" }
     }
     let observed: Option<FtpReply> = .None
+    let status: Option<FtpReply> = .None
     if stamp is .Some(ts) {
-        let (set, destination) = try { check_timed_upload(mut cli, stage, job, ts)? }
+        let (set, destination, literal) = try { check_timed_upload(mut cli, stage, job, ts)? }
             catch { FtpError { msg } => {
                 // A cold CLI job owns no reconnectable queue row. Retire
                 // this login and let the sender prove any short prefix
@@ -409,6 +410,7 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
             fail upload_finish_error(mut cli, stage, before, slots, slot, mut owned, msg)
         }
         observed = .Some(move destination)
+        status = .Some(move literal)
         proof = .Ready
     }
     // Only independent reads may overlap on a range login. A listing,
@@ -438,7 +440,9 @@ priv fn publish_upload(mut cli: FtpClient, stage: FileJob, job: FileJob, before:
     }
     if job.comparison.is_empty() {
         if guard.missing && !(proof is .Listed(_)) {
-            require_new_destination(mut cli, job.remote_path, stage.remote_path, stage.size, proof, mut owned, creation_limit(before), .None, observed)?
+            if file_stopped(slot) { fail FtpError { msg: "Cancelled" } }
+            require_new_destination(mut cli, job.remote_path, stage.remote_path, stage.size, proof, mut owned,
+                                    creation_limit(before), .None, observed, status, .Some(slot))?
         } else { check_remote_facts(mut cli, job.remote_path, guard, proof, mut owned)? }
     }
     // A LIST-only server has now confirmed the complete stage too.

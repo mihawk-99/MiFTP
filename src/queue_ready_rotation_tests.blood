@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "A held first batch and a high priority tail preserve the middle order" {
+    provide { std.sys.Host } {
+        let s = fixture()
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 128u64 }
+        for i in 0..n {
+            let job = queue_test_job(s, .Upload, "/src/$i", "/dest", 2)
+            job.tab_id = i
+            job.paused = i == 0
+            s.queue.push_back(move job)
+        }
+        let before = std.perf.now_ns()
+        for i in 1..65 {
+            let .Some(job) = next_ready(mut s) else { assert false; return }
+            assert job.tab_id == i
+            s.queue.push_back(move job)
+        }
+        let after = std.perf.now_ns()
+        for _ in 0..64 {
+            adjust_waiting(mut s, n-1, .High)
+            let .Some(job) = next_ready(mut s) else { assert false; return }
+            assert job.tab_id == 64 && job.priority == 3
+            s.queue.push_back(move job)
+        }
+        let last = std.perf.now_ns()
+        if n > 10000 { std.sys.Stdio.eprintln("64 dispatches $n jobs held ${(after-before)/1000} us tail ${(last-after)/1000} us") }
+        assert s.queue.len() == n && s.queue.rows == n && s.queue.lines == n
+        for i in 0..n {
+            let .Some(job) = s.queue.get(i) else { assert false; return }
+            let expected = if i == 0 { 0u64 } else if i+64 < n { i+64 } else { i+65-n }
+            assert job.tab_id == expected && job.paused == (i == 0)
+            let (batch, row, line) = batch_position(s.queue, i)
+            assert batch == i && row == i && line == i
+        }
+    }
+}

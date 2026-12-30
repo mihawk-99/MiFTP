@@ -94,9 +94,13 @@ class ReplacementStatus(unittest.TestCase):
     def test_globs_keep_directory_checks(self):
         for name in ("report[1].txt", "report?.txt", "report*.txt", "report{a}.txt"):
             with self.subTest(name=name):
-                result = self.replace(lambda *_: False, name)
+                probes = []
+                result = self.replace(lambda _, path: probes.append(path), name)
                 self.assertEqual(result.returncode, 0, result)
-                self.assertEqual(self.commands["STAT"], 0)
+                # Fresh, literal siblings also check for late links.
+                self.assertEqual(len(probes), self.commands["STAT"])
+                self.assertNotIn("/reports/" + name, probes)
+                self.assertTrue(all(Path(path).name.startswith("file ") for path in probes))
                 self.assertEqual(self.original.read_bytes(), b"new file")
 
     def test_changed_destination_after_mlst_blocks_publication(self):

@@ -94,6 +94,7 @@ test "Offline filter input during a checkpoint deletes only the first still elig
             let restored = SolState {}
             load_queue(mut restored, s.queue_path)
             assert restored.offline.len() == 65537 && restored.offline[1].paused && !filtering(restored.queue_search)
+            assert restored.waiting_mark is .Some(mark) && current_mark(restored, mark, 65537) && mark.row is .None
             apply_query(mut restored, "", .Queued)
             edit(mut restored, .QueueSearch)
             insert_text(mut restored, "*.bin")
@@ -105,5 +106,64 @@ test "Offline filter input during a checkpoint deletes only the first still elig
             assert restored.offline.len() == 65536 && restored.offline[1].remote == "/data/file-1.bin"
             assert restored.offline[2].remote == "/data/item-3.txt"
         }).is_ok()
+    }
+}
+
+test "Delete shifts sparse offline hits across word boundaries and preserves a later folder" {
+    provide { Sol } {
+        let s = fixture()
+        let n = 65550u64
+        s.offline.reserve(n)
+        for i in 0..n {
+            let leaf = if i%7 == 2 { "other.bin" } else { "file.txt" }
+            s.offline.push(TransferRow {
+                op: .Download, host: "ft.test", port: 21, size: i,
+                local: "/home/$leaf", remote: "/$leaf",
+            })
+        }
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "*.txt")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        let before = std.perf.heap_bytes()
+        handle_key(mut s, 13, 0, false)
+        handle_key(mut s, KEY_END, 0, false)
+        assert s.queue_caret == .Some(n-1) && s.queue_search.layout is .Offline
+        assert std.perf.heap_bytes()-before < 32*n
+        for index in [0u64, 63, 64, 126, 65544, 65544] {
+            assert includes_parent(s.queue_search, index)
+            select_queue(mut s, index, false, false)
+            let removed = s.offline[index].size
+            let len = s.offline.len()
+            let bytes = std.perf.heap_bytes()
+            handle_key(mut s, 127, 0, false)
+            refresh_matches(mut s)
+            assert std.perf.heap_bytes()-bytes < n
+            assert queue_marked(s) == 0 && s.queue_caret is .None && s.offline.len() == len-1
+            let pos = 0u64
+            for i in 0..s.offline.len() {
+                assert s.offline[i].size != removed
+                let expected = s.offline[i].size%7 != 2
+                assert includes_parent(s.queue_search, i) == expected
+                if expected {
+                    let hit = filtered_hit(s.queue_search, pos)
+                    assert hit.index == i && hit.offline && hit.offset == i
+                    pos += 1
+                }
+            }
+            assert queue_lines(s) == pos && !includes_parent(s.queue_search, len-1)
+        }
+        let files = queue_lines(s)
+        let folder = s.offline.len()
+        s.offline.push(TransferRow {
+            op: .Download, host: "ft.test", port: 21, size: 1,
+            local: "/home/folder", remote: "/folder", children: [ChildFile { name: "nested.txt", size: 1 }],
+        })
+        queue_changed(mut s)
+        refresh_matches(mut s)
+        assert s.queue_search.layout is .Detailed && queue_lines(s) == files+2
+        assert s.queue_search.lines[0].index == 0 && s.queue_search.lines[0].offline
+        assert s.queue_search.lines[files].index == folder && s.queue_search.lines[files].revealed
+        assert s.queue_search.lines[files+1].child == .Some(0) && s.queue_search.lines[files+1].offset == folder
     }
 }

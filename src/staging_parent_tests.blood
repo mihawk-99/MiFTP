@@ -498,11 +498,11 @@ test "Download approval rejects mismatched device, inode and mode with matching 
     }
 }
 
-// Preload control replies and stop the row as its destination MLST is
+// Preload control replies and stop the row as either destination probe is
 // sent. No command after that probe should reach the server.
-priv layer Net.StopOnDestination(slot: FileMeter, cancel: bool, sent: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net } {
+priv layer Net.StopOnDestination(slot: FileMeter, cancel: bool, stop_at: u64, sent: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net } {
     fn send_from(fd: std.os.Fd, bytes: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
-        if sent.fetch_add(1, .Relaxed) == 0 {
+        if sent.fetch_add(1, .Relaxed) + 1 == stop_at {
             if cancel { slot.cancelled.store(true, .Release) }
             else { slot.paused.store(true, .Release) }
         }
@@ -511,7 +511,7 @@ priv layer Net.StopOnDestination(slot: FileMeter, cancel: bool, sent: std.sync.A
     ..
 }
 
-priv fn stop_on_destination(root: str, slot: FileMeter, cancel: bool, sent: std.sync.Atomic<u64>)
+priv fn stop_on_destination(root: str, slot: FileMeter, cancel: bool, stop_at: u64, sent: std.sync.Atomic<u64>)
     needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, SecureIO, std.tasks.Tasks }
 {
     let job = FileJob { local_path: "$root/report", remote_path: "/report", size: 4 }
@@ -521,7 +521,7 @@ priv fn stop_on_destination(root: str, slot: FileMeter, cancel: bool, sent: std.
     let .Ok(peer) = try std.sys.SocketAddr.parse_ip("127.0.0.1", 21) else { assert false; return }
     let .Ok(fd) = try open_hash_input(job.local_path) else { assert false; return }
     let replies = std.bytes.Bytes.new()
-    replies.push_str("550 No such file or directory.\r\n350 Ready\r\n250 Renamed\r\n")
+    replies.push_str("550 No such file or directory.\r\n550 Permission denied.\r\n")
     let cli = FtpClient { cfg: ServerConfig {}, feat: ServerFeatures { mlst: true }, peer,
                          ctrl_fd: move fd, rx_buf: move replies, rx_pos: 0, io_buf: std.bytes.Bytes.new() }
     defer {
@@ -531,11 +531,11 @@ priv fn stop_on_destination(root: str, slot: FileMeter, cancel: bool, sent: std.
     let proof = UploadCheck.Ready
     let owned = true
     let first = AttemptGuard {}
-    provide { Net.StopOnDestination(slot, cancel, sent) } {
+    provide { Net.StopOnDestination(slot, cancel, stop_at, sent) } {
         let result = try publish_upload(mut cli, stage, job, before, RemoteGuard { missing: true },
                                         mut proof, transfer_slots(1), slot, mut first, "", mut owned)
         assert file_stopped(slot)
-        assert sent.load(.Acquire) == 1
+        assert sent.load(.Acquire) == stop_at
         assert result is .Err(FtpError { msg }) && msg == "Cancelled"
     }
 }
@@ -544,7 +544,9 @@ test "Upload cancellation during the destination check stops the final rename" {
     provide { std.sys.Host, std.tasks.PoolTasks, SecureIO } {
         assert (try std.test.with_temp_dir_in(std.sys.temp_dir(), "miftp-stop-before-rename") { root =>
             for cancel in [false, true] {
-                stop_on_destination(root, FileMeter {}, cancel, std.sync.Atomic.new<u64>(0))
+                for step in [1u64, 2u64] {
+                    stop_on_destination(root, FileMeter {}, cancel, step, std.sync.Atomic.new<u64>(0))
+                }
             }
         }).is_ok()
     }

@@ -515,3 +515,120 @@ test "Pending slot compaction skips previous holes and keeps collapsed folders a
     expand_transfer(mut s, 4)
     assert s.queue_folders.live[0].parent == 4 && queue_lines(s) == 9
 }
+
+priv fn idle_test_reset(slot: FileMeter, incomplete: bool) {
+    slot.incomplete_scan.store(incomplete, .Release)
+    slot.done.store(0, .Release)
+    slot.existing.store(0, .Release)
+}
+
+test "Idle backlog samples still follow counter resets, late sizes, skips and starts" {
+    let s = fixture()
+    let job = new_job(s, .Upload)
+    job.destination = "/dest"
+    for i in 0..PAGE_ROWS { job.paths.push("/tmp/idle-$i") }
+    s.running = transfer_rows(job)
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    for i in 0..PAGE_ROWS { expect_file(meter.rows[i], if i == 8 { std.u64.MAX } else { 10u64 }) }
+    let batch = LiveBatch { id: 0, first: 0, count: PAGE_ROWS, meter: std.sync.Shared.new(move meter) }
+    let changes = RowChanges { watch_active: true }
+    for tick in 0..2 {
+        let sample = sample_batch(mut s.running, mut batch, mut changes, 1+tick)
+        assert sample.done == 0 && sample.existing == 0 && batch.samples.pending.len() == PAGE_ROWS
+        assert changes.finished.is_empty() && changes.active.is_empty()
+    }
+    batch.meter.with { m =>
+        finish_file(m.rows[1], true, true)
+        expect_file(m.rows[3], 2)
+        idle_test_reset(m.rows[4], true)
+        credit_existing(m.rows[5], 2)
+        test_bytes(m.rows[6], 3)
+        start_file(m.rows[7], 2)
+        test_bytes(m.rows[7], 4)
+        finish_file(m.rows[8], false, false)
+    }
+    let sample = sample_batch(mut s.running, mut batch, mut changes, 3)
+    assert sample.done == 7 && sample.existing == 2
+    assert s.running[1].outcome == FILE_SKIPPED && s.running[3].size == 12
+    assert s.running[4].incomplete_scan && s.running[5].progress == 0.2
+    assert s.running[6].transferred == 3 && s.running[7].started && s.running[7].transferred == 4
+    assert s.running[8].outcome == FILE_FAILED && changes.finished == [1u64, 8]
+    assert changes.active.remove(7) && changes.active.is_empty()
+    batch.meter.with { m =>
+        for i in 4..7 { idle_test_reset(m.rows[i], false) }
+        finish_file(m.rows[7], true, false)
+        start_file(m.rows[PAGE_ROWS-1], 3)
+    }
+    let update = RowChanges { watch_active: true }
+    let again = sample_batch(mut s.running, mut batch, mut update, 4)
+    assert again.done == 4 && again.existing == 0
+    assert !s.running[4].incomplete_scan && s.running[5].progress == 0.0 && s.running[6].transferred == 0
+    assert update.finished == [7u64] && update.active.remove(PAGE_ROWS-1)
+    assert batch.samples.pending.len() == PAGE_ROWS-3
+    assert batch.samples.pending[0] == 0 && batch.samples.pending[1] == 2 && batch.samples.pending[6] == 9
+    release_monitor(move batch)
+}
+
+test "A late folder page keeps active children visible across idle parent samples" {
+    let s = fixture()
+    s.connected = true
+    let paths = Vec.with_capacity<str>(PAGE_ROWS)
+    for i in 0..PAGE_ROWS { paths.push("/src/item-$i") }
+    enqueue(mut s, .Upload, move paths, "/dest")
+    let meter = TransferMeter {}
+    watch_ordered_rows(mut meter, s.running, 0)
+    for i in 0..PAGE_ROWS { expect_file(meter.rows[i], 10) }
+    let live: Vec<LiveBatch> = Vec.new_linear()
+    live.push_linear(LiveBatch { id: 0, first: 0, count: PAGE_ROWS,
+        meter: std.sync.Shared.new(move meter), children: [ChildSlot {}] })
+    let notices = std.sync.Mutex.new(ChildBoard {})
+    defer { let _ = std.sync.Mutex.into_inner(move notices) }
+    let slots = transfer_slots(2)
+    apply_query(mut s, "", .Active)
+    assert queue_lines(s) == 0
+    post_notice(notices, ChildNotice { batch: 0, row: 2, worker: 0,
+        page: .Some(FolderResume { files: [ChildFile { name: "active", size: 10, active: true }], dirs: [] }) })
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 1000000000, notices)
+    refresh_matches(mut s)
+    assert queue_lines(s) == 2 && s.queue_search.lines[1].child == .Some(0)
+    live[0].meter.with { m => start_file(m.rows[5], 1) }
+    report_batches(mut s, mut live, slots, TransferTotals {}, 0, 2000000000, notices)
+    refresh_matches(mut s)
+    assert s.queue_search.order == [2u64, 5] && queue_lines(s) == 3
+    assert s.queue_search.lines[1].child == .Some(0) && !s.running[2].started
+    for batch in move live { release_monitor(move batch) }
+}
+
+test "Dense live search tails agree with full updates at word boundaries" {
+    for end in [127u64, 128, 129, 130, 131, 192] {
+        for first in [0u64, 2, 63, 64, 65] {
+            for turnover in [false, true] {
+                if turnover && first == 0 { continue }
+                let left = QueueSearch { phrase: "*.txt", dirty: true }
+                let right = QueueSearch { phrase: "*.txt", dirty: true }
+                for index in first..end {
+                    append_hit(mut left, QueueHit { index })
+                    append_hit(mut right, QueueHit { index })
+                }
+                let removed: Vec<u64> = if turnover { [0u64, first-1] } else { [first, end-1] }
+                let hidden: Vec<u64> = if turnover { [first, first+1] } else { [] }
+                assert trim_live_matches(mut left, end-2, removed, hidden)
+                shift_matches(mut right, removed, hidden)
+                assert !left.dirty && left.order == right.order && left.included == right.included
+                assert left.lines.len() == right.lines.len()
+                for i in 0..left.lines.len() { assert left.lines[i].index == right.lines[i].index }
+            }
+        }
+    }
+    let sparse = QueueSearch { phrase: "*.txt" }
+    for index in [1u64, 3, 4] { append_hit(mut sparse, QueueHit { index }) }
+    assert !trim_live_matches(mut sparse, 4, [1], [])
+    let dense = QueueSearch { mode: .Queued }
+    for index in 1..5 { append_hit(mut dense, QueueHit { index }) }
+    assert !trim_live_matches(mut dense, 4, [0], [2])
+    assert !trim_live_matches(mut dense, 4, [0], [])
+    assert !trim_live_matches(mut dense, 4, [3], [1])
+    assert trim_live_matches(mut dense, 1, [1, 2, 3, 4], [])
+    assert dense.lines.is_empty() && dense.order.is_empty() && dense.included.is_empty()
+}

@@ -10,6 +10,10 @@ started. The application clipboard belongs to an isolated Xvfb display.
 Launches use the supplied binary order and compare rows with the first
 launch. Each JSON line contains milliseconds and Linux memory in KiB.
 Use --mode selection for range edits, or --mode both for both workflows.
+query_reaction times the first visible count change. query also requires
+the matching names and direction icons. A second search checks Escape.
+cancel_pending indicates matching interim count pixels and no row icons
+at the time of cancellation. Short queries may already have finished.
 """
 
 import argparse
@@ -141,8 +145,12 @@ class QueueWindow(Window):
         self.assertGreater(len(set(icons)), 4, "No visible queue direction icons")
         self.verify("unfiltered", (ROWS, COUNT))
         self.samples["before_query"] = self.memory()
+        baseline_count = self.pixels(COUNT)
         start = now()
         self.keys("z")
+        reacted = self.wait(lambda: self.pixels(COUNT) != baseline_count)
+        self.samples["query_reaction"] = [ms(reacted-start)]
+        pending_count = self.pixels(COUNT)
         # While the search is incomplete the queue can be empty. Do not
         # stop until all three direction icons and changed names appear.
         ready = self.wait(lambda: self.pixels(NAMES) != unfiltered and self.pixels(ARROWS) == icons)
@@ -165,6 +173,17 @@ class QueueWindow(Window):
         self.keys("Control_L", "f")
         self.keys("Escape")
         self.wait(lambda: self.pixels(NAMES) == unfiltered)
+        self.verify("unfiltered", (ROWS, COUNT))
+        self.click(910, 708)
+        self.move()
+        sleep(.15)
+        self.keys("x")
+        self.wait(lambda: self.pixels(COUNT) != baseline_count)
+        self.samples["cancel_pending"] = self.pixels(ARROWS) != icons and self.pixels(COUNT) == pending_count
+        start = now()
+        self.keys("Escape")
+        cleared = self.wait(lambda: self.pixels(COUNT) == baseline_count and self.pixels(ARROWS) == icons)
+        self.samples["escape_query"] = [ms(cleared-start)]
         self.verify("unfiltered", (ROWS, COUNT))
 
     def run_checks(self, folder, count, mode, reference):

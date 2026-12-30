@@ -1,0 +1,78 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+priv fn offline_sample(root: str, prefix: str, count: u64) -> SolState needs { std.sys.Fs } {
+    let state = SolState { queue_path: "$root/$prefix.json", queue_dirty: true }
+    state.offline.reserve(count)
+    for i in 0..count {
+        let row = TransferRow {
+            op: .Download, host: "ft.test", port: 21, user: "anonymous", policy: .Resume,
+            local: "/home/$prefix-$i", remote: "/$prefix-$i", size: 1, verify: true,
+        }
+        if i == 3000 {
+            row.scanned = true
+            row.recovering = true
+            row.children = [ChildFile { name: "hidden.txt", size: 1 }]
+        }
+        state.offline.push(move row)
+    }
+    periodic_save(mut state)
+    move state
+}
+
+test "Appended offline pages survive a stale key and interleaved edits to collapsed children" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-offline-append") { dir =>
+            let left = offline_sample(dir, "left", 1024)
+            let right = offline_sample(dir, "right", 65573)
+            select_queue(mut left, 201, false, false)
+            let original = left.queue_path.clone()
+            load_queue(mut left, right.queue_path)
+            assert left.queue_path == right.queue_path && left.offline.len() == 66597
+            assert queue_marked(left) == 1 && queue_selected(left, 201)
+            assert left.offline[1023].remote == "/left-1023" && left.offline[1024].remote == "/right-0"
+            assert left.offline[4024].children.len() == 1 && !left.offline[4024].expanded
+            queue_changed(mut left)
+            periodic_save(mut left)
+            let before = SolState {}
+            load_queue(mut before, right.queue_path)
+            assert before.offline.len() == 66597 && queue_text(before) == queue_text(left)
+            let .Some(manifest) = (try std.sys.Fs.read_text(right.queue_path)).ok() else { assert false; return }
+            adjust_waiting(mut left, 1, .Cancel)
+            left.offline.swap(7, 602)
+            queue_changed(mut left)
+            let .Some(job) = move start_checkpoint(mut left, true, true) else { assert false; return }
+            let key = job.writer.manifest.pages[100].clone()
+            assert job.prior.contains_str(key)
+            let part = "${right.queue_path}.parts/$key"
+            let .Some(bytes) = (try std.sys.Fs.read_text(part)).ok() else { assert false; return }
+            let stale = "x${bytes[1..]}"
+            assert stale.len() == bytes.len() && stale != bytes
+            assert (try std.sys.Fs.write_atomic(part, stale)).is_ok()
+            // These edits arrive after capture and before acknowledgement.
+            left.offline.swap(511, 512)
+            left.offline.swap(602, 1304)
+            left.offline[4023].children[0].paused = true
+            dirty_children(mut left.offline[4023], 0)
+            adjust_waiting(mut left, 1235, .Pause)
+            save_snapshot(mut job)
+            finish_checkpoint(mut left, move job)
+            assert left.queue_dirty && left.queue_save_error
+            assert (try std.sys.Fs.read_text(right.queue_path)).ok() == .Some(manifest)
+            assert (try std.sys.Fs.read_text(part)).ok() == .Some(stale)
+            assert (try std.sys.Fs.remove(part)).is_ok()
+            periodic_save(mut left)
+            let loaded = SolState {}
+            load_queue(mut loaded, right.queue_path)
+            assert loaded.offline.len() == 66596 && loaded.offline[1235].paused
+            assert loaded.offline[4023].children[0].paused && !loaded.offline[4023].expanded
+            assert queue_text(loaded) == queue_text(left)
+            let old = SolState {}
+            load_queue(mut old, original)
+            assert old.offline.len() == 1024 && old.offline[1].remote == "/left-1"
+        }).is_ok()
+    }
+}

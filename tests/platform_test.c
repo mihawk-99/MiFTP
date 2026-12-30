@@ -218,6 +218,13 @@ static void check_timeout(void)
     assert(miftp_buffer_size(50000, 64 * mb, 64 * mb, mb) == 0);
     assert(miftp_buffer_size(50000, 64 * mb, 32 * mb, 48 * mb) == 0);
     assert(miftp_buffer_size(50000, 16 * mb, 32 * mb, mb) == 16 * mb);
+    assert(!limit_unsent(-1));
+    assert(send_buffer_size(149999, 32 * mb, 32 * mb, mb) == 0);
+    assert(send_buffer_size(200000, 256 * 1024, 32 * mb, mb) == 0);
+    assert(send_buffer_size(200000, 32 * mb, 16 * mb, mb) == 0);
+    assert(send_buffer_size(200000, 64 * mb, 64 * mb, mb) == 0);
+    assert(send_buffer_size(200000, 64 * mb, 32 * mb, 48 * mb) == 0);
+    assert(send_buffer_size(150000, 24 * mb, 32 * mb, mb) == 24 * mb);
     miftp_bulk_receiver(fd);
     assert(!bulk_route(1000, "cubic"));
     assert(!bulk_route(19999, "reno"));
@@ -328,6 +335,12 @@ static void check_timeout(void)
     assert(upload_rate(0, 0, 70000, 40000, mb) == 0);
     assert(upload_rate(0, 10000000, 60000, 40000, mb) == 0);
     assert(upload_rate(0, 10000000, 60001, 40000, mb) == 11000000);
+    assert(upload_rate(0, 40000000, 120000, 100000, mb) == 0);
+    assert(upload_rate(0, 20000000, 230000, 200000, mb) == 0);
+    assert(upload_rate(0, 40000000, 220000, 200000, mb) == 0);
+    assert(upload_rate(0, 40000000, 220001, 200000, mb) == 42000000);
+    assert(upload_rate(40000000, 40000000, 220000, 200000, mb) == 40000000);
+    assert(upload_rate(40000000, 40000000, 240000, 200000, mb) == 39400000);
     assert(upload_rate(10000000, 10000000, 40500, 40000, mb) == 11200000);
     assert(upload_rate(10000000, 10000000, 50000, 40000, mb) > 10000000);
     assert(upload_rate(10000000, 10000000, 60000, 40000, mb) < 10000000);

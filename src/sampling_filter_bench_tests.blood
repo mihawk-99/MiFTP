@@ -32,7 +32,8 @@ test "Measure filtered samples during discovery and with a full backlog" {
         let before = 0u64
         let tick = 0u64
         let done = count
-        let samples = 6u64
+        let pace = std.sys.Env.var("MIFTP_FRAME_TESTS") == .Some("1")
+        let samples = if pace { 32u64 } else { 6u64 }
         for scan in [true, false] {
             let scanned = if scan { std.num.min(n, count+4096) } else { n }
             live[0].meter.with { m =>
@@ -72,6 +73,7 @@ test "Measure filtered samples during discovery and with a full backlog" {
                 else if mode is .Queued { assert queue_lines(s) == n-done-16 }
                 else { assert queue_lines(s) == n-done }
                 for change in [false, true] {
+                    let frames = Vec.with_capacity<u64>(if pace { samples } else { 0 })
                     let bytes = std.perf.heap_bytes()
                     let progress = 0u64
                     let search = 0u64
@@ -97,6 +99,7 @@ test "Measure filtered samples during discovery and with a full backlog" {
                         hits.clear()
                         queue_view(c, v, s, mut hits)
                         let drawn = std.perf.now_ns()
+                        if pace { frames.push(drawn-start) }
                         progress += read-start
                         search += filtered-read
                         paint += drawn-filtered
@@ -111,6 +114,12 @@ test "Measure filtered samples during discovery and with a full backlog" {
                         assert s.pending_rows[if scan { 0u64 } else { n-done-1 }] == n-1
                     }
                     std.sys.Stdio.eprintln("Rows $n scanning $scan $tag changes $change, $samples ticks us: sample=${progress/1000}, search=${search/1000}, paint=${paint/1000}, alloc=${std.perf.heap_bytes()-bytes}")
+                    if pace {
+                        // Nearest ranks over 32 sample + filter + draw intervals.
+                        // Keep worker mutation and output outside the timer.
+                        frames.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                        std.sys.Stdio.eprintln("Frames $n scanning $scan $tag changes $change, $samples ticks us: p50=${frames[15]/1000}, p95=${frames[30]/1000}, max=${frames[31]/1000}")
+                    }
                 }
             }
         }

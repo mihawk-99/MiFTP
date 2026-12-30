@@ -245,7 +245,7 @@ def verify(source, target, files, size):
     return preserved
 
 
-def timings(stats, start, end):
+def timings(stats, start, end, samples=None):
     if "first" not in stats or not start <= stats["first"] <= end:
         raise RuntimeError("No timed transfer request recorded")
     info = dict(commands=stats["commands"], sessions=len(stats["connections"]),
@@ -256,6 +256,12 @@ def timings(stats, start, end):
     if not stats["inflight"] and stats["first"] <= stats.get("last", 0) <= end:
         info.update(peak=stats["peak"], data_s=round(stats["last"] - stats["first"], 6),
                     tail_s=round(end - stats["last"], 6))
+        if samples is not None:
+            # A tiny transfer can finish before a single echo begins.
+            if any(stats["first"] <= when < stats["last"] for when, _ in samples):
+                info.update(bench.loaded_latency(samples, stats["first"], stats["last"]))
+            else:
+                info["loaded_probes"] = 0
     return info
 
 
@@ -318,7 +324,7 @@ def measure(o, storage):
         cmd, stdin = invocation(o, port, local, env)
         # Wine services can keep a pipe open past the lifetime of the
         # transfer process. Capture output to a file and time just the client.
-        with tempfile.TemporaryFile() as log:
+        with tempfile.TemporaryFile() as log, bench.latency_probe(o.probe_rtt) as samples:
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
             start = time.perf_counter()
             child = subprocess.run(cmd, cwd=local, env=env, input=stdin, stdout=log, stderr=log, timeout=o.timeout)
@@ -330,7 +336,7 @@ def measure(o, storage):
         if child.returncode:
             raise RuntimeError(f"Exit status {child.returncode}, commands {dict(stats['commands'])}")
         if o.server == "pyftpdlib":
-            info.update(timings(stats, start, end))
+            info.update(timings(stats, start, end, samples))
         preserved = verify(source, target, originals, o.size)
         # BusyBox ftpd does not implement MFMT for uploads.
         can_date = o.server != "busybox" or o.direction == "download"
@@ -417,6 +423,8 @@ def main():
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--probe-rtt", action="store_true",
+                        help="Measure competing TCP round trips during transfers with pyftpdlib")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--batch-folders", action="store_true",
                        help="Use MiFTP's opt-in folder publication mode for multi-file uploads")
@@ -426,6 +434,8 @@ def main():
     if not (1 <= o.workers <= 128 and 1 <= o.runs <= 50 and 1 <= o.files <= 100000 and o.size >= 1
             and 1 <= o.timeout <= 7200 and o.files * o.size <= 5 * 1024 ** 3):
         parser.error("Invalid workload")
+    if o.probe_rtt and o.server != "pyftpdlib":
+        parser.error("--probe-rtt needs pyftpdlib data timings")
     if o.wine:
         if set(o.clients) & (TOOLS - {"winscp"}):
             parser.error("Keep native and Wine comparisons separate")
@@ -458,7 +468,7 @@ def main():
             batch = Path(client).name in batch_names and direction == "upload" and o.files > 1
             spec = dict(client=Path(client).name, server=o.server, files=o.files, size=o.size, workers=o.workers,
                         link=o.link, direction=direction, cc=o.cc, batch_folders=batch, trace=o.trace,
-                        timeout=o.timeout, run=run, wine=o.wine)
+                        timeout=o.timeout, run=run, planned_runs=o.runs, wine=o.wine, probe_rtt=o.probe_rtt)
             with tempfile.TemporaryDirectory(prefix="miftp-compare-") as directory:
                 cmd = isolated_command(Path(directory), spec, client, tools, modules, busybox,
                                        o.winscp.resolve() if o.winscp else None)

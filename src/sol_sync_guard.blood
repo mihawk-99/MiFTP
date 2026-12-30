@@ -142,17 +142,58 @@ priv fn probe_remote_entry(mut cli: FtpClient, path: str, mut unique: str, proof
         return .Some(entries[0].clone())
     }
     let denied = false
+    let partial: Option<RemoteEntry> = .None
     if cli.feat.mlst {
         let probe = probe_mlst(mut cli, path)?
         if probe is .Missing { return .None }
         if move probe is .Found(item) {
             unique = listing_unique(item)
-            if item.is_dir || item.is_symlink || (item.size_known && (guard.identity.is_empty() || !unique.is_empty())) {
-                return .Some(move item)
-            }
+            if item.is_dir || item.is_symlink { return .Some(move item) }
             // Even an incomplete reply can contradict a known size,
             // timestamp or mode on a server without Unique.
             check_partial_target(path, item, guard)?
+            if item.size_known && (guard.identity.is_empty() || !unique.is_empty()) {
+                if guard.size is .None || cli.ftpsrv_turbo { return .Some(move item) }
+                // Moving the original and substituting a link to it
+                // preserves even the MLST Unique value on many servers.
+                if !cli.stat_unsupported && literal_status_path(path) {
+                    let status = cli.send_command("STAT $path")?
+                    if !query_complete(status) || cli.rx_pos != cli.rx_buf.len() {
+                        cli.control_lost = true
+                        fail FtpError { msg: "Incomplete FTP status for $path" }
+                    }
+                    if move status_row(status, path)? is .Some(row) {
+                        if !merge_entry(mut item, row) { fail FtpError { msg: "Remote file changed during transfer: $path" } }
+                        return .Some(move item)
+                    }
+                    if status.code == 500 || status.code == 502 || status.code == 504 || status.code == 211 {
+                        cli.stat_unsupported = true
+                    } else if !status.ok() { fail FtpError { msg: "Cannot check FTP status for $path" } }
+                }
+                // Without MDTM, Newer already compared the original
+                // contents before and after the upload. Use a literal
+                // LIST as the independent link check when STAT cannot
+                // supply it. A machine-only server has no such channel.
+                if !guard.digest.is_empty() && guard.stamp is .Some(ns) &&
+                   remote_time_ns(item.modify) == .Some(ns) && literal_status_path(path) {
+                    let mode = ""
+                    let rows = ftp_listing(mut cli, path, false, .ExistingCheckpoint, mut mode)?
+                    if move rows is .Some(listed) {
+                        if listed.len() != 1 || listed[0].name != basename_of(path) || listed[0].multiple_links ||
+                           !merge_entry(mut item, listed[0]) {
+                            fail FtpError { msg: "Remote file changed during transfer: $path" }
+                        }
+                        return .Some(move item)
+                    }
+                    // MLST and MLSD use the same set of facts. Only an
+                    // explicit, permanent LIST refusal and a complete
+                    // record permit a single-name lookup on this path.
+                    if cli.list_unsupported && guard.mode is .None && guard.identity.is_empty() {
+                        return .Some(move item)
+                    }
+                }
+            }
+            partial = .Some(move item)
         } else { denied = cli.feat.mlst }
     }
     unique = ""
@@ -165,6 +206,11 @@ priv fn probe_remote_entry(mut cli: FtpClient, path: str, mut unique: str, proof
         for entry in move publication_entries(mut cli, path, "")? {
             if entry.name == name { found = .Some(move entry); break }
         }
+    }
+    if move partial is .Some(first) {
+        let .Some(entry) = move found else { return .None }
+        if !merge_entry(mut entry, first) { fail FtpError { msg: "Remote file changed during transfer: $path" } }
+        return .Some(move entry)
     }
     if denied && !guard.identity.is_empty() && found is .Some(entry) && entry.stamp is .Missing {
         check_partial_target(path, entry, guard)?

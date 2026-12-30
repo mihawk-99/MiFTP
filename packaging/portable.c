@@ -13,7 +13,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef MIFTP_ZSTD
+#include <stdatomic.h>
+#include <zstd.h>
+#else
 #include <zlib.h>
+#endif
 
 struct component {
     const char *path;
@@ -186,6 +191,7 @@ static int make_folder(const letter *dir) { return mkdir(dir, 0700) == 0; }
 static void remove_folder(const letter *dir) { rmdir(dir); }
 static void erase(const letter *file) { unlink(file); }
 
+#ifndef MIFTP_ZSTD
 static int write_file(const letter *file, const void *data, unsigned long size, int executable) {
     int fd = open(file, O_WRONLY | O_CREAT | O_EXCL, executable ? 0700 : 0600);
     if (fd < 0) return 0;
@@ -198,6 +204,7 @@ static int write_file(const letter *file, const void *data, unsigned long size, 
     }
     return close(fd) == 0 && done == size;
 }
+#endif
 
 static volatile sig_atomic_t running;
 static void forward(int sig) {
@@ -237,10 +244,51 @@ static int execute(char **args) {
 }
 #endif
 
-// Work on one bounded group of complete files at a time. Threads
-// write disjoint spans into memory. Only the main thread creates files,
-// manages paths, starts the child and performs cleanup.
-enum { WORKERS = 6, WINDOW = 32 << 20 };
+enum { WORKERS = 6 };
+
+#ifdef MIFTP_ZSTD
+// Open the destinations on the main thread only. Each worker reuses
+// one block of scratch space and writes disjoint parts of those files.
+enum { OPEN_FILES = 16 };
+struct outputs {
+    size_t first, stop;
+    atomic_size_t next;
+    int fd[OPEN_FILES];
+};
+
+struct lane {
+    unsigned char *buffer;
+    struct outputs *group;
+    int ok;
+};
+
+static void inflate_lane(struct lane *lane) {
+    struct outputs *group = lane->group;
+    size_t part = group->first;
+    for (;;) {
+        size_t i = atomic_fetch_add_explicit(&group->next, 1, memory_order_relaxed);
+        if (i >= group->stop) break;
+        while (part + 1 < COUNT(components) && components[part + 1].first <= i) ++part;
+        const struct block *b = &blocks[i];
+        const unsigned char *src = miftp_payload + b->offset;
+        if (b->size > MIFTP_CHUNK || ZSTD_getFrameContentSize(src, b->compressed) != b->size ||
+            ZSTD_findFrameCompressedSize(src, b->compressed) != b->compressed) return;
+        size_t len = ZSTD_decompress(lane->buffer, b->size, src, b->compressed);
+        if (ZSTD_isError(len) || len != b->size) return;
+        size_t pos = 0;
+        while (pos < len) {
+            off_t offset = (off_t)(b->begin - components[part].begin + pos);
+            ssize_t wrote = pwrite(group->fd[part - group->first], lane->buffer + pos, len - pos, offset);
+            if (wrote < 0 && errno == EINTR) continue;
+            if (wrote <= 0) return;
+            pos += (size_t)wrote;
+        }
+    }
+    lane->ok = 1;
+}
+#else
+// Other platforms collect one bounded group of files at a time.
+enum { WINDOW = 32 << 20 };
 
 struct lane {
     unsigned char *buffer;
@@ -251,8 +299,8 @@ struct lane {
 static void inflate_lane(struct lane *lane) {
     for (size_t i = lane->first; i < lane->end; i += lane->step) {
         const struct block *b = &blocks[i];
-        // A zero-length component still checks its complete
-        // zlib stream. Do not point it into a neighboring output span.
+        // A zero-length component still checks its complete stream.
+        // Do not point it into a neighboring output span.
         unsigned char empty;
         unsigned char *dst = b->size ? lane->buffer + (b->begin - lane->origin) : &empty;
         unsigned long len = b->size ? b->size : 1;
@@ -261,6 +309,7 @@ static void inflate_lane(struct lane *lane) {
     }
     lane->ok = 1;
 }
+#endif
 
 #ifdef _WIN32
 typedef HANDLE worker;
@@ -299,17 +348,10 @@ static size_t processors(void) {
 }
 #endif
 
-static int unpack_group(size_t *files, size_t end, unsigned char *buffer, size_t cpus) {
-    const struct component *first = &components[*files];
-    size_t stop = end == COUNT(components) ? COUNT(blocks) : components[end].first;
-    size_t count = stop - first->first;
-    if (count > WORKERS) count = WORKERS;
-    if (cpus && count > cpus) count = cpus;
-    struct lane lanes[WORKERS];
+static int run_lanes(struct lane *lanes, size_t count) {
     worker threads[WORKERS];
     size_t active = 0;
     for (size_t i = 0; i < count; ++i) {
-        lanes[i] = (struct lane){buffer, first->begin, first->first + i, stop, count, 0};
         // Run the final lane and any unavailable threads inline.
         if (i + 1 < count && start_lane(&threads[active], &lanes[i])) ++active;
         else inflate_lane(&lanes[i]);
@@ -317,6 +359,59 @@ static int unpack_group(size_t *files, size_t end, unsigned char *buffer, size_t
     while (active) wait_lane(threads[--active]);
     for (size_t i = 0; i < count; ++i)
         if (!lanes[i].ok) return 0;
+    return 1;
+}
+
+#ifdef MIFTP_ZSTD
+static int unpack_group(size_t *files, unsigned char *buffer, size_t cpus) {
+    struct outputs group = { .first = *files };
+    atomic_init(&group.next, components[*files].first);
+    while (*files < COUNT(components) && *files - group.first < OPEN_FILES) {
+        const struct component *part = &components[*files];
+        const char *file = location(part->path);
+        if (!file) break;
+        int fd = open(file, O_WRONLY | O_CREAT | O_EXCL, !strcmp(part->path, "bin/miftp") ? 0700 : 0600);
+        if (fd < 0) break;
+        group.fd[*files - group.first] = fd;
+        ++*files;
+    }
+    if (group.first == *files) return 0;
+    group.stop = *files < COUNT(components) ? components[*files].first : COUNT(blocks);
+    size_t count = group.stop - components[group.first].first;
+    if (count > cpus) count = cpus;
+    struct lane lanes[WORKERS];
+    for (size_t i = 0; i < count; ++i)
+        lanes[i] = (struct lane){buffer + i * MIFTP_CHUNK, &group, 0};
+    int ok = run_lanes(lanes, count);
+    for (size_t i = 0; i < *files - group.first; ++i)
+        if (close(group.fd[i])) ok = 0;
+    return ok;
+}
+
+static int unpack(size_t *files) {
+    size_t count = processors();
+    if (!count) count = 1;
+    if (count > WORKERS) count = WORKERS;
+    unsigned char *buffer;
+    while (!(buffer = malloc(count * MIFTP_CHUNK))) {
+        if (!--count) return 0;
+    }
+    int ok = 1;
+    while (ok && *files < COUNT(components)) ok = unpack_group(files, buffer, count);
+    free(buffer);
+    return ok;
+}
+#else
+static int unpack_group(size_t *files, size_t end, unsigned char *buffer, size_t cpus) {
+    const struct component *first = &components[*files];
+    size_t stop = end == COUNT(components) ? COUNT(blocks) : components[end].first;
+    size_t count = stop - first->first;
+    if (count > WORKERS) count = WORKERS;
+    if (cpus && count > cpus) count = cpus;
+    struct lane lanes[WORKERS];
+    for (size_t i = 0; i < count; ++i)
+        lanes[i] = (struct lane){buffer, first->begin, first->first + i, stop, count, 0};
+    if (!run_lanes(lanes, count)) return 0;
     while (*files < end) {
         const struct component *part = &components[(*files)++];
         const letter *path = location(part->path);
@@ -349,6 +444,8 @@ static int unpack(size_t *files) {
     }
     return 1;
 }
+
+#endif
 
 #ifdef _WIN32
 int wmain(void) {

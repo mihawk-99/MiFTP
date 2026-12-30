@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "A saturated queue rechecks gated directions before building path claims" {
+    provide { std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { 96u64 }
+        for upload in [true, false] {
+            let s = fixture()
+            let slots = transfer_slots(4)
+            update_limits(slots, EngineOptions { max_workers: 4, upload_workers: 1, download_workers: 1 })
+            let live: Vec<LiveBatch> = Vec.new_linear()
+            let op = if upload { Operation.Upload } else { Operation.Download }
+            let opposite = if upload { Operation.Download } else { Operation.Upload }
+            let first = queue_test_job(s, op, "/current/one", "/busy", 2)
+            begin_job(mut s, move first)
+            live.push_linear(LiveBatch { id: 0, first: 0, count: 1, quota: s.quota,
+                                         endpoint: endpoint_key(s.cfg), meter: std.sync.Shared.new(TransferMeter {}) })
+            assert take_transfer(slots, s.quota, upload)
+            let blocked = queue_test_job(s, op, "/source/0", "/ordered", 3)
+            for i in 1..n { blocked.paths.push("/source/$i") }
+            s.queue.push_back(move blocked)
+            s.queue.push_back(queue_test_job(s, op, "/source/next", "/ordered", 2))
+            let delayed = queue_test_job(s, opposite, "/clear/next", "/output", 1)
+            delayed.start_utc = 7
+            remember_start(mut s, 7)
+            s.queue.push_back(move delayed)
+            let paused = queue_test_job(s, opposite, "/clear/pause", "/output", 2)
+            paused.paused = true
+            s.queue.push_back(move paused)
+            let bytes = std.perf.heap_bytes()
+            let before = std.perf.now_ns()
+            assert parallel_index(s, live, slots) is .None
+            let elapsed = std.perf.now_ns()-before
+            let allocated = std.perf.heap_bytes()-bytes
+            if n > 1000 { std.sys.Stdio.eprintln("Blocked $n paths upload $upload: ${elapsed/1000} us, $allocated bytes") }
+            assert allocated < 65536
+            // A due timer exposes the opposite direction immediately.
+            assert !release_due(mut s, 6) && release_due(mut s, 7)
+            assert parallel_index(s, live, slots) == .Some(2)
+            let .Some(job) = take_batch(mut s, 2) else { assert false; return }
+            assert job.paths[0] == "/clear/next" && parallel_index(s, live, slots) is .None
+            release_transfer(slots, s.quota, upload)
+            assert parallel_index(s, live, slots) == .Some(0)
+            for batch in move live { release_monitor(move batch) }
+        }
+    }
+}

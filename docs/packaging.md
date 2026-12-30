@@ -22,13 +22,17 @@ The plain Linux executable works without FUSE. The AppImage is an alternative fo
 
 ## Preview builds
 
+Commit `ea2be63` is excluded from automatic recovery. Its FTP listing checks could miss a conflicting file or a symbolic link. It never shipped as a preview.
+
 [MiFTP prereleases](../.github/workflows/prerelease.yml) runs on branch pushes. Each new commit gets a separate preview. Commits in the same run share [build and test jobs](../.github/workflows/build-preview.yml) when the source, native adapters, artwork, tests, package definition, dependency lock and license are identical. All use the build tools from the push. The publisher checks the Git objects and file modes again before sharing any downloads. The AppImage build timestamp comes from the revision chosen for the shared build. Releasing a tag does not start another build. The separate Linux regression suite is manual.
 
 The Linux jobs use the locked Blood toolchain and Debian 13. Windows and Mac builds compile the Blood modules into native objects, then link the system adapters and package the libraries on their respective operating systems. A single Mac builds both executables with the Apple SDK and separate, pinned libraries for [Apple silicon](../packaging/macos-arm64.lock) and [Intel](../packaging/macos-x86_64.lock). It tests the Intel executable under Rosetta. Both downloads target macOS 15 or later.
 
-If GitHub cannot assign a hosted runner, the [recovery workflow](../.github/workflows/recover-preview.yml) checks the failed push, job assignments and GitHub's own annotations. It retries only jobs that never received a machine and their dependents, preserving successful outputs. The latest revision starts on macOS 15. A historical rebuild starts on macOS 26. Each retry switches images so the two builds can use different runners. Recovery stops after two retries. A manual cancellation, publisher request, build failure or failed test stops the automatic retry. Recovery uses the default branch's code and has no permission to publish a release.
+If GitHub cannot assign a hosted runner, the [recovery workflow](../.github/workflows/recover-preview.yml) checks the failed push, job assignments and GitHub's own annotations. It retries only jobs that never received a machine and their dependents, preserving successful outputs. A manual cancellation, publisher request, build failure or failed test stops automatic recovery. Recovery uses the default branch’s code and has no permission to publish a release.
 
-When all three attempts miss a runner, the next push to `main` can restore one missed preview even if the build tools stayed the same. It checks the ten most recent main pushes and requires a missing preview tag, a commit in the current branch history and a confirmed runner shortage on every attempt. That commit goes through the full build and test process again. Later pushes do not keep retrying it. A failure to read the build history leaves the current push free to build.
+The latest revision uses macOS 15 on attempts 1, 3 and 5, and macOS 26 on attempts 2 and 4. Historical builds use the opposite order. Recovery stops after four retries. Every Mac build still tests both architectures and rehearses signing.
+
+When all five attempts miss a runner, the next push to `main` can restore one missed preview even if the build tools stayed the same. It checks the ten most recent main pushes and requires a missing preview tag, a commit in the current branch history and a confirmed runner shortage on every attempt. That commit goes through the full build and test process again. Later pushes do not keep retrying it. A failure to read the build history leaves the current push free to build.
 
 If the Windows packaging step fails, a launcher fix on the next main push can restore that preview. The application inputs must be identical, the preview tag must be missing and the Windows job must have failed during linking or testing. Both revisions share a new build that must pass every platform check.
 
@@ -69,7 +73,7 @@ After preparing the environment, set the repository variable `MIFTP_PUBLISHER_RE
 
 These commands build and check unsigned x86-64 Linux packages. They leave the desktop, installed applications and Flatpak remotes alone. Run them from a trusted MiFTP checkout. The tools inspect and execute the local binary.
 
-For the standard executable and AppImage in the same build, install the zlib development package and add `--standalone` to the AppImage build command. The AppImage builder also supports ARM64 on a native ARM64 Linux host with the corresponding compiler and `runtime-aarch64` from the pinned release.
+For the standard executable and AppImage in the same build, install the Zstandard command and static development library (`zstd` and `libzstd-dev` on Debian) and add `--standalone` to the AppImage build command. The AppImage builder also supports ARM64 on a native ARM64 Linux host with the corresponding compiler and `runtime-aarch64` from the pinned release.
 
 ## Compile once
 

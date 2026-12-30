@@ -32,7 +32,7 @@ priv fn status_directory(path: str) -> bool {
 
 // Only a direct, already listed control connection is eligible. Never
 // borrow this shortcut for resume, replacement, cut, sync or a proxy.
-priv fn can_probe_empty_folder(cli: FtpClient, path: str) -> bool {
+priv fn can_probe_new_upload(cli: FtpClient, path: str) -> bool {
     cli.long_rtt && cli.directory_status.transfer && cli.cfg.protocol == "ftp" &&
     cli.tls_ctx == 0 && !cli.feat.pret && reusable_control(cli) && !cli.incomplete_space &&
     !cli.unfinished_checks && !cli.control_lost && cli.rx_pos == cli.rx_buf.len() &&
@@ -40,17 +40,17 @@ priv fn can_probe_empty_folder(cli: FtpClient, path: str) -> bool {
     path.len() <= 512 && literal_status_path(path) && can_use_status(cli, parent_remote_dir(path))
 }
 
-priv fn empty_folder_candidate(cli: FtpClient, job: SolJob) -> Option<str> {
+priv fn new_upload_candidate(cli: FtpClient, job: SolJob) -> Option<str> {
     if job.paths.len() != 1 || job.approved || !job.replacements.is_empty() || !job.target_name.is_empty() ||
        !job.aliases.is_empty() || job.resume_tree is .Some(_) || !job.folder_token.is_empty() ||
-       job.folders_only || has_exclusions(job.filters) || cli.directory_status.sample_path != job.destination ||
-       !cli.directory_status.sample.is_empty() { return .None }
+       job.folders_only || has_exclusions(job.filters) || cli.directory_status.sample_path != job.destination { return .None }
     let .Some(origin) = selection_origin(job, 0) else { return .None }
-    if !origin.dir && (job.sizes.len() != 1 || job.sizes[0] < 4194304) { return .None }
+    if !origin.dir && job.sizes.len() != 1 { return .None }
     let name = basename_of(job.paths[0])
-    if !listing_name(name) { return .None }
+    if !listing_name(name) || (origin.dir && !cli.directory_status.sample.is_empty()) ||
+       cli.directory_status.sample.contains(name) { return .None }
     let path = join_remote_path(job.destination, name)
-    if can_probe_empty_folder(cli, path) { .Some(move path) } else { .None }
+    if can_probe_new_upload(cli, path) { .Some(move path) } else { .None }
 }
 
 // Use an explicit negative MLST only to avoid a needless conflict prompt.
@@ -79,17 +79,24 @@ priv fn probe_selected_upload(mut cli: FtpClient, job: SolJob, mut used: u64) ->
     result is .Missing
 }
 
-priv fn require_fresh_inventory(mut cli: FtpClient, path: str, retries: u64, slots: TransferSlots)
+priv fn require_fresh_inventory(mut cli: FtpClient, path: str, stage: str, retries: u64, slots: TransferSlots)
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     let folder = parent_remote_dir(path)
     let name = basename_of(path)
-    let check = ListingCheck { by_name: true }
+    // Even an empty sample may conceal a dangling link. A named
+    // inventory always reads MLSD and a full, independent LIST.
+    let wanted = std.Set.new<str>()
+    let _ = wanted.insert(name.clone())
+    if !stage.is_empty() { let _ = wanted.insert(stage.clone()) }
+    let check = ListingCheck { by_name: true, wanted: .Some(move wanted) }
     let rows = scan_with_check(mut cli, .List, folder, retries, slots, mut check)?
     if !cli.feat.mlsd || cli.list_unsupported { fail FtpError { msg: "Cannot verify destination: $path" } }
     check_name(check, folder, name)?
+    if !stage.is_empty() { check_name(check, folder, stage)? }
     for entry in rows {
         if entry.name == name { fail FtpError { msg: "Destination already exists: $path" } }
+        if entry.name == stage { fail FtpError { msg: "Partial upload changed before transfer. Left unchanged: $stage" } }
     }
 }
 
@@ -114,10 +121,27 @@ priv fn confirm_new_upload(mut cli: FtpClient, path: str) -> bool
     true
 }
 
-// Inspect a single selected source with two fresh control replies on a
-// warm session. MLST must supply the exact path, identity, type, date
-// and size. The parent listing still supplies independent link evidence.
-// A missing fact falls back to the ordinary paired scan.
+// For an immediate root selection no ancestor walk can intervene.
+// Reassert binary mode and reserve the first passive port in the
+// same exchange as the exact record. No RETR or local write here.
+priv fn can_start_download(cli: FtpClient, job: SolJob) -> bool {
+    job.op is .Download && cli.directory_status.transfer && cli.long_rtt && direct_bulk_session(cli) &&
+    job.paths.len() == 1 && first_scan_name(job.paths[0]) && !job.approved && job.resume_tree is .None &&
+    job.target_name.is_empty() && job.aliases.is_empty() && !has_exclusions(job.filters) &&
+    selection_origin(job, 0) is .Some(origin) && !origin.dir && cli.directory_status.sample_path == "/" &&
+    !cli.directory_status.sample.is_empty() && can_use_status(cli, "/")
+}
+
+priv fn start_download_inspection(mut cli: FtpClient, path: str)
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    let listing: Option<str> = .None
+    let probe = source_views(mut cli, path, "/", mut listing, true)?
+    cli.first_file = .Some(FirstFile { path: path.clone(), probe: move probe, listing: move listing, warm: true })
+}
+
+// Keep the exact probe and check the selected source in fresh MLSD
+// and LIST replies. The server may follow the same link in every STAT.
 priv fn selected_status(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
@@ -127,23 +151,12 @@ priv fn selected_status(mut cli: FtpClient, path: str) -> Option<RemoteEntry>
     if cli.directory_status.sample_path != parent || cli.directory_status.sample.is_empty() { return .None }
     let listing: Option<str> = .None
     let probe = if cli.long_rtt && direct_bulk_session(cli) && can_use_status(cli, parent) && path.len() <= 512 {
-        source_views(mut cli, path, parent, mut listing, true)?
+        source_views(mut cli, path, parent, mut listing)?
     } else { probe_mlst(mut cli, path)? }
-    let .Found(primary) = move probe else { return .None }
-    if primary.is_symlink { fail FtpError { msg: "Cannot download a symbolic link: $path" } }
-    if !(primary.stamp is .Remote(_)) || remote_time_ns(primary.modify) is .None ||
-       (!primary.is_dir && !primary.size_known) { return .None }
-    let name = basename_of(path)
-    let mode = ""
-    let .Some(rows) = move ftp_listing(mut cli, parent, false, .Required, mut mode, true, name, "", .None, true,
-                                      move listing)? else {
-        fail FtpError { msg: "Cannot verify the selected source: $path" }
+    if move reconcile_selection(mut cli, path, false, move probe, move listing)? is .Found(item) {
+        return .Some(move item)
     }
-    if rows.len() != 1 || rows[0].name != name || !merge_entry(mut primary, rows[0]) || primary.is_symlink {
-        fail FtpError { msg: "Source changed during inspection: $path" }
-    }
-    primary.name = move name
-    .Some(move primary)
+    .None
 }
 
 priv fn unix_status_body(text: str) -> bool {
@@ -174,7 +187,7 @@ priv fn can_use_status(cli: FtpClient, path: str) -> bool {
     !cli.cfg.active && !cli.cfg.compress && status_directory(path)
 }
 
-priv fn directory_reply(mut cli: FtpClient, path: str, reply: FtpReply) -> Option<str> fails { FtpError } {
+priv fn directory_reply(mut cli: FtpClient, path: str, reply: FtpReply, inspect: bool = false) -> Option<str> fails { FtpError } {
     if reply.code < 200 || reply.code == 421 || reply.code == 530 || (reply.code >= 300 && reply.code < 400) ||
        reply.code >= 600 || cli.rx_pos != cli.rx_buf.len() {
         fail FtpError { msg: "Incomplete directory status for $path" }
@@ -189,6 +202,13 @@ priv fn directory_reply(mut cli: FtpClient, path: str, reply: FtpReply) -> Optio
                 cli.directory_status.empty_only = body.is_empty()
                 cli.directory_status.sample = ""
             }
+            return .Some(move body)
+        }
+        // A changed response cannot stand in for a LIST. During a
+        // selected download it is still an independent observation
+        // that can veto a transfer. Both data views remain mandatory.
+        if inspect {
+            cli.directory_status.disabled = true
             return .Some(move body)
         }
     }

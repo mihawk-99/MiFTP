@@ -84,6 +84,13 @@ def revisions(event, head):
         except (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError):
             # A history lookup failure must never hold up this push.
             print("::warning::Could not check for a missed preview. Building the pushed commits.")
+    # This revision never shipped. Its first-login shortcut could
+    # replace a file or follow a link on contradictory FTP listings.
+    # A later runner recovery must not distribute it retroactively.
+    withdrawn = "ea2be63e04f8d96c341c2369510c1d2249462d62"
+    if withdrawn in commits:
+        print("::warning::Skipping withdrawn preview", withdrawn, "due to incorrect FTP listing checks.")
+        commits.remove(withdrawn)
     return commits
 
 

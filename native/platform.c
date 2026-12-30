@@ -267,7 +267,7 @@ static int try_congestion(int fd, const char *requested)
 }
 #endif
 
-static void limit_unsent(int fd)
+static int limit_unsent(int fd)
 {
 #ifdef TCP_NOTSENT_LOWAT
     // Keep unsent data small without limiting bytes in flight or turning
@@ -275,19 +275,23 @@ static void limit_unsent(int fd)
     const unsigned int limit = 512 * 1024;
     unsigned int current = 0;
     socklen_t len = sizeof current;
-    if (getsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &current, &len)) return;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &current, &len)) return 0;
     if (!current) {
         FILE *input = fopen("/proc/sys/net/ipv4/tcp_notsent_lowat", "re");
-        if (!input) return;
+        if (!input) return 0;
         int ok = fscanf(input, "%u", &current);
         fclose(input);
-        if (ok != 1) return;
+        if (ok != 1) return 0;
     }
-    if (current > limit) (void)setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &limit, sizeof limit);
+    if (current <= limit) return current != 0;
+    return !setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &limit, sizeof limit);
 #else
     (void)fd;
+    return 0;
 #endif
 }
+
+static void bulk_buffer(int fd, unsigned int rtt_us, int sending);
 
 // Return 1 for CUBIC pacing, 2 for BBR or 3 for a bounded H-TCP upload.
 // A route can lock the algorithm even when BBR is available system-wide.
@@ -310,7 +314,8 @@ int miftp_bulk_sender(int fd, int single)
     (void)single;
 #endif
     if (!strcmp(name, "bbr") || try_congestion(fd, "bbr")) {
-        limit_unsent(fd);
+        const int bounded = limit_unsent(fd);
+        if (bounded && single && info.tcpi_rtt >= 150000) bulk_buffer(fd, info.tcpi_rtt, 1);
         return 2;
     }
     if (!strcmp(name, "cubic")) {
@@ -333,18 +338,22 @@ static uint64_t upload_rate(uint64_t cap, uint64_t delivered, uint32_t rtt_us,
 {
     const uint64_t rtt = rtt_us, base = base_us;
     if (!block || base < 10000 || !rtt || !delivered || delivered > 1000000000) return 0;
+    // A fast path at 150 ms or more already has several MiB in flight.
+    // Let CUBIC start normally, then react to a smaller rise in delay.
+    const int distant = base >= 150000 && delivered >= 32 * 1024 * 1024;
     if (!cap) {
+        if (distant && rtt * 10 > base * 11) return delivered * 105 / 100;
         // Wait for a substantial sustained flight. At low bandwidth a
         // single ACK burst can otherwise trigger a premature ceiling.
         if (rtt * 2 <= base * 3 || delivered < 1000000 ||
             delivered * base < 256 * 1024 * 1000000ULL) return 0;
         return delivered * 11 / 10;
     }
-    // Sample at most once per baseline RTT or payload block. Target less
-    // than one third of an RTT in the queue. Probe faster as it empties.
+    // Sample at most once per baseline RTT or payload block. Budget a
+    // tenth of a trip on fast, distant paths and a third elsewhere.
     const uint64_t block_us = block * 1000000 / delivered;
     const uint64_t period = block_us > base ? block_us : base;
-    const uint64_t target = base + base / 3;
+    const uint64_t target = base + base / (distant ? 10 : 3);
     if (rtt < target) {
         uint64_t rise = rtt * 100 < base * 107 ? 120 : 450 * (target - rtt) / period;
         if (rise > 120) rise = 120;
@@ -504,26 +513,45 @@ static int miftp_buffer_size(unsigned int rtt_us, int cap, int maximum, int curr
     return request;
 }
 
+// A single BBR stream at 1 Gbit/s and 200 ms can have 24 MiB in
+// flight before TCP accounts for packet overhead. Linux doubles the
+// request to 48 MiB. Keep the unsent limit and respect smaller system
+// settings and larger automatic limits.
+static int send_buffer_size(unsigned int rtt_us, int cap, int maximum, int current)
+{
+    const int request = 24 * 1024 * 1024;
+    if (rtt_us < 150000 || cap < request || maximum < request || maximum >= request * 2 ||
+        current <= 0 || current >= request * 2) return 0;
+    return request;
+}
+
+static void bulk_buffer(int fd, unsigned int rtt_us, int sending)
+{
+    int current = 0, cap = 0, maximum = 0;
+    const int option = sending ? SO_SNDBUF : SO_RCVBUF;
+    socklen_t len = sizeof current;
+    if (getsockopt(fd, SOL_SOCKET, option, &current, &len)) return;
+    FILE *input = fopen(sending ? "/proc/sys/net/core/wmem_max" : "/proc/sys/net/core/rmem_max", "re");
+    if (!input) return;
+    int ok = fscanf(input, "%d", &cap);
+    fclose(input);
+    if (ok != 1) return;
+    input = fopen(sending ? "/proc/sys/net/ipv4/tcp_wmem" : "/proc/sys/net/ipv4/tcp_rmem", "re");
+    if (!input) return;
+    ok = fscanf(input, "%*d %*d %d", &maximum);
+    fclose(input);
+    if (ok != 1) return;
+    const int request = sending ? send_buffer_size(rtt_us, cap, maximum, current)
+                                : miftp_buffer_size(rtt_us, cap, maximum, current);
+    if (request) (void)setsockopt(fd, SOL_SOCKET, option, &request, sizeof request);
+}
+
 void miftp_bulk_receiver(int fd)
 {
     struct tcp_info info = {0};
     socklen_t len = sizeof info;
     if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) || info.tcpi_rtt < 20000) return;
-    int current = 0, cap = 0, maximum = 0;
-    len = sizeof current;
-    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &current, &len)) return;
-    FILE *input = fopen("/proc/sys/net/core/rmem_max", "re");
-    if (!input) return;
-    int ok = fscanf(input, "%d", &cap);
-    fclose(input);
-    if (ok != 1) return;
-    input = fopen("/proc/sys/net/ipv4/tcp_rmem", "re");
-    if (!input) return;
-    ok = fscanf(input, "%*d %*d %d", &maximum);
-    fclose(input);
-    if (ok != 1) return;
-    const int request = miftp_buffer_size(info.tcpi_rtt, cap, maximum, current);
-    if (request) (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &request, sizeof request);
+    bulk_buffer(fd, info.tcpi_rtt, 0);
 }
 #endif
 

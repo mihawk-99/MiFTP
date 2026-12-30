@@ -18,7 +18,15 @@ from build import ROOT, sha256
 from build_windows import compiler, compile_resources, copy_dependencies
 
 
-def manifest(work, files):
+def compress_block(part, zstd):
+    if not zstd:
+        return zlib.compress(part, level=9)
+    # Keep an exact length and a checksum in each independent frame.
+    return subprocess.run(["zstd", "-q", "-c", "--single-thread", "--check", "-15",
+                           f"--stream-size={len(part)}"], input=part, stdout=subprocess.PIPE, check=True).stdout
+
+
+def manifest(work, files, *, zstd=False):
     """Generate trusted, bounded paths, never parse paths from an external archive."""
     dirs, names = set(), set()
     items, spans = [], []
@@ -38,14 +46,14 @@ def manifest(work, files):
             if size > 256 << 20 or cursor + size > 2 << 30:
                 raise ValueError(f"Oversize portable component {name!r}")
             # Keep even the largest library parallel. Each independent
-            # stream retains zlib's checksum and an exact output length.
+            # stream retains its checksum and an exact output length.
             items.append(f'    {{ "{name}", {len(spans)}, {cursor}, {size} }},\n')
             with source.open("rb") as src:
                 for offset in range(0, max(1, size), chunk):
                     part = src.read(chunk)
                     if len(part) != min(size - offset, chunk):
                         raise ValueError(f"Size changed while packaging {name!r}")
-                    block = zlib.compress(part, level=9)
+                    block = compress_block(part, zstd)
                     spans.append(f'    {{ {data.tell()}, {len(block)}, {cursor}, {len(part)} }},\n')
                     data.write(block)
                     cursor += len(part)
@@ -53,7 +61,8 @@ def manifest(work, files):
                     raise ValueError(f"Size changed while packaging {name!r}")
             if data.tell() > 512 << 20:
                 raise ValueError(f"Oversize portable component {name!r}")
-    text = "static const char *const folders[] = {\n"
+    text = f"#define MIFTP_CHUNK {chunk}u\n" if zstd else ""
+    text += "static const char *const folders[] = {\n"
     text += "".join(f'    "{folder}",\n' for folder in sorted(dirs))
     text += "};\nstatic const struct component components[] = {\n"
     text += "".join(items) + "};\nstatic const struct block blocks[] = {\n"
@@ -77,6 +86,18 @@ def components(stage, system):
         if item.is_file() and not item.is_symlink():
             name = item.relative_to(stage / "share/licenses").as_posix()
             result["licenses/" + re.sub(r"[^A-Za-z0-9_+@.~/-]", "_", name)] = item
+    if system == "linux":
+        # The launcher links the decompressor statically. Include its
+        # notice even on hosts where no bundled library depends on it.
+        notices = ("/usr/share/doc/libzstd-dev/copyright", "/usr/share/doc/libzstd1/copyright",
+                   "/usr/share/licenses/zstd/LICENSE", "/usr/share/licenses/libzstd/LICENSE")
+        for name in notices:
+            if Path(name).is_file():
+                result.setdefault("licenses/zstd/LICENSE", Path(name).resolve())
+                break
+        else:
+            if "licenses/zstd/LICENSE" not in result:
+                raise FileNotFoundError("Install the Zstandard license or include share/licenses/zstd/LICENSE")
     return result
 
 
@@ -86,7 +107,7 @@ def package(stage, target, system, prefix=None, *, arch=None, mac_signer=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="miftp-link-") as tmp:
         work = Path(tmp)
-        manifest(work, files)
+        manifest(work, files, zstd=system == "linux")
         symbol = "_miftp_payload" if system == "macos" else "miftp_payload"
         header = {"linux": '.section .rodata\n', "macos": '.const\n',
                   "windows": '.section .rdata,"dr"\n'}[system]
@@ -104,7 +125,8 @@ def package(stage, target, system, prefix=None, *, arch=None, mac_signer=None):
             if arch == "arm64":
                 link.extend(["-fuse-ld=lld", "-rtlib=compiler-rt"])
         elif system == "linux":
-            link = ["-pthread", "-Wl,-Bstatic", "-lz", "-Wl,-Bdynamic", "-Wl,-z,relro,-z,now", "-s"]
+            flags = ["-DMIFTP_ZSTD"]
+            link = ["-pthread", "-Wl,-Bstatic", "-lzstd", "-Wl,-Bdynamic", "-Wl,-z,relro,-z,now", "-s"]
         else:
             if arch:
                 flags = ["-arch", arch]

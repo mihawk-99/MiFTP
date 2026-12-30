@@ -198,30 +198,42 @@ class FolderUpload(unittest.TestCase):
         self.assertFalse(self.exposed)
         self.check_tree()
 
-    def test_slow_link_batch_discards_a_delayed_passive_reply(self):
-        pending = []
+    def delayed_passive_reply(self, workers):
+        pending = {}
+        previous = {}
         protected = []
 
         def insert(handler, cmd, arg):
             if cmd in ("USER", "TYPE"):
                 time.sleep(.022)
-            if cmd == "STAT" and self.commands["MFMT"] > 1 and not protected:
+            # Only delay EPSV in the same worker's MFMT, STAT, EPSV group.
+            # A different login may already have completed a standalone
+            # name check and sent STOR before this listener is opened.
+            prior = previous.get(handler)
+            previous[handler] = cmd
+            if cmd == "STAT" and prior == "MFMT" and not protected:
                 path = self.site / arg.lstrip("/")
                 if not path.exists():
-                    pending.append(path)
-            if cmd == "EPSV" and pending and not protected:
-                # The previous status has gone out, but the port has not.
+                    pending[handler] = path
+            if cmd == "EPSV" and prior == "STAT" and handler in pending and not protected:
                 time.sleep(.1)
-                protected.append(pending[-1])
+                protected.append(pending.pop(handler))
                 protected[0].write_bytes(b"independent file")
 
         self.hook = insert
-        result = self.upload_batch()
+        result = self.upload_batch(workers=workers)
         self.assertEqual(len(protected), 1)
         self.assertEqual(result.returncode, 1, result)
         self.assertEqual(protected[0].read_bytes(), b"independent file")
+        self.assertNotIn(protected[0].name, [Path(path).name for path in self.stores])
         self.assertFalse(self.target.exists())
         self.assertEqual(self.commands["RNTO"], 0)
+
+    def test_slow_link_batch_discards_a_delayed_passive_reply(self):
+        self.delayed_passive_reply(1)
+
+    def test_workers_discard_a_delayed_passive_reply_on_the_correct_login(self):
+        self.delayed_passive_reply(8)
 
     def test_slow_link_batch_limits_unusable_predictions(self):
         grouped = []
@@ -428,6 +440,18 @@ class FolderUpload(unittest.TestCase):
         self.check_tree()
         return dict(queue_s=round(elapsed, 6), setup_s=round(first[0] - started, 6),
                     review_sessions=len(reviews), commands=self.commands.copy())
+
+    def test_parallel_sparse_siblings_recover_with_fewer_workers(self):
+        # Exercise a direct LAN session without a network shaper.
+        process = self.handler.pre_process_command
+
+        def delayed(handler, line, cmd, arg):
+            if cmd in ("USER", "FEAT", "TYPE"):
+                time.sleep(.003)
+            return process(handler, line, cmd, arg)
+
+        self.handler.pre_process_command = delayed
+        self.restart_trial(1024, 4, 71, 8, 5, 45)
 
     def test_parallel_folder_checks_finish_with_one_adaptive_login(self):
         self.check_one_tree_login()

@@ -3,6 +3,28 @@
 
 # Large desktop queues
 
+## Editing and monitoring a million transfers
+
+On December 29, 2026, we removed three rows from a saved queue of one million files on Linux. Every save reused 1,953 of 1,954 pages. Only one page changed each time, even after reopening the queue. The changed pages were 119,533–120,158 bytes. The release test reloaded the journal and checked the order, paths, file sizes and verification settings of the surviving rows.
+
+An independent comparison measured the time spent sampling progress, updating filters and painting the queue with 16 active transfers and a full backlog. Each build ran twice in alternating order, with 32 samples per case. These are component timings on a busy computer. They exclude display presentation and input delivery.
+
+| Queue view | Earlier 95th percentile | Updated 95th percentile |
+| --- | ---: | ---: |
+| No filter, steady rows | 43.7–44.2 ms | 10.4–11.2 ms |
+| Queued files matching `*.txt` as transfers complete | 63.2–72.6 ms | 21.1–21.3 ms |
+
+The filtered case can still exceed a 16.7 ms frame budget. A separate admission check for 100,000 waiting paths avoided allocating a path index when every eligible transfer was blocked by the same direction limit. The release test also checked that a scheduled transfer in the other direction could start when its timer expired.
+
+Use a disposable directory and enough memory for a million generated rows. The test does not contact a server.
+
+```sh
+MIFTP_TEST_DIR="$(mktemp -d)" MIFTP_MILLION_TESTS=1 MIFTP_LARGE_TESTS=1 \
+MIFTP_FRAME_TESTS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --release --show-output --timeout 240 \
+  -k 'Offline deletion rewrites' -k 'Offline page reuse distinguishes' -k 'Measure search cancellation' \
+  -k 'A saturated queue rechecks' -k 'A held first batch' -k 'Measure filtered samples'
+```
+
 ## Losing a connection after the last of a million files
 
 On December 29 we stopped the Linux desktop after 64 uploads, reopened its saved queue with eight workers, then cut the FTP control connection during the last directory check. At that point the server had already received all 1,000,000 files. The desktop checked the source and the private upload again, then renamed the completed folder once. **It sent each file exactly once across both sessions.** Only the original 64 files needed a readback on restart.

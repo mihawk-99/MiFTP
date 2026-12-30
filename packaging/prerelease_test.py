@@ -137,6 +137,14 @@ define void @probe() {{
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "Needs Linux cc and zlib")
     def test_parallel_launcher_checks_every_chunk_and_cleans_private_files(self):
+        self.check_launcher(False)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc") and shutil.which("zstd"),
+                         "Needs Linux cc and Zstandard")
+    def test_linux_launcher_checks_each_frame_and_handles_partial_writes(self):
+        self.check_launcher(True)
+
+    def check_launcher(self, zstd):
         # Exercise the real launcher, including the empty entry, multiple
         # windows and a short final block. A fake child reports if it ran.
         tmp = self.root / "tmp"
@@ -151,7 +159,10 @@ define void @probe() {{
         source = self.root / "library"
         source.write_bytes(bytes(range(251)) * 50001)
         files = {"bin/miftp": child, "lib/empty": empty, **{f"lib/{c}": source for c in "abc"}}
-        manifest(self.root, files)
+        if zstd:
+            # Exercise several descriptor groups as well as partial writes.
+            files.update({f"lib/blank-{i}": empty for i in range(29)})
+        manifest(self.root, files, zstd=zstd)
         payload = self.root / "payload.bin"
         (self.root / "payload.S").write_text('.section .rodata\n.globl miftp_payload\nmiftp_payload:\n'
                                              '.incbin "payload.bin"\n.section .note.GNU-stack,"",@progbits\n')
@@ -165,10 +176,24 @@ define void @probe() {{
             "void *__real_malloc(size_t);\n"
             "void *__wrap_malloc(size_t n) { return n > (14u << 20) ? NULL : __real_malloc(n); }\n")
         binary = self.root / "start"
+        library = ["-DMIFTP_ZSTD", "-lzstd"] if zstd else ["-lz"]
+        if zstd:
+            # Force a smaller worker set, EINTR, a partial write and
+            # an out-of-space failure. Only successful builds may launch.
+            limits = self.root / "limits.c"
+            limits.write_text(limits.read_text().replace("14u << 20", "2u << 20"))
+            (self.root / "writes.c").write_text(
+                "#include <errno.h>\n#include <sys/types.h>\n"
+                "ssize_t __real_pwrite(int, const void *, size_t, off_t);\n"
+                "ssize_t __wrap_pwrite(int fd, const void *p, size_t n, off_t off) {\n"
+                "#ifdef NO_SPACE\nerrno = ENOSPC; return -1;\n#else\n"
+                "static _Thread_local int first = 1;\n"
+                "if (first) { first = 0; errno = EINTR; return -1; }\n"
+                "return __real_pwrite(fd, p, n > 7777 ? 7777 : n, off);\n#endif\n}\n")
 
         def build(*extra):
             subprocess.run(["cc", "-std=c11", "-Os", "-pthread", "-I.", launcher, "payload.S",
-                            *extra, "-lz", "-o", binary], cwd=self.root, check=True)
+                            *extra, *library, "-o", binary], cwd=self.root, check=True)
             result = subprocess.run([binary, source], cwd=self.root, capture_output=True, timeout=30,
                                     env=dict(PATH=os.defpath, TMPDIR=str(tmp)))
             self.assertEqual(list(tmp.iterdir()), [], result)
@@ -178,6 +203,14 @@ define void @probe() {{
             result = build(*options)
             self.assertEqual(result.returncode, 0, result)
             self.assertEqual(result.stdout, b"launched")
+        if zstd:
+            result = build("writes.c", "-Wl,--wrap=pwrite")
+            self.assertEqual(result.stdout, b"launched", result)
+            self.assertEqual(result.returncode, 0, result)
+            result = build("writes.c", "-Wl,--wrap=pwrite", "-DNO_SPACE")
+            self.assertNotEqual(result.returncode, 0, result)
+            self.assertFalse(result.stdout)
+            self.assertIn(b"Could not unpack", result.stderr)
         # Corrupt the final stream after the launcher has unpacked earlier
         # groups. It must refuse to launch and remove all prior output.
         data = bytearray(payload.read_bytes())
@@ -584,10 +617,26 @@ class RunnerRecovery(unittest.TestCase):
         self.exercise([self.missed], reason=dict(self.reason, annotation_level="notice")).assert_not_called()
         self.exercise([]).assert_not_called()
 
+    def test_require_assignment_evidence_and_capacity_annotation_on_each_retry(self):
+        for n in range(1, 6):
+            event = dict(self.run, run_attempt=n)
+            missed = dict(self.missed, run_attempt=n)
+            with self.subTest(attempt=n):
+                send = self.exercise([missed], event, event)
+                self.assertEqual(send.call_count, int(n < 5))
+                self.exercise([missed], event, event, dict(self.reason, message="Cancelled")).assert_not_called()
+                self.exercise([dict(missed, runner_id=12)], event, event).assert_not_called()
+                self.exercise([dict(missed, run_attempt=n + 1)], event, event).assert_not_called()
+        for key in ("runner_id", "runner_name", "steps"):
+            incomplete = self.missed.copy()
+            del incomplete[key]
+            self.exercise([incomplete]).assert_not_called()
+
     def test_ignore_manual_publisher_stale_duplicate_or_foreign_events(self):
         for change in [dict(conclusion="success"), dict(conclusion="cancelled"), dict(event="workflow_dispatch"),
                        dict(head_repository={"full_name": "other/MiFTP"}), dict(path="unrelated.yml"),
-                       dict(status="queued"), dict(run_attempt=0), dict(run_attempt=3)]:
+                       dict(status="queued"), dict(run_attempt=0), dict(run_attempt=3),
+                       dict(run_attempt=5), dict(run_attempt=6)]:
             self.exercise([self.missed], event=dict(self.run, **change)).assert_not_called()
         for change in [dict(run_attempt=2), dict(status="queued"), dict(head_sha="b" * 40)]:
             self.exercise([self.missed], current=dict(self.run, **change)).assert_not_called()
@@ -595,7 +644,7 @@ class RunnerRecovery(unittest.TestCase):
         self.exercise([self.missed], event=second, current=second).assert_called_once()
 
     def test_first_push_can_restore_only_a_verified_capacity_failure(self):
-        old = dict(self.run, head_branch="main", run_attempt=3, created_at="2026-12-28T14:00:00Z",
+        old = dict(self.run, head_branch="main", run_attempt=5, created_at="2026-12-28T14:00:00Z",
                    updated_at="2026-12-28T14:47:00Z")
         previous = dict(old, id=24, head_sha="b" * 40, conclusion="success", created_at="2026-12-28T14:30:00Z")
         current = dict(previous, id=25, head_sha="c" * 40, created_at="2026-12-28T15:00:00Z")
@@ -616,23 +665,37 @@ class RunnerRecovery(unittest.TestCase):
             with patch.object(subprocess, "check_output", side_effect=read), \
                     patch.object(subprocess, "run", side_effect=git), \
                     patch.object(retry_preview, "missed_publication", return_value=None), \
-                    patch.object(retry_preview, "unassigned_jobs", side_effect=jobs or [[88]] * 3) as check:
+                    patch.object(retry_preview, "unassigned_jobs", side_effect=jobs or [[88]] * 5) as check:
                 result = retry_preview.missed_push(self.repo, current["id"], current["head_sha"])
                 if result:
-                    self.assertEqual([call.args[0]["run_attempt"] for call in check.call_args_list], [1, 2, 3])
+                    self.assertEqual([call.args[0]["run_attempt"] for call in check.call_args_list], [1, 2, 3, 4, 5])
                 return result
 
         self.assertEqual(choose(), old["head_sha"])
         self.assertEqual(choose(prev=old), old["head_sha"])
         # Two revisions missed their Mac runners. One got a machine on
         # attempt three. The unpublished head can retry with the same tools.
-        self.assertEqual(choose(jobs=[[11, 12], [21, 22], [31]]), old["head_sha"])
+        self.assertEqual(choose(jobs=[[11, 12], [21, 22], [31], [41], [51]]), old["head_sha"])
         for options in (dict(tagged=True), dict(ancestor=False), dict(jobs=[[88], None]),
+                        dict(jobs=[[88]] * 4 + [None]), dict(failed=dict(old, run_attempt=4)),
                         dict(prev=dict(previous, created_at="2026-12-28T14:49:00Z")),
                         dict(failed=dict(old, conclusion="cancelled")), dict(failed=dict(old, run_attempt=2)),
                         dict(failed=dict(old, head_branch="topic")), dict(failed=dict(old, event="workflow_dispatch"))):
             with self.subTest(options=options):
                 self.assertIsNone(choose(**options))
+
+    def test_recovery_never_reissues_withdrawn_binary(self):
+        head = "d" * 40
+        withdrawn = "ea2be63e04f8d96c341c2369510c1d2249462d62"
+        event = {"before": "0" * 40, "commits": [{"id": head}]}
+        env = dict(GITHUB_EVENT_NAME="push", GITHUB_RUN_ATTEMPT="1", GITHUB_REF="refs/heads/main",
+                   GITHUB_RUN_ID="65", GITHUB_REPOSITORY=self.repo)
+        with patch.dict(os.environ, env), patch("prerelease.missed_push", return_value=withdrawn), patch("builtins.print"):
+            self.assertEqual(revisions(event, head), [head])
+            event["commits"].insert(0, {"id": withdrawn})
+            self.assertEqual(revisions(event, head), [head])
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"), patch("builtins.print"):
+            self.assertEqual(revisions({"inputs": {"revision": withdrawn}}, head), [])
 
     def test_history_outage_never_blocks_current_push_or_changes_manual_builds(self):
         head = "d" * 40

@@ -864,6 +864,7 @@ priv fn return_transfer(login: BrowserLogin, move cli: FtpClient)
     cli.directory_status.created = ""
     cli.directory_status.new_path = ""
     cli.directory_status.created_exact = false
+    cli.first_file = .None
     cli.reserved_port = 0
     cli.directory_status.transfer = false
     let old = login.session.with { mut held => std.mem.replace(mut held, .Some(move cli)) }
@@ -898,11 +899,17 @@ priv fn transfer_login(job: SolJob, login: Option<view BrowserLogin>, browsing: 
         }
         cli.directory_status.transfer = copying(job.op) && !job.recovering && !job.cut && job.guards.is_empty()
         cli.directory_status.new_path = ""
-        if probe && empty_folder_candidate(cli, job) is .Some(path) {
-            // An expired or incompatible session has seen only read-only
-            // probes. Close it before falling back to a regular login.
+        if probe && new_upload_candidate(cli, job) is .Some(path) {
+            // Reconnect on an expired idle login. Let preflight report
+            // a protocol error after a successful TYPE instead.
             let kind: UploadProbe = if selection_origin(job, 0) is .Some(origin) && origin.dir { .Folder } else { .File }
-            if (try empty_destination(mut cli, path, kind)).is_ok() { return .Some(move cli) }
+            if (try probe_new_destination(mut cli, path, kind)).is_ok() || cli.unfinished_checks {
+                return .Some(move cli)
+            }
+        } else if can_start_download(cli, job) {
+            if (try start_download_inspection(mut cli, job.paths[0])).is_ok() || cli.unfinished_checks {
+                return .Some(move cli)
+            }
         } else if (try cli.send_command("TYPE I")).ok() is .Some(reply) &&
            reply.code == 200 && cli.rx_pos == cli.rx_buf.len() {
             return .Some(move cli)
@@ -1032,6 +1039,7 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply, reuse_
             .None => move scan_connection(job.cfg, job.feat, job.opts.max_retries)?,
         }
         errdefer FtpClient.close(move cli)
+        if cli.unfinished_checks { fail FtpError { msg: "Incomplete upload checks for ${job.destination}" } }
         let restored = restored_selection(job, reuse_stage)
         let check = ListingCheck { by_name: named_destinations(job, reuse_stage) || restored }
         let used = 0u64
@@ -1076,7 +1084,12 @@ priv fn preflight(job: SolJob, slots: TransferSlots, mut reply: SolReply, reuse_
     defer { if login is .Some(source) { discard_login(source) } }
     inspect_destinations(job, [], mut reply)?
     if !reply.conflicts.is_empty() { return .None }
-    move transfer_login(job, login)
+    let client = transfer_login(job, login)
+    if client is .Some(held) && held.unfinished_checks {
+        if move client is .Some(cli) { FtpClient.close(move cli) }
+        fail FtpError { msg: "Incomplete download checks for ${job.remote}" }
+    }
+    move client
 }
 
 priv fn inspect_destinations(job: SolJob, listing: Vec<RemoteEntry>, mut reply: SolReply)

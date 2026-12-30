@@ -23,6 +23,7 @@ pub struct WaitingJobs {
     // expiry are the only transitions. The schedule editor can still
     // hold picked jobs, so this bounds the best dispatchable priority.
     priv ready: [u64; 4] = [0; 4]
+    priv ready_uploads: u64 = 0
     priv rows: u64 = 0
     priv lines: u64 = 0
 }
@@ -63,6 +64,7 @@ priv fn batch_available(job: SolJob) -> bool { !job.paused && job.start_utc == 0
 priv fn note_ready_batch(mut q: WaitingJobs, slot: u64) {
     if batch_available(q.slots[slot]) {
         q.ready[q.slots[slot].priority.to_u64()] += 1
+        if q.slots[slot].op is .Upload { q.ready_uploads += 1 }
     }
 }
 
@@ -84,6 +86,7 @@ priv fn unlink_front(mut q: WaitingJobs) -> Option<u64> {
     let .Some(first) = q.order.pop_front() else { return .None }
     if batch_available(q.slots[first.slot]) {
         q.ready[q.slots[first.slot].priority.to_u64()] -= 1
+        if q.slots[first.slot].op is .Upload { q.ready_uploads -= 1 }
     }
     let rows = q.slots[first.slot].paths.len()
     q.rows -= rows
@@ -118,6 +121,18 @@ pub fn WaitingJobs.pop_front(mut q: WaitingJobs) -> Option<SolJob> {
 // position, including after a split, cancellation or expansion.
 priv fn rotate_batches(mut q: WaitingJobs, count: u64 = 1) {
     if count == q.len() { return }
+    // A high-priority item at the end or one paused item at the
+    // front should not require rotating every other batch twice.
+    if count < q.len() && count > q.len()/2 {
+        let back = q.len()-count
+        for _ in 0..back {
+            let .Some(pos) = q.order.pop_back() else { return }
+            pos.row -= q.rows.to_i64()
+            pos.line -= q.lines.to_i64()
+            q.order.push_front(pos)
+        }
+        return
+    }
     for _ in 0..count {
         let .Some(pos) = q.order.pop_front() else { return }
         pos.row += q.rows.to_i64()

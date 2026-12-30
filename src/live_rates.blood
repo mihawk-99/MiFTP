@@ -90,6 +90,11 @@ priv fn sample_worker(worker: WorkerFile, child: ChildSlot) -> Option<FileReadin
 
 priv fn rate_start(slot: FileMeter) -> u64 { slot.started.load(.Acquire) }
 
+priv fn rate_rows(samples: BatchSamples) -> view Vec<u64> {
+    if samples.idle.is_empty() { return samples.pending }
+    samples.started
+}
+
 priv fn sample_rates(mut out: Vec<ScreenRate>, prior: Vec<ScreenRate>, rows: Vec<TransferRow>,
                      batch: LiveBatch, now: u64) {
     batch.meter.with { meter =>
@@ -97,7 +102,9 @@ priv fn sample_rates(mut out: Vec<ScreenRate>, prior: Vec<ScreenRate>, rows: Vec
         // the beginning, then walk its previous flat rates only once.
         let cursor = 0u64
         let scanning = meter.scanning.load(.Acquire)
-        for i in batch.samples.pending {
+        let rates = rate_rows(batch.samples)
+        for j in 0..rates.len() {
+            let i = rates[j]
             let row: view TransferRow = rows[batch.first+i]
             if !row.started || row.paused || row.cancelled || row.archived || row.outcome != 0 { continue }
             let left = if scanning && row.scanned { 0u64 }

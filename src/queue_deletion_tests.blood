@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Offline deletion rewrites just its page before and after restarting" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 } else { 65573u64 }
+        assert (try std.test.with_temp_dir_in(root, "miftp-offline-removal") { dir =>
+            let s = SolState { queue_path: "$dir/queue.json", queue_dirty: true }
+            let ids = Vec.with_capacity<u64>(n)
+            s.offline.reserve(n)
+            for i in 0..n {
+                s.offline.push(TransferRow {
+                    local: "/home/file-$i.txt", remote: "/file-$i.txt", op: .Download,
+                    host: "127.0.0.1", user: "anonymous", port: 21, size: i, verify: true, policy: .Resume,
+                })
+                ids.push(i)
+            }
+            let start = std.perf.now_ns()
+            checkpoint_queue(mut s, true)
+            let elapsed = std.perf.now_ns()-start
+            let pages = (n+PAGE_ROWS-1)/PAGE_ROWS
+            assert !s.queue_dirty && !s.queue_save_error && s.queue_parts.len() == pages
+            if n == 1000000 { std.sys.Stdio.eprintln("Offline $n files first_us=${elapsed/1000} pages=$pages") }
+            for (step, index) in [(1u64, 1u64), (2, 0), (3, 513)] {
+                let prior = s.queue_parts.clone()
+                assert (try ids.remove(index)).is_ok()
+                adjust_waiting(mut s, index, .Cancel)
+                let before = std.perf.now_ns()
+                checkpoint_queue(mut s, true)
+                let duration = std.perf.now_ns()-before
+                assert !s.queue_dirty && !s.queue_save_error && s.queue_parts.len() == pages
+                let kept = 0u64
+                let changed = 0u64
+                for key in s.queue_parts.keys_view() {
+                    let .Some(st) = s.queue_parts.get_cloned_str(key) else { assert false; continue }
+                    if prior.get_cloned_str(key) == .Some(st) { kept += 1 }
+                    else { changed += st.len }
+                }
+                if n == 1000000 {
+                    std.sys.Stdio.eprintln("Offline step=$step save_us=${duration/1000} retained=$kept bytes=$changed")
+                }
+                assert kept == pages-1
+                if step == 1 { continue }
+                // The third deletion is from a fresh process state. Every
+                // saved path and its position must survive the page shift.
+                let loaded = SolState {}
+                load_queue(mut loaded, s.queue_path)
+                assert loaded.offline.len() == ids.len() && loaded.queue_parts.len() == pages
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    assert loaded.offline[i].size == id && loaded.offline[i].verify
+                    assert loaded.offline[i].local == "/home/file-$id.txt" && loaded.offline[i].remote == "/file-$id.txt"
+                }
+                s = move loaded
+            }
+        }).is_ok()
+    }
+}
+
+test "Offline page reuse distinguishes reordered equal-size rows and survives failed publication" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let root = std.sys.Env.var("MIFTP_TEST_DIR") ?? "/tmp"
+        assert (try std.test.with_temp_dir_in(root, "miftp-offline-order") { dir =>
+            let s = SolState { queue_path: "$dir/queue.json", queue_dirty: true }
+            for i in 0..65573 {
+                s.offline.push(TransferRow {
+                    local: "/home/item-$i", remote: "/item-$i", op: .Download,
+                    host: "127.0.0.1", user: "anonymous", port: 21, size: 1,
+                })
+            }
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty && !s.queue_save_error
+            adjust_waiting(mut s, 1, .Cancel)
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty
+            s.offline.swap(7, 602)
+            queue_changed(mut s)
+            let .Some(save) = move start_checkpoint(mut s, true, true) else { assert false; return }
+            let missing = save.writer.manifest.pages[4].clone()
+            assert (try std.sys.Fs.remove("${s.queue_path}.parts/$missing")).is_ok()
+            save_snapshot(mut save)
+            finish_checkpoint(mut s, move save)
+            assert s.queue_dirty && s.queue_save_error
+            s.offline.swap(601, 1242)
+            queue_changed(mut s)
+            checkpoint_queue(mut s, true)
+            assert !s.queue_dirty && !s.queue_save_error
+            let loaded = SolState {}
+            load_queue(mut loaded, s.queue_path)
+            assert loaded.offline.len() == 65572
+            for i in 0..loaded.offline.len() {
+                assert loaded.offline[i].remote == s.offline[i].remote
+                assert loaded.offline[i].local == s.offline[i].local
+            }
+        }).is_ok()
+    }
+}

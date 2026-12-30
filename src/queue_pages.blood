@@ -77,6 +77,7 @@ priv struct QueueWriter {
     buffer: Vec<BufferedPart> = []
     budget: u64 = 0
     running: RunningIndex = RunningIndex {}
+    offline_base: u64 = 0
     path: str
     paged: bool
     available: std.Map<str, std.sys.Stat>
@@ -312,8 +313,9 @@ priv fn write_flat_page(mut out: QueueWriter, mut rows: Vec<TransferRow>, first:
     }
     data.bytes.push_byte(']')
     let id = write_part(mut out, data.bytes.view_of())?
+    let base = if section == 2 { out.offline_base } else { 0u64 }
     for i in first..end {
-        rows[i].checkpoint = row_tag(rows[i], i, section)
+        rows[i].checkpoint = row_tag(rows[i], base+i, section)
         if i != first && !rows[i].extras.is_empty() && !rows[i].extras[0].keys.is_empty() { drop_page_keys(mut rows[i]) }
     }
     ensure_page_keys(mut rows[first])
@@ -370,6 +372,29 @@ priv fn inline_inventory(rows: Vec<TransferRow>) -> u64 {
     count
 }
 
+// Retain boundaries in large offline lists so removing one file does
+// not change the contents of every subsequent page. Widths are packing
+// hints only. The writer still checks tags or encodes and hashes a page
+// before relying on its key. Coalesce small fragments on the next edit.
+priv const OFFLINE_PAGE_THRESHOLD: u64 = 128
+
+priv fn offline_page_width(row: TransferRow) -> u64 {
+    if row.extras.is_empty() || row.extras[0].keys.is_empty() { 0 }
+    else { row.extras[0].keys[0].count }
+}
+
+priv fn offline_page_end(rows: Vec<TransferRow>, first: u64, end: u64, stable: bool) -> u64 {
+    if stable {
+        let count = offline_page_width(rows[first])
+        if count != 0 && count <= end-first { return first+count }
+    }
+    for i in first+1..end {
+        let count = offline_page_width(rows[i])
+        if count >= PAGE_ROWS/2 || (count != 0 && count == rows.len()-i) { return i }
+    }
+    end
+}
+
 // Running rows keep their original indices until the batch leaves. An
 // archived slot is a tombstone, so finishing one file won't shift pages.
 priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8)
@@ -378,6 +403,9 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
     let first = 0u64
     while first < rows.len() {
         let end = std.num.min(first + PAGE_ROWS, rows.len())
+        if section == 2 && rows.len() > (OFFLINE_PAGE_THRESHOLD-1)*PAGE_ROWS && !out.available.is_empty() {
+            end = offline_page_end(rows, first, end, out.running.offline_count == rows.len())
+        }
         let tracking = section == 1 && out.paged
         let n = first / PAGE_ROWS
         if tracking && reuse_running(mut out, n) { first = end; continue }
@@ -397,15 +425,18 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
         let key = if out.paged && rows[first].extras.get_view(0) is .Some(extra) &&
                      extra.keys.get_view(0) is .Some(keys) && keys.count == end - first { keys.page.clone() } else { "" }
         let same = !key.is_empty() && out.available.contains_str(key)
+        // A whole offline page can move. Its head still owns the old
+        // key, and every slot must retain its original relative position.
+        let start = if section == 2 { rows[first].checkpoint.index } else { first }
         // History only grows at the end. Check both ends for a removal.
         // During live progress flat offline pages also keep their order
         // and contents. Folder pages still need every child registered.
         if same && (section >= 3 || (section == 2 && out.running.offline_count == rows.len())) {
-            same = rows[first].checkpoint == row_tag(rows[first], first, section) &&
-                   rows[end-1].checkpoint == row_tag(rows[end-1], end-1, section)
+            same = rows[first].checkpoint == row_tag(rows[first], start, section) &&
+                   rows[end-1].checkpoint == row_tag(rows[end-1], start+(end-first-1), section)
         } else if same {
             for i in first..end {
-                if rows[i].checkpoint != row_tag(rows[i], i, section) || rows[i].scanned ||
+                if rows[i].checkpoint != row_tag(rows[i], start+(i-first), section) || rows[i].scanned ||
                    !rows[i].children.is_empty() { same = false; break }
             }
         }
@@ -420,8 +451,9 @@ priv fn store_rows(mut out: QueueWriter, mut rows: Vec<TransferRow>, section: u8
             let base = out.manifest.pages.len()
             let entries = 0u64
             let reusable = true
+            let offset = if section == 2 { out.offline_base } else { 0u64 }
             for i in first..end {
-                let tag = row_tag(rows[i], i, section)
+                let tag = row_tag(rows[i], offset+i, section)
                 // A shift can move a former page head into the interior.
                 // Large folders still need their own child page keys.
                 if !rows[i].extras.is_empty() && !rows[i].extras[0].keys.is_empty() {
@@ -674,7 +706,17 @@ priv fn capture_snapshot(mut s: SolState, background: bool) -> QueueCommit needs
         count += inline_inventory(s.running) + inline_inventory(s.offline) +
                  inline_inventory(s.failed) + inline_inventory(s.succeeded)
     }
+    // Reserve distinct slot numbers for this capture even when the save
+    // later fails. A row from another page must never validate by taking
+    // the old position of a same-size file with identical flags.
+    if s.offline_serial > std.u64.MAX-s.offline.len() {
+        for row in mut s.offline { row.checkpoint = RowTag {} }
+        s.offline_serial = 0
+    }
+    let offline_base = s.offline_serial
+    s.offline_serial += s.offline.len()
     let writer = QueueWriter {
+        offline_base,
         budget: if background { 16777216u64 } else { 0u64 },
         path: s.queue_path.clone(), paged: count > PAGE_ROWS, available: available_pages(s)?,
         manifest: SavedQueue { paused: s.paused, rows: [] },
@@ -834,6 +876,15 @@ priv struct RestoredFiles {
     next_start: i64 = 0
 }
 
+// Imported pages can omit defaults and may need normalization. Remember
+// only their width, never a reusable key or tag, and only when the entire
+// page stayed together in the offline queue.
+priv fn remember_offline_page(mut rows: Vec<TransferRow>, first: u64, count: u64, last: bool) {
+    if rows.len() != first+count || (count < PAGE_ROWS/2 && !last) { return }
+    ensure_page_keys(mut rows[first])
+    rows[first].extras[0].keys[0].count = count
+}
+
 // Return the contiguous prefix we can restore independently. Large pages
 // and child inventories stay on the main recovery worker so their memory
 // use cannot multiply with the number of tasks.
@@ -853,7 +904,12 @@ priv fn load_file_pages(path: str, keys: Vec<str>, first: u64, end: u64) -> Opti
             if !row.parts.is_empty() || !row.children.is_empty() { break true }
         } else { false }
         if nested { break }
+        let offset = batch.offline.len()
+        let count = rows.len()
         if !restore_snapshot(mut batch, SavedQueue { rows: move rows }) { return .None }
+        if keys.len() >= OFFLINE_PAGE_THRESHOLD {
+            remember_offline_page(mut batch.offline, offset, count, i+1 == keys.len())
+        }
         stamps.push(st)
     }
     .Some(RestoredFiles {
@@ -877,7 +933,12 @@ priv fn restore_page_range(mut pending: SolState, path: str, keys: Vec<str>, fir
     for i in first..end {
         let .Some(data) = restore_part(mut pending, path, keys[i]) else { return false }
         let .Some(page) = decode_queue_page(data) else { return false }
+        let offset = pending.offline.len()
+        let count = page.len()
         if !restore_page(mut pending, path, move page) { return false }
+        if keys.len() >= OFFLINE_PAGE_THRESHOLD {
+            remember_offline_page(mut pending.offline, offset, count, i+1 == keys.len())
+        }
     }
     true
 }

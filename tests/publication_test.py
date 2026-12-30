@@ -95,7 +95,7 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(self.commands.count("STOR"), 1)
         self.assertEqual(self.commands.count("RNTO"), 1)
         self.assertIn("LIST", self.commands)
-        self.assertNotIn("MLSD", self.commands)
+        self.assertEqual(self.commands.count("MLSD"), 1)
         self.assertEqual(self.target.read_bytes(), data)
         self.assertEqual(self.target.stat().st_mtime, MIDDLE)
         self.client.unlink()
@@ -103,7 +103,8 @@ class PublicationTest(unittest.TestCase):
             result = run("download", "/report", self.local)
         self.assertEqual(result.returncode, 0, result)
         self.assertIn("STAT", self.commands)
-        self.assertNotIn("MLSD", self.commands)
+        self.assertEqual(self.commands.count("MLSD"), 1)
+        self.assertEqual(self.commands.count("LIST"), 1)
         self.assertEqual(self.commands.count("RETR"), 1)
         self.assertEqual(self.client.read_bytes(), data)
         self.assertEqual(self.client.stat().st_mtime, MIDDLE)
@@ -233,9 +234,9 @@ class PublicationTest(unittest.TestCase):
             result = run("download", "/folder", self.local)
         self.assertEqual(result.returncode, 0, result)
         self.assertIn("STAT", self.commands)
-        # The compact parent check must not replace either view of the children.
-        self.assertEqual(self.commands.count("MLSD"), 1)
-        self.assertEqual(self.commands.count("LIST"), 1)
+        # Check both views of the parent and both views of the children.
+        self.assertEqual(self.commands.count("MLSD"), 2)
+        self.assertEqual(self.commands.count("LIST"), 2)
         dest = self.local / "folder" / "report"
         self.assertEqual(dest.read_bytes(), b"inside")
         self.assertEqual(dest.stat().st_mtime, MIDDLE)
@@ -275,6 +276,315 @@ class PublicationTest(unittest.TestCase):
         self.assertIn("MLSD", self.commands)
         self.assertIn("LIST", self.commands)
         self.assertEqual(self.target.read_bytes(), b"upload")
+
+    def test_distant_upload_requires_agreement_with_machine_listing(self):
+        # A server may return an incomplete LIST and omit a name from
+        # MLST. A complete MLSD can still refute apparent absence.
+        def incomplete(handler, cmd, arg):
+            if cmd == "MLST" and arg == "/report":
+                handler.respond("550 No such file or directory.")
+                return True
+            if cmd == "LIST":
+                handler.push_dtp_data(b"", cmd=cmd)
+                return True
+
+        write(self.client, b"client", MIDDLE)
+        for flags in ([], ["--skip"], ["--newer"], ["--resume"], ["--verify"],
+                      ["--verify-existing"], ["--transfer-type", "ascii"]):
+            with self.subTest(flags=flags):
+                write(self.target, b"server", LATE)
+                with self.distant(incomplete) as run:
+                    result = run(*flags, "upload", self.client, "/")
+                self.assertEqual(self.target.read_bytes(), b"server", (self.commands, result))
+                self.assertEqual(self.target.stat().st_mtime, LATE)
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertNotIn("STOR", self.commands)
+                self.assertNotIn("RNTO", self.commands)
+
+    def test_distant_replacement_requires_consistent_machine_facts(self):
+        # LIST and MLST see the current file, but MLSD disagrees.
+        write(self.client, b"client", MIDDLE)
+        for change in ("absent", "size", "mode", "link", "identity", "date"):
+            def disagree(handler, cmd, arg):
+                if cmd != "MLSD":
+                    return
+                row = "type=file;size=6;modify=20260101000000;unix.mode=644; report\r\n"
+                rows = {
+                    "absent": "",
+                    "size": row.replace("size=6", "size=7"),
+                    "mode": row.replace("mode=644", "mode=600"),
+                    "link": row.replace("type=file", "type=OS.unix=slink"),
+                    "identity": "unique=previous;" + row,
+                    "date": row.replace("2026", "2022"),
+                }
+                handler.push_dtp_data(rows[change].encode(), cmd=cmd)
+                return True
+
+            with self.subTest(change=change):
+                write(self.target, b"server", LATE)
+                self.target.chmod(0o644)
+                with self.distant(disagree) as run:
+                    result = run("upload", self.client, "/")
+                self.assertEqual(self.target.read_bytes(), b"server", (self.commands, result))
+                self.assertEqual(self.target.stat().st_mtime, LATE)
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertNotIn("RNTO", self.commands)
+
+    def test_distant_incomplete_facts_cannot_erase_a_conflict(self):
+        # A precise size or mode is evidence even if Unique and Modify
+        # are missing. Neither a listing nor an OPTS refusal cancels it.
+        for direction in ("download", "upload"):
+            for refused in (False, True):
+                def partial(handler, cmd, arg):
+                    if refused and cmd == "OPTS" and arg.startswith("MLST"):
+                        handler.respond("501 Unsupported MLST options.")
+                        return True
+                    if cmd == "MLST" and arg == "/report":
+                        handler.respond("250-Listing follows\r\n type=file;size=31; /report\r\n250 End.")
+                        return True
+
+                with self.subTest(direction=direction, refused=refused):
+                    write(self.client, b"client", LATE)
+                    write(self.target, b"server", MIDDLE)
+                    with self.distant(partial) as run:
+                        if direction == "download":
+                            result = run("download", "/report", self.local)
+                        else:
+                            result = run("upload", self.client, "/")
+                    self.assertIn("MLST", self.commands)
+                    self.assertNotIn("STOR", self.commands)
+                    self.assertNotIn("RETR", self.commands)
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertEqual(self.client.read_bytes(), b"client")
+                    self.assertEqual(self.target.read_bytes(), b"server")
+
+    def test_distant_positive_status_vetoes_ambiguous_machine_reply(self):
+        # A positive literal status must not be lost when MLST is
+        # ambiguous and the subsequent parent views omit the name.
+        def conflict(handler, cmd, arg):
+            if "STOR" in self.commands and arg == "/report":
+                if cmd == "MLST":
+                    handler.respond("550 Permission denied.")
+                    return True
+                if cmd == "STAT":
+                    handler.respond('213-Status of "/report":\r\n-rw-r--r-- 1 0 0 6 Dec 28 20:19 report\r\n213 End of status.')
+                    return True
+
+        write(self.client, b"client", MIDDLE)
+        with self.distant(conflict) as run:
+            result = run("upload", self.client, "/")
+        self.assertIn("STOR", self.commands)
+        self.assertIn("STAT", self.commands[self.commands.index("STOR"):])
+        self.assertNotIn("RNFR", self.commands)
+        self.assertNotIn("RNTO", self.commands)
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertFalse(self.target.exists())
+
+    def test_distant_upload_refuses_late_destination_when_mlst_reports_absence(self):
+        # The destination was absent from every initial view. A second
+        # writer creates it while our private stage is being uploaded.
+        # MLST on a dangling link reports genuine ENOENT on pyftpdlib.
+        write(self.client, b"client", MIDDLE)
+        for change in ("file", "dangling", "visible"):
+            def appear(handler, cmd, arg):
+                if cmd == "STOR":
+                    if change == "dangling":
+                        self.target.symlink_to("missing")
+                    else:
+                        write(self.target, b"arrived", LATE)
+                if change == "file" and cmd == "MLST" and arg == "/report" and "STOR" in self.commands:
+                    handler.respond("550 No such file or directory.")
+                    return True
+
+            with self.subTest(change=change):
+                self.target.unlink(missing_ok=True)
+                with self.distant(appear) as run:
+                    result = run("upload", self.client, "/")
+                self.assertEqual(self.commands.count("STOR"), 1, result)
+                if change == "dangling":
+                    self.assertTrue(self.target.is_symlink(), (self.commands, result))
+                    self.assertEqual(str(self.target.readlink()), "missing")
+                else:
+                    self.assertEqual(self.target.read_bytes(), b"arrived", (self.commands, result))
+                    self.assertEqual(self.target.stat().st_mtime, LATE)
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertNotIn("RNFR", self.commands)
+                self.assertNotIn("RNTO", self.commands)
+
+    def test_distant_download_requires_consistent_source_views(self):
+        # MLST may follow a link. Some servers also follow links in STAT
+        # but correctly identify them in LIST, or only in MLSD.
+        real = self.remote / "real"
+        write(real, b"server", MIDDLE)
+        real.chmod(0o644)
+        for view in ("LIST", "MLSD"):
+            def inconsistent(handler, cmd, arg):
+                if view == "LIST" and cmd == "STAT" and arg == "/":
+                    row = "-rw-r--r-- 1 owner group 6 Jan 01 2020 {}\r\n"
+                    rows = row.format("real") + row.format("report")
+                    handler.respond(f'213-Status of "/":\r\n{rows}213 End of status.')
+                    return True
+                if view == "MLSD" and cmd == "MLSD":
+                    row = b"type=OS.unix=slink;size=6;modify=20200101000000; report\r\n"
+                    handler.push_dtp_data(row, cmd=cmd)
+                    return True
+
+            with self.subTest(view=view):
+                self.target.unlink(missing_ok=True)
+                if view == "LIST":
+                    self.target.symlink_to("real")
+                else:
+                    write(self.target, b"server", MIDDLE)
+                    self.target.chmod(0o644)
+                write(self.client, b"client", LATE)
+                with self.distant(inconsistent) as run:
+                    result = run("download", "/report", self.local)
+                self.assertEqual(self.client.read_bytes(), b"client", (self.commands, result))
+                self.assertEqual(self.client.stat().st_mtime, LATE)
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertNotIn("RETR", self.commands)
+
+    def publication_race(self, change, status, flags=(), name="report"):
+        # An ordinary LAN login uses the same final publication checks
+        # without grouping. Keep each temporary name in its own directory.
+        folder = self.remote / str(len(list(self.remote.iterdir())))
+        folder.mkdir()
+        target = folder / name
+        source = self.local / name
+        write(source, b"client", MIDDLE)
+        requests = []
+        stored = []
+        statuses = {
+            "unsupported": "502 Unsupported command.",
+            "session": "211-FTP server status\r\n Logged in\r\n211 End of status.",
+            "denied": "550 Permission denied.",
+            "pending": "350 Still waiting.",
+            "preliminary": "150 Opening data connection.",
+        }
+
+        class Handler(FTPHandler):
+            def pre_process_command(self, line, cmd, arg):
+                requests.append((cmd, arg) if cmd in ("MLST", "STAT", "MLSD", "LIST") else (cmd, ""))
+                return super().pre_process_command(line, cmd, arg)
+
+            def ftp_STOR(self, path, mode="w"):
+                stored.append(Path(path))
+                if change == "link":
+                    target.symlink_to("missing")
+                elif change == "file":
+                    write(target, b"arrived", LATE)
+                elif change == "directory":
+                    target.mkdir()
+                return super().ftp_STOR(path, mode)
+
+            def ftp_MLST(self, path):
+                if stored and Path(path) == target:
+                    if change == "after":
+                        write(target, b"arrived", LATE)
+                    if change in ("file", "directory", "after"):
+                        return self.respond("550 No such file or directory.")
+                return super().ftp_MLST(path)
+
+            def ftp_STAT(self, path):
+                if stored and Path(path) == target and status in statuses:
+                    return self.respond(statuses[status])
+                return super().ftp_STAT(path)
+
+        with server(folder, Handler) as run:
+            result = run(*flags, "upload", source, "/")
+        commands = [verb for verb, _ in requests]
+        self.assertEqual(len(stored), 1, (requests, result))
+        if "[" in name:
+            self.assertNotIn(("STAT", "/" + name), requests)
+        if change == "absent" and status not in ("pending", "preliminary"):
+            self.assertEqual(result.returncode, 0, (requests, result))
+            self.assertEqual(target.read_bytes(), b"client")
+            self.assertEqual(target.stat().st_mtime, MIDDLE)
+            self.assertEqual(list(folder.iterdir()), [target])
+            return
+        self.assertNotIn("RNFR", commands, (requests, result))
+        self.assertNotIn("RNTO", commands)
+        self.assertNotEqual(result.returncode, 0, result)
+        if change == "link":
+            self.assertTrue(target.is_symlink(), requests)
+            self.assertEqual(str(target.readlink()), "missing")
+        elif change == "directory":
+            self.assertTrue(target.is_dir())
+        elif change == "absent":
+            self.assertFalse(target.exists())
+        else:
+            self.assertEqual(target.read_bytes(), b"arrived")
+            self.assertEqual(target.stat().st_mtime, LATE)
+
+    def test_publication_requires_fresh_literal_absence(self):
+        for change in ("link", "file", "after", "directory", "absent"):
+            for status in ("normal", "unsupported", "session", "denied"):
+                with self.subTest(change=change, status=status):
+                    self.publication_race(change, status)
+
+    def test_publication_keeps_incomplete_status_off_the_rename_path(self):
+        for status in ("pending", "preliminary"):
+            with self.subTest(status=status):
+                self.publication_race("absent", status)
+
+    def test_publication_preserves_late_link_under_other_policies(self):
+        for flag in ("--skip", "--newer", "--resume", "--verify", "--verify-existing"):
+            with self.subTest(flag=flag):
+                self.publication_race("link", "normal", [flag])
+
+    def test_publication_rechecks_glob_name_without_literal_stat(self):
+        for change in ("link", "file", "absent"):
+            with self.subTest(change=change):
+                self.publication_race(change, "normal", name="report[1].txt")
+
+    def test_turbo_advertisement_alone_cannot_authorize_missing_file(self):
+        write(self.client, b"client", MIDDLE)
+        target = self.target
+        requests = []
+
+        class Handler(FTPHandler):
+            def on_connect(self):
+                self._extra_feats = [*self._extra_feats, "TURBO"]
+
+            def pre_process_command(self, line, cmd, arg):
+                requests.append(cmd)
+                if cmd == "STOR":
+                    target.symlink_to("missing")
+                return super().pre_process_command(line, cmd, arg)
+
+        with server(self.remote, Handler) as run:
+            result = run("upload", self.client, "/")
+        self.assertIn("STOR", requests, result)
+        self.assertTrue(target.is_symlink(), (requests, result))
+        self.assertEqual(str(target.readlink()), "missing")
+        self.assertNotIn("RNFR", requests)
+        self.assertNotIn("RNTO", requests)
+        self.assertNotEqual(result.returncode, 0, result)
+
+    def test_distant_replacement_keeps_link_to_same_original(self):
+        write(self.client, b"client", MIDDLE)
+        for status in ("normal", "unsupported"):
+            def change(handler, cmd, arg):
+                if cmd == "STOR":
+                    self.target.rename(original)
+                    self.target.symlink_to(original.name)
+                if status == "unsupported" and cmd == "STAT":
+                    handler.respond("502 Unsupported command.")
+                    return True
+
+            with self.subTest(status=status):
+                original = self.remote / ("original-" + status)
+                self.target.unlink(missing_ok=True)
+                write(self.target, b"server", LATE)
+                with self.distant(change) as run:
+                    result = run("upload", self.client, "/")
+                self.assertIn("STOR", self.commands, result)
+                self.assertTrue(self.target.is_symlink(), (self.commands, result))
+                self.assertEqual(str(self.target.readlink()), original.name)
+                self.assertEqual(original.read_bytes(), b"server")
+                self.assertNotIn("RNFR", self.commands)
+                self.assertNotIn("RNTO", self.commands)
+                self.assertNotEqual(result.returncode, 0, result)
 
     def test_retry_keeps_first_local_destination(self):
         write(self.target, b"server", MIDDLE)

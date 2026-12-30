@@ -1081,6 +1081,15 @@ priv fn desktop_checkpoint(mut d: Desktop, mut s: SolState, controls: (mut SolSt
     needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     if s.queue.is_empty() && s.queue.slots.len() > 2048 { discard_batches(mut s) }
+    // Capturing a large offline edit may encode and install many pages
+    // before the writer takes ownership. Show the new rows first without
+    // polling input or admitting another command ahead of this save.
+    if d.dirty && s.busy is .Idle && s.queue_dirty && !s.queue_path.is_empty() &&
+       s.offline.len() >= BACKGROUND_ROWS && !desktop_action_pending(s) {
+        let _ = paint_desktop_frame(mut d, mut s)
+    }
+    let failed = s.queue_save_error
+    defer { if s.queue_save_error != failed { d.dirty = true } }
     let job = start_checkpoint(mut s, false, true)
     if job is .None && s.retired_jobs.is_empty() { return }
     let pending = std.sync.Mutex.new(DesktopSave {
@@ -1107,10 +1116,8 @@ priv fn desktop_checkpoint(mut d: Desktop, mut s: SolState, controls: (mut SolSt
         }
         std.tasks.Task.join_ok(move task)
     }
-    let failed = s.queue_save_error
     let done = std.sync.Mutex.into_inner(move pending)
     if move done.job is .Some(save) { finish_checkpoint(mut s, move save) }
-    if s.queue_save_error != failed { d.dirty = true }
 }
 
 priv fn pump(mut d: Desktop, mut s: SolState) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
@@ -1160,6 +1167,20 @@ priv fn next_desktop_event(mut d: Desktop, mut ev: SdlEvent, wait_ms: i32 = 0) -
     received || (std.mem.replace(mut d.resume_poll, false) && Sol.poll(mut ev))
 }
 
+priv fn paint_desktop_frame(mut d: Desktop, mut s: SolState) -> bool needs { Sol, std.sys.Stdio } {
+    let unloaded = d.art.sky == 0
+    if d.dirty { prepare_comparison(mut s) }
+    if !present(mut d, s) {
+        std.sys.Stdio.eprintln("Cannot draw MiFTP: ${native_string(Sol.error())}")
+        s.quit = true
+        return false
+    }
+    if unloaded && d.art.sky != 0 && Sol.status(d.art.sky) != 0 && Sol.status(d.art.atlas) == 0 {
+        missing_art()
+    }
+    true
+}
+
 priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false, filling: bool = false) needs { Sol, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let flags = Sol.flags(d.window)
     tick_tip(mut d, std.perf.now_ns())
@@ -1167,18 +1188,7 @@ priv fn paint_and_wait(mut d: Desktop, mut s: SolState, saving: bool = false, fi
     // Poll once before sleeping so the worker can publish the rows now.
     let listing = d.dirty && s.busy is .Local
     let animate = !s.still && shows_motion(d.layout, s) && (flags & 0x200) != 0 && (flags & 0x40) == 0
-    if d.dirty || animate {
-        let unloaded = d.art.sky == 0
-        if d.dirty { prepare_comparison(mut s) }
-        if !present(mut d, s) {
-            std.sys.Stdio.eprintln("Cannot draw MiFTP: ${native_string(Sol.error())}")
-            s.quit = true
-            return
-        }
-        if unloaded && d.art.sky != 0 && Sol.status(d.art.sky) != 0 && Sol.status(d.art.atlas) == 0 {
-            missing_art()
-        }
-    }
+    if (d.dirty || animate) && !paint_desktop_frame(mut d, mut s) { return }
     let ev: SdlEvent = std.Default.default()
     let wait_ms = if saving { 8i32 } else if filling || s.queue_search.scanning || (listing && !d.dirty) { 0i32 }
                   else if d.folder_check_until > std.perf.now_ns() { 3i32 }

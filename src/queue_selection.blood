@@ -430,8 +430,36 @@ priv fn remove_history(mut rows: Vec<TransferRow>, mut spans: Vec<FolderSpan>, s
     }
 }
 
+// Deleting one restored file preserves the order and membership of
+// every other hit. Shift the compact indices and bits along with the
+// source rows. A changed revision, pending search or folder projection
+// must still use the general selection and rematch paths.
+priv fn remove_offline_selection(mut s: SolState) -> bool {
+    if s.offline.len() < INTERACTIVE_SEARCH_ROWS || !s.pending_rows.is_empty() || !s.queue.is_empty() ||
+       s.queue_search.dirty || s.queue_search.scanning || !(s.queue_search.layout is .Offline) { return false }
+    let .Some(mark) = s.waiting_mark else { return false }
+    let .Some(index) = mark.row else { return false }
+    if !mark.more.is_empty() || mark.unmarked is .Some(_) || !current_mark(s, mark, s.offline.len()) { return false }
+    let pos = filtered_position(s.queue_search, index, false)
+    let n = s.queue_search.order.len()
+    if pos >= n || s.queue_search.order[pos] != index { return false }
+    assert (try s.offline.remove(index)).is_ok()
+    remove_parent(mut s.queue_folders.offline, index)
+    detach_queue_bit(mut s.queue_search.included, index)
+    for k in pos+1..n { s.queue_search.order[k-1] = s.queue_search.order[k]-1 }
+    s.queue_search.order.truncate(n-1)
+    end_cancelled_run(mut s)
+    queue_changed(mut s, false)
+    s.waiting_mark = .Some(WaitingMark { revision: s.queue_revision, rows: s.offline.len() })
+    clear_queue_cursor(mut s)
+    true
+}
+
 priv fn remove_selected(mut s: SolState) {
-    if s.chosen_tab is .Waiting { adjust_selected(mut s, .Cancel, false) }
+    if s.chosen_tab is .Waiting {
+        if remove_offline_selection(mut s) { return }
+        adjust_selected(mut s, .Cancel, false)
+    }
     else {
         invalidate_history(mut s.queue_search)
         let single = single_history(s)

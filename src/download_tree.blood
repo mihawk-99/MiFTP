@@ -1,0 +1,151 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+// Only a fresh selection of independent, protected directories is a
+// candidate. The ordinary scanner retains ownership of paths, all local
+// work, child notices, queue order and any descent below these siblings.
+priv struct DownloadLeaf {
+    path: str
+    key: UploadDirectoryKey
+    stamp: i64
+    rows: Option<Vec<RemoteEntry>> = .None
+    issue: str = ""
+}
+
+priv struct DownloadRound {
+    active: bool = false
+    blocked: bool = false
+    next: u64 = 0
+    finished: u64 = 0
+    entries: Vec<DownloadLeaf> = []
+}
+
+priv fn download_candidates(root: str, rows: Vec<RemoteEntry>) -> Vec<DownloadLeaf> {
+    if rows.len() < 32 || rows.len() > 131072 || !status_directory(root) { return [] }
+    let entries: Vec<DownloadLeaf> = []
+    let identities = std.Set.new<str>()
+    for row in rows {
+        if !group_component(row.name) || !local_transfer_name(row.name) { return [] }
+        let .Some(key) = move upload_folder_key(row) else { return [] }
+        if key.identity.len() > 128 || !identities.insert(key.identity.clone()) { return [] }
+        let .Some(stamp) = remote_time_ns(row.modify) else { return [] }
+        let path = join_remote_path(root, row.name)
+        if path.len() > 512 || !status_directory(path) { return [] }
+        entries.push(DownloadLeaf { path, key, stamp })
+    }
+    move entries
+}
+
+// Never retain a directory with unresolved facts or additional descent.
+priv fn complete_leaf(rows: Vec<RemoteEntry>, limit: u64) -> bool {
+    if rows.is_empty() || rows.len() > limit { return false }
+    for file in rows {
+        if file.is_dir || file.is_symlink || !file.size_known || file.multiple_links || file.name.len() > 255 ||
+           !local_transfer_name(file.name) || !group_component(file.name) || remote_time_ns(file.modify) is .None ||
+           listing_unique(file).is_empty() || access_bits(file.mode) is .None { return false }
+        if file.stamp is .Remote(id) && id.len() > 128 { return false }
+    }
+    true
+}
+
+// The worker checks its view before reading and the scanner checks
+// again on arrival in the original traversal. An unsupported probe falls
+// back to normal discovery. Never discard an explicit disagreement.
+priv fn same_download_leaf(mut cli: FtpClient, path: str, key: UploadDirectoryKey, stamp: i64, retries: u64, slots: TransferSlots)
+    -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let rows = scan_directory(mut cli, .ReadFolder, path, retries, slots)?
+    if rows.is_empty() { return false }
+    let entry: view RemoteEntry = rows[0]
+    let identity = listing_unique(entry)
+    let mode = access_bits(entry.mode)
+    let modified = remote_time_ns(entry.modify)
+    if !entry.is_dir || entry.is_symlink || (!identity.is_empty() && identity != key.identity) ||
+       (mode is .Some(value) && value != key.mode) || (modified is .Some(actual) && actual != stamp) {
+        fail FtpError { msg: "Source folder changed: $path" }
+    }
+    !identity.is_empty() && mode is .Some(_) && modified is .Some(_)
+}
+
+priv fn download_leaf(mut cli: FtpClient, path: str, key: UploadDirectoryKey, stamp: i64, retries: u64, slots: TransferSlots)
+    -> Option<Vec<RemoteEntry>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if !direct_bulk_session(cli) || cli.list_unsupported || prefer_control_view(cli) ||
+       !same_download_leaf(mut cli, path, key, stamp, retries, slots)? { return .None }
+    let rows = scan_directory(mut cli, .List, path, retries, slots)?
+    if !direct_bulk_session(cli) || cli.list_unsupported || !complete_leaf(rows, 64) { return .None }
+    .Some(move rows)
+}
+
+// Only an already authenticated, idle worker may assist. The scanner also
+// drains the queue, so server login limits cannot hold up discovery.
+priv fn serve_downloads(mut cli: FtpClient, round: std.sync.Mutex<DownloadRound>, slot: FileMeter, retries: u64,
+                       slots: TransferSlots, peer: bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks }
+{
+    while !file_cancelled(slot) && !std.tasks.scope_cancelled() {
+        if file_stopped(slot) || slots.limit.load(.Acquire) == 0 {
+            // A pause must release the scan reservation. Any unclaimed
+            // siblings remain on the ordinary discovery path.
+            if !peer { round.with { mut batch => batch.blocked = true } }
+            return true
+        }
+        let request: Option<(u64, str, UploadDirectoryKey, i64)> = round.with { mut batch =>
+            let i = batch.next
+            if batch.blocked || i >= batch.entries.len() { .None }
+            else {
+                batch.next += 1
+                .Some((i, batch.entries[i].path.clone(), batch.entries[i].key.clone(), batch.entries[i].stamp))
+            }
+        }
+        let .Some((i, path, key, stamp)) = move request else { return true }
+        let answer = try download_leaf(mut cli, path, key, stamp, retries, slots)
+        let ok = answer.is_ok()
+        round.with { mut batch =>
+            match move answer {
+                .Ok(rows) => batch.entries[i].rows = move rows,
+                .Err(FtpError { msg }) => { batch.entries[i].issue = move msg; batch.blocked = true },
+            }
+            batch.finished += 1
+        }
+        if peer || !ok { return ok }
+    }
+    true
+}
+
+priv fn download_page(mut cli: FtpClient, path: str, mut pending: Vec<DownloadLeaf>, mut ready: Vec<DownloadLeaf>,
+                      startup: UploadStart, meter: TransferMeter, slots: TransferSlots, retries: u64)
+    -> Option<Vec<RemoteEntry>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let slot = row_meter(meter, 0)
+    if ready.is_empty() && !pending.is_empty() && pending[pending.len()-1].path == path {
+        if flow_limit(slots, meter.quota, false) <= 1 || !take_transfer(slots, meter.quota, false, true) {
+            let _ = try pending.pop()
+            return .None
+        }
+        defer { release_transfer(slots, meter.quota, false) }
+        let entries: Vec<DownloadLeaf> = []
+        while entries.len() < 32 && (try pending.pop()).ok() is .Some(leaf) { entries.push(move leaf) }
+        startup.downloads.with { mut batch => batch = DownloadRound { active: true, entries: move entries } }
+        let _ = serve_downloads(mut cli, startup.downloads, slot, retries, slots, false)
+        loop {
+            if file_cancelled(slot) || std.tasks.scope_cancelled() { fail FtpError { msg: "Cancelled" } }
+            let done = startup.downloads.with { mut batch =>
+                batch.finished == batch.next && (batch.blocked || batch.next == batch.entries.len())
+            }
+            if done { break }
+            if (try std.tasks.sleep(std.time.millis(1))).is_err() { fail FtpError { msg: "Cancelled" } }
+        }
+        let pages = startup.downloads.with { mut batch => std.mem.replace(mut batch.entries, []) }
+        while (try pages.pop()).ok() is .Some(page) { ready.push(move page) }
+    }
+    if ready.is_empty() || ready[ready.len()-1].path != path { return .None }
+    let .Ok(leaf) = move (try ready.pop()) else { return .None }
+    if !leaf.issue.is_empty() { fail FtpError { msg: leaf.issue } }
+    if leaf.rows is .Some(_) && !same_download_leaf(mut cli, path, leaf.key, leaf.stamp, retries, slots)? { return .None }
+    move leaf.rows
+}

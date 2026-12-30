@@ -110,3 +110,52 @@ test "Upload sibling dispatch keeps each lane ordered across refills and retries
     }
     assert pop_ready(mut ready, "") is .Some(last) && last.child_index == 512 && ready.files.is_empty()
 }
+
+test "A worker without a prediction leaves a peer's live status for that peer" {
+    let ready = ReadyFiles {}
+    for i in 0..4 {
+        let file = scheduled_sibling(i, "photo")
+        file.remote_path = "/draft/$i"
+        ready.files.push_back(move file)
+    }
+    ready.probed.insert(0, 0)
+    ready.probed.insert(1, 0)
+    assert pop_ready(mut ready, "photo") is .Some(a) && a.child_index == 2
+    assert pop_ready(mut ready, "photo", "/draft/missed") is .Some(b) && b.child_index == 3
+    assert pop_ready(mut ready, "photo", "/draft/1") is .Some(c) && c.child_index == 1
+    // No unprobed work remains. Do not wait for another worker.
+    assert pop_ready(mut ready, "photo") is .Some(d) && d.child_index == 0
+    assert ready.files.is_empty() && ready.probed.is_empty()
+}
+
+test "An abandoned prediction cannot strand the head of a busy upload" {
+    let ready = ReadyFiles {}
+    for i in 0..SIBLING_WINDOW+2 {
+        let file = scheduled_sibling(i, "photo")
+        file.remote_path = "/draft/$i"
+        ready.files.push_back(move file)
+    }
+    ready.probed.insert(0, 0)
+    for i in 1..SIBLING_WINDOW+1 {
+        assert pop_ready(mut ready, "photo") is .Some(file) && file.child_index == i
+    }
+    let queue = std.sync.Mutex.new(move ready)
+    let current = scheduled_sibling(100, "photo")
+    current.remote_path = "/draft/100"
+    assert next_sibling(queue, current, "photo") == "/draft/0"
+    let released = std.sync.Mutex.into_inner(move queue)
+    assert pop_ready(mut released, "photo", "/draft/0") is .Some(a) && a.child_index == 0
+    assert pop_ready(mut released, "photo") is .Some(b) && b.child_index == SIBLING_WINDOW+1
+    assert released.files.is_empty() && released.probed.is_empty()
+}
+
+test "Only large parallel inventories lower the sparse tree threshold" {
+    assert group_tree_size(1024, 256, true)
+    assert !group_tree_size(1024, 257, true)
+    assert !group_tree_size(1023, 255, true)
+    assert !group_tree_size(1024, 256, false)
+    assert group_tree_size(516, 43, false)
+    assert !group_tree_size(515, 43, false)
+    assert group_tree_size(256, 16, false)
+    assert !group_tree_size(255, 16, true)
+}

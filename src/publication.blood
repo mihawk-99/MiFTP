@@ -145,12 +145,37 @@ priv fn require_remote_absent(mut cli: FtpClient, path: str, pending: Option<vie
     require_new_destination(mut cli, path, "", 0, .Ready, mut ignored, 0o777, pending)?
 }
 
+// Most FTP implementations follow symlinks for MLST. An exact ENOENT
+// from that command alone cannot rule out a dangling destination. STAT
+// often exposes the link. A session report, unsupported status, or
+// nonliteral path requires the ordinary live directory comparison.
+priv fn confirm_literal_absence(mut cli: FtpClient, path: str, status: Option<FtpReply>) -> bool
+    needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
+{
+    if cli.ftpsrv_turbo { return true } // ftpsrv uses lstat for MLST.
+    if cli.stat_unsupported || !literal_status_path(path) { return false }
+    let reply = if status is .Some(r) { r.clone() } else { cli.send_command("STAT $path")? }
+    if !query_complete(reply) || cli.rx_pos != cli.rx_buf.len() {
+        cli.control_lost = true
+        fail FtpError { msg: "Incomplete FTP status for $path" }
+    }
+    if ftp_reports_missing(cli.feat, reply) { return true }
+    if reply.code == 213 || reply.code == 212 {
+        fail FtpError { msg: "Remote file appeared since listing: $path" }
+    }
+    if reply.code == 500 || reply.code == 502 || reply.code == 504 || reply.code == 211 {
+        cli.stat_unsupported = true
+    }
+    false
+}
+
 // A fresh upload has already passed its length check. When a server
 // also requires a fallback listing, inspect the sibling in that same
 // response. Never publish a shorter replacement or delete it as a prefix.
 priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size: u64, proof: UploadCheck,
                                 mut owned: bool, limit: u32 = 0o777, pending: Option<view FileJob> = .None,
-                                observed: Option<FtpReply> = .None)
+                                observed: Option<FtpReply> = .None, status: Option<FtpReply> = .None,
+                                slot: Option<view FileMeter> = .None)
     needs { std.sys.Net, std.tasks.Tasks, SecureIO, std.sys.Stdio } fails { FtpError }
 {
     if cli.sftp != 0 {
@@ -161,14 +186,22 @@ priv fn require_new_destination(mut cli: FtpClient, path: str, stage: str, size:
         // again. Never infer absence from the reply code or a substring.
         if cli.feat.mlst {
             let info = if observed is .Some(r) { r.clone() } else { cli.send_command("MLST $path")? }
+            // A pause during the machine probe also stops the literal
+            // check. Never start another request on behalf of a stopped row.
+            if slot is .Some(watch) && file_stopped(watch) { fail FtpError { msg: "Cancelled" } }
             if info.code == 250 { fail FtpError { msg: "Remote file appeared since listing: $path" } }
-            if mlst_absent(cli.feat, info) { return }
+            let absent = mlst_absent(cli.feat, info)
+            // A grouped STAT may have positively identified a file
+            // even when MLST returned a generic permission error.
+            if (absent || status is .Some(_)) && confirm_literal_absence(mut cli, path, status)? && absent { return }
             if info.code == 500 || info.code == 502 || info.code == 504 { cli.feat.mlst = false }
             else if info.code != 550 { fail FtpError { msg: "Cannot check remote file: $path" } }
         }
         // 550 can mean permission denied, even after a valid earlier
         // listing. Confirm the name is still absent on the live server.
+        if slot is .Some(watch) && file_stopped(watch) { fail FtpError { msg: "Cancelled" } }
         if optional_size(mut cli, path)? is .None {
+            if slot is .Some(watch) && file_stopped(watch) { fail FtpError { msg: "Cancelled" } }
             if !stage.is_empty() {
                 // A new file may already have a stage MLST from the size
                 // or permission check. Retain it across a listing refusal.

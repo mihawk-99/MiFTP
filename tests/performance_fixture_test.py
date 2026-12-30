@@ -26,6 +26,19 @@ class ClientComparison(unittest.TestCase):
         self.assertEqual(list(compare.schedule(["busybox", "tnftp"], "download", 1, 1)),
                          [(1, "busybox"), (1, "tnftp")])
 
+    def test_client_probes_exclude_setup_and_exit(self):
+        stats = dict(first=10, last=20, peak=1, inflight=0, commands={"RETR": 1}, connections={1: 10})
+        samples = [(9, 500), (10, 102), (19, 104), (20, 900)]
+        report = compare.timings(stats, 5, 31, samples)
+        self.assertEqual(report["loaded_probes"], 2)
+        self.assertEqual(report["loaded_median_ms"], 103)
+        self.assertEqual(report["loaded_p95_ms"], 104)
+        brief = compare.timings(stats, 5, 31, [(9, 500), (20, 900)])
+        self.assertEqual(brief["loaded_probes"], 0)
+        self.assertNotIn("loaded_p95_ms", brief)
+        stats["inflight"] = 1
+        self.assertNotIn("loaded_probes", compare.timings(stats, 5, 31, samples))
+
     def test_curl_feeds_a_large_manifest_on_stdin(self):
         args, data = compare.curl_command("ftp://127.0.0.1:31000", 20000, True, 8)
         self.assertLess(len(args), 20)
@@ -416,12 +429,30 @@ class IsolatedLink(unittest.TestCase):
                         bench.calibrate_link("lan")
             sock.assert_not_called()
 
+    def test_transfer_checks_both_copies_against_original(self):
+        with tempfile.TemporaryDirectory() as root:
+            src, dst = Path(root) / "source", Path(root) / "target"
+            for side in (src, dst):
+                side.write_bytes(b"original")
+                os.utime(side, (100, 100))
+            original = bench.original_digest(src)
+            bench.verify_transfer(src, dst, original, 100)
+            os.utime(dst, (101, 101))
+            with self.assertRaises(AssertionError):
+                bench.verify_transfer(src, dst, original, 100)
+            for side in (src, dst):
+                side.write_bytes(b"modified")
+                os.utime(side, (100, 100))
+            with self.assertRaises(AssertionError):
+                bench.verify_transfer(src, dst, original, 100)
+
     def test_rotate_in_separate_namespaces_for_large_uploads(self):
         opts = dict(case=["wide"], direction=["upload"], verify=False, wide=(100000, 1024, 0, 0),
                     wide_folders=5000, clients=["FileZilla", "MiFTP"], runs=2)
         groups = list(bench.batches(opts))
         self.assertEqual([len(g) for g in groups], [1, 1, 1, 1])
         self.assertEqual([g[0][2] for g in groups], ["FileZilla", "MiFTP", "MiFTP", "FileZilla"])
+        self.assertEqual([g[0][3] for g in groups], [1, 1, 2, 2])
         for link in ("variable", "shifting", "lossy"):
             opts.update(case=["large-file"], link=link)
             groups = list(bench.batches(opts))

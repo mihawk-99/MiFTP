@@ -5,6 +5,53 @@
 
 See the [SFTP measurements](sftp-benchmarks.md) for encrypted transfers over SSH.
 
+## Compare two builds
+
+Save the output from one driver invocation per file. Use distinct executable basenames. For example, this records three rounds for each direction on a simulated 100 ms route.
+
+```sh
+python3 tests/ftp_clients_test.py ./miftp-previous ./miftp --cc bbr --link routed \
+  --size 268435467 --runs 3 --timeout 93 > transfers.jsonl
+python3 tests/benchmark_report.py --baseline miftp-previous --candidate miftp transfers.jsonl
+```
+
+The [report](../tests/benchmark_report.py) compares each round by number. Positive savings mean the candidate finished sooner. It reports the median of the time differences and the median of the percentage saved in each pair. These can differ from a percentage calculated from the two client medians. The nearest-rank 95th percentile appears only with 20 or more observations.
+
+Use the same report on output from [the desktop driver](../tests/performance_test.py). The CLI clock includes launch through exit. The connected desktop clock uses `ready_s` from the transfer shortcut until the destination has its expected files and times. Queue completion uses a separate clock. Each workload, direction, set of worker limits, platform and input file stays separate.
+
+For older logs, supply `--runs N` with the original planned round count. Missing round IDs or verification counts remain unscored. A failed, incomplete, duplicated or mismatched round prevents a paired comparison for that workload. The report displays timings with missing timestamp or content evidence separately and returns status 1 for any unscored comparison. Use `--json` for machine-readable output.
+
+## December 29 · Checked transfers and one-file startup
+
+We found that the setup shortcut in [ea2be63](https://github.com/mihawk-99/MiFTP/commit/ea2be63e04f8d96c341c2369510c1d2249462d62) could miss conflicting file information and follow a symbolic link. That build was never published. The timings under “Startup and transfers on high-latency connections” below are historical. The current code checks fresh directory views and uses a separate check before publishing a new file. FTP still cannot guarantee an atomic replacement if another client changes a name between the last check and the rename.
+
+These Linux tests isolate individual changes during development. They use generated files in private networks. Times below describe the named builds and conditions. They do not predict real internet speeds.
+
+| Workload | Earlier measurement | With the change |
+| --- | ---: | ---: |
+| 100,000 files of 1 KiB, new folder, eight workers, 1 ms route | 72.324 s | 66.926 s |
+| 512 MiB plus 11 bytes, open desktop, existing siblings, 200 ms BBR route | 9.881 s | 9.569 s |
+| Linux one-file program, print version and exit | 202.5 ms | 94.5 ms |
+| Linux one-file program, print help and exit | 206.2 ms | 92.6 ms |
+
+The folder test compared executable hashes starting with `6f77bedbc0a6` and `8cc51af0ec59`. Three alternating pairs all favored the change. Each run preserved all 100,000 SHA-256 digests and modification times with one final directory rename. The simulated gigabit route measured 1.025–1.056 ms. The one-minute target remains open.
+
+A separate validation of the integrated executable (`1a765d195071`) took **94.861 s** with a measured 1.302 ms round trip. All 100,000 hashes and times matched, with exactly 100,000 stores, 100,000 timestamp updates and one folder rename. We excluded the interrupted comparison from the rankings. One leg measured 1.807 ms and the next failed calibration at 4.161 ms before sending data.
+
+For the populated folder, the WAN build finished sooner in two of three rounds against the earlier MiFTP build. FileZilla took 10.350 s and RustFXP took 9.582 s by median. The 13 ms difference from RustFXP is too small to call a lead. Each client used one data connection. The configured ceiling was eight for FileZilla and MiFTP, while RustFXP used its quick-transfer setting. The measured idle round trip was 204.131 ms on a 1 Gbit/s link. A separate CUBIC run measured 227.825 ms on the nominal 200 ms route, outside our tolerance for ranking.
+
+The launch test rotated 24 warm-cache runs per option with the same application and libraries. The new Zstandard package used 33,536,224 bytes, down from 34,928,792 bytes with zlib. Process launch through exit includes extraction and cleanup. It does not measure the first interactive desktop frame. See the [million-row queue tests](scale.md) for live interaction measurements.
+
+```sh
+python3 tests/ftp_clients_test.py ./old ./candidate --link ethernet --workers 8 --direction upload \
+  --batch-folders --size 1024 --timeout 460 --files 100000 --runs 3 > bulk.jsonl
+python3 tests/benchmark_report.py --baseline old --candidate candidate bulk.jsonl
+python3 tests/performance_test.py ./old ./candidate --action --case large-file --direction upload \
+  --large-mib 512 --workers 8 --fixed-cc bbr --link distant --probe-rtt --populated \
+  --filezilla-plain --rustfxp /path/to/rustFXP --runs 3
+python3 tests/portable_bench.py --option version --runs 24 ./previous-pack ./new-pack
+```
+
 ## December 29 · Startup and transfers on high-latency connections
 
 On a simulated 100 ms route, grouping independent requests cut about **0.9 seconds off an upload** and **0.8 seconds off a download** of a 256 MiB file. The savings came from fewer waits during login, file inspection and publication. For example, in the BBR upload the data phase took 3.266 s with the change and 3.267 s without it.

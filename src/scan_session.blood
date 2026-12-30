@@ -42,8 +42,15 @@ priv fn current_trust(cli: FtpClient) -> bool needs { std.sys.Fs } {
     (cli.ca_stamp is .Some(_) && cli.ca_stamp == ca_version(cli.cfg))
 }
 
-@derive(Copy)
-priv enum FirstScan { None, Setup, Upload, Download }
+priv enum FirstScan { None, Setup, Upload(str), Download(str) }
+
+// A reply belongs to one exact request and cannot outlive this scan.
+priv struct FirstFile {
+    path: str
+    probe: MlstProbe
+    listing: Option<str> = .None
+    warm: bool = false
+}
 
 priv fn scan_connection(cfg: ServerConfig, feat: ServerFeatures, retries: u64, first: FirstScan = .None) -> FtpClient
     needs { std.sys.Fs, std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
@@ -70,7 +77,9 @@ priv fn scan_login(cfg: ServerConfig, feat: ServerFeatures, retries: u64, mut us
     needs { std.sys.Net, SecureIO, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     loop {
-        match move (try connect_checked(cfg, feat, mut prompt, false, .None, if used == 0 { first } else { .None })) {
+        let login = if used == 0 { try connect_checked(cfg, feat, mut prompt, false, .None, first) }
+                    else { try connect_checked(cfg, feat, mut prompt) }
+        match move login {
             .Ok(cli) => return move cli,
             .Err(FtpError { msg }) => {
                 if used >= retries || (!transient_connection(msg) && !busy_login(msg)) { fail FtpError { msg } }
@@ -89,7 +98,7 @@ priv struct FolderFacts {
 }
 
 @derive(Copy)
-priv enum ScanRequest { List, ListedParent, Create, CreateChild, NewFolder, ExistingFolder(FolderFacts), ConfirmFolder, Inspect, CheckUpload }
+priv enum ScanRequest { List, ReadFolder, ListedParent, Create, CreateChild, NewFolder, ExistingFolder(FolderFacts), ConfirmFolder, Inspect, CheckUpload }
 
 // A targeted MLST may omit facts that the server included in a full
 // inventory. Fill only the gaps, without losing an observed disagreement.
@@ -120,56 +129,80 @@ priv fn scan_known_folder(mut cli: FtpClient, path: str, facts: FolderFacts, pro
     fail FtpError { msg: "Destination changed since listing: $path" }
 }
 
-// A cold transfer can ask for one exact machine row and an
-// independent Unix listing of the parent. Keep both views. In
-// particular, MLST alone may follow a link or omit a dangling one.
-priv fn inspect_cold_file(mut cli: FtpClient, path: str, upload: bool) -> MlstProbe
+// Neither MLST nor STAT is guaranteed to report a link. Keep the
+// selected row from each complete listing, even on a long link. Overlap
+// only the passive handshake with the read-only listing command.
+priv fn selected_listing_rows(mut cli: FtpClient, parent: str, name: str, machine: bool) -> Option<Vec<RemoteEntry>>
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
-    let scan = std.mem.replace(mut cli.cold_scan, FirstScan.None)
-    if (upload && !(scan is .Upload)) || (!upload && !(scan is .Download)) ||
-       !direct_bulk_session(cli) || !cli.long_rtt || path.len() > 512 || !status_directory(path) ||
-       parent_remote_dir(path) != "/" || path.starts_with("/.") ||
-       !listing_name(basename_of(path)) { return .List }
-    let listing: Option<str> = .None
-    let probe = if !upload && cli.compact_source_parent {
-        source_views(mut cli, path, "/", mut listing, false)?
-    } else {
-        let (single, _) = folder_probes(mut cli, path, "", true)?
-        move single
-    }
-    if probe is .List { return .List }
+    let unused: Option<str> = .None
+    let raw = request_listing(mut cli, parent, machine, .Required, false, false, mut unused,
+                              cli.long_rtt && !cli.connect_before_list && direct_bulk_session(cli))?
+    if raw is .None { return .None }
+    let mode = ""
+    move ftp_listing(mut cli, parent, machine, .Required, mut mode, true, name, "", .None, false, move raw)?
+}
+
+// An exact probe and any early STAT can veto the operation. They
+// cannot replace MLSD or LIST when a server disagrees with itself.
+priv fn inspect_first_file(mut cli: FtpClient, path: str, upload: bool) -> MlstProbe
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    let .Some(file) = move std.mem.replace(mut cli.first_file, .None) else { return .List }
+    let FirstFile { path: selected, probe, listing, warm } = move file
+    if selected != path { return .List }
+    reconcile_selection(mut cli, path, upload, move probe, move listing, !warm)?
+}
+
+priv fn reconcile_selection(mut cli: FtpClient, path: str, upload: bool, move probe: MlstProbe,
+                            move listing: Option<str>, initial: bool = false) -> MlstProbe
+    needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
+{
+    if probe is .List && listing is .None { return .List }
     if !upload && probe is .Missing { fail FtpError { msg: "Cannot confirm remote source: $path" } }
-    if probe is .Found(file) {
-        if file.is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $path" } }
-        if (upload && file.is_dir) || (!file.is_dir && !file.size_known) ||
-           listing_unique(file).is_empty() || remote_time_ns(file.modify) is .None ||
-           access_bits(file.mode) is .None { return .List }
-    }
+    if probe is .Found(file) && file.is_symlink { fail FtpError { msg: "Cannot transfer a symbolic link: $path" } }
     let parent = parent_remote_dir(path)
     let name = basename_of(path)
-    let status: Option<str> = .None
-    let raw = if listing is .Some(_) { move listing } else {
-        move request_listing(mut cli, parent, false, .Required, false, false, mut status,
-                             !cli.connect_before_list && direct_bulk_session(cli))?
+    let machine = selected_listing_rows(mut cli, parent, name, true)?
+    // The actual MLSD byte count bounds this control query more
+    // reliably than a directory's on-disk size. Reserve the LIST port
+    // in the same round trip.
+    if initial && !upload && cli.directory_status.small && direct_bulk_session(cli) {
+        initial_parent_status(mut cli, parent, path, mut listing)?
     }
-    let .Some(body) = move raw else { return .List }
-    if machine_listing(body) { return .List }
-    let mode = ""
-    let .Some(rows) = move ftp_listing(mut cli, parent, false, .Required, mut mode, true, name, "", .None,
-                                        false, .Some(move body))?
-    else { fail FtpError { msg: "Cannot verify the selected file: $path" } }
-    if move probe is .Found(primary) {
-        if rows.len() != 1 || rows[0].name != name || !merge_entry(mut primary, rows[0]) ||
-           primary.is_symlink || rows[0].multiple_links || (!primary.is_dir && !rows[0].size_known) ||
-           rows[0].joined_size || access_bits(rows[0].mode) is .None {
+    let legacy = selected_listing_rows(mut cli, parent, name, false)?
+    let paired = machine is .Some(_) && legacy is .Some(_)
+    let rows = if move machine is .Some(items) {
+        if legacy is .Some(viewed) {
+            reconcile_listing(parent, mut items, viewed)?
+            if probe is .Found(info) && !items.is_empty() && access_bits(info.mode) is .Some(_) &&
+               (access_bits(viewed[0].mode) is .None || items[0].joined_size) {
+                fail FtpError { msg: "Cannot confirm file details: $path" }
+            }
+        }
+        move items
+    } else if move legacy is .Some(items) { move items }
+    else { return .List }
+    if move listing is .Some(body) {
+        let mode = ""
+        let status = parse_directory_listing(body, false, mut mode, name)?
+        reconcile_listing(parent, mut rows, status)?
+    }
+    if !(probe is .Missing) {
+        // Incomplete MLST still constrains every fact it did supply.
+        // Check all views before falling back to SIZE for a missing fact.
+        if rows.len() == 1 && !rows[0].is_dir && !rows[0].is_symlink && !rows[0].size_known {
+            require_listing_size(mut cli, path, mut rows[0])?
+        }
+        if rows.len() != 1 || rows[0].name != name ||
+           (probe is .Found(primary) && !merge_entry(mut rows[0], primary)) ||
+           rows[0].is_symlink || rows[0].multiple_links {
             fail FtpError { msg: "File changed during inspection: $path" }
         }
-        primary.name = move name
-        return .Found(move primary)
+        return .Found(rows[0].clone())
     }
     if !rows.is_empty() { fail FtpError { msg: "Destination changed during inspection: $path" } }
-    if direct_bulk_session(cli) { cli.checked_destination = path.clone() }
+    if paired && direct_bulk_session(cli) { cli.checked_destination = path.clone() }
     .Missing
 }
 
@@ -177,6 +210,13 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
     needs { std.sys.Net, SecureIO, std.sys.Stdio, std.tasks.Tasks } fails { FtpError }
 {
     if kind is .List { return cli.list_dir(path)? }
+    if kind is .ReadFolder {
+        match move probe_mlst(mut cli, path)? {
+            .Found(file) => return [move file],
+            .Missing => fail FtpError { msg: "Source folder changed: $path" },
+            .List => return [],
+        }
+    }
     if kind is .ListedParent {
         require_remote_folder(mut cli, path)?
         return []
@@ -200,8 +240,8 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
         return [move scan_known_folder(mut cli, path, facts, probe)?]
     }
     if kind is .CheckUpload {
-        if cli.cold_scan is .Upload {
-            match move inspect_cold_file(mut cli, path, true)? {
+        if cli.first_file is .Some(_) {
+            match move inspect_first_file(mut cli, path, true)? {
                 .Found(file) => return [move file],
                 .Missing => return [],
                 .List => {},
@@ -226,7 +266,7 @@ priv fn scan_request(mut cli: FtpClient, kind: ScanRequest, path: str) -> Vec<Re
     let absolute = server_path(mut cli, path)?
     if absolute == "/" { return [RemoteEntry { name: "", is_dir: true }] }
     require_remote_folder(mut cli, parent_remote_dir(absolute))?
-    if cli.cold_scan is .Download && move inspect_cold_file(mut cli, absolute, false)? is .Found(item) { return [move item] }
+    if cli.first_file is .Some(_) && move inspect_first_file(mut cli, absolute, false)? is .Found(item) { return [move item] }
     if prefer_control_view(cli) && move selected_status(mut cli, absolute)? is .Some(item) {
         return [move item]
     }

@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+
+namespace miftp
+
+test "Measure search cancellation and early End in a restored queue" {
+    provide { Sol, std.sys.Host } {
+        let n = if std.sys.Env.var("MIFTP_MILLION_TESTS") == .Some("1") { 1000000u64 }
+                else if std.sys.Env.var("MIFTP_LARGE_TESTS") == .Some("1") { 100000u64 } else { return }
+        let s = fixture()
+        s.offline.reserve(n)
+        for i in 0..n {
+            let leaf = if i%3 == 0 { "file-$i.a" } else { "file-$i.z" }
+            s.offline.push(TransferRow {
+                op: .Download, host: "127.0.0.1", user: "anonymous", port: 21,
+                local: "/home/$leaf", remote: "/$leaf", size: i,
+            })
+        }
+        edit(mut s, .QueueSearch)
+        let start = std.perf.now_ns()
+        insert_text(mut s, "z")
+        let submitted = std.perf.now_ns()
+        refresh_matches(mut s)
+        let first = std.perf.now_ns()
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        while s.queue_search.scanning { refresh_matches(mut s) }
+        let done = std.perf.now_ns()
+        assert queue_lines(s) == n*2/3 && s.queue_search.order[0] == 1
+        handle_key(mut s, 13, 0, false)
+        handle_key(mut s, KEY_DOWN, 0, false)
+        assert s.queue_caret == .Some(1) && queue_marked(s) == 1
+        let before_cancel = std.perf.now_ns()
+        let bytes = std.perf.heap_bytes()
+        handle_key(mut s, 127, 0, false)
+        let removed = std.perf.now_ns()
+        refresh_matches(mut s)
+        let updated = std.perf.now_ns()
+        let edit_bytes = std.perf.heap_bytes()-bytes
+        assert queue_lines(s) == n*2/3-1 && waiting_count(s) == n-1
+        assert s.offline[1].size == 2 && s.queue_search.order[0] == 1
+        assert s.queue_search.order[queue_lines(s)-1] == n-3 && s.offline[n-3].size == n-2
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "file")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning && queue_lines(s) == 0
+        let early = std.perf.now_ns()
+        let before = std.perf.heap_bytes()
+        handle_key(mut s, 13, 0, false)
+        handle_key(mut s, KEY_END, 0, false)
+        let last = std.perf.now_ns()
+        let early_bytes = std.perf.heap_bytes()-before
+        assert !s.queue_search.scanning && queue_lines(s) == n-1
+        assert s.queue_caret == .Some(n-2) && queue_marked(s) == 1
+        edit(mut s, .QueueSearch)
+        insert_text(mut s, "absent")
+        refresh_matches(mut s)
+        assert s.queue_search.scanning
+        let clear = std.perf.now_ns()
+        handle_key(mut s, 27, 0, false)
+        let end = std.perf.now_ns()
+        assert !s.queue_search.scanning && !filtering(s.queue_search) && queue_lines(s) == n-1
+        std.sys.Stdio.eprintln("Offline n=$n submit_us=${(submitted-start)/1000} first_us=${(first-start)/1000} complete_us=${(done-start)/1000} remove_us=${(removed-before_cancel)/1000} rematch_us=${(updated-removed)/1000} edit_bytes=$edit_bytes forced_end_us=${(last-early)/1000} forced_bytes=$early_bytes escape_us=${(end-clear)/1000}")
+    }
+}

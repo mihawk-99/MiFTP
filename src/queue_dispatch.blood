@@ -77,7 +77,13 @@ priv fn parallel_index(s: SolState, live: Vec<LiveBatch>, slots: TransferSlots) 
     let .Some(first) = ready_job(s) else { return .None }
     let .Some(preferred) = s.queue.get(first) else { return .None }
     if batch_capacity(preferred, s.profiles, live, slots) && !collides(s.running, preferred) { return .Some(first) }
-    if s.queue.len() == 1 { return .None }
+    // No independent job can pass when every ready direction is
+    // saturated. A schedule dialog can only reduce these counts.
+    let ready = s.queue.ready[0] + s.queue.ready[1] + s.queue.ready[2] + s.queue.ready[3]
+    if ready <= 1 { return .None }
+    let uploads = s.queue.ready_uploads
+    if (uploads == 0 || sampled_bytes(slots.outgoing.active) >= sampled_bytes(slots.outgoing.limit)) &&
+       (uploads == ready || sampled_bytes(slots.incoming.active) >= sampled_bytes(slots.incoming.limit)) { return .None }
     // Build one index for all candidates only on the blocked path.
     let claims = live_claims(s.running)
     for priority in [3u8, 2u8, 1u8] {

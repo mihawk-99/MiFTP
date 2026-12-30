@@ -577,7 +577,7 @@ def bounded_upload_reply(tmp):
         else:
             assert target.read_bytes() == item.read_bytes()
             assert target.stat().st_mtime == item.stat().st_mtime
-            assert commands[commands.index("STOR"):] == ["STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"], commands
+            assert commands[commands.index("STOR"):] == ["STOR", "MFMT", "SIZE", "MLST", "STAT", "RNFR", "RNTO"], commands
     print("PASS control reads wait through short intervals and bound a stalled reply before publishing")
 
 
@@ -595,7 +595,7 @@ def single_upload(tmp):
             run("127.0.0.1", port, "upload", path, "/")
         assert commands.count("USER") == len(sessions) == 1, sessions
         assert commands.index("MLSD") < commands.index("LIST") < commands.index("STOR"), commands
-        assert commands[commands.index("STOR"):] == ["STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"], commands
+        assert commands[commands.index("STOR"):] == ["STOR", "MFMT", "SIZE", "MLST", "STAT", "RNFR", "RNTO"], commands
         target = root / source.relative_to(path.parent)
         assert target.read_bytes() == source.read_bytes() and target.stat().st_mtime == source.stat().st_mtime
     print("PASS ordinary FTP reuses the scanner for a file and a one-file folder")
@@ -673,12 +673,12 @@ def upload_start(tmp, workers, fault=None, policy=None, fixed=False):
     for name in files:
         source = local / name.name
         assert source.read_bytes() == name.read_bytes() and source.stat().st_mtime == name.stat().st_mtime
-    for cmd in ("STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"):
+    for cmd in ("STOR", "MFMT", "SIZE", "MLST", "STAT", "RNFR", "RNTO"):
         assert commands.count(cmd) == count, commands
     for trace in sessions.values():
         for i, cmd in enumerate(trace):
             if cmd == "STOR":
-                assert trace[i:i+6] == ["STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"], trace
+                assert trace[i:i+7] == ["STOR", "MFMT", "SIZE", "MLST", "STAT", "RNFR", "RNTO"], trace
     print("PASS upload startup with", workers, "workers,", policy or "overwrite", fault or "success")
 
 
@@ -1118,7 +1118,7 @@ def wide_upload(tmp):
         assert f"ok={count}/{count} skipped=0 failed=0" in result
         assert events.count("USER") <= workers and "STOR" in next(iter(sessions.values()))
         assert events.count("LIST") == events.count("MLSD") == 1
-        for command in ("STOR", "MFMT", "SIZE", "MLST", "RNFR", "RNTO"):
+        for command in ("STOR", "MFMT", "SIZE", "MLST", "STAT", "RNFR", "RNTO"):
             assert events.count(command) == count, (command, events.count(command))
         assert len(list((dest / "batch").iterdir())) == count
         for item in source.iterdir():
